@@ -11,9 +11,11 @@
  *
  *   第二层  记录编解码   valid / crc / decode / scan / Load / Save
  *           一条记录 64 字节 = 16 个 32 位字：
- *             [0] magic 0x50494431        [1] 版本 = 1
- *             [2] 序号（越大越新）         [3] 增益个数 = 6
- *             [4..9] 左右轮 Kp/Ki/Kd      [10..13] 保留（0xFFFFFFFF）
+ *             [0] magic 0x50494431        [1] 版本 = 2（v1 只含 6 个增益）
+ *             [2] 序号（越大越新）         [3] 参数个数 = 9
+ *             [4..9] 左右轮 Kp/Ki/Kd
+ *             [10] tau0 | tau1<<16        [11] tau2 | kappa1<<16
+ *             [12] kappa2 | rate<<16      [13] 保留 0xFFFFFFFF
  *             [14] CRC32（覆盖前 14 字）  [15] commit 0x434F4D54
  *           写入顺序固定：先写数据，最后写 commit。掉电时只要 commit 没写进去，
  *           这条记录就作废，上一份有效记录仍在另一个扇区。
@@ -70,11 +72,20 @@ typedef struct {
  *           表示增益，655.35 正好是 uint16 能表示的最大增益值，
  *           这样从任何入口写进来的参数都能被无损保存和回读。
  */
+static int valid_curve(const TrackCurveParams *c) {
+    return c->tau_straight_ms >= 5U && c->tau_straight_ms <= 500U &&
+           c->tau_medium_ms >= 5U && c->tau_medium_ms <= 500U &&
+           c->tau_sharp_ms >= 5U && c->tau_sharp_ms <= 500U &&
+           c->kappa1_milli >= 50U && c->kappa1_milli <= 5000U &&
+           c->kappa2_milli > c->kappa1_milli && c->kappa2_milli <= 20000U &&
+           c->rate_milli >= 1000U;
+}
+
 static int valid(const CarParams *p) {
     unsigned w,k;
     for(w=0;w<2;w++) for(k=0;k<3;k++)
         if(!isfinite(p->gain[w][k]) || p->gain[w][k]<0 || p->gain[w][k]>655.35f) return 0;
-    return 1;
+    return valid_curve(&p->curve);
 }
 
 /*
@@ -82,11 +93,13 @@ static int valid(const CarParams *p) {
  * 函数功能：从控制对象抓取左右轮内环增益。
  * 参数说明：c —— 控制对象；p —— 抓取结果（6 个 float）。
  * 返回参数：无。
- * 备注信息：只读 pid_speed[]（内环增量式），外环位置环参数不参与掉电保存。
+ * 备注信息：只读写 pid_speed[]（速度环增量式），无其他环参数参与掉电保存。
  */
 void CarParams_Capture(const Car_Core *c, CarParams *p) {
     unsigned w;
     for(w=0;w<2;w++) { p->gain[w][0]=c->pid_speed[w].kp; p->gain[w][1]=c->pid_speed[w].ki; p->gain[w][2]=c->pid_speed[w].kd; }
+    /* 曲率参数不在 Car_Core 里：平台层随后用 menu.curve 覆盖。 */
+    Track_CurveDefaults(&p->curve);
 }
 
 /*
@@ -120,7 +133,7 @@ int CarParams_Apply(Car_Core *c,const CarParams *p) {
 int CarParams_Equal(const CarParams *a,const CarParams *b) {
     unsigned w,k;
     for(w=0;w<2;w++) for(k=0;k<3;k++) if(a->gain[w][k]!=b->gain[w][k]) return 0;
-    return 1;
+    return memcmp(&a->curve,&b->curve,sizeof a->curve)==0;
 }
 
 /*
@@ -152,8 +165,22 @@ static uint32_t crc(const uint32_t *words) {
  *           这样“写了一半”的记录不必算 CRC 就能快速丢弃。
  */
 static int decode(const uint32_t *r,CarParams *p) {
-    if(r[0]!=PID_PARAM_MAGIC || r[1]!=1 || r[3]!=6 || r[15]!=PID_PARAM_COMMIT || r[14]!=crc(r)) return 0;
+    if(r[0]!=PID_PARAM_MAGIC || r[15]!=PID_PARAM_COMMIT || r[14]!=crc(r)) return 0;
     memcpy(p->gain,r+4,sizeof p->gain);
+    if(r[1]==1U && r[3]==6U) {
+        /* v1：只有 6 个增益，曲率参数取默认。 */
+        Track_CurveDefaults(&p->curve);
+    } else if(r[1]==2U && r[3]==9U && r[13]==0xffffffffU) {
+        /* v2：w[10..12] 打包 6 个 uint16，w[13] 保留 0xFFFFFFFF。 */
+        p->curve.tau_straight_ms=(uint16_t)(r[10]&0xffffU);
+        p->curve.tau_medium_ms=(uint16_t)(r[10]>>16);
+        p->curve.tau_sharp_ms=(uint16_t)(r[11]&0xffffU);
+        p->curve.kappa1_milli=(uint16_t)(r[11]>>16);
+        p->curve.kappa2_milli=(uint16_t)(r[12]&0xffffU);
+        p->curve.rate_milli=(uint16_t)(r[12]>>16);
+    } else {
+        return 0;
+    }
     return valid(p);
 }
 
@@ -227,8 +254,13 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
         if(s.used[bank] && !io->erase(io->ctx,bank)) return PARAMS_ERROR;
     }
     memset(r,0xff,sizeof r);
-    r[0]=PID_PARAM_MAGIC; r[1]=1; r[2]=s.found?s.sequence+1U:1U; r[3]=6;
-    memcpy(r+4,p->gain,sizeof p->gain); r[14]=crc(r); r[15]=PID_PARAM_COMMIT;
+    r[0]=PID_PARAM_MAGIC; r[1]=2; r[2]=s.found?s.sequence+1U:1U; r[3]=9;
+    memcpy(r+4,p->gain,sizeof p->gain);
+    r[10]=(uint32_t)p->curve.tau_straight_ms | ((uint32_t)p->curve.tau_medium_ms<<16);
+    r[11]=(uint32_t)p->curve.tau_sharp_ms | ((uint32_t)p->curve.kappa1_milli<<16);
+    r[12]=(uint32_t)p->curve.kappa2_milli | ((uint32_t)p->curve.rate_milli<<16);
+    r[13]=0xffffffffU;
+    r[14]=crc(r); r[15]=PID_PARAM_COMMIT;
     /* 提交字最后写：先写数据再写 commit，半途掉电时这条记录不算数。 */
     for(i=0;i<16;i++) if(r[i]!=0xffffffffU && !io->program(io->ctx,bank,off+i*4,r[i])) return PARAMS_ERROR;
     if(!io->read(io->ctx,bank,off,check) || memcmp(r,check,sizeof r)) return PARAMS_ERROR;

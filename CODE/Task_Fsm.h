@@ -26,7 +26,7 @@
  *     CAR_MOTION_BT    蓝牙命令 3 手动调速；
  *     CAR_MOTION_RACE  巡线状态机自动发车。
  *     只有“谁写目标”不同，执行通路完全一致；RACE 期间蓝牙命令 3 被拒绝
- *     （result=1），协议语义与改造前保持一致。
+ *     （result=1），只放行偏航率在线整定命令 9（不写轮速目标）。
  *
  *   运行视角
  *     控制中断：Car_TickDt(&car, 左计数, 右计数, 实测周期)
@@ -134,18 +134,15 @@ typedef struct
 /* 整车控制对象：目标、实测、PID、保护计时与蓝牙解析上下文。 */
 typedef struct
 {
-    /* ---------- 双轮串级控制状态 ---------- */
+    /* ---------- 双轮速度控制状态 ---------- */
     Car_PidInc_Struct pid_speed[2];   /* 内环速度环：增量式 PID，下标 0 左、1 右 */
-    Car_Pid_Struct pid_position[2];   /* 外环位置环：位置式 PID，下标 0 左、1 右 */
-    float position[2];        /* 累计位置，单位输出轴圈数（rev） */
-    float position_target[2]; /* 外环目标位置，单位 rev，由命令 7 设置 */
-    uint8_t outer_enable;     /* 1 = 外环位置环参与控制；由命令 7 运行时切换 */
+    float position[2];        /* 累计位置，单位输出轴圈数（rev），仅 A6 遥测用 */
     float target[2];          /* 目标转速，单位 rpm，下标 0 左、1 右 */
     float reference[2];       /* 内环转速给定，单位 rpm，等于本拍 target */
     float speed[2];           /* 滤波后的实测转速，单位 rpm */
     float output[2];          /* 带符号 PWM 输出，正负号表示方向 */
 
-    /* 开环 PWM 测试（蓝牙命令 6，自动调参用）：绕过两个 PID 直接给输出。 */
+    /* 开环 PWM 测试（蓝牙命令 6，自动调参用）：绕过速度环直接给输出。 */
     uint8_t open_loop[2];     /* 1 表示该轮处于开环测试 */
     float open_loop_pwm[2];   /* 最近一次开环 PWM 命令，带符号 */
     uint32_t open_loop_us[2]; /* 距最近一次开环命令的时间，微秒 */
@@ -182,6 +179,22 @@ typedef struct
     uint8_t fault;            /* 最近一次故障码，取值见 CAR_*_FAULT */
     uint32_t timing_fault_us; /* 首次触发故障 5 的实测控制周期 */
     uint8_t result;           /* 最近一条命令或帧的处理结果 */
+    uint8_t web_auto_launch;  /* 1=网页请求自动发车，复用菜单同一套发车判定 */
+
+    /* ---------- 偏航率外环（蓝牙命令 9） ---------- */
+    float yaw_kp, yaw_ki;     /* PI 增益，命令 9 写入；0/0 即开环 */
+    uint8_t yaw_enable;       /* 1=启用偏航率环，0=旁路 ω_cmd=ω_ref */
+    uint8_t yaw_configured;   /* 1=命令 9 已写入，巡线发车时覆盖编译默认值 */
+    uint8_t yaw_tune_stream;  /* 1=A8 偏航率数据流取代 A5/A6/A7 */
+    uint16_t yaw_stream_lease_ms; /* 数据流租约，Platform 每拍递减，0 自动关闭 */
+
+    /* ---------- 偏航率台架（命令 9 子命令 2） ----------
+     * 手动给速度和曲率，由固件用同一套 yaw_rate_tick + drive() 闭环。
+     * 用于在空旷场地用滑块直接给 ω_ref 阶跃，不依赖视觉曲率。 */
+    uint8_t bench_enable;          /* 1=台架模式生效 */
+    uint16_t bench_speed_rpm;      /* 台架目标线速度，rpm */
+    int16_t bench_curvature_milli; /* 台架曲率，0.001/m，±15000 */
+    uint16_t bench_lease_ms;       /* 台架租约，Platform 每拍递减 */
 
     /* ---------- 故障记录（记录模式下不停车） ---------- */
     CarFaultRecord fault_log[CAR_FAULT_CODES]; /* 每个故障码独立计数与时间 */
@@ -220,39 +233,60 @@ int Car_StartRace(Car_Core *c);
  * 函数功能：仅在 STOP 下改写内环速度环增益（菜单与蓝牙命令 4 共用）。
  * 参数说明：c —— 控制对象；wheel —— 0 左、1 右；kp/ki/kd —— 新增益。
  * 返回参数：0 成功；1 状态不允许；2 参数无效。
- * 备注信息：新参数先在临时对象上校验，全部合法才整体生效；外环不开放。
+ * 备注信息：新参数先在临时对象上校验，全部合法才整体生效。
  */
 uint8_t Car_SetPid(Car_Core *c, unsigned wheel, float kp, float ki, float kd);
 
 /*
- * 函数名称：Car_SetOuterPid
- * 函数功能：改写指定轮的外环位置环增益（仅在 STOP 状态接受）。
- * 参数说明：c     —— 控制对象；
- *           wheel —— 轮号，0 左轮、1 右轮；
- *           kp/ki/kd —— 位置环增益，单位 rpm/rev 与 5 ms 离散约定。
- * 返回参数：0 成功；1 不是 STOP；2 轮号或增益非法。
- * 备注信息：外环输出是内环转速给定，限幅 BOARD_RPM_LIMIT；积分上限取
- *           PID_POS_I_FRACTION × 该限幅，避免积分单独打满给定。
+ * 函数名称：Car_SetYaw
+ * 函数功能：写入偏航率外环 PI 增益与启用位（蓝牙命令 9，允许行驶中调用）。
+ * 参数说明：c      —— 控制对象；
+ *           enable —— 1=启用偏航率环，0=旁路（ω_cmd=ω_ref）；
+ *           kp/ki  —— 增益，范围 Kp 0..20、Ki 0..500。
+ * 返回参数：0 成功；2 参数非法。
+ * 备注信息：偏航率环只改差速，不写电机目标；发车后由 Platform_Main 每拍
+ *           拷进 TrackState。命令 9 是 RACE 期间唯一允许的蓝牙命令，
+ *           用于实车在线整定，页面必须提示“立即生效”。
  */
-uint8_t Car_SetOuterPid(Car_Core *c, unsigned wheel, float kp, float ki, float kd);
+uint8_t Car_SetYaw(Car_Core *c, uint8_t enable, float kp, float ki);
 
 /*
- * 函数名称：Car_SetOuter
- * 函数功能：运行时启用/关闭外环，并给左右轮设置相对位置阶跃。
- * 参数说明：c              —— 控制对象；
- *           enable         —— 1 启用，0 关闭；
- *           left_step_rev  —— 左轮相对当前位置的位移，单位 rev；
- *           right_step_rev —— 右轮相对位移。
- * 返回参数：0 成功；1 不是 RUN；2 参数非法（位移超 ±50 rev、首次启用时
- *           车轮未停住、或正在开环测试）。
- * 备注信息：只在 RUN 状态操作；首次启用要求双轮实测低于 10 rpm，避免
- *           行驶中硬切。关闭时位置目标回落到当前位置并复位外环积分。
+ * 函数名称：Car_SetYawStream
+ * 函数功能：开启/关闭 A8 偏航率数据流，并刷新租约。
+ * 参数说明：c  —— 控制对象；
+ *           on —— 1=开启（租约 3000 ms），0=关闭。
+ * 返回参数：无。
+ * 备注信息：租约由 Platform_Main 每拍递减；页面需约 1 Hz 刷新一次，
+ *           防止网页崩溃后一直压制 A5/A6/A7 轮速遥测。
  */
-uint8_t Car_SetOuter(Car_Core *c, uint8_t enable, float left_step_rev, float right_step_rev);
+void Car_SetYawStream(Car_Core *c, uint8_t on);
+
+/*
+ * 函数名称：Car_SetBench
+ * 函数功能：偏航率台架模式：手动速度 + 手动曲率，由固件闭环。
+ * 参数说明：c                —— 控制对象；
+ *           enable           —— 1=进入台架，0=退出并停车；
+ *           speed_rpm        —— 目标线速度，rpm，0..BOARD_RPM_LIMIT；
+ *           curvature_milli  —— 曲率，0.001/m，±15000（±15 /m）。
+ * 返回参数：0 成功；1 状态不允许（非 RUN，或比赛模式）；2 参数非法/车轮未停。
+ * 备注信息：只允许手动 RUN；比赛模式拒绝，避免比赛中被台架劫持。
+ *           首次进入要求双轮实测 <10 rpm；退出时 Car_LocalStop。
+ */
+uint8_t Car_SetBench(Car_Core *c, uint8_t enable, uint16_t speed_rpm, int16_t curvature_milli);
+
+/*
+ * 函数名称：Car_BenchWheels
+ * 函数功能：台架模式每拍写入左右轮目标（只在 RUN 且 bench_enable 时生效）。
+ * 参数说明：c   —— 控制对象；rpm —— 左右轮目标，rpm。
+ * 返回参数：无。
+ * 备注信息：与 Car_RaceWheels 类似，但不要求 CAR_MOTION_RACE；
+ *           仍按 BOARD_RPM_LIMIT 限幅并刷新通信看门狗。
+ */
+void Car_BenchWheels(Car_Core *c, const float rpm[2]);
 
 /*
  * 函数名称：Car_SetOpenLoop
- * 函数功能：进入一轮开环 PWM 测试，绕过两个 PID 直接给指定轮输出。
+ * 函数功能：进入一轮开环 PWM 测试，绕过速度环直接给指定轮输出。
  * 参数说明：c —— 控制对象；wheel —— 0 左、1 右；pwm —— 带符号 PWM 数值。
  * 返回参数：0 成功；1 不是 RUN；2 轮号或 PWM 无效。
  * 备注信息：首次进入要求双轮目标为零且实测低于 10 rpm；上位机必须每

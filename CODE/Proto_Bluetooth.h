@@ -9,22 +9,28 @@
  *
  *   外设资源：USART1，9600 8N1，PA9 TX / PA10 RX。
  *
- *   线上帧格式（不可改）：
+ *   线上帧格式（冻结）：
  *     C3 3C | CMD | LEN | DATA[0..LEN-1] | CRC8
  *     CRC8：多项式 0x07，初值 0，覆盖 CMD、LEN、DATA。
  *
- *   命令与负载（不可改）：
+ *   命令与负载（1..6、9、10 已冻结；7/8 已随位置外环删除，保留命令号）：
  *     1 ARM      无负载    启动（STOP -> RUN）
  *     2 STOP     无负载    停车 / 清故障
  *     3 WHEELS   4 字节    左右轮目标转速，两个大端 int16，单位 rpm
  *     4 PID      7 字节    轮号 0/1 + Kp/Ki/Kd（大端 uint16，放大 100 倍）
  *     5 HEARTBEAT 无负载   心跳，刷新通信看门狗
  *     6 OPENLOOP 3 字节    轮号 0/1 + 大端 int16 PWM（架空调参用）
+ *     7 OUTER    已删除    原位置外环开关（命令号保留，返回 result=3）
+ *     8 OUTERPID 已删除    原位置环增益（命令号保留，返回 result=3）
+ *     9 YAW      7 字节    偏航率外环：子命令 + 使能 + Kp/Ki / 台架速度+曲率
+ *                          子命令 0=增益，1=A8 数据流，2=台架（速度+曲率）
+ *    10 AUTOLAUNCH 1 字节  1=网页预备自动发车，0=取消（复用菜单发车判定）
  *   result：0 成功；1 状态不允许；2 参数无效；3 帧或命令无效。
  *
  *   运行视角
  *     运行中超过 BT_LINK_TIMEOUT_MS 没有有效命令即判 CAR_LINK_FAULT；
- *     自动行驶（CAR_MOTION_RACE）期间所有命令都回 result=1，不改变车轮。
+ *     自动行驶（CAR_MOTION_RACE）期间只允许命令 9（偏航率在线整定），
+ *     其余命令都回 result=1，不改变车轮。
  * ============================================================================
  */
 
@@ -49,6 +55,13 @@
 #define BT_CMD_PID               4U       /* 内环 PID 增益，轮号 + 三个大端 uint16 */
 #define BT_CMD_HEARTBEAT         5U       /* 心跳，刷新通信看门狗 */
 #define BT_CMD_OPENLOOP          6U       /* 开环 PWM 测试，轮号 + 大端 int16 */
+#define BT_CMD_YAW               9U       /* 偏航率外环：子命令 + 使能 + Kp/Ki */
+#define BT_CMD_AUTOLAUNCH        10U      /* 网页预备自动发车：1=预备，0=取消 */
+
+/* 命令 9 子命令。 */
+#define BT_YAW_GAINS             0U       /* 写 Kp/Ki 与使能位 */
+#define BT_YAW_STREAM            1U       /* 开/关 A8 偏航率数据流（3 s 租约） */
+#define BT_YAW_BENCH             2U       /* 台架：使能 + 速度 rpm + 曲率 0.001/m */
 
 /* ---------------------------------------------------------------------------
  * 外设：协议超时（单位毫秒）

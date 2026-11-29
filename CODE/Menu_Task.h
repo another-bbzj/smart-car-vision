@@ -5,8 +5,9 @@
  * ============================================================================
  * 文件名称：Menu_Task.h
  * ============================================================================
- * 模块功能：板端菜单：三级导航（组 -> 项 -> 值/动作）、发车条件判定、
- *           内环 PID 在线修改与掉电保存入口、数独结果显示。
+ * 模块功能：板端菜单：组 -> 项 -> 值/动作导航（闭环组多一层子页）、
+ *           发车条件判定、速度环/偏航率环在线修改与参数保存入口、
+ *           数独结果显示。
  *
  *   运行视角
  *     控制中断每拍把按键事件交给 Menu_Key()，它只返回“要做什么”
@@ -17,8 +18,11 @@
  *   菜单结构（与实车一致）
  *     Race        ：Start race / Race status / Sudoku result / Race RPM
  *     Sensors     ：Wheel speeds / IMU / Vision / Fault log
- *     Left wheel inner PID  ：Kp / Ki / Kd / Save parameters
- *     Right wheel inner PID ：同上
+ *     闭环        ：左轮速度环 / 右轮速度环 / 偏航率外环（子页入口）
+ *       左轮速度环：Kp / Ki / Kd / Save parameters
+ *       右轮速度环：同上
+ *       偏航率外环：外环开关 / 比例 Kp / 积分 Ki
+ *     Curve filter：滤波开关 / 直道 τ / 中弯 τ / 急弯 τ / κ1 / κ2 / 变化率 / Save
  *
  *   导航结构
  *     组和组内项都组织成环形双向链表：节点表定义名字/所属组/项号，
@@ -43,7 +47,37 @@
  * ------------------------------------------------------------------------- */
 #define MENU_REFRESH_MS          120U   /* 单行刷新间隔，毫秒 */
 
-typedef enum { MENU_RACE, MENU_SENSORS, MENU_LEFT_PID, MENU_RIGHT_PID, MENU_GROUPS } MenuGroup;
+typedef enum {
+    MENU_RACE,        /* 比赛控制 */
+    MENU_SENSORS,     /* 传感器监控 */
+    MENU_LOOP,        /* 闭环：子页入口 */
+    MENU_LEFT_PID,    /* 闭环子页：左轮速度环 */
+    MENU_RIGHT_PID,   /* 闭环子页：右轮速度环 */
+    MENU_YAW,         /* 闭环子页：偏航率外环 */
+    MENU_CURVE,       /* 曲率滤波 */
+    MENU_GROUPS
+} MenuGroup;
+
+/* 偏航率外环子页的项号，顺序参与菜单显示与测试。 */
+enum {
+    YAW_ITEM_ENABLE = 0,
+    YAW_ITEM_KP,
+    YAW_ITEM_KI,
+    YAW_ITEM_COUNT
+};
+
+/* 曲率滤波页的项号：开关 + 6 个参数 + 保存页。 */
+enum {
+    CURVE_ITEM_ENABLE = 0,
+    CURVE_ITEM_TAU_STRAIGHT,
+    CURVE_ITEM_TAU_MEDIUM,
+    CURVE_ITEM_TAU_SHARP,
+    CURVE_ITEM_KAPPA1,
+    CURVE_ITEM_KAPPA2,
+    CURVE_ITEM_RATE,
+    CURVE_ITEM_SAVE,
+    CURVE_ITEM_COUNT
+};
 
 /* 视觉自动握手阶段：由平台层用 STATUS/会话/新鲜帧计算，菜单与发车条件共用。 */
 typedef enum {
@@ -85,11 +119,14 @@ typedef struct {
 
 typedef struct {
     uint8_t depth, group, item[MENU_GROUPS], feedback; /* 光标层级/组/项/反馈 */
+    uint8_t parent;                                    /* 子页返回组：MENU_LOOP 或 0 */
     uint8_t node;                                      /* 当前链表节点（组节点或项节点） */
     uint8_t race_armed;                                /* 1=已预备，视觉就绪后自动发车 */
     uint8_t fault_page;                                /* 故障记录页：0=0..5，1=6..8 */
-    unsigned candidate;                                /* 正在编辑的增益(×100)或转速 */
+    unsigned candidate;                                /* 正在编辑的增益(×100)/转速/曲率参数 */
     uint16_t race_rpm;                                 /* 菜单设定的比赛转速，rpm */
+    TrackCurveParams curve;                            /* 曲率滤波参数，发车时拷进 TrackState */
+    uint8_t curve_enable;                              /* 曲率滤波开关，发车时拷进 TrackState */
     CarParamsStatus params_status;                     /* 最近一次保存结果 */
 } MenuState;
 
@@ -107,8 +144,6 @@ typedef struct {
     CarVisionCameraStatus camera_status;                       /* 摄像头状态（香橙派 TYPE=3） */
     uint8_t pi_connected, vision_enabled, bt_connected;        /* 香橙派/视觉启用/蓝牙上位机 */
     uint8_t have_obs;                                          /* 已有观测快照，用于区分数据过期/等待数据 */
-    uint8_t battery_valid;                                     /* 1=电池电压已采样 */
-    uint16_t battery_mv;                                       /* 电池供电电压，mV */
     uint8_t session_valid;                                     /* 是否已绑定视觉会话 */
     uint8_t vision_phase;                                      /* VisionHandshakePhase 快照 */
     uint8_t vision_reject;                                     /* 最近一次业务拒绝原因 */
@@ -119,6 +154,8 @@ typedef struct {
     CarFaultRecord fault_log[CAR_FAULT_CODES];                 /* 每个故障码的计数/首末时间 */
     float distance, yaw_deg, gyro_dps, bias_dps;
     float speed[2], reference[2], pwm[2], gains[3];
+    float yaw_kp, yaw_ki;                                      /* 偏航率环有效增益 */
+    uint8_t yaw_enable, yaw_configured;                        /* 开关 / 是否已写入 */
     CarVisionObservation obs;
 } MenuView;
 

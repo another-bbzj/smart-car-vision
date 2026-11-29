@@ -1105,16 +1105,6 @@
             <FilePath>../CODE/Drv_Gyro.h</FilePath>
             </File>
             <File>
-            <FileName>Drv_Battery.c</FileName>
-            <FileType>1</FileType>
-            <FilePath>../CODE/Drv_Battery.c</FilePath>
-            </File>
-            <File>
-            <FileName>Drv_Battery.h</FileName>
-            <FileType>5</FileType>
-            <FilePath>../CODE/Drv_Battery.h</FilePath>
-            </File>
-            <File>
             <FileName>Drv_Clock.c</FileName>
             <FileType>1</FileType>
             <FilePath>../CODE/Drv_Clock.c</FilePath>

@@ -4,18 +4,19 @@
  * ============================================================================
  * 模块功能
  * ----------------------------------------------------------------------------
- * 双轮串级 PID。文件内分两层，先位置式、后增量式，工具函数在最前面。
+ * 双轮 PID 算法。文件内分两部分，先位置式、后增量式，工具函数在最前面。
  *
  *   公共工具
  *     static float number(float x)  —— 判断是否为有限数（NaN/Inf 检查）
  *     static float clip(float x, float bound) —— 对称限幅
  *
- *   第一层：位置式 PID（Car_Pid_*）
+ *   位置式 PID（Car_Pid_*）
  *     reset / init / configure / update_dt / update
- *     用于外环位置环：输入位置误差（圈），输出内环转速给定（rpm）。
+ *     输入位置误差（圈），输出转速给定（rpm）。
+ *     位置外环已从整车控制删除，本算法仅保留作单元测试参考，固件不调用。
  *     带积分抗饱和、微分测量低通、目标权重、输出限幅。
  *
- *   第二层：增量式 PID（Car_PidInc_*）
+ *   增量式 PID（Car_PidInc_*）
  *     reset / init / configure / set_low_speed / set_friction_ff /
  *     update_dt / update
  *     用于内环速度环：输入目标转速与实测转速，输出带符号 PWM 数值。
@@ -100,13 +101,12 @@ static float clip(float x, float limit)
  * 参数说明：p —— 位置式 PID 对象，调用者需保证非空且独占访问。
  * 返回参数：无。
  * 使用示例：
- *     Car_Pid_reset(&car.pid_position[0]);   // 复位左轮外环位置环
- *     Car_Pid_reset(&car.pid_position[1]);   // 复位右轮外环位置环
+ *     Car_Pid_reset(&pid);                   // 清除积分与故障
  * 备注信息：fault 也会被清除；如果 fault 是配置参数异常引起的，必须先修正
  *           参数，再调用本函数恢复控制。
  */
 /* ======================================================================== */
-/* 第一层：位置式 PID（外环位置环）                                          */
+/* 位置式 PID（通用算法，固件控制通路不再调用）                              */
 /* ======================================================================== */
 void Car_Pid_reset(Car_Pid_Struct *p)
 {
@@ -221,9 +221,8 @@ uint8_t Car_Pid_configure(Car_Pid_Struct *p, float beta, float tau, float fracti
  * 返回参数：[-output_limit, output_limit] 内的 PWM 数值；
  *           输入异常或对象已锁存故障时返回 0。
  * 使用示例：
- *     float rpm = Car_Pid_update_dt(&car.pid_position[0], 2.0f, position_rev,
- *                                   0.0f, 0.005f);
- *     if (car.pid_position[0].fault) { Car_Fault(&car, CAR_CONTROLLER_FAULT); }
+ *     float rpm = Car_Pid_update_dt(&pid, 2.0f, position_rev, 0.0f, 0.005f);
+ *     if (pid.fault) { 按上层策略处理故障 }
  * 备注信息：返回 0 也可能是正常输出（例如目标为零且无扰动），调用者必须
  *           结合 p->fault 判断是否发生故障。故障一旦锁存，后续调用直接
  *           返回 0，直到 reset()。
@@ -375,7 +374,7 @@ float Car_Pid_update(Car_Pid_Struct *p, float target, float measure)
  *           如果车辆正在运动，应先确保执行器已经撤去驱动。
  */
 /* ======================================================================== */
-/* 第二层：增量式 PID（内环速度环）                                          */
+/* 增量式 PID（速度环）                                                      */
 /* ======================================================================== */
 void Car_PidInc_reset(Car_PidInc_Struct *p)
 {

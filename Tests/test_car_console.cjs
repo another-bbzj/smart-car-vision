@@ -27,6 +27,7 @@ function harness({savedTheme = null, storageBlocked = false} = {}) {
     window: {addEventListener() {}}, performance: {now: () => time},
     setTimeout(fn, ms) {const id = ++timerId; timers.set(id, {fn, at: time + ms}); return id;},
     clearTimeout(id) {timers.delete(id);}, setInterval(fn) {intervals.push(fn);},
+    clearInterval() {},
     localStorage: {
       getItem(key) {if (storageBlocked) throw new Error('storage denied'); return storage.get(key) ?? null;},
       setItem(key, value) {if (storageBlocked) throw new Error('storage denied'); storage.set(key,value);}
@@ -52,6 +53,17 @@ function telemetryFrame(left, right, state, type = 0xA5) {
   return body.concat(body.reduce((a, b) => a ^ b, 0));
 }
 
+function launchTelemetryFrame(cond, phase, flags, element, confirm, state) {
+  const body = [0xA9, cond, phase, flags, element, confirm, state];
+  return body.concat(body.reduce((a, b) => a ^ b, 0));
+}
+
+function yawTelemetryFrame(ref, gyro, cmd, status) {
+  const body = [0xA8, (ref >> 8) & 255, ref & 255, (gyro >> 8) & 255, gyro & 255,
+                (cmd >> 8) & 255, cmd & 255, status];
+  return body.concat(body.reduce((a, b) => a ^ b, 0));
+}
+
 test('wire commands match firmware golden vectors', () => {
   const h = harness();
   assert.equal(h.run('hex(frame(CMD_STOP))'), 'C3 3C 02 00 2A');
@@ -59,6 +71,96 @@ test('wire commands match firmware golden vectors', () => {
   assert.equal(h.run("crc8(new TextEncoder().encode('123456789'))".replace("new TextEncoder().encode('123456789')", '[49,50,51,52,53,54,55,56,57]')), 244);
   assert.equal(h.run('clampRpm(1200)'), 900);
   assert.equal(h.run('hex(wheelsFrame(900,-900)).slice(12,23)'), '03 84 FC 7C');
+});
+
+test('yaw command frames match firmware layout', () => {
+  const h = harness();
+  assert.equal(h.run('hex(yawGainFrame(1,0.7,22))'), 'C3 3C 09 07 00 01 00 46 08 98 00 1F');
+  assert.equal(h.run('hex(yawStreamFrame(true))'), 'C3 3C 09 07 01 01 00 00 00 00 00 37');
+  assert.equal(h.run('hex(yawBenchFrame(1,150,-250))'), 'C3 3C 09 07 02 01 00 96 FF 06 00 26');
+  assert.equal(h.run('hex(yawBenchFrame(0,0,0))'), 'C3 3C 09 07 02 00 00 00 00 00 00 78');
+});
+
+test('auto-launch command matches firmware layout', () => {
+  const h = harness();
+  assert.equal(h.run('hex(autoLaunchFrame(true))'), 'C3 3C 0A 01 01 95');
+  assert.equal(h.run('hex(autoLaunchFrame(false))'), 'C3 3C 0A 01 00 92');
+});
+
+test('A9 launch status updates the auto-launch panel', () => {
+  const h = harness();
+  const waiting = launchTelemetryFrame(5, 2, 1 | 2, 0xff, 1, 0);
+  h.run(`feed(new Uint8Array(${JSON.stringify(waiting)}));`);
+  assert.equal(h.run('app.auto.armed'), true);
+  assert.equal(h.nodes.get('autoCond').textContent, '等待视觉握手');
+  assert.equal(h.nodes.get('autoPhase').textContent, '等待握手');
+  assert.equal(h.nodes.get('autoElement').textContent, '无数据');
+  assert.equal(h.nodes.get('autoConfirm').textContent, '1/3');
+  assert.match(h.nodes.get('autoState').textContent, /等待视觉就绪/);
+
+  const racing = launchTelemetryFrame(0, 4, 2 | 8, 2, 3, 1);
+  h.run(`feed(new Uint8Array(${JSON.stringify(racing)}));`);
+  assert.equal(h.run('app.auto.armed'), false);
+  assert.equal(h.nodes.get('autoElement').textContent, '十字');
+  assert.equal(h.nodes.get('autoConfirm').textContent, '3/3');
+  assert.match(h.nodes.get('autoState').textContent, /已发车/);
+});
+
+test('auto launch arms through command 10', async () => {
+  const h = harness();
+  h.run("safeCheck.checked = true; app.auto.state = 0; app.lastSample[0] = 0;");
+  await h.run('toggleAutoLaunch(true)');
+  assert.equal(h.run('app.auto.pending > 0'), true);
+  assert.equal(h.run("sent.some(f => f[2] === 10 && f[3] === 1 && f[4] === 1)"), true);
+});
+
+test('A8 yaw telemetry drives the panel and CSV', () => {
+  const h = harness();
+  const frame = yawTelemetryFrame(1000, 900, 1100, 1 | 2 | 16 | 32);
+  h.run(`feed(new Uint8Array(${JSON.stringify(frame)}));`);
+  assert.equal(h.run('app.yawLast.ref'), 1);
+  assert.ok(Math.abs(h.run('app.yawLast.gyro') - 0.9) < 1e-9);
+  assert.equal(h.run('app.yawLast.cmd'), 1.1);
+  assert.ok(Math.abs(h.run('app.yawLast.err') - 0.1) < 1e-9);
+  assert.equal(h.run('app.yawRows.length'), 1);
+  assert.equal(h.nodes.get('yawRefVal').textContent, '1.000');
+  assert.equal(h.nodes.get('yawGyroVal').textContent, '0.900');
+  assert.equal(h.run('app.lastRx > 0'), true);
+  assert.match(h.nodes.get('yawStateVal').textContent, /环启用/);
+});
+
+test('A7 diagnostics are skipped without breaking following A5 telemetry', () => {
+  const h = harness();
+  const diag = Array(25).fill(0);
+  diag[0] = 0xA7;
+  diag[24] = diag.slice(0, 24).reduce((a, b) => a ^ b, 0);
+  const fast = telemetryFrame(11, 22, 0);
+  h.run(`feed(new Uint8Array(${JSON.stringify(diag)}));
+    feed(new Uint8Array(${JSON.stringify(fast)}));`);
+  assert.equal(h.run('app.lastSample[3]'), 11);
+  assert.equal(h.run('app.lastSample[5]'), 22);
+});
+
+test('bench start sends stream + curvature, stop sends the disable frame', async () => {
+  const h = harness();
+  h.run("app.armed = true; $('benchSpeed').value='150'; $('benchKappa').value='1.25'; safeCheck.checked=true;");
+  await h.run('startBench()');
+  assert.equal(h.run('app.bench.on'), true);
+  assert.equal(h.run('app.yawStream'), true);
+  assert.equal(h.run("sent.some(f => f[2] === 9 && f[4] === 2 && f[5] === 1)"), true);
+  assert.equal(h.run("sent.some(f => f[2] === 9 && f[4] === 2 && f[5] === 1 && f[6] === 0x00 && f[7] === 0x96)"), true);
+  assert.equal(h.run("sent.some(f => f[2] === 9 && f[4] === 2 && f[5] === 1 && f[8] === 0x04 && f[9] === 0xE2)"), true);
+  await h.run('stopBench(true)');
+  assert.equal(h.run('app.bench.on'), false);
+  assert.equal(h.run("sent.some(f => f[2] === 9 && f[4] === 2 && f[5] === 0)"), true);
+});
+
+test('out-of-range yaw gains are rejected before sending', async () => {
+  const h = harness();
+  h.run("$('yawKp').value = '25'; $('yawKi').value = '22';");
+  await h.run('writeYaw(false)');
+  assert.equal(h.run('sent.length'), 0);
+  assert.equal(h.nodes.get('log').children.some(n => /Kp 0~20/.test(n.textContent)), true);
 });
 
 test('left Kd telemetry is never interpreted as a direction scan result', () => {

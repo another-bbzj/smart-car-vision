@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #include "Task_Fsm.h"
+#include "Track_Fsm.h"
 
 /* ---------------------------------------------------------------------------
  * 记录格式
@@ -34,7 +35,11 @@
 #define PID_FLASH_BASE           0x08040000U  /* 参数区起始地址 */
 #define PID_FLASH_SECTOR_BYTES   0x20000U     /* 单扇区大小，字节 */
 
-typedef struct { float gain[2][3]; } CarParams;
+/* 掉电参数：左右轮内环 6 个增益 + 曲率滤波 6 个 uint16。 */
+typedef struct {
+    float gain[2][3];
+    TrackCurveParams curve;
+} CarParams;
 
 /* 读写回调：把 Flash 访问与算法解耦，便于在 PC 上跑单元测试。 */
 typedef struct {

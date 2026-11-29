@@ -105,9 +105,19 @@ int main(void)
     assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_NO_ROAD);
     road.sequence = 1U;
     road.received_ms = 30U;
-    road.element = VISION_ELEMENT_CROSS;
-    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_NO_ROAD);
-    road.element = VISION_ELEMENT_NONE;
+    /* 元素只显示、不阻止发车：CROSS 走同一套 3 帧确认后 READY。 */
+    {
+        MenuRoadConfirm cross = {0};
+        road.element = VISION_ELEMENT_CROSS;
+        for (unsigned i = 1; i <= 3; ++i) {
+            ++road.sequence;
+            road.received_ms += 40U;
+            assert(Menu_StartCondition(&cross,&car,1,0,&hs,&road,11) ==
+                   (i == 3 ? START_READY : START_NO_ROAD));
+        }
+        road.element = VISION_ELEMENT_NONE;
+    }
+    memset(&confirm,0,sizeof confirm);
     for (unsigned i = 1; i <= 3; ++i) { /* 连续 3 帧有效赛道才 READY */
         ++road.sequence;
         road.received_ms += 40U;
@@ -262,26 +272,140 @@ int main(void)
 #endif
 
     memset(&menu,0,sizeof menu);
+    /* 顶层组环形链表：RACE -> CURVE -> LOOP -> SENSORS -> RACE。 */
     press(&menu,&car,KEY_UP,START_READY);
-    assert(menu.group == MENU_RIGHT_PID);
+    assert(menu.group == MENU_CURVE);
     press(&menu,&car,KEY_UP,START_READY);
-    assert(menu.group == MENU_LEFT_PID);
-    press(&menu,&car,KEY_OK,START_READY);
-    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.group == MENU_LOOP);
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.group == MENU_SENSORS);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.group == MENU_LOOP);
+
+    /* 闭环 -> 左轮速度环 -> Kp；BACK 只退一层，子页要退回闭环页。 */
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 1);
+    assert(menu.group == MENU_LOOP && menu.item[MENU_LOOP] == 0);
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 1);
+    assert(menu.group == MENU_LEFT_PID && menu.parent == MENU_LOOP);
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 2);
+    assert(menu.group == MENU_LEFT_PID && menu.item[MENU_LEFT_PID] == 0);
     before = car.pid_speed[0].kp;
     press(&menu,&car,KEY_UP,START_READY);
     press(&menu,&car,KEY_BACK,START_READY);
     assert(car.pid_speed[0].kp == before); /* cancellation preserves gains */
+    assert(menu.depth == 1 && menu.group == MENU_LEFT_PID);
+    /* Kp：单按 0.10、连发 0.50；BACK 仍丢弃候选值。 */
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.candidate == (unsigned)(before*100.0f+0.5f));
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.candidate == (unsigned)(before*100.0f+0.5f) + 10U);
+    {
+        Key_Event_Struct repeat = {KEY_UP,KEY_EVENT_REPEAT};
+        assert(Menu_Key(&menu,repeat,&car,START_READY) == MENU_IDLE);
+    }
+    assert(menu.candidate == (unsigned)(before*100.0f+0.5f) + 60U);
+    press(&menu,&car,KEY_BACK,START_READY);
+    assert(car.pid_speed[0].kp == before);
+    assert(menu.depth == 1 && menu.group == MENU_LEFT_PID);
     press(&menu,&car,KEY_OK,START_READY);
     press(&menu,&car,KEY_UP,START_READY);
     press(&menu,&car,KEY_OK,START_READY);
-    assert(fabsf(car.pid_speed[0].kp-before-0.01f) < 0.0001f);
+    assert(fabsf(car.pid_speed[0].kp-before-0.10f) < 0.0001f);
     before = car.pid_speed[0].kp;
     assert(Car_StartRace(&car));
     press(&menu,&car,KEY_UP,START_STOP_FIRST);
     press(&menu,&car,KEY_OK,START_STOP_FIRST);
     assert(car.pid_speed[0].kp == before);
     Car_LocalStop(&car);
+
+    /* Ki：保持单按 0.01、连发 0.10。 */
+    press(&menu,&car,KEY_BACK,START_READY);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.depth == 1 && menu.group == MENU_LEFT_PID && menu.item[MENU_LEFT_PID] == 1);
+    press(&menu,&car,KEY_OK,START_READY);
+    {
+        float ki_before = car.pid_speed[0].ki;
+        unsigned base = (unsigned)(ki_before*100.0f+0.5f);
+        assert(menu.candidate == base);
+        press(&menu,&car,KEY_UP,START_READY);
+        assert(menu.candidate == base + 1U);
+        {
+            Key_Event_Struct repeat = {KEY_UP,KEY_EVENT_REPEAT};
+            assert(Menu_Key(&menu,repeat,&car,START_READY) == MENU_IDLE);
+        }
+        assert(menu.candidate == base + 11U);
+        press(&menu,&car,KEY_BACK,START_READY);
+        assert(car.pid_speed[0].ki == ki_before);
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_UP,START_READY);
+        press(&menu,&car,KEY_OK,START_READY);
+        assert(fabsf(car.pid_speed[0].ki-ki_before-0.01f) < 0.0001f);
+    }
+
+    /* 子页 BACK 链：左轮 -> 闭环 -> 顶层。 */
+    press(&menu,&car,KEY_BACK,START_READY);
+    assert(menu.depth == 1 && menu.group == MENU_LEFT_PID);
+    press(&menu,&car,KEY_BACK,START_READY);
+    assert(menu.depth == 1 && menu.group == MENU_LOOP && menu.parent == 0);
+    press(&menu,&car,KEY_BACK,START_READY);
+    assert(menu.depth == 0 && menu.group == MENU_LOOP);
+
+    /* 闭环 -> 右轮速度环。 */
+    press(&menu,&car,KEY_OK,START_READY);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.item[MENU_LOOP] == 1);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.group == MENU_RIGHT_PID && menu.depth == 1 && menu.parent == MENU_LOOP);
+    press(&menu,&car,KEY_BACK,START_READY);
+    press(&menu,&car,KEY_BACK,START_READY);
+    assert(menu.depth == 0 && menu.group == MENU_LOOP);
+
+    /* 闭环 -> 偏航率外环：开关、Kp、Ki 都能写进 Car_Core。 */
+    press(&menu,&car,KEY_OK,START_READY);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.item[MENU_LOOP] == 2);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.group == MENU_YAW && menu.depth == 1 && menu.parent == MENU_LOOP);
+    assert(menu.item[MENU_YAW] == YAW_ITEM_ENABLE);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.depth == 2 && menu.candidate == 1);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.candidate == 0);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(car.yaw_configured == 1U && car.yaw_enable == 0U);
+    assert(fabsf(car.yaw_kp - TRACK_YAW_KP) < 0.0001f);
+    assert(fabsf(car.yaw_ki - TRACK_YAW_KI) < 0.0001f);
+    press(&menu,&car,KEY_BACK,START_READY);
+    assert(menu.depth == 1 && menu.group == MENU_YAW);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.item[MENU_YAW] == YAW_ITEM_KP);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.depth == 2 && menu.candidate == (unsigned)(TRACK_YAW_KP*100.0f+0.5f));
+    press(&menu,&car,KEY_UP,START_READY);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(fabsf(car.yaw_kp - (TRACK_YAW_KP + 0.10f)) < 0.0001f);
+    assert(car.yaw_enable == 0U);                    /* 改 Kp 不清开关 */
+    press(&menu,&car,KEY_BACK,START_READY);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.item[MENU_YAW] == YAW_ITEM_KI);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.candidate == (unsigned)(TRACK_YAW_KI*100.0f+0.5f));
+    press(&menu,&car,KEY_UP,START_READY);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(fabsf(car.yaw_ki - (TRACK_YAW_KI + 0.01f)) < 0.0001f);
+
+    /* 子页 BACK 链：偏航 -> 闭环 -> 顶层。 */
+    press(&menu,&car,KEY_BACK,START_READY);
+    assert(menu.depth == 1 && menu.group == MENU_YAW);
+    press(&menu,&car,KEY_BACK,START_READY);
+    assert(menu.depth == 1 && menu.group == MENU_LOOP);
+    press(&menu,&car,KEY_BACK,START_READY);
+    assert(menu.depth == 0 && menu.group == MENU_LOOP);
+
+    /* 候选值边界。 */
+    menu.depth = 2;
+    menu.group = MENU_LEFT_PID;
+    menu.item[MENU_LEFT_PID] = 0;
     menu.candidate = 65535;
     press(&menu,&car,KEY_UP,START_READY);
     assert(menu.candidate == 65535);
@@ -291,6 +415,69 @@ int main(void)
     assert(Car_SetPid(&car,2,1,1,1) == 2);
     assert(Car_SetPid(&car,0,NAN,1,1) == 2);
     assert(car.pid_speed[0].kp == before);
+
+    /* 曲率滤波页：8 项（开关 + 6 参数 + 保存）。 */
+    Menu_Init(&menu);
+    car.state = CAR_STOP;
+    menu.group = MENU_CURVE;
+    menu.depth = 1;
+    menu.item[MENU_CURVE] = CURVE_ITEM_ENABLE;
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 2);
+    assert(menu.candidate == 1U && menu.curve_enable == 1U);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.candidate == 0U);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.curve_enable == 0U);
+    menu.depth = 1;
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE);
+    press(&menu,&car,KEY_UP,START_READY);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.curve_enable == 1U);                    /* OK 重新开启 */
+
+    menu.depth = 1;
+    menu.item[MENU_CURVE] = CURVE_ITEM_TAU_STRAIGHT;
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 2);
+    assert(menu.candidate == TRACK_CURVE_TAU_STRAIGHT_MS);
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.candidate == TRACK_CURVE_TAU_STRAIGHT_MS + 5U);
+    press(&menu,&car,KEY_BACK,START_READY);
+    assert(menu.curve.tau_straight_ms == TRACK_CURVE_TAU_STRAIGHT_MS); /* BACK 丢弃 */
+    menu.depth = 1;
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE);
+    press(&menu,&car,KEY_UP,START_READY);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.curve.tau_straight_ms == TRACK_CURVE_TAU_STRAIGHT_MS + 5U); /* OK 生效 */
+
+    /* 运行中只改候选值，不允许生效（与 PID 页一致）。 */
+    menu.depth = 1;
+    menu.item[MENU_CURVE] = CURVE_ITEM_TAU_MEDIUM;
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE);
+    press(&menu,&car,KEY_UP,START_READY);
+    {
+        unsigned before_val = menu.curve.tau_medium_ms;
+        car.state = CAR_RUN;
+        press(&menu,&car,KEY_OK,START_STOP_FIRST);
+        assert(menu.curve.tau_medium_ms == before_val);
+        car.state = CAR_STOP;
+    }
+
+    /* κ1 不得越过 κ2：非法候选值被拒绝，原值保持。 */
+    menu.depth = 1;
+    menu.item[MENU_CURVE] = CURVE_ITEM_KAPPA1;
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE);
+    assert(menu.candidate == TRACK_CURVE_KAPPA1_MILLI);
+    menu.candidate = TRACK_CURVE_KAPPA2_MILLI;
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.curve.kappa1_milli == TRACK_CURVE_KAPPA1_MILLI);
+
+    /* 保存页入口与 PID 共用 MENU_SAVE_PARAMS。 */
+    menu.depth = 1;
+    menu.item[MENU_CURVE] = CURVE_ITEM_SAVE;
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 2);
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_SAVE_PARAMS);
+    assert(menu.params_status == PARAMS_BUSY);
+    Menu_Init(&menu);
+
     Menu_ShowResult(&menu);
     assert(menu.depth == 2 && menu.group == MENU_RACE && menu.item[MENU_RACE] == 2);
 
@@ -326,9 +513,10 @@ int main(void)
     view.menu.depth = 2;
     view.samples = 100;
     view.imu_present = 1;
+    Track_CurveDefaults(&view.menu.curve);
     for (group=0; group<MENU_GROUPS; ++group) {
         view.menu.group = (uint8_t)group;
-        for (item=0; item<4U; ++item) {
+        for (item=0; item<8U; ++item) {
             view.menu.item[group] = (uint8_t)item;
             for (row=0; row<LCD_ROWS; ++row) Menu_DrawRow(&view,row,board,2);
         }
@@ -364,22 +552,19 @@ int main(void)
     Menu_DrawRow(&view,2,board,SUDOKU_INVALID);
     assert(strstr(rows[2],"题面冲突"));
 
-    /* Camera / Orange Pi status rows come from the vision protocol snapshot. */
+    /* 第 6 行同时显示摄像头与香橙派。
+     * 顶层 4 组占第 1..4 行；第 7 行仍是蓝牙。 */
     memset(&view,0,sizeof view);
     view.menu.depth = 0;
     view.vision_enabled = 1;
     view.vision_phase = VISION_HS_OFFLINE;
     view.camera_status = VISION_CAMERA_NO_FRAME;
     view.pi_connected = 0;
-    Menu_DrawRow(&view,5,board,0);
-    assert(strstr(rows[5],"无画面"));
     Menu_DrawRow(&view,6,board,0);
-    assert(strstr(rows[6],"未连接"));
+    assert(strstr(rows[6],"无画面") && strstr(rows[6],"未连接"));
     view.camera_status = VISION_CAMERA_STREAMING;
     view.pi_connected = 1;
     view.vision_phase = VISION_HS_BOUND;
-    Menu_DrawRow(&view,5,board,0);
-    assert(strstr(rows[5],"已连接"));
     Menu_DrawRow(&view,6,board,0);
     assert(strstr(rows[6],"已连接"));
     /* 链路在但未握手：首页不能显示“已连接”，必须与发车页一致。 */
@@ -391,28 +576,21 @@ int main(void)
     assert(strstr(rows[6],"协议错误"));
     view.vision_enabled = 0;
     view.vision_phase = VISION_HS_OFF;
-    Menu_DrawRow(&view,5,board,0);
-    assert(strstr(rows[5],"已关闭"));
     Menu_DrawRow(&view,6,board,0);
     assert(strstr(rows[6],"已关闭"));
+    /* 顶层只剩 4 组：第 4 行是曲率滤波，第 5 行提示闭环子页。 */
+    view.vision_enabled = 1;
+    view.vision_phase = VISION_HS_BOUND;
+    Menu_DrawRow(&view,4,board,0);
+    assert(strstr(rows[4],"曲率滤波"));
+    Menu_DrawRow(&view,5,board,0);
+    assert(strstr(rows[5],"闭环"));
     view.bt_connected = 1;
     Menu_DrawRow(&view,7,board,0);
     assert(strstr(rows[7],"已连接"));
     view.bt_connected = 0;
     Menu_DrawRow(&view,7,board,0);
     assert(strstr(rows[7],"未连接"));
-
-    /* 电池电压显示在蓝牙状态右侧；未采样时用占位符，不能显示成 0 V。 */
-    view.battery_valid = 0;
-    Menu_DrawRow(&view,7,board,0);
-    assert(strstr(rows[7],"未连接") && strstr(rows[7],"--.-V"));
-    view.battery_valid = 1;
-    view.battery_mv = 12600U;
-    Menu_DrawRow(&view,7,board,0);
-    assert(strstr(rows[7],"未连接") && strstr(rows[7],"12.6V"));
-    view.bt_connected = 1;
-    Menu_DrawRow(&view,7,board,0);
-    assert(strstr(rows[7],"已连接") && strstr(rows[7],"12.6V"));
 
     /* 发车页第 3/4 行：握手阶段与条件文案必须一一对应。 */
     memset(&view,0,sizeof view);
@@ -442,6 +620,15 @@ int main(void)
     view.start = START_NO_SESSION;
     Menu_DrawRow(&view,3,board,0);
     assert(strstr(rows[3],"链路离线"));
+
+    /* 元素只显示、不阻止发车：READY 时也把识别到的元素显示出来。 */
+    view.vision_phase = VISION_HS_BOUND;
+    view.start = START_READY;
+    view.obs.element = VISION_ELEMENT_CROSS;
+    view.obs.confidence = 0.9f;
+    view.obs.valid_mask = VISION_CURVATURE_VALID;
+    Menu_DrawRow(&view,3,board,0);
+    assert(strstr(rows[3],"元素 2"));
 
     /* 标题运行时间、故障 5/7 细分和预备发车状态栏与原版菜单一致。 */
     view.uptime_s = 1234567U;
@@ -502,6 +689,43 @@ int main(void)
     assert(strstr(rows[4],"超速") && strstr(rows[4],"x1"));
     Menu_DrawRow(&view,9,board,0);
     assert(strstr(rows[9],"OK清空"));
+
+    /* 闭环页列出三个子页；偏航率页显示开关与有效增益。 */
+    memset(&view,0,sizeof view);
+    view.menu.depth = 1;
+    view.menu.group = MENU_LOOP;
+    view.menu.item[MENU_LOOP] = 2;
+    Menu_DrawRow(&view,1,board,0);
+    assert(strstr(rows[1],"左轮速度环"));
+    Menu_DrawRow(&view,2,board,0);
+    assert(strstr(rows[2],"右轮速度环"));
+    Menu_DrawRow(&view,3,board,0);
+    assert(strstr(rows[3],"偏航率外环"));
+
+    view.menu.depth = 2;
+    view.menu.group = MENU_YAW;
+    view.menu.item[MENU_YAW] = YAW_ITEM_ENABLE;
+    view.yaw_enable = 1;
+    view.yaw_kp = 0.30f;
+    view.yaw_ki = 4.0f;
+    view.yaw_configured = 1;
+    view.menu.candidate = 0;
+    Menu_DrawRow(&view,2,board,0);
+    assert(strstr(rows[2],"当前 启用"));
+    Menu_DrawRow(&view,3,board,0);
+    assert(strstr(rows[3],"编辑 旁路"));
+    view.menu.item[MENU_YAW] = YAW_ITEM_KP;
+    view.menu.candidate = 31;
+    Menu_DrawRow(&view,2,board,0);
+    assert(strstr(rows[2],"0.30"));
+    Menu_DrawRow(&view,3,board,0);
+    assert(strstr(rows[3],"0.31"));
+    view.menu.item[MENU_YAW] = YAW_ITEM_KI;
+    view.menu.candidate = 450;
+    Menu_DrawRow(&view,2,board,0);
+    assert(strstr(rows[2],"4.00"));
+    Menu_DrawRow(&view,3,board,0);
+    assert(strstr(rows[3],"4.50"));
 
     memset(&menu,0,sizeof menu);
     menu.depth = 2;

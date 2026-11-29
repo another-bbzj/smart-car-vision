@@ -41,12 +41,24 @@ static void put_u32(uint8_t *p, uint32_t value)
 }
 
 /*
+ * 函数名称：put_i16
+ * 函数功能：按大端写入 16 位有符号整数。
+ * 参数说明：p     —— 目标缓冲；
+ *           value —— 待写入值。
+ * 返回参数：无。
+ */
+static void put_i16(uint8_t *p, int16_t value)
+{
+    put_u16(p, (uint16_t)value);
+}
+
+/*
  * 函数名称：VisionStatus_Encode
- * 函数功能：把状态结构编码成 36 字节 STATUS 帧。
+ * 函数功能：把状态结构编码成 38 字节 STATUS v2 帧。
  * 参数说明：s   —— 待编码状态，不能为空；
- *           out —— 至少 36 字节的输出缓冲。
- * 返回参数：写入的字节数（固定 36）；参数无效返回 0。
- * 备注信息：CRC 覆盖 version 到 uptime_ms（偏移 2..33），高字节在前。
+ *           out —— 至少 38 字节的输出缓冲。
+ * 返回参数：写入的字节数（固定 38）；参数无效返回 0。
+ * 备注信息：CRC 覆盖 version 到 speed_mmps（偏移 2..35），高字节在前。
  */
 uint16_t VisionStatus_Encode(const VisionStatus *s, uint8_t out[VISION_STATUS_FRAME_SIZE])
 {
@@ -60,7 +72,7 @@ uint16_t VisionStatus_Encode(const VisionStatus *s, uint8_t out[VISION_STATUS_FR
 
     out[0] = 0x5AU;               /* 方向帧头：F407 -> Pi */
     out[1] = 0xA5U;
-    out[2] = 1U;                  /* version */
+    out[2] = 2U;                  /* version = 2 */
     out[3] = 0x01U;               /* type = STATUS */
     put_u16(out + 4, VISION_STATUS_PAYLOAD_SIZE);
     put_u16(out + 6, s->seq);
@@ -76,6 +88,7 @@ uint16_t VisionStatus_Encode(const VisionStatus *s, uint8_t out[VISION_STATUS_FR
     put_u32(out + 24, s->bad);
     put_u16(out + 28, s->obs_age_ms);
     put_u32(out + 30, s->uptime_ms);
+    put_i16(out + 34, s->speed_mmps);   /* 车体实测速度，mm/s，前进为正 */
 
     crc = 0xFFFFU;
     for (i = 2U; i < (VISION_STATUS_FRAME_SIZE - 2U); i++)

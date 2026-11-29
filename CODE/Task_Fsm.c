@@ -14,7 +14,7 @@
  *   2. 通信看门狗、堵转、方向、超速等保护；
  *   3. 压入测速窗口、算窗口转速、低通滤波、累计位置；
  *   4. reference = target（参考规划器已删除，不做加速度/加加速度限制）；
- *   5. 开环测试分支 / 外环（默认关闭）/ 内环增量 PID；
+ *   5. 开环测试分支 / 内环增量 PID；
  *   6. 输出限幅、数值故障检查，结果写 c->output。
  *
  * 设计约定
@@ -259,7 +259,7 @@ static void open_loop_clear(Car_Core *c)
  * 使用示例：
  *     reset_motion(c);            // STOP 命令、ARM 启动或故障时调用
  * 备注信息：保留实测转速 speed[]，供后续测速滤波继续使用；
- *           内环、外环积分和位置反馈全部清零，下一次运行从位置零点开始。
+ *           内环积分和位置反馈全部清零，下一次运行从位置零点开始。
  *           测速窗口一并清空，避免把停车前的计数带入下一次发车。
  */
 static void reset_motion(Car_Core *c)
@@ -268,14 +268,12 @@ static void reset_motion(Car_Core *c)
 
     speed_window_clear(c);                           /* 双轮窗口同步清空 */
     open_loop_clear(c);                              /* 退出开环测试 */
-    c->outer_enable = 0U;                            /* 退出外环位置控制 */
 
     for (i = 0; i < 2; i++)
     {
         c->target[i] = 0.0f;                         /* 目标转速清零 */
         c->reference[i] = 0.0f;                      /* 内环转速给定清零 */
         c->position[i] = 0.0f;                       /* 累计位置回到零点 */
-        c->position_target[i] = 0.0f;                /* 外环目标位置回到零点 */
         c->output[i] = 0.0f;                         /* 控制输出清零 */
         c->output_last[i] = 0.0f;                    /* 守卫保持值同步清零 */
         c->stall_us[i] = 0;                          /* 堵转计时清零 */
@@ -283,7 +281,6 @@ static void reset_motion(Car_Core *c)
         c->direction_us[i] = 0;                      /* 方向异常计时清零 */
         c->slow_speed[i] = absolute(c->speed[i]);    /* 慢速滤波重新播种 */
         Car_PidInc_reset(&c->pid_speed[i]);          /* 清除内环速度历史与故障 */
-        Car_Pid_reset(&c->pid_position[i]);          /* 清除外环位置历史与故障 */
     }
 }
 
@@ -316,17 +313,15 @@ void Car_OpenLoopClear(Car_Core *c)
 
 /*
  * 函数名称：Car_Init
- * 函数功能：上电初始化控制对象，创建双轮共享进度的参考规划器和左右轮
- *           两套独立的串级 PID（外环位置式位置环 + 内环增量式速度环），
+ * 函数功能：上电初始化控制对象，创建左右轮两套独立的增量式速度环 PID，
  *           初始化后进入 CAR_STOP。
  * 参数说明：c —— 待初始化的控制对象。
  * 返回参数：无。
  * 使用示例：
  *     Car_Core car;
  *     Car_Init(&car);
- * 备注信息：规划器限制和 PID 默认参数均来自 Board_Config.h（及各模块头）；
- *           PID 配置失败时直接进入故障状态。外环即使默认关闭也会初始化，
- *           便于以后只改编译开关就能启用。
+ * 备注信息：PID 默认参数均来自 Pid.h（及各模块头）；配置失败时直接进入
+ *           故障状态。
  */
 void Car_Init(Car_Core *c)
 {
@@ -382,26 +377,6 @@ void Car_Init(Car_Core *c)
                                          PID_I_CUT_OUT_RPM))
         {
             Car_Fault(c, CAR_CONTROLLER_FAULT);    /* 大误差积分冻结配置失败 */
-        }
-
-        /* 外环：位置式位置 PID，输出是内环转速给定，因此限幅用转速上限。
-         * 默认增益全 0；由命令 7 的运行时开关 outer_enable 决定是否参与控制。
-         * 积分上限取 0.2 × 转速限幅，避免积分单独打满内环给定。 */
-        Car_Pid_init(&c->pid_position[i],
-                     PID_POS_DEFAULT_KP,
-                     PID_POS_DEFAULT_KI,
-                     PID_POS_DEFAULT_KD,
-                     BOARD_RPM_LIMIT);
-
-        if (!Car_Pid_configure(&c->pid_position[i],
-                               PID_SETPOINT_WEIGHT,
-                               PID_D_TAU_S,
-                               PID_POS_I_FRACTION,
-                               0.0f,
-                               0.0f,
-                               0.0f))
-        {
-            Car_Fault(c, CAR_CONTROLLER_FAULT);    /* 配置失败立即进入故障 */
         }
     }
 }
@@ -505,6 +480,9 @@ void Car_LocalStop(Car_Core *c)
     memset(c->fault_hold, 0, sizeof(c->fault_hold));
     c->fault_derate_us = 0U;
     c->motion = CAR_MOTION_IDLE;
+    c->bench_enable = 0U;            /* 任何本地停车都退出偏航率台架 */
+    c->bench_lease_ms = 0U;
+    c->web_auto_launch = 0U;         /* 同时取消网页自动发车预备 */
     c->link_us = 0;
 }
 
@@ -539,7 +517,7 @@ int Car_StartRace(Car_Core *c)
  *           2) 只要有一项不合法就返回 2，c->pid_speed[wheel] 保持原值，
  *              不会出现“改了一半”的状态；
  *           3) 全部通过才整体赋值，所以菜单里调坏参数最多是“这次不生效”。
- *           外环位置环不开放蓝牙/菜单修改，这里只写 pid_speed。
+ *           蓝牙/菜单只改内环速度环，这里只写 pid_speed。
  */
 uint8_t Car_SetPid(Car_Core *c, unsigned wheel, float kp, float ki, float kd)
 {
@@ -583,94 +561,113 @@ uint8_t Car_SetPid(Car_Core *c, unsigned wheel, float kp, float ki, float kd)
 }
 
 /*
- * 函数名称：Car_SetOuterPid
- * 函数功能：改写指定轮的外环位置环增益（仅在 STOP 状态接受）。
- * 参数说明：c     —— 控制对象；
- *           wheel —— 轮号，0 左轮、1 右轮；
- *           kp/ki/kd —— 位置环增益，单位 rpm/rev 与 5 ms 离散约定。
- * 返回参数：0 成功；1 不是 STOP；2 轮号或增益非法。
- * 备注信息：外环输出是内环转速给定，限幅 BOARD_RPM_LIMIT；积分上限取
- *           PID_POS_I_FRACTION × 该限幅，避免积分单独打满给定。
+ * 函数名称：Car_SetYaw
+ * 函数功能：写入偏航率外环 PI 增益与启用位。
+ * 参数说明：c —— 控制对象；enable —— 1 启用、0 旁路；kp/ki —— 增益。
+ * 返回参数：0 成功；2 参数非法。
+ * 备注信息：允许 STOP / RUN / RACE 调用，用于实车在线整定；只改差速，
+ *           不写目标轮速，因此不会绕过任何运动保护。限幅取得较窄：
+ *           Kp ≤ 20、Ki ≤ 500，避免误输入一个 655.35 把车打摆。
  */
-uint8_t Car_SetOuterPid(Car_Core *c, unsigned wheel, float kp, float ki, float kd)
+uint8_t Car_SetYaw(Car_Core *c, uint8_t enable, float kp, float ki)
 {
-    Car_Pid_Struct next;
-
-    if (c->state != CAR_STOP) return 1;
-    if (wheel > 1U ||
-        !Car_Pid_init(&next, kp, ki, kd, BOARD_RPM_LIMIT) ||
-        !Car_Pid_configure(&next, PID_SETPOINT_WEIGHT, PID_D_TAU_S,
-                           PID_POS_I_FRACTION, 0.0f, 0.0f, 0.0f))
+    if (enable > 1U || kp != kp || ki != ki ||
+        kp < 0.0f || kp > 20.0f || ki < 0.0f || ki > 500.0f)
     {
         return 2;
     }
-    c->pid_position[wheel] = next;
+    c->yaw_kp = kp;
+    c->yaw_ki = ki;
+    c->yaw_enable = enable;
+    c->yaw_configured = 1U;
     return 0;
 }
 
 /*
- * 函数名称：Car_SetOuter
- * 函数功能：运行时启用/关闭外环，并给左右轮设置相对位置阶跃。
- * 参数说明：c              —— 控制对象；
- *           enable         —— 1 启用，0 关闭；
- *           left_step_rev  —— 左轮相对当前位置的位移，单位 rev；
- *           right_step_rev —— 右轮相对位移。
- * 返回参数：0 成功；1 不是 RUN；2 参数非法（位移超 ±50 rev、首次启用时
- *           车轮未停住、或正在开环测试）。
- * 备注信息：只在 RUN 状态操作；首次启用要求双轮实测低于 10 rpm，避免
- *           行驶中硬切。关闭时位置目标回落到当前位置并复位外环积分。
+ * 函数名称：Car_SetYawStream
+ * 函数功能：开启/关闭 A8 偏航率数据流，并刷新 3 s 租约。
+ * 参数说明：c —— 控制对象；on —— 1 开启、0 关闭。
+ * 返回参数：无。
+ * 备注信息：租约由 Platform_Main 每拍递减；网页约 1 Hz 刷新一次。
+ *           网页异常退出后租约到期会自动恢复 A5/A6/A7，避免轮速遥测
+ *           被永久压制。
  */
-uint8_t Car_SetOuter(Car_Core *c, uint8_t enable, float left_step_rev, float right_step_rev)
+void Car_SetYawStream(Car_Core *c, uint8_t on)
 {
-    unsigned i;
-
-    if (c->state != CAR_RUN) return 1;
-    if (enable > 1U) return 2;
-    if (left_step_rev != left_step_rev || right_step_rev != right_step_rev ||
-        left_step_rev < -50.0f || left_step_rev > 50.0f ||
-        right_step_rev < -50.0f || right_step_rev > 50.0f)
+    if (on)
     {
-        return 2;
-    }
-    if (c->open_loop[0] || c->open_loop[1]) return 2;
-
-    if (enable)
-    {
-        if (!c->outer_enable &&
-            (absolute(c->speed[0]) > 10.0f || absolute(c->speed[1]) > 10.0f))
-        {
-            return 2;
-        }
-        for (i = 0; i < 2; i++)
-        {
-            c->position_target[i] = c->position[i] +
-                                    ((i == 0U) ? left_step_rev : right_step_rev);
-            Car_Pid_reset(&c->pid_position[i]);
-            Car_PidInc_reset(&c->pid_speed[i]);
-        }
-        c->target[0] = 0.0f;
-        c->target[1] = 0.0f;
-        c->reference[0] = 0.0f;
-        c->reference[1] = 0.0f;
-        c->outer_enable = 1U;
+        c->yaw_tune_stream = 1U;
+        c->yaw_stream_lease_ms = 3000U;
     }
     else
     {
-        for (i = 0; i < 2; i++)
-        {
-            c->position_target[i] = c->position[i];
-            Car_Pid_reset(&c->pid_position[i]);
-        }
-        c->outer_enable = 0U;
+        c->yaw_tune_stream = 0U;
+        c->yaw_stream_lease_ms = 0U;
+    }
+}
+
+/*
+ * 函数名称：Car_SetBench
+ * 函数功能：偏航率台架：手动速度 + 手动曲率，由固件用同一套偏航率环闭环。
+ * 参数说明：c —— 控制对象；enable —— 1 进入、0 退出；speed_rpm —— 目标 rpm；
+ *           curvature_milli —— 0.001/m，±15000。
+ * 返回参数：0 成功；1 状态不允许；2 参数非法或车轮未停。
+ * 备注信息：只允许手动 RUN，比赛模式直接拒绝，避免比赛中被台架接管。
+ *           首次进入要求双轮实测 <10 rpm；退出时 Car_LocalStop 立即停车。
+ *           命令刷新租约 1000 ms，网页 20 Hz 刷新；断链后 Platform 会自动退出。
+ */
+uint8_t Car_SetBench(Car_Core *c, uint8_t enable, uint16_t speed_rpm, int16_t curvature_milli)
+{
+    if (enable > 1U) return 2U;
+    if (c->motion == CAR_MOTION_RACE) return 1U;
+
+    if (!enable)
+    {
+        c->bench_enable = 0U;
+        c->bench_lease_ms = 0U;
+        Car_LocalStop(c);
+        return 0U;
     }
 
+    if (c->state != CAR_RUN) return 1U;
+    if (curvature_milli < -15000 || curvature_milli > 15000) return 2U;
+    if ((float)speed_rpm > BOARD_RPM_LIMIT) speed_rpm = (uint16_t)BOARD_RPM_LIMIT;
+    if (!c->bench_enable &&
+        (absolute(c->speed[0]) > 10.0f || absolute(c->speed[1]) > 10.0f))
+    {
+        return 2U;                                  /* 车轮未停，禁止切入台架 */
+    }
+
+    Car_OpenLoopClear(c);            /* 台架必须走闭环，先退出开环 PWM 测试 */
+    c->bench_enable = 1U;
+    c->bench_speed_rpm = speed_rpm;
+    c->bench_curvature_milli = curvature_milli;
+    c->bench_lease_ms = 1000U;
+    c->motion = CAR_MOTION_BT;
     c->link_us = 0U;
-    return 0;
+    return 0U;
+}
+
+/*
+ * 函数名称：Car_BenchWheels
+ * 函数功能：台架模式每拍写左右轮目标。
+ * 参数说明：c —— 控制对象；rpm —— 左右轮目标，rpm。
+ * 返回参数：无。
+ * 备注信息：只在 state=RUN 且 bench_enable=1 时生效；仍按 BOARD_RPM_LIMIT
+ *           限幅并刷新通信看门狗，台架不会绕过任何运动保护。
+ */
+void Car_BenchWheels(Car_Core *c, const float rpm[2])
+{
+    if (c->state != CAR_RUN || !c->bench_enable) return;
+    c->target[0] = clamp(rpm[0], BOARD_RPM_LIMIT);
+    c->target[1] = clamp(rpm[1], BOARD_RPM_LIMIT);
+    c->motion = CAR_MOTION_BT;
+    c->link_us = 0U;
 }
 
 /*
  * 函数名称：Car_SetOpenLoop
- * 函数功能：进入开环 PWM 测试：绕过两个 PID，直接把 PWM 给指定轮。
+ * 函数功能：进入开环 PWM 测试：绕过速度环，直接把 PWM 给指定轮。
  * 参数说明：c     —— 控制对象；
  *           wheel —— 0 左轮、1 右轮；
  *           pwm   —— 带符号 PWM 数值，绝对值不超过 BT_OPENLOOP_PWM_LIMIT。
@@ -721,7 +718,6 @@ uint8_t Car_SetOpenLoop(Car_Core *c, unsigned wheel, float pwm)
     c->open_loop_pwm[wheel] = pwm;
     c->open_loop_us[wheel] = 0U;
     Car_PidInc_reset(&c->pid_speed[wheel]);
-    Car_Pid_reset(&c->pid_position[wheel]);
     c->link_us = 0U;                 /* 开环命令同样刷新通信看门狗 */
     return 0;
 }
@@ -926,7 +922,7 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
         c->speed[i] += (dt / (TASK_SPEED_FILTER_TAU_S + dt)) *
                        (raw - c->speed[i]);
 
-        /* 累计输出轴位置，单位圈（rev），供外环位置环使用。 */
+        /* 累计输出轴位置，单位圈（rev），仅用于 A6 慢速遥测。 */
         c->position[i] += (float)counts[i] / ENCODER_CPR;
 
         if (c->state != CAR_RUN)
@@ -940,7 +936,7 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
         c->reference[i] = c->target[i] * fault_scale;
 
         /*
-         * 开环 PWM 测试（蓝牙命令 6）：直接给执行器，绕过外环/内环。
+         * 开环 PWM 测试（蓝牙命令 6）：直接给执行器，绕过速度环。
          * 上位机必须周期刷新命令；超时后该轮立即撤去输出。开环期间
          * target/reference 已被清零，下面的超速、堵转和方向保护仍生效。
          */
@@ -955,12 +951,10 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
                 c->output[i] = 0.0f;
                 c->output_last[i] = 0.0f;
                 Car_PidInc_reset(&c->pid_speed[i]);
-                Car_Pid_reset(&c->pid_position[i]);
             }
             else
             {
                 Car_PidInc_reset(&c->pid_speed[i]);
-                Car_Pid_reset(&c->pid_position[i]);
                 c->output[i] = c->open_loop_pwm[i];
                 c->output_last[i] = c->output[i];
             }
@@ -968,37 +962,20 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
         else
         {
             /*
-             * 外环位置式位置环。运行时开关 outer_enable 为 1 时，位置误差
-             * 换算为内环转速给定，并受 BOARD_RPM_LIMIT 限幅；为 0 时内环
-             * 直接跟随 target。
-             */
-            if (c->outer_enable)
-            {
-                c->reference[i] = Car_Pid_update_dt(&c->pid_position[i],
-                                                    c->position_target[i],
-                                                    c->position[i],
-                                                    0.0f,
-                                                    dt);
-            }
-
-            /*
              * 单轮目标和参考均归零后撤去驱动、清除积分；
-             * 不以 PID 主动“抱住”零速。外环启用时不能走这条分支，
-             * 否则外环的输出一旦为 0 就会被每拍复位。
+             * 不以 PID 主动“抱住”零速。
              */
-            if (!c->outer_enable &&
-                c->reference[i] == 0.0f && c->target[i] == 0.0f)
+            if (c->reference[i] == 0.0f && c->target[i] == 0.0f)
             {
                 c->output[i] = 0.0f;
                 c->output_last[i] = 0.0f;
                 Car_PidInc_reset(&c->pid_speed[i]);
-                Car_Pid_reset(&c->pid_position[i]);
             }
             else
             {
                 /*
-                 * 内环增量式速度 PID。参考规划器已删除，外环启用时内环
-                 * 给定来自位置环，两者都没有规划加速度，因此前馈按 0。
+                 * 内环增量式速度 PID。参考规划器已删除，因此没有规划
+                 * 加速度，前馈按 0。
                  */
                 c->output[i] = Car_PidInc_update_dt(&c->pid_speed[i],
                                                     c->reference[i],
@@ -1021,9 +998,9 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
 #endif
         c->output_last[i] = c->output[i];
 
-        /* 任一环内部检测到数值异常都会锁存 fault；记录模式下也要清掉
+        /* 内环检测到数值异常都会锁存 fault；记录模式下也要清掉
          * 该轮可能为 NaN/Inf 的输出，避免继续驱动，但不停另一轮。 */
-        if (c->pid_speed[i].fault || c->pid_position[i].fault)
+        if (c->pid_speed[i].fault)
         {
             c->output[i] = 0.0f;
             c->output_last[i] = 0.0f;

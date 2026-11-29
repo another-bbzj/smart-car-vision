@@ -6,7 +6,8 @@
  * ----------------------------------------------------------------------------
  * 蓝牙命令下行协议（帧格式与命令语义不可改）：
  *   帧格式 C3 3C CMD LEN DATA CRC8；CRC-8 多项式 0x07、初值 0、覆盖 CMD..DATA；
- *   命令 1 ARM / 2 STOP / 3 WHEELS(4B) / 4 PID(7B) / 5 HEARTBEAT / 6 OPENLOOP(3B)。
+ *   命令 1 ARM / 2 STOP / 3 WHEELS(4B) / 4 PID(7B) / 5 HEARTBEAT /
+ *   6 OPENLOOP(3B) / 9 YAW(7B) / 10 AUTOLAUNCH(1B)；7/8 已随位置外环删除。
  *
  *   1. Car_Crc8()      ：逐字节累计 CRC-8；
  *   2. u16 / signed_rpm：大端还原无符号/有符号 16 位；
@@ -15,8 +16,8 @@
  *
  * 运行视角
  *   接收中断只入 FIFO；控制中断每拍最多解析 32 字节，逐字节送 Car_FeedByte()。
- *   自动行驶（motion == CAR_MOTION_RACE）期间拒绝蓝牙命令，result=1；
- *   手动与自动共用同一条执行通路，区别只在“谁写 target”。
+ *   自动行驶（motion == CAR_MOTION_RACE）期间只放行命令 9（偏航率整定），
+ *   其余命令回 result=1；手动与自动共用同一条执行通路，区别只在“谁写 target”。
  *
  * 函数列表
  *   uint8_t Car_Crc8(uint8_t crc, uint8_t byte)
@@ -134,7 +135,12 @@ static float signed_rpm(const uint8_t *p)
  */
 static void execute(Car_Core *c)
 {
-    if (c->motion == CAR_MOTION_RACE) { c->result = 1; return; }
+    /* 比赛期间只允许命令 9（偏航率在线整定）；它不写轮速目标。 */
+    if (c->motion == CAR_MOTION_RACE && c->cmd != BT_CMD_YAW)
+    {
+        c->result = 1;
+        return;
+    }
     c->frames++;                          /* 统计进入执行阶段的帧数 */
     c->result = 0;                        /* 默认结果：成功 */
 
@@ -149,12 +155,16 @@ static void execute(Car_Core *c)
             }
 
             Car_ClearMotion(c);              /* 清空旧目标和历史 */
+            c->web_auto_launch = 0U;      /* 手动 ARM 优先，取消网页预备 */
             c->link_us = 0;               /* 重置通信看门狗 */
             c->state = CAR_RUN;           /* 进入运行状态 */
             break;
 
         case 2:
             /* STOP：清除故障并立即归零，不等待速度规划曲线自然结束。 */
+            c->bench_enable = 0U;         /* 退出偏航率台架 */
+            c->bench_lease_ms = 0U;
+            c->web_auto_launch = 0U;      /* 取消网页自动发车预备 */
             Car_ClearMotion(c);              /* 立即清零输出 */
             c->state = CAR_STOP;          /* 回到停车状态 */
             c->fault = 0;                 /* 清除故障码 */
@@ -171,6 +181,9 @@ static void execute(Car_Core *c)
             }
 
             Car_OpenLoopClear(c);
+            c->bench_enable = 0U;        /* 正常轮速命令优先，退出台架 */
+            c->bench_lease_ms = 0U;
+            c->web_auto_launch = 0U;     /* 手动轮速命令取消自动发车预备 */
             c->target[0] = clamp(signed_rpm(c->data), BOARD_RPM_LIMIT);
             c->target[1] = clamp(signed_rpm(c->data + 2), BOARD_RPM_LIMIT);
             c->motion = CAR_MOTION_BT;   /* 蓝牙手动调速：只换目标来源，执行通路不变 */
@@ -204,20 +217,51 @@ static void execute(Car_Core *c)
                                         signed_rpm(c->data + 1));
             break;
 
-        case 7:
-            /* OUTER：enable u8 + 左右相对位移 int16（0.01 rev）。 */
-            c->result = Car_SetOuter(c,
-                                     c->data[0],
-                                     signed_rpm(c->data + 1) / 100.0f,
-                                     signed_rpm(c->data + 3) / 100.0f);
+        case 9:
+            /* YAW：子命令 + 使能/开关 + Kp/Ki（×100）+ 保留。
+             * 子命令 0 写偏航率增益，子命令 1 开关 A8 数据流。
+             * 合法帧同时刷新通信看门狗：数据流开启后网页用 1 Hz 续租
+             * 取代 HEARTBEAT，手动 RUN 下不能因此被判通信超时。 */
+            c->link_us = 0U;
+            if (c->data[0] == BT_YAW_GAINS)
+            {
+                c->result = Car_SetYaw(c, c->data[1],
+                                       u16(c->data + 2) / 100.0f,
+                                       u16(c->data + 4) / 100.0f);
+            }
+            else if (c->data[0] == BT_YAW_STREAM)
+            {
+                Car_SetYawStream(c, c->data[1] ? 1U : 0U);
+            }
+            else if (c->data[0] == BT_YAW_BENCH)
+            {
+                /* 台架：使能 + 速度 rpm（u16）+ 曲率（int16，0.001/m）。 */
+                c->result = Car_SetBench(c, c->data[1],
+                                         u16(c->data + 2),
+                                         (int16_t)signed_rpm(c->data + 4));
+            }
+            else
+            {
+                c->result = 3;
+            }
             break;
 
-        case 8:
-            /* OUTERPID：外环位置环增益，轮号 + 3 个 uint16（×100）。 */
-            c->result = Car_SetOuterPid(c, c->data[0],
-                                        u16(c->data + 1) / 100.0f,
-                                        u16(c->data + 3) / 100.0f,
-                                        u16(c->data + 5) / 100.0f);
+        case 10:
+            /* AUTOLAUNCH：网页预备自动发车。只置标志，真正的判定/发车在
+             * Platform_Main 里复用菜单同一套 Menu_StartCondition。 */
+            if (c->data[0] > 1U)
+            {
+                c->result = 2;
+            }
+            else if (c->data[0] && c->state != CAR_STOP)
+            {
+                c->result = 1;
+            }
+            else
+            {
+                c->web_auto_launch = c->data[0];
+                c->link_us = 0U;
+            }
             break;
 
         default:
@@ -246,11 +290,11 @@ static void execute(Car_Core *c)
 void Car_FeedByte(Car_Core *c, uint8_t byte)
 {
     /*
-     * 命令 1~8 对应的负载长度：0、0、4、7、0、3、5、7。
+     * 命令 1~10 对应的负载长度：0、0、4、7、0、3、5、7、7、1。
      * 下标 0 占位，保证可以直接用命令号索引；先核验长度，
      * 才能保证后续写入 c->data[7] 不会越界。
      */
-    static const uint8_t lengths[9] =
+    static const uint8_t lengths[11] =
     {
         255,                                         /* 下标 0：无效命令占位 */
         0,                                           /* 命令 1：ARM，无负载 */
@@ -259,8 +303,10 @@ void Car_FeedByte(Car_Core *c, uint8_t byte)
         7,                                           /* 命令 4：PID，轮号 + 3 个 uint16 */
         0,                                           /* 命令 5：HEARTBEAT，无负载 */
         3,                                           /* 命令 6：OPENLOOP，轮号 + int16 */
-        5,                                           /* 命令 7：OUTER，开关 + 左右相对位移 */
-        7                                            /* 命令 8：OUTERPID，轮号 + 3 个 uint16 */
+        5,                                           /* 命令 7：原 OUTER，已删除；保留长度以吃掉整帧 */
+        7,                                           /* 命令 8：原 OUTERPID，已删除；保留长度以吃掉整帧 */
+        7,                                           /* 命令 9：YAW，子命令 + 使能 + Kp/Ki */
+        1                                            /* 命令 10：AUTOLAUNCH，1 字节开关 */
     };
 
     /*
@@ -298,7 +344,7 @@ void Car_FeedByte(Car_Core *c, uint8_t byte)
 
         case 2:
             /* 状态 2：接收命令号，并开始累计 CRC。 */
-            if (byte < 1 || byte > 8)
+            if (byte < 1 || byte > 10)
             {
                 c->result = 3;
                 c->parse_state = (byte == 0xC3) ? 1 : 0;

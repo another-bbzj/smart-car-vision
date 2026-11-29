@@ -277,8 +277,8 @@ static void accept(CarVision *v, uint32_t now, uint8_t allow_hello)
     v->link_frame_ms = now;
     v->link_seen = 1;
 
-    /* 版本必须为 1，会话编号不能为 0。 */
-    if (f[2] != 1 || session == 0)
+    /* 生产只要求 v2；台架保留 v1 解析。会话编号不能为 0。 */
+    if ((f[2] != 1U && f[2] != 2U) || session == 0)
     {
         v->last_reject = VISION_REJECT_VERSION;
         v->rejected_frames++;
@@ -376,15 +376,18 @@ static void accept(CarVision *v, uint32_t now, uint8_t allow_hello)
 
         int32_t lateral = i16(p + 4);               /* 横向偏差，线上单位 mm */
         int32_t heading = i16(p + 6);               /* 航向角，线上单位 mrad */
-        int32_t curvature = i16(p + 8);             /* 曲率，线上单位 1/km */
+        int32_t curvature = i16(p + 8);             /* 纯跟踪曲率，线上单位 0.001/m */
+        int32_t track_curvature = i16(p + 14);      /* 赛道局部曲率，v2 字段 */
         uint16_t flags = u16(p);                    /* 有效位掩码 */
         uint16_t confidence = u16(p + 2);           /* 置信度千分数 */
+        /* v1 只定义 bit0..4；v2 增加 bit5=TrackCurvatureValid，允许 0..63。 */
+        uint16_t max_flags = (f[2] == 2U) ? 63U : 31U;
 
         /*
          * 即使某有效位未置位，对应线上数值仍须在协议范围内；
-         * 保留字段必须为 0，防止协议扩展时旧程序误读。
+         * v1 的保留字段必须为 0，v2 的 trackCurvature 必须落在协议范围内。
          */
-        if (flags > 31U ||
+        if (flags > max_flags ||
             ((flags & VISION_CURVATURE_ESTIMATED) && !(flags & VISION_CURVATURE_VALID)) ||
             confidence > 1000U ||
             lateral < -1000 || lateral > 1000 ||
@@ -392,7 +395,8 @@ static void accept(CarVision *v, uint32_t now, uint8_t allow_hello)
             curvature < -20000 || curvature > 20000 ||
             p[10] > VISION_ELEMENT_TAG ||
             (p[11] > 7U && p[11] != 255U) ||
-            u16(p + 14) != 0U)
+            (f[2] == 1U && u16(p + 14) != 0U) ||
+            track_curvature < -20000 || track_curvature > 20000)
         {
             v->last_reject = VISION_REJECT_PAYLOAD;
             v->rejected_frames++;
@@ -411,7 +415,10 @@ static void accept(CarVision *v, uint32_t now, uint8_t allow_hello)
         o.confidence = confidence / 1000.0f;        /* 置信度 0~1 */
         o.lateral_m = lateral / 1000.0f;            /* 横向偏差，米 */
         o.heading_rad = heading / 1000.0f;          /* 航向角，弧度 */
-        o.curvature_inv_m = curvature / 1000.0f;    /* 曲率，1/米 */
+        o.curvature_inv_m = curvature / 1000.0f;    /* 纯跟踪曲率，1/米 */
+        /* v1 没有 bit5，trackCurvature 保持 0，由消费方按 bit5 判断。 */
+        o.track_curvature_inv_m = (flags & VISION_TRACK_CURVATURE_VALID) ?
+                                  track_curvature / 1000.0f : 0.0f;
         o.distance_m = u16(p + 12) / 1000.0f;       /* 距离，米 */
         o.element = p[10];                          /* 元素类型 */
         o.tag_id = p[11];                           /* Tag 编号 */

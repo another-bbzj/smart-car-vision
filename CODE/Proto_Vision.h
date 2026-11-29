@@ -12,8 +12,9 @@
  *   线上帧格式（不可改，所有多字节整数为大端）：
  *     A5 5A | version:u8 | type:u8 | length:u16 | seq:u16 | session:u32
  *           | age_ms:u16 | payload | CRC16-CCITT-FALSE
- *     CRC 覆盖 version 至 payload；HELLO=0、TRACK=1（16 B）、SUDOKU_TILE=2（10 B）、
- *     CAMERA_STATUS=3（1 B）。状态帧只用于显示，不需要绑定比赛会话。
+ *     CRC 覆盖 version 至 payload；HELLO=0、TRACK=1（16 B，v1 或 v2）、
+ *     SUDOKU_TILE=2（10 B）、CAMERA_STATUS=3（1 B）。状态帧只用于显示，
+ *     不需要绑定比赛会话。TRACK v2 在偏移 14 增加 trackCurvature，有效位 bit5。
  *     只有停车状态才允许 HELLO 绑定新会话；视觉消息不能启动电机或写 PWM。
  *
  *   运行视角
@@ -38,7 +39,7 @@
  *
  *   - CRC 覆盖 version 至 payload；
  *   - HELLO = 0：负载 0 字节、age 为 0；
- *   - TRACK = 1：负载 16 字节；
+ *   - TRACK = 1：负载 16 字节；version=1 或 2，v2 的偏移 14 为 trackCurvature；
  *   - SUDOKU_TILE = 2：负载 10 字节；
  *   - CAMERA_STATUS = 3：负载 1 字节，1=有画面，0=近 1 s 无画面；
  *   - 仅停车时允许 HELLO 绑定非零会话；
@@ -75,7 +76,8 @@ enum
     VISION_HEADING_VALID = 2,        /* 航向角有效 */
     VISION_CURVATURE_VALID = 4,      /* 曲率有效 */
     VISION_DISTANCE_VALID = 8,       /* 距离有效 */
-    VISION_CURVATURE_ESTIMATED = 16  /* 单边补线估计，须与曲率有效位同时置位 */
+    VISION_CURVATURE_ESTIMATED = 16, /* 单边补线估计，须与曲率有效位同时置位 */
+    VISION_TRACK_CURVATURE_VALID = 32 /* 赛道局部曲率有效（TYPE=1 v2，bit5） */
 };
 
 /*
@@ -125,7 +127,8 @@ typedef struct
     /* 以下几何量仅在 valid_mask 对应位为 1 时有效。 */
     float lateral_m;             /* 横向误差，单位米，左正 */
     float heading_rad;           /* 航向误差，单位弧度，逆时针正 */
-    float curvature_inv_m;       /* 曲率，单位 1/米 */
+    float curvature_inv_m;       /* 纯跟踪曲率，单位 1/米 */
+    float track_curvature_inv_m; /* 赛道局部曲率，单位 1/米；仅 bit5 有效（v2） */
     float distance_m;            /* 元素距离，单位米 */
     float confidence;            /* 置信度，范围 0~1，由线上千分数换算 */
 

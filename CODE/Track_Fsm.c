@@ -34,8 +34,12 @@
  *   float             Track_ClampRpm(float target_rpm)
  *   void              Track_Start(TrackState *r)
  *   void              Track_StartWithRpm(TrackState *r, float target_rpm)
+ *   void              Track_SetCurveParams(TrackState *r, const TrackCurveParams *p)
  *   static TrackDrive drive(float v, float omega)
  *   static void       enter(TrackState *r, TrackPhase phase, uint32_t now)
+ *   static uint8_t    curve_gear_pick(const TrackState *r, float k)
+ *   static void       curve_filter_tick(TrackState *r, float dt)
+ *   static float      yaw_rate_tick(TrackState *r, float ref, float gyro, ...)
  *   TrackDrive        Track_Step(...)
  * ============================================================================
  */
@@ -71,6 +75,40 @@ void Track_Start(TrackState *r) {
     r->lap = 1;
     r->target_rpm = TRACK_MPS_TO_RPM(0.55f);   /* 改动前的默认巡航速度 */
     r->last_gap = r->last_action = -100.0f;
+    Track_CurveDefaults(&r->curve);
+    r->curve_enable = 1U;
+    r->yaw_kp = TRACK_YAW_KP;
+    r->yaw_ki = TRACK_YAW_KI;
+    r->yaw_enable = 1U;
+}
+
+/*
+ * 函数名称：Track_SetCurveParams
+ * 函数功能：把菜单参数拷进巡线状态，并在非法时整组回退默认值。
+ * 参数说明：r —— 巡线状态；p —— 菜单参数，可为 NULL（保持当前值）。
+ * 返回参数：无。
+ * 备注信息：τ=0 会让 α 变成 1（无滤波），但菜单最小值本来就 >0；
+ *           κ2<=κ1 会让中/急弯永远分不开，这里一并回退。
+ */
+void Track_SetCurveParams(TrackState *r, const TrackCurveParams *p) {
+    if (!r || !p) return;
+    if (p->tau_straight_ms == 0U || p->tau_medium_ms == 0U || p->tau_sharp_ms == 0U ||
+        p->kappa2_milli <= p->kappa1_milli || p->rate_milli == 0U) {
+        Track_CurveDefaults(&r->curve);
+        return;
+    }
+    r->curve = *p;
+}
+
+/*
+ * 函数名称：Track_SetCurveEnable
+ * 函数功能：写入曲率滤波开关；参数非法时按启用处理。
+ * 参数说明：r —— 巡线状态；enable —— 1=启用，0=旁路。
+ * 返回参数：无。
+ */
+void Track_SetCurveEnable(TrackState *r, uint8_t enable) {
+    if (!r) return;
+    r->curve_enable = enable ? 1U : 0U;
 }
 
 /*
@@ -159,6 +197,147 @@ static void enter(TrackState *r, TrackPhase phase, uint32_t now) {
 }
 
 /*
+ * 函数名称：curve_gear_pick
+ * 函数功能：按曲率大小选择直道/中弯/急弯档位，并带迟滞。
+ * 参数说明：r —— 巡线状态（读阈值、当前档位与单边估计标志）；
+ *           k —— 用于判档的曲率，1/m。
+ * 返回参数：0=直道，1=中弯，2=急弯。
+ * 备注信息：迟滞防止阈值附近来回切档；单边补线估计时迟滞放大 2×。
+ *           判档输入由调用方决定：bit5 有效时用 κ_track，否则用 κ_shaped，
+ *           避免“档位 → τ → κ_cmd → 档位”的代数环。
+ */
+static uint8_t curve_gear_pick(const TrackState *r, float k) {
+    float a = fabsf(k);
+    float h = r->curve_estimated ? TRACK_CURVE_HYST_EST_INV_M : TRACK_CURVE_HYST_INV_M;
+    float k1 = r->curve.kappa1_milli * 0.001f;
+    float k2 = r->curve.kappa2_milli * 0.001f;
+    uint8_t gear = r->curve_gear;
+
+    if (a >= k2 + h) return 2U;
+    if (gear == 2U && a >= k2 - h) return 2U;
+    if (a >= k1 + h) return 1U;
+    if (gear >= 1U && a >= k1 - h) return 1U;
+    return 0U;
+}
+
+/*
+ * 函数名称：curve_filter_tick
+ * 函数功能：推进一拍曲率指令整形：硬限幅 → 变化率限幅 → 三档一阶低通。
+ * 参数说明：r  —— 巡线状态；
+ *           dt —— 本拍实测周期，秒（调用方已保证 1..15.1 ms）。
+ * 返回参数：无；结果写 curve_target / curve_shaped / curve_cmd / curve_gear。
+ * 备注信息：1) 首帧直通，避免滤波器从 0 爬升导致发车瞬间甩头；
+ *           2) 档位由 κ_track（bit5 有效）或 κ_shaped 选择，不读 κ_cmd；
+ *           3) 丢帧时保持最后目标，低通继续朝目标收敛；
+ *           4) GAP/BYPASS/RED 也调用本函数，保证赛段切换时状态连续。
+ */
+static void curve_filter_tick(TrackState *r, float dt) {
+    float k, delta, step, tau, alpha;
+    uint8_t gear;
+
+    k = limit(r->last_curve, TRACK_CURVE_LIMIT_INV_M);
+    r->curve_target = k;
+
+    if (!r->have_curve) {
+        r->curve_shaped = 0.0f;
+        r->curve_cmd = 0.0f;
+        r->curve_primed = 0U;
+        return;
+    }
+
+    /* 开关关闭：硬限幅后的曲率直通，不做变化率和低通。
+     * 仍然更新档位供遥测；重新开启时从当前曲率继续平滑。 */
+    if (!r->curve_enable) {
+        r->curve_shaped = k;
+        r->curve_cmd = k;
+        r->curve_gear = curve_gear_pick(r, r->track_curve_valid ? r->curve_track : k);
+        r->curve_primed = 1U;
+        return;
+    }
+
+    if (!r->curve_primed) {
+        r->curve_shaped = k;
+        r->curve_cmd = k;
+        r->curve_gear = curve_gear_pick(r, r->track_curve_valid ? r->curve_track : k);
+        r->curve_primed = 1U;
+        return;
+    }
+
+    /* 变化率限幅：每拍最多变化 RATE·dt，单位 1/m。 */
+    step = (r->curve.rate_milli * 0.001f) * dt;
+    delta = k - r->curve_shaped;
+    r->curve_shaped += limit(delta, step);
+
+    gear = curve_gear_pick(r, r->track_curve_valid ? r->curve_track : r->curve_shaped);
+    r->curve_gear = gear;
+    tau = (gear == 2U) ? (r->curve.tau_sharp_ms * 0.001f)
+        : (gear == 1U) ? (r->curve.tau_medium_ms * 0.001f)
+        : (r->curve.tau_straight_ms * 0.001f);
+
+    alpha = dt / (tau + dt);
+    r->curve_cmd += alpha * (r->curve_shaped - r->curve_cmd);
+    r->curve_cmd = limit(r->curve_cmd, TRACK_CURVE_LIMIT_INV_M);
+}
+
+/*
+ * 函数名称：yaw_rate_tick
+ * 函数功能：陀螺偏航率内环：ω_cmd = ω_ref + Kp·e + Ki·∫e。
+ * 参数说明：r       —— 巡线状态（积分项在 r 内）；
+ *           ref     —— 期望偏航率 ω_ref，rad/s；
+ *           gyro    —— 陀螺 Z 轴实测偏航率，rad/s；
+ *           gyro_ok —— 陀螺数据是否新鲜；
+ *           v       —— 底盘线速度，m/s；
+ *           dt      —— 本拍周期，秒。
+ * 返回参数：本拍角速度指令 ω_cmd，rad/s。
+ * 备注信息：1) yaw_enable=0、陀螺失效或 v<0.2 m/s 时旁路并清积分；
+ *           2) 增益来自 r->yaw_kp / r->yaw_ki（命令 9 可在线覆盖）；
+ *           3) 修正量与总指令都限幅，饱和时冻结同向积分；
+ *           4) 只改差速，平均速度仍由 drive() 的 v 决定。
+ */
+static float yaw_rate_tick(TrackState *r, float ref, float gyro, uint8_t gyro_ok, float v, float dt) {
+    float e, integ, raw, corr;
+
+    r->omega_ref = ref;
+    r->omega_gyro = (gyro_ok && isfinite(gyro)) ? gyro : 0.0f;
+
+    if (!r->yaw_enable || !gyro_ok || !isfinite(gyro) || v < TRACK_YAW_MIN_SPEED_MPS) {
+        r->yaw_integral = 0.0f;
+        return limit(ref, TRACK_YAW_COMMAND_LIMIT);
+    }
+
+    e = ref - gyro;
+    integ = limit(r->yaw_integral + r->yaw_ki * e * dt, TRACK_YAW_CORRECTION_LIMIT);
+    raw = r->yaw_kp * e + integ;
+    corr = limit(raw, TRACK_YAW_CORRECTION_LIMIT);
+
+    /* 抗饱和：修正量顶到限幅且误差仍同向推动时，不接受本次积分。 */
+    if (raw != corr && e * corr > 0.0f) {
+        corr = limit(r->yaw_kp * e + r->yaw_integral, TRACK_YAW_CORRECTION_LIMIT);
+    } else {
+        r->yaw_integral = integ;
+    }
+    return limit(ref + corr, TRACK_YAW_COMMAND_LIMIT);
+}
+
+/*
+ * 函数名称：Track_BenchStep
+ * 函数功能：偏航率台架一拍：手动 κ 直接作为 κ_cmd，经偏航率环和 drive()。
+ * 参数说明：r —— 巡线状态；v —— 目标线速度 m/s；curvature —— 1/m；
+ *           gyro/gyro_ok —— 陀螺快照；dt —— 本拍周期 s。
+ * 返回参数：左右轮目标转速。
+ * 备注信息：不经过视觉曲率滤波与档位；用于滑块实时注入 ω_ref = v·κ。
+ *           yaw_kp/ki/enable 来自 Track_Start 默认值或命令 9 在线值。
+ */
+TrackDrive Track_BenchStep(TrackState *r, float v, float curvature, float gyro, uint8_t gyro_ok, float dt) {
+    float k = limit(curvature, TRACK_CURVE_LIMIT_INV_M);
+
+    r->speed_cmd = v;
+    r->curve_target = r->curve_shaped = r->curve_cmd = k;
+    r->omega_cmd = yaw_rate_tick(r, v * k, gyro, gyro_ok, v, dt);
+    return drive(v, r->omega_cmd);
+}
+
+/*
  * 函数名称：Track_Step
  * 函数功能：推进一拍巡线，返回左右轮目标转速。
  * 参数说明：r         —— 巡线状态（里程/航向/赛段都在这里累积）；
@@ -177,7 +356,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o, float dl, fl
     TrackDrive stop = {{0,0}};                 /* 需要停车时直接返回的 0/0 */
     float ds = 0.5f * (dl + dr);               /* 本拍底盘前进距离：两轮平均，米 */
     float dyaw = (dr - dl) / TRACK_WIDTH_M;    /* 轮速差推算的本拍航向变化，rad */
-    float s, curve, speed, heading, target, error, along; /* 赛段内里程/曲率/速度/航向/目标偏移/误差 */
+    float s, speed, heading, target, error, along; /* 赛段内里程/速度/航向/目标偏移/误差 */
     float v_target, lap_v;                     /* 菜单巡航速度/第二圈上限 */
     int road, measured_road, new_frame, in_window; /* 看到路/实测路/新帧/断路窗口 */
     int action_ready, yellow;                  /* 元素动作条件/黄灯候选 */
@@ -221,8 +400,19 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o, float dl, fl
         road = (o->valid_mask & VISION_CURVATURE_VALID) && o->confidence >= 0.35f;
         measured_road = road && !(o->valid_mask & VISION_CURVATURE_ESTIMATED);
         if (measured_road || (road && r->phase == TRACK_SEGMENT_TRACK)) {
-            r->last_curve = limit(o->curvature_inv_m, 15.0f);  /* 曲率限幅 15 /m，防脏数据 */
+            r->curve_pp = o->curvature_inv_m;                     /* 未限幅原值，仅遥测 */
+            r->last_curve = limit(o->curvature_inv_m, TRACK_CURVE_LIMIT_INV_M);
+            r->curve_estimated = (o->valid_mask & VISION_CURVATURE_ESTIMATED) ? 1U : 0U;
             r->have_curve = 1;
+        }
+        /* 赛道局部曲率只认 bit5（TYPE=1 v2）；本帧未置位则回退到 κ_shaped。 */
+        if (new_frame) {
+            if (o->valid_mask & VISION_TRACK_CURVATURE_VALID) {
+                r->curve_track = o->track_curvature_inv_m;
+                r->track_curve_valid = 1U;
+            } else {
+                r->track_curve_valid = 0U;
+            }
         }
         if (measured_road) {
             r->last_measured_curve = r->last_curve;
@@ -292,6 +482,10 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o, float dl, fl
     }
 
     s = r->distance - r->entry;   /* 进入当前赛段后走过的距离，米 */
+
+    /* 曲率滤波在赛段判定之后、任何 drive() 之前推进：
+     * GAP/BYPASS/RED 期间照常运行，保证回到 TRACK 时滤波器状态连续。 */
+    curve_filter_tick(r, dt);
 
     /* ---- RED 段：静止 5 s 放行，12 s 未完成判故障 ---- */
     if (r->phase == TRACK_SEGMENT_RED) {
@@ -373,7 +567,6 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o, float dl, fl
         return stop;
     }
 #endif
-    curve = r->last_curve;
     /* 直线累计只看实测曲率：单边估计不能拿来确认断路入口。
      * |曲率| < 1.75 /m 认为在直道，一进弯立刻清零。 */
     r->straight_m = fabsf(r->last_measured_curve) < 1.75f ? r->straight_m + fmaxf(0,ds) : 0;
@@ -387,8 +580,11 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o, float dl, fl
     lap_v = (r->lap == 1) ? v_target
           : fminf(v_target, fmaxf(0.32f, v_target * (0.32f / 0.55f)));
     speed = lap_v;
+    r->speed_cmd = speed;
 
-    /* 角速度 = 速度 × 曲率（自行车模型），再交给 drive() 变成左右轮 rpm。
-     * drive() 仍会把单轮 rpm 夹到 BOARD_RPM_LIMIT，内轮最多到 0。 */
-    return drive(speed, speed * curve);
+    /* 期望角速度 = 速度 × 滤波后曲率（自行车模型），再经陀螺偏航率内环修正，
+     * 最后交给 drive() 变成左右轮 rpm。drive() 仍把内轮 rpm 夹到 0 以上，
+     * 平均速度不受偏航率环影响。 */
+    r->omega_cmd = yaw_rate_tick(r, speed * r->curve_cmd, gyro, gyro_ok, speed, dt);
+    return drive(speed, r->omega_cmd);
 }

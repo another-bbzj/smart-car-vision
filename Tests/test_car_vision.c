@@ -8,11 +8,11 @@
  * 让 STATUS 黄金向量在现有视觉测试里执行，不改变测试构建脚本。 */
 #include "Proto_VisionStatus.c"
 
-static unsigned make_frame(uint8_t *f, uint8_t type, uint16_t seq, uint32_t session,
-                           uint16_t age, const uint8_t *data, unsigned len)
+static unsigned make_frame_v(uint8_t version, uint8_t *f, uint8_t type, uint16_t seq,
+                             uint32_t session, uint16_t age, const uint8_t *data, unsigned len)
 {
     unsigned i; uint16_t crc=0xffff;
-    f[0]=0xa5;f[1]=0x5a;f[2]=1;f[3]=type;f[4]=0;f[5]=(uint8_t)len;
+    f[0]=0xa5;f[1]=0x5a;f[2]=version;f[3]=type;f[4]=0;f[5]=(uint8_t)len;
     f[6]=(uint8_t)(seq>>8);f[7]=(uint8_t)seq;
     f[8]=(uint8_t)(session>>24);f[9]=(uint8_t)(session>>16);
     f[10]=(uint8_t)(session>>8);f[11]=(uint8_t)session;
@@ -21,6 +21,11 @@ static unsigned make_frame(uint8_t *f, uint8_t type, uint16_t seq, uint32_t sess
     for(i=2;i<14+len;i++)crc=CarVision_Crc16(crc,f[i]);
     f[14+len]=(uint8_t)(crc>>8);f[15+len]=(uint8_t)crc;
     return len+16;
+}
+static unsigned make_frame(uint8_t *f, uint8_t type, uint16_t seq, uint32_t session,
+                           uint16_t age, const uint8_t *data, unsigned len)
+{
+    return make_frame_v(1,f,type,seq,session,age,data,len);
 }
 static void feed(CarVision *v, const uint8_t *f, unsigned n, uint32_t t, uint8_t stopped)
 {unsigned i;for(i=0;i<n;i++)CarVision_Feed(v,f[i],t,stopped);}
@@ -113,19 +118,20 @@ static void test_hello_golden(void)
 
 static void test_status_golden(void)
 {
+    /* STATUS v2 黄金向量：38 B，speed_mmps 在偏移 34，CRC 覆盖 2..35。 */
     static const uint8_t golden1[VISION_STATUS_FRAME_SIZE] = {
-        0x5A,0xA5,0x01,0x01,0x00,0x1A,0x12,0x34,
+        0x5A,0xA5,0x02,0x01,0x00,0x1C,0x12,0x34,
         0x00,0x00,0x03,0x00,0x11,0x22,0x33,0x44,
         0x00,0x00,0x00,0x64,0x00,0x00,0x00,0x05,
         0x00,0x00,0x00,0x02,0x00,0x20,0x00,0x00,
-        0xAB,0xCD,0x31,0xD2
+        0xAB,0xCD,0x05,0xDC,0x88,0x44
     };
     static const uint8_t golden2[VISION_STATUS_FRAME_SIZE] = {
-        0x5A,0xA5,0x01,0x01,0x00,0x1A,0x00,0x01,
+        0x5A,0xA5,0x02,0x01,0x00,0x1C,0x00,0x01,
         0x01,0x00,0x20,0x03,0x00,0x00,0x00,0x00,
         0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x07,
         0x00,0x00,0x00,0x00,0xFF,0xFF,0x00,0x00,
-        0x00,0x10,0x7C,0xB6
+        0x00,0x10,0xFF,0x06,0x49,0xCB
     };
     VisionStatus s;
     uint8_t out[VISION_STATUS_FRAME_SIZE];
@@ -142,6 +148,7 @@ static void test_status_golden(void)
     s.bad = 2U;
     s.obs_age_ms = 32U;
     s.uptime_ms = 0x0000ABCDU;
+    s.speed_mmps = 1500;
     assert(VisionStatus_Encode(&s, out) == VISION_STATUS_FRAME_SIZE);
     assert(memcmp(out, golden1, sizeof golden1) == 0);
 
@@ -153,8 +160,62 @@ static void test_status_golden(void)
     s.rejected = 7U;
     s.obs_age_ms = 0xFFFFU;
     s.uptime_ms = 0x10U;
+    s.speed_mmps = -250;
     assert(VisionStatus_Encode(&s, out) == VISION_STATUS_FRAME_SIZE);
     assert(memcmp(out, golden2, sizeof golden2) == 0);
+}
+
+/* TYPE=1 v2：bit5=TrackCurvatureValid，trackCurvature 占用原 v1 保留的偏移 14。 */
+static void test_track_curvature_v2(void)
+{
+    const uint32_t session = 77;
+    uint8_t data[16] = {0};
+    uint8_t f[VIS_MAX_FRAME];
+    CarVision v;
+    CarVisionObservation o;
+    unsigned n;
+
+    CarVision_Init(&v);
+    n = make_frame(f,0,0,session,0,NULL,0); feed(&v,f,n,10,1);
+
+    /* v1 只允许 0..31；bit5 在 v1 里是非法位。 */
+    data[1]=VISION_TRACK_CURVATURE_VALID;
+    n = make_frame_v(1,f,1,1,session,0,data,16); feed(&v,f,n,20,0);
+    assert(v.last_reject == VISION_REJECT_PAYLOAD);
+
+    /* v2：同时置曲率有效与赛道曲率有效，解析偏移 14 的 int16。 */
+    data[0]=0; data[1]=VISION_CURVATURE_VALID | VISION_TRACK_CURVATURE_VALID;
+    data[8]=0x0B; data[9]=0xB8;   /* curvature = 3000 -> 3.000 /m */
+    data[14]=0xF8; data[15]=0x30; /* trackCurvature = -2000 -> -2.000 /m */
+    n = make_frame_v(2,f,1,2,session,0,data,16); feed(&v,f,n,30,0);
+    assert(CarVision_GetObservation(&v,30,&o));
+    assert(o.valid_mask == 36U);
+    assert(o.track_curvature_inv_m < -1.999f && o.track_curvature_inv_m > -2.001f);
+
+    /* bit5 未置位：字段即使非 0 也不参与业务，观测里按 0 处理。 */
+    data[1]=VISION_CURVATURE_VALID;
+    n = make_frame_v(2,f,1,3,session,0,data,16); feed(&v,f,n,40,0);
+    assert(CarVision_GetObservation(&v,40,&o));
+    assert(o.track_curvature_inv_m == 0.0f);
+
+    /* v2 允许到 flags=63；bit6 以上仍拒绝。 */
+    data[1]=63U;
+    n = make_frame_v(2,f,1,4,session,0,data,16); feed(&v,f,n,50,0);
+    assert(CarVision_GetObservation(&v,50,&o));
+    data[1]=64U;
+    n = make_frame_v(2,f,1,5,session,0,data,16); feed(&v,f,n,60,0);
+    assert(v.last_reject == VISION_REJECT_PAYLOAD);
+
+    /* trackCurvature 超出 ±20000 拒绝（20001 = 0x4E21）。 */
+    data[1]=VISION_CURVATURE_VALID | VISION_TRACK_CURVATURE_VALID;
+    data[14]=0x4E; data[15]=0x21;
+    n = make_frame_v(2,f,1,6,session,0,data,16); feed(&v,f,n,70,0);
+    assert(v.last_reject == VISION_REJECT_PAYLOAD);
+
+    /* 单边估计必须同时置曲率有效位。 */
+    data[0]=0; data[1]=VISION_CURVATURE_ESTIMATED;
+    n = make_frame_v(2,f,1,7,session,0,data,16); feed(&v,f,n,80,0);
+    assert(v.last_reject == VISION_REJECT_PAYLOAD);
 }
 
 static void test_last_reject(void)
@@ -229,6 +290,7 @@ int main(void)
     test_link_alive();
     test_hello_golden();
     test_status_golden();
+    test_track_curvature_v2();
     test_last_reject();
     uint8_t f[64],data[16]={0,15,3,132,0,50,0,100,0,20,6,255,0,80,0,0};
     unsigned n; uint16_t crc=0xffff; const uint8_t *s=(const uint8_t *)"123456789";

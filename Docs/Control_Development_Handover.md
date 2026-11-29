@@ -52,7 +52,7 @@ SHA256: A4090473B087C02703805853C36AC6FF07263C7D5B581BD4B50E3C32BFDEFB96
 | `CODE/Proto_Bluetooth.c/.h` | 蓝牙帧解析、轮速命令接入与应答 | 通信人员，与底盘控制共同维护契约 |
 | `CODE/Proto_Vision.c/.h` | 视觉字节协议、校验、会话/序号、观测与四块缓存 | 通信人员，与视觉侧共同维护契约 |
 | `CODE/Proto_Vofa.c/.h` | 遥测整帧入队，前台分次发送 | 通信人员 |
-| `CODE/Pid.c/.h` | 位置式与增量式 PID 纯算法；内环速度环调用增量式，外环位置环调用位置式（默认关闭） | 速度环人员 |
+| `CODE/Pid.c/.h` | 位置式与增量式 PID 纯算法；速度环调用增量式；位置式仅保留作单元测试参考（位置外环已删除） | 速度环人员 |
 | `CODE/Pid_Storage.c/.h` | PID 记录格式、CRC、日志查找、保存/恢复，内部 Flash 扇区读写、擦除和缓存处理 | 参数存储/平台人员 |
 | `CODE/Sudoku.c/.h` | 四块拼接、6×6 数独唯一解检查 | 任务/算法人员 |
 | `CODE/Task_Fsm.c/.h` | 整车状态、曲率到双轮目标、里程/航向、断路、绕黄障、红障停等、练习终点 | 任务控制人员 |
@@ -129,7 +129,6 @@ flowchart TD
 | MPU6050 | I²C3 PA8 SCL / PC9 SDA，400 kHz | 7 位地址 0x68；库宏使用移位地址 `0x68 << 1` |
 | LCD | SPI3 PB3 SCK、PB5 MOSI、PB4 CS | DC=PD5，BL=PD3，RST=PE2 |
 | 四个按键 | PE10 上、PE8 下、PE7 确认、PE9 返回 | 均低有效；运行/故障时 PE10 优先停车/清最近故障码；历史在 Sensors→故障记录 |
-| 电池电压 | ADC1_IN10 / PC0 | 电池必须经分压后接入，引脚 ≤3.3 V；每 60 s 采样一次，菜单显示 |
 | 外部 W25Q | PB0 CS，SPI1 PA5/PA6/PA7 | 初始化拉高 PB0 后不使用该 Flash；不能为存参数重新启用 SPI1 |
 | 内部参数 Flash | S6/S7：0x08040000–0x0807FFFF | 链接区必须排除，详见第 9 节 |
 | 时间资源 | TIM6 控制节拍；TIM5 实际周期计时 | 新功能不得占用这些定时器 |
@@ -183,7 +182,7 @@ right_rpm = (v + omega × track_m/2) × 60 / (2π × radius_m)
 | `Car_LocalStop()` | 本地停车与清故障 | 清目标/参考/PID动态状态和自主权；保留 PID 增益 |
 | `Car_Fault()` | 记录故障并撤去输出 | 保留首次故障原因；恢复需显式停车/清故障 |
 
-手动模式使用 `CarReference_Update()` 的双轮共享五次曲线；自主模式每拍跟随流式轮速目标，用两轮共享比例的加速度限幅。当前内环速度环调用 `Car_PidInc_update_dt()`（增量式），外环位置环调用 `Car_Pid_update_dt()`（位置式，`CAR_CASCADE_OUTER_ENABLE=0` 时旁路）。
+手动模式使用 `CarReference_Update()` 的双轮共享五次曲线；自主模式每拍跟随流式轮速目标，用两轮共享比例的加速度限幅。当前只有速度环，调用 `Car_PidInc_update_dt()`（增量式）；位置外环及其命令 7/8 已删除。
 
 PID 的 Ki/Kd 是沿用 5 ms 的离散约定，不可直接套入其他库的连续参数：
 
@@ -263,9 +262,9 @@ D 项   = -Kd × 0.005 × d(measure)/dt
 
 ## 9. 菜单和 PID 掉电保存
 
-菜单为“分类 → 条目 → 详情/动作”。一级分类：Race、Sensors、Left wheel PID、Right wheel PID。左右 PID 二级菜单均为 Kp、Ki、Kd、Save parameters。
+菜单为“分类 → 子页/条目 → 详情/动作”。一级分类：Race、Sensors、闭环、Curve filter。闭环下有三个子页：左轮速度环、右轮速度环、偏航率外环。左/右轮子页为 Kp、Ki、Kd、Save parameters；偏航率子页为 外环开关、Kp、Ki，停车时应用，只写 RAM（与蓝牙命令 9 同源），重启回默认值。曲率滤波页首项为 滤波开关，关闭时曲率直通，只写 RAM，重启回默认开启。
 
-Kp/Ki/Kd：单击步长 0.01，长按连发 0.10，范围 0–655.35；PE7 应用到 RAM，PE9 放弃尚未应用的编辑。Save parameters：再次 PE7 保存两轮六个已生效参数，成功显示 `Saved / reboot ready`，重启显示 `Loaded from Flash`。未保存修改有提示；参数不变返回 `Already saved`，不追加记录。
+Kp：单击步长 0.10，长按连发 0.50；Ki/Kd：单击 0.01，长按连发 0.10。范围 0–655.35；PE7 应用到 RAM，PE9 放弃尚未应用的编辑。Save parameters：再次 PE7 保存两轮六个已生效参数，成功显示 `Saved / reboot ready`，重启显示 `Loaded from Flash`。未保存修改有提示；参数不变返回 `Already saved`，不追加记录。
 
 实现链：
 
@@ -303,7 +302,7 @@ CRC8: polynomial 0x07, init 0, 覆盖 CMD 到 DATA
 
 半帧字节间隔 100 ms 超时；PID 帧不能给运行看门狗续租。`result` 为 0 成功、1 状态不允许、2 参数无效、3 帧/命令无效。修改线协议必须同步 `Tools/car_host.py`、网页调试台和协议测试。
 
-命令 6 进入开环后绕过内外环直接给 PWM，但保留超速、堵转和方向保护；STOP、故障、轮速命令或 500 ms 未刷新都会撤去输出。它只用于车轮架空时的内环 PRC 采集，外环位置环仍不可调；原理和安全边界见[内环自动调参](Auto_Tuning.md)。
+命令 6 进入开环后绕过速度环直接给 PWM，但保留超速、堵转和方向保护；STOP、故障、轮速命令或 500 ms 未刷新都会撤去输出。它只用于车轮架空时的内环 PRC 采集；原理和安全边界见[内环自动调参](Auto_Tuning.md)。
 
 遥测为 JustFloat：16 个小端 float32 加帧尾 `00 00 80 7F`，标称每 100 ms 一帧。序号不是蓝牙请求应答；“已发送”不等于下位机已应用。
 

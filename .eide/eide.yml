@@ -187,8 +187,6 @@ virtualFolder:
         - path: CODE/Drv_Lcd_FontZh.h
         - path: CODE/Drv_Gyro.c
         - path: CODE/Drv_Gyro.h
-        - path: CODE/Drv_Battery.c
-        - path: CODE/Drv_Battery.h
         - path: CODE/Drv_Clock.c
         - path: CODE/Drv_Clock.h
         - path: CODE/Drv_Uart.c

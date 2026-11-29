@@ -23,7 +23,6 @@
  *     poll_params() 写 Flash（阻塞，必须停车后做）
  *     Vofa_Poll()   缓慢发送遥测
  *     Gyro_Poll()   每 10 ms 读一次陀螺
- *     Battery_Poll() 每 60 s 读一次电池电压
  *     poll_menu()   每 120 ms 画一行菜单
  *
  *   为什么这样分：
@@ -55,6 +54,9 @@ static Car_Core car;
 
 /* 巡线状态：里程、航向、赛段。 */
 static TrackState track;
+
+/* 偏航率台架：进入沿时初始化一次 TrackState，退出时清标志。 */
+static uint8_t bench_was_on;
 
 /* 视觉协议解析器：只维护观测与数独缓存，不直接控制电机。 */
 static CarVision vision;
@@ -238,6 +240,25 @@ static void finish_tick(uint32_t now)
     finish_ready = 1;
 }
 
+/*
+ * 函数名称：chassis_speed_mmps
+ * 函数功能：由左右轮实测转速换算车体线速度，单位 mm/s。
+ * 参数说明：无。
+ * 返回参数：int16 范围内的 mm/s，前进为正；非法值按 0 处理。
+ * 备注信息：用 car.speed[]（滤波后实测 rpm）平均，不用菜单目标速度；
+ *           换算系数与 TRACK_RPM_TO_MPS 一致（2πR/60）。
+ */
+static int16_t chassis_speed_mmps(void)
+{
+    const float mps_per_rpm = 6.2831853f * TRACK_RADIUS_M / 60.0f;
+    float v = 0.5f * (car.speed[0] + car.speed[1]) * mps_per_rpm * 1000.0f;
+
+    if (!isfinite(v)) return 0;
+    if (v > 32767.0f) return 32767;
+    if (v < -32768.0f) return -32768;
+    return (int16_t)(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
+}
+
 #if BOARD_VISION_ENABLE
 /*
  * 函数名称：vision_status_tick
@@ -321,6 +342,7 @@ static void vision_status_tick(uint32_t now)
         s.obs_age_ms = 0xFFFFU;
     }
     s.uptime_ms = now;
+    s.speed_mmps = chassis_speed_mmps();   /* STATUS v2：车体实测速度 */
 
     if (VisionStatus_Encode(&s, frame) == VISION_STATUS_FRAME_SIZE &&
         Uart_SendVisionStatus(frame, VISION_STATUS_FRAME_SIZE))
@@ -419,6 +441,7 @@ static void poll_menu(void)
         {
             CarParams current;
             CarParams_Capture(&car, &current);
+            current.curve = menu.curve;   /* 与保存时一致：曲率参数来自菜单 */
             view.params_saved = params_saved;
             view.params_dirty = !params_saved || !CarParams_Equal(&current, &saved_params);
         }
@@ -448,6 +471,11 @@ static void poll_menu(void)
         view.gains[0] = pid->kp;
         view.gains[1] = pid->ki;
         view.gains[2] = pid->kd;
+        /* 菜单显示“实际生效值”：命令 9 或菜单写过就用 RAM，否则用编译默认。 */
+        view.yaw_configured = car.yaw_configured;
+        view.yaw_kp = car.yaw_configured ? car.yaw_kp : TRACK_YAW_KP;
+        view.yaw_ki = car.yaw_configured ? car.yaw_ki : TRACK_YAW_KI;
+        view.yaw_enable = car.yaw_configured ? car.yaw_enable : 1U;
         view.fresh = !Uart_VisionFault() && CarVision_GetObservation(&vision, now, &view.obs);
         view.vision_ok = vision.accepted_frames;
         view.vision_bad = vision.bad_frames;
@@ -464,8 +492,6 @@ static void poll_menu(void)
             CarVision_LinkAlive(&vision, now));
         view.bt_connected = (uint8_t)(bt_last_ms != 0U &&
             (uint32_t)(now - bt_last_ms) <= BT_STATUS_TIMEOUT_MS);
-        view.battery_mv = Battery_Millivolts();
-        view.battery_valid = Battery_Valid();
         view.tile_mask = (result_status == SUDOKU_COLLECTING || result_status == SUDOKU_WAITING) ?
             copy_tiles(NULL, now) : finish_tile_mask;
         shown_result = result_status;
@@ -582,18 +608,74 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
     {
         launch = 1;
     }
+
+    /* 网页自动发车：复用 menu_start（同一套 3 帧/会话/曲率/元素判定）。
+     * 与菜单预备相同的取消条件；START_READY 时只发一次。 */
+    if (car.web_auto_launch)
+    {
+        if (menu_start == START_READY)
+        {
+            car.web_auto_launch = 0U;
+            launch = 1;
+        }
+        else if (menu_start == START_STOP_FIRST || menu_start == START_MOVING ||
+                 menu_start == START_RESULT || menu_start == START_NO_VISION ||
+                 menu_start == START_VISION_ERROR)
+        {
+            car.web_auto_launch = 0U;
+        }
+    }
+
     if (launch && Car_StartRace(&car))
     {
         Track_StartWithRpm(&track, (float)Menu_GetRaceRpm(&menu));
+        Track_SetCurveParams(&track, &menu.curve);   /* 发车时把菜单参数拷进巡线状态 */
+        Track_SetCurveEnable(&track, menu.curve_enable);
         display_session = o.session;
         race_session = o.session;
         result_status = SUDOKU_COLLECTING;
         menu_start = START_STOP_FIRST;
     }
 
+    if (car.bench_enable)
+    {
+        /* 偏航率台架：手动速度 + 滑块曲率，复用同一套 yaw_rate_tick/drive()。 */
+        float v;
+        TrackDrive bcmd;
+
+        if (!bench_was_on)
+        {
+            Track_Start(&track);          /* 清积分/航向，应用默认滤波参数 */
+            Track_SetCurveEnable(&track, menu.curve_enable);
+            bench_was_on = 1U;
+        }
+        if (car.yaw_configured)           /* 命令 9 可在台架中在线改增益 */
+        {
+            track.yaw_kp = car.yaw_kp;
+            track.yaw_ki = car.yaw_ki;
+            track.yaw_enable = car.yaw_enable;
+        }
+        v = TRACK_RPM_TO_MPS((float)car.bench_speed_rpm);
+        bcmd = Track_BenchStep(&track, v,
+                               (float)car.bench_curvature_milli * 0.001f,
+                               Gyro_RateRad(), Gyro_Fresh(), dt_us * 0.000001f);
+        Car_BenchWheels(&car, bcmd.rpm);
+    }
+    else
+    {
+        bench_was_on = 0U;
+    }
+
     if (car.motion == CAR_MOTION_RACE)
     {
         float metres = 6.2831853f * TRACK_RADIUS_M / ENCODER_CPR;
+        /* 命令 9 可在比赛期间在线改偏航率增益；每拍同步进巡线状态。 */
+        if (car.yaw_configured)
+        {
+            track.yaw_kp = car.yaw_kp;
+            track.yaw_ki = car.yaw_ki;
+            track.yaw_enable = car.yaw_enable;
+        }
         TrackDrive cmd = Track_Step(&track,
                                     (fresh && !Uart_VisionFault()) ? &o : NULL,
                                     l * metres, r * metres, dt_us * 0.000001f,
@@ -653,6 +735,7 @@ static void poll_params(void)
         return;
     }
     CarParams_Capture(&car, &current);
+    current.curve = menu.curve;   /* 曲率参数不在 Car_Core 里，从菜单取当前值 */
     Motor_Apply(0, 0);
     Motor_Apply(1, 0);
     __set_PRIMASK(mask);
@@ -760,6 +843,163 @@ static void telemetry_slow_frame(const Car_Core *c)
     (void)Vofa_PushFrame(frame, sizeof(frame));
 }
 
+/* 偏航率调参帧分频：3 × 5 ms = 66.7 Hz，9 B → 约 600 B/s。 */
+#define TELEMETRY_YAW_TICKS 3U
+
+/*
+ * 函数名称：telemetry_yaw_frame
+ * 函数功能：发送 A8 偏航率调参帧（9 B，66.7 Hz）。
+ * 参数说明：无。
+ * 返回参数：无。
+ * 备注信息：帧格式
+ *     A8 | ω_ref int16 | ω_gyro int16 | ω_cmd int16 | status:u8 | XOR
+ *   ω 均为 rad/s、放大 1000。status 位：
+ *     bit0 偏航率环启用，bit1 陀螺有效，bit2 指令饱和，bit3 修正饱和，
+ *     bit4 比赛模式，bit5 RUN，bit6 正常巡线段，bit7 存在故障记录。
+ *   该帧只在命令 9 打开数据流时发送，独占遥测带宽（A5/A6/A7 暂停），
+ *   使 9600 蓝牙也能获得 66 Hz 的偏航率数据。
+ */
+static void telemetry_yaw_frame(void)
+{
+    uint8_t frame[9];
+    uint8_t status = 0U;
+    float gyro = Gyro_Fresh() ? Gyro_RateRad() : 0.0f;
+    float ref = 0.0f, cmd = 0.0f;
+    unsigned k;
+
+    if (car.motion == CAR_MOTION_RACE || car.bench_enable)
+    {
+        ref = track.omega_ref;
+        cmd = track.omega_cmd;
+    }
+    if (track.yaw_enable) status |= 1U;
+    if (Gyro_Fresh()) status |= 2U;
+    if (track.yaw_enable && fabsf(cmd) >= TRACK_YAW_COMMAND_LIMIT - 1e-3f) status |= 4U;
+    if (track.yaw_enable && fabsf(cmd - ref) >= TRACK_YAW_CORRECTION_LIMIT - 1e-3f) status |= 8U;
+    if (car.motion == CAR_MOTION_RACE) status |= 16U;
+    if (car.state == CAR_RUN) status |= 32U;
+    if (car.motion == CAR_MOTION_RACE && track.phase == TRACK_SEGMENT_TRACK) status |= 64U;
+    if (car.fault != CAR_NO_FAULT) status |= 128U;
+
+    frame[0] = 0xA8U;
+    telemetry_put_i16(frame + 1, telemetry_i16(ref, 1000.0f));
+    telemetry_put_i16(frame + 3, telemetry_i16(gyro, 1000.0f));
+    telemetry_put_i16(frame + 5, telemetry_i16(cmd, 1000.0f));
+    frame[7] = status;
+    frame[8] = 0U;
+    for (k = 0; k < 8U; ++k) frame[8] ^= frame[k];
+    (void)Vofa_PushFrame(frame, sizeof frame);
+}
+
+/* 诊断慢帧分频：100 × 5 ms = 500 ms（2 Hz）。
+ * 生产蓝牙是 9600：A5(700 B/s)+A6(140 B/s)+A7(50 B/s)=890 B/s，留出余量。
+ * 台架调参时把蓝牙改成 115200，并把这里临时改为 2（100 Hz）。 */
+#define TELEMETRY_DIAG_TICKS 100U
+
+/*
+ * 函数名称：telemetry_diag_frame
+ * 函数功能：发送曲率滤波与偏航率环诊断帧（A7），生产 2 Hz。
+ * 参数说明：无。
+ * 返回参数：无。
+ * 备注信息：帧格式
+ *     A7 | κ_target | κ_shaped | κ_cmd | κ_track | κ_pp
+ *        | gear:u8 | ω_ref | ω_gyro | ω_cmd | v_mmps | speed_mmps | L | XOR
+ *   κ 与 ω 均为 int16、放大 1000；v 与 speed_mmps 为 mm/s。
+ *   L 是图像端预瞄距离，控制端不可见，固定填 0 占位。
+ */
+static void telemetry_diag_frame(void)
+{
+    uint8_t frame[25];              /* 1 + 5×2 + 1 + 3×2 + 3×2 + 1 */
+    unsigned i = 1U, k;
+
+    frame[0] = 0xA7U;
+    telemetry_put_i16(frame + i, telemetry_i16(track.curve_target, 1000.0f)); i += 2U;
+    telemetry_put_i16(frame + i, telemetry_i16(track.curve_shaped, 1000.0f)); i += 2U;
+    telemetry_put_i16(frame + i, telemetry_i16(track.curve_cmd, 1000.0f)); i += 2U;
+    telemetry_put_i16(frame + i, telemetry_i16(track.curve_track, 1000.0f)); i += 2U;
+    telemetry_put_i16(frame + i, telemetry_i16(track.curve_pp, 1000.0f)); i += 2U;
+    frame[i++] = track.curve_gear;
+    telemetry_put_i16(frame + i, telemetry_i16(track.omega_ref, 1000.0f)); i += 2U;
+    telemetry_put_i16(frame + i, telemetry_i16(track.omega_gyro, 1000.0f)); i += 2U;
+    telemetry_put_i16(frame + i, telemetry_i16(track.omega_cmd, 1000.0f)); i += 2U;
+    telemetry_put_i16(frame + i, telemetry_i16(track.speed_cmd, 1000.0f)); i += 2U;
+    telemetry_put_i16(frame + i, chassis_speed_mmps()); i += 2U;
+    telemetry_put_i16(frame + i, 0); i += 2U;   /* L：控制端不可见，占位 */
+    frame[i] = 0U;
+    for (k = 0; k < i; ++k) frame[i] ^= frame[k];
+    (void)Vofa_PushFrame(frame, i + 1U);
+}
+
+/* 发车状态帧：无变化时 1 Hz 重发；变化最快 5 Hz，避免和 A5/A6/A7
+ * 一起超过 9600 蓝牙带宽（7 B × 5 = 35 B/s，总计约 925 B/s）。 */
+#define LAUNCH_STATUS_HEARTBEAT_MS 1000U
+#define LAUNCH_STATUS_MIN_GAP_MS   200U
+
+/*
+ * 函数名称：launch_status_tick
+ * 函数功能：发送 A9 发车状态帧（8 B），变化立即发 + 1 Hz 心跳。
+ * 参数说明：now —— 当前毫秒时间。
+ * 返回参数：无。
+ * 备注信息：帧格式
+ *     A9 | start_condition:u8 | handshake_phase:u8 | flags:u8
+ *        | element:u8 | road_confirm:u8 | state:u8 | XOR
+ *   element 为最近一帧道路观测的元素（0..8），无新鲜观测时为 255；
+ *   元素只显示、不阻止发车。flags: bit0 网页自动发车预备，bit1 视觉已启用，
+ *   bit2 数独收尾中，bit3 比赛模式，bit4 有故障记录，bit5 视觉链路在线，
+ *   bit6 视觉串口故障，bit7 已绑定会话。
+ *   字段与车端菜单的 Menu_StartCondition / VisionHs_Phase 完全同源，
+ *   网页因此能显示和菜单一致的“发车条件/握手阶段/元素/3 帧确认”状态。
+ *   变化帧最小间隔 200 ms（5 Hz），和 A5/A6/A7 一起仍低于 9600 带宽。
+ */
+static void launch_status_tick(uint32_t now)
+{
+    static uint8_t prev[6];
+    static uint32_t last_ms;
+    static uint8_t valid;
+    CarVisionObservation obs;
+    VisionHandshake hs;
+    uint8_t fresh = CarVision_GetObservation(&vision, now, &obs);
+    uint8_t flags = 0U;
+    uint8_t frame[8];
+    uint8_t changed;
+    unsigned k;
+
+    vision_handshake_snapshot(&hs, now, (uint8_t)(fresh && !Uart_VisionFault()));
+
+    if (car.web_auto_launch) flags |= 1U;
+    if (BOARD_VISION_ENABLE) flags |= 2U;
+    if (finish_pending) flags |= 4U;
+    if (car.motion == CAR_MOTION_RACE) flags |= 8U;
+    if (car.fault != CAR_NO_FAULT) flags |= 16U;
+    if (CarVision_LinkAlive(&vision, now)) flags |= 32U;
+    if (Uart_VisionFault()) flags |= 64U;
+    if (vision.session_valid) flags |= 128U;
+
+    frame[1] = (uint8_t)menu_start;
+    frame[2] = (uint8_t)hs.phase;
+    frame[3] = flags;
+    frame[4] = fresh ? obs.element : 0xFFU;
+    frame[5] = launch_road.count;
+    frame[6] = car.state;
+
+    changed = (uint8_t)(!valid ||
+                        frame[1] != prev[0] || frame[2] != prev[1] ||
+                        frame[3] != prev[2] || frame[4] != prev[3] ||
+                        frame[5] != prev[4] || frame[6] != prev[5]);
+    if (!changed && (uint32_t)(now - last_ms) < LAUNCH_STATUS_HEARTBEAT_MS) return;
+    if (valid && (uint32_t)(now - last_ms) < LAUNCH_STATUS_MIN_GAP_MS) return;
+
+    frame[0] = 0xA9U;
+    frame[7] = 0U;
+    for (k = 0; k < 7U; k++) frame[7] ^= frame[k];
+    if (Vofa_PushFrame(frame, sizeof frame))
+    {
+        memcpy(prev, frame + 1, 6U);
+        valid = 1U;
+        last_ms = now;
+    }
+}
+
 /*
  * 函数名称：Car_PIT_Handler
  * 函数功能：5 ms 控制中断：采样、解析、控制、输出、视觉、遥测。
@@ -773,6 +1013,8 @@ void Car_PIT_Handler(void)
 {
     static unsigned telemetry_fast; /* 快帧分频计数 */
     static unsigned telemetry_slow; /* 慢帧分频计数 */
+    static unsigned telemetry_diag; /* 诊断帧分频计数 */
+    static unsigned telemetry_yaw;  /* 偏航率调参帧分频计数 */
     unsigned n;                     /* 本拍已处理的字节数 */
     uint8_t byte;                   /* 从 FIFO 读出的临时字节 */
     uint32_t dt_us;                 /* 实际控制周期，微秒 */
@@ -793,6 +1035,34 @@ void Car_PIT_Handler(void)
         Motor_Apply(0, 0);
         Motor_Apply(1, 0);
         return;
+    }
+
+    /* A8 数据流租约：网页约 1 Hz 刷新；网页异常退出后自动恢复常规遥测。 */
+    if (car.yaw_tune_stream)
+    {
+        if (car.yaw_stream_lease_ms > BOARD_PERIOD_MS)
+        {
+            car.yaw_stream_lease_ms -= BOARD_PERIOD_MS;
+        }
+        else
+        {
+            Car_SetYawStream(&car, 0U);
+        }
+    }
+
+    /* 偏航率台架租约：网页 20 Hz 刷新；网页异常后自动退出并停车。 */
+    if (car.bench_enable)
+    {
+        if (car.bench_lease_ms > BOARD_PERIOD_MS)
+        {
+            car.bench_lease_ms -= BOARD_PERIOD_MS;
+        }
+        else
+        {
+            car.bench_enable = 0U;
+            car.bench_lease_ms = 0U;
+            Car_LocalStop(&car);
+        }
     }
 
     /* 蓝牙字节可能丢失，不再信任残留队列：先停车，再清空。 */
@@ -880,22 +1150,48 @@ void Car_PIT_Handler(void)
 
     finish_tick(HAL_GetTick());
 
+    /* 发车状态帧（A9）：给网页显示与菜单一致的条件/握手/确认数。 */
+    launch_status_tick(HAL_GetTick());
+
 #if BOARD_VISION_ENABLE
     /* F407 -> Pi 状态帧：放在视觉解析之后，保证本拍统计已更新。 */
     vision_status_tick(HAL_GetTick());
 #endif
 
-    /* 打包二进制遥测：快帧 100 Hz、慢帧 20 Hz。 */
-    if (++telemetry_fast >= BOARD_TELEMETRY_FAST_TICKS)
+    if (car.yaw_tune_stream)
     {
-        telemetry_fast = 0;
-        telemetry_fast_frame(&car);
+        /* 偏航率调参模式：A8 独占遥测（9 B × 66.7 Hz ≈ 600 B/s）。
+         * A5/A6/A7 暂停，保证 9600 蓝牙也有足够带宽。 */
+        telemetry_fast = telemetry_slow = telemetry_diag = 0U;
+        if (++telemetry_yaw >= TELEMETRY_YAW_TICKS)
+        {
+            telemetry_yaw = 0U;
+            telemetry_yaw_frame();
+        }
     }
-
-    if (++telemetry_slow >= BOARD_TELEMETRY_SLOW_TICKS)
+    else
     {
-        telemetry_slow = 0;
-        telemetry_slow_frame(&car);
+        telemetry_yaw = 0U;
+
+        /* 打包二进制遥测：快帧 100 Hz、慢帧 20 Hz。 */
+        if (++telemetry_fast >= BOARD_TELEMETRY_FAST_TICKS)
+        {
+            telemetry_fast = 0;
+            telemetry_fast_frame(&car);
+        }
+
+        if (++telemetry_slow >= BOARD_TELEMETRY_SLOW_TICKS)
+        {
+            telemetry_slow = 0;
+            telemetry_slow_frame(&car);
+        }
+
+        /* 曲率滤波/偏航率环诊断帧，2 Hz。 */
+        if (++telemetry_diag >= TELEMETRY_DIAG_TICKS)
+        {
+            telemetry_diag = 0;
+            telemetry_diag_frame();
+        }
     }
 }
 
@@ -989,6 +1285,8 @@ void Car_Main(void)
     Menu_Init(&menu);                                /* 链表式菜单复位到组页 */
     loaded = CarParams_Load(&CarParams_FlashIO, &saved_params);
     params_saved = (uint8_t)(loaded == 1 && CarParams_Apply(&car, &saved_params));
+    /* v1 记录加载时 saved_params.curve 已被解码器填成默认值。 */
+    if (params_saved) menu.curve = saved_params.curve;
     menu.params_status = params_saved ? PARAMS_LOADED :
                          (loaded == 0 ? PARAMS_DEFAULTS : PARAMS_ERROR);
     CarVision_Init(&vision);
@@ -1017,7 +1315,6 @@ void Car_Main(void)
 
     Lcd_Init();
     Gyro_Init();
-    Battery_Init();                                  /* 电池电压 ADC1_IN10 / PC0 */
 
     /* 慢速初始化做完，才开始接收蓝牙命令。 */
     NEUQ_Uart_init((UART_DEV_ENUM)BOARD_UART_BT_INDEX, BOARD_UART_BT_BAUD);
@@ -1041,7 +1338,6 @@ void Car_Main(void)
         poll_params();
         Vofa_Poll();
         Gyro_Poll(chassis_still);
-        Battery_Poll(HAL_GetTick());                 /* 每 60 s 采样一次电池电压 */
         Lcd_Poll(HAL_GetTick());                     /* 周期整屏重画 / SPI 超时后重初始化 */
         poll_menu();
         iwdg_feed();                                 /* 只有主循环完整走完一轮才喂狗 */
