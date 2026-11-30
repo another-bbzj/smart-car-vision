@@ -419,6 +419,10 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o, float dl, fl
     }
 
     /* ---- 视觉帧解析：区分“没有新帧”“有新帧但没看到路”两种情况 ---- */
+    if (!r->have_step_time) {
+        r->have_step_time = 1;
+        r->last_road_ms = now;
+    }
     new_frame = 0;
     road = 0;
     measured_road = 0;
@@ -430,10 +434,12 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o, float dl, fl
 
         /* 只有“曲率有效 + 置信度 ≥ 0.35”才算看到路；否则仍按丢线处理。
          * 单边补线的估计曲率只能用于普通巡线转向，不能用于发车、断路接回
-         * 或刷新丢线停车计时，所以另设 measured_road。 */
+         * 或刷新丢线停车计时，所以另设 measured_road；且超过曲率失效兜底
+         * 窗口后不再用单边估计覆盖 last_curve，保证曲率能稳定衰减到 0。 */
         road = (o->valid_mask & VISION_CURVATURE_VALID) && o->confidence >= 0.35f;
         measured_road = road && !(o->valid_mask & VISION_CURVATURE_ESTIMATED);
-        if (measured_road || (road && r->phase == TRACK_SEGMENT_TRACK)) {
+        if (measured_road || (road && r->phase == TRACK_SEGMENT_TRACK &&
+                              (uint32_t)(now - r->last_road_ms) < TRACK_CURVE_LOST_DECAY_MS)) {
             r->curve_pp = o->curvature_inv_m;                     /* 未限幅原值，仅遥测 */
             r->last_curve = limit(o->curvature_inv_m, curve_limit_inv_m(r));
             r->curve_estimated = (o->valid_mask & VISION_CURVATURE_ESTIMATED) ? 1U : 0U;

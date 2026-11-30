@@ -4,7 +4,8 @@
 #include <poll.h>
 #include <pty.h>
 extern "C" {
-#include "Car_Race.h"
+#include "Track_Fsm.h"
+#include "Sudoku.h"
 }
 #include <cassert>
 #include <iostream>
@@ -80,9 +81,9 @@ int main(int argc, char** argv) {
     receive(16+32);
     CarVisionObservation obs{};
     assert(CarVision_GetObservation(&rx,40,&obs));
-    CarRace race;
-    Race_Start(&race);
-    auto wheels=Race_Step(&race,&obs,0,0,0.005f,0,0,1,40);
+    TrackState race;
+    Track_Start(&race);
+    auto wheels=Track_Step(&race,&obs,0,0,0.005f,0,0,1,40);
     assert((wheels.rpm[1]-wheels.rpm[0])*track.pursuit.curvature<0);
     assert(!CarVision_GetObservation(&rx,231,&obs));
     auto gap=img_handle(cv::imread("test_fixtures/gap.png"),false,options);
@@ -135,7 +136,7 @@ int main(int argc, char** argv) {
         assert(std::equal(digits.begin(),digits.end(),received.cells));
         std::copy_n(received.cells,9,tiles[tile]);
     }
-    assert(Race_Solve(tiles,solution));
+    assert(Sudoku_Solve(tiles,solution));
     const std::array<uint8_t,36> expected={1,2,3,4,5,6,4,5,6,1,2,3,2,3,1,5,6,4,
         5,6,4,2,3,1,3,1,2,6,4,5,6,4,5,3,1,2};
     assert(std::equal(expected.begin(),expected.end(),solution));

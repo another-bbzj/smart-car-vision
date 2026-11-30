@@ -204,6 +204,35 @@ static void curve_filter_shaping(void) {
         assert(fabsf(mps - 0.55f*TRACK_CURVE_LOST_SPEED_FACTOR) < 0.01f);
     }
 
+    /* 持续仅收到单边估计（bit4）：200 ms 内可用估计转向，超过 200 ms 后向 0 衰减并降速 90%。 */
+    Track_Start(&r);
+    o.valid_mask = VISION_CURVATURE_VALID;
+    o.curvature_inv_m = 0.0f; ++o.sequence;
+    (void)Track_Step(&r,&o,0,0,0.005f,0,0,1,1000);
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_CURVATURE_ESTIMATED;
+    o.curvature_inv_m = 4.0f;
+    for (i=0;i<39U;i++) {
+        ++o.sequence;
+        (void)Track_Step(&r,&o,0,0,0.005f,0,0,1,1005U+i*5U);
+    }
+    assert(fabsf(r.last_curve - 4.0f) < 1e-4f);
+    for (;i<140U;i++) {
+        ++o.sequence;
+        cmd = Track_Step(&r,&o,0,0,0.005f,0,0,1,1005U+i*5U);
+    }
+    assert(r.last_curve < 0.01f && r.curve_cmd < 0.5f);
+    {
+        float mps = 6.2831853f*TRACK_RADIUS_M/60.0f*0.5f*(cmd.rpm[0]+cmd.rpm[1]);
+        assert(fabsf(mps - 0.55f*TRACK_CURVE_LOST_SPEED_FACTOR) < 0.01f);
+    }
+
+    /* 上电延迟后以简化发车起步（now=5000 ms、首帧仅单边估计）：不立刻误触发 200 ms 衰减。 */
+    Track_Start(&r);
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_CURVATURE_ESTIMATED;
+    o.curvature_inv_m = 2.0f; ++o.sequence;
+    (void)Track_Step(&r,&o,0,0,0.005f,0,0,1,5000);
+    assert(r.last_road_ms == 5000U && fabsf(r.last_curve - 2.0f) < 1e-4f);
+
 }
 
 /* 档位判据：κ_track 优先、迟滞保持、单边补线迟滞 2×。 */

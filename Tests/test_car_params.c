@@ -20,7 +20,7 @@ static int rd(void *ctx, unsigned bank, uint32_t off, uint32_t w[16]) {
 }
 static int erase(void *ctx, unsigned bank) {
     Flash *f=ctx; assert(bank<2); ++f->erases;
-    if(f->erase_fail) { memset(f->mem[bank],0xff,32); return 0; }
+    if(f->erase_fail) { memset(&f->mem[bank][0],0xff,8U*sizeof(f->mem[bank][0])); return 0; }
     memset(f->mem[bank],0xff,128); return 1;
 }
 static int prog(void *ctx,unsigned bank,uint32_t off,uint32_t w) {

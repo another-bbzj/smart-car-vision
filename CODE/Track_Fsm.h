@@ -174,7 +174,7 @@ typedef struct {
     uint16_t last_sequence;     /* 视觉帧序号，用于识别“新帧” */
     uint8_t lap, clear_frames, held_element, have_sequence, timing_stop; /* 圈数/断路确认/元素去重/序号/停车计时 */
     uint8_t yellow_frames;      /* 连续黄灯确认帧数，达到阈值才进绕障 */
-    uint8_t degraded, have_curve; /* 丢线降速标志 / 是否已有曲率 */
+    uint8_t degraded, have_curve, have_step_time; /* 丢线降速标志 / 是否已有曲率 / 是否已记录首拍时间 */
 
     /* 曲率滤波与偏航率环（C1/C4/C5）。 */
     TrackCurveParams curve;     /* 本次发车使用的滤波参数，来源：菜单 */
