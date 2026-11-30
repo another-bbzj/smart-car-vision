@@ -48,8 +48,8 @@ vision1.4 默认自动握手：先收 F407 的 STATUS，看到
 图像端会自动换新 session 重绑；F407 复位时 `uptime_ms` 回退也会触发重绑。
 本仓库 `vision_inspection/` 若仍是旧版，必须换成 vision1.4，或临时用
 `--legacy-hello` 人工确认 STOP 后建立一次会话；后者不具备自动重绑。
-`--publish-curvature` 是发车前提：F407 要求实测曲率有效；`--single-edge-send`
-的 bit4 单边估计永远不会被允许发车。
+`--publish-curvature` 不再是发车前提：控制端已简化为只要视觉握手 BOUND 即可发车；
+但巡线转向仍需要它。`--single-edge-send` 的 bit4 只作降级转向，不用于发车判断。
 
 车上选择 `Race → Start race`，等发车页第 3 行显示“视觉: 已开启”、
 第 4 行不再等待握手后，再按 PE7 确认发车。首页第 6 行“香橙派: 未握手”

@@ -154,6 +154,7 @@ static void yellow_confirmation(void) {
 static void curve_filter_shaping(void) {
     TrackState r;
     CarVisionObservation o = {0};
+    TrackDrive cmd;
     float peak;
     unsigned i;
 
@@ -190,12 +191,19 @@ static void curve_filter_shaping(void) {
     assert(peak < 1.0f);
     assert(r.curve_cmd < 0.1f);
 
-    /* 丢帧：保持最后目标并继续收敛，不回到 0。 */
+    /* 丢帧：前 200 ms 保持最后目标；超过后向 0 衰减并把速度降到 90%。 */
     Track_Start(&r);
     o.curvature_inv_m = 3.0f; ++o.sequence;
     (void)Track_Step(&r,&o,0,0,0.005f,0,0,1,0);
-    for (i=0;i<100U;i++) (void)Track_Step(&r,NULL,0,0,0.005f,0,0,1,5U+i*5U);
-    assert(r.curve_cmd > 2.999f);
+    for (i=0;i<39U;i++) (void)Track_Step(&r,NULL,0,0,0.005f,0,0,1,5U+i*5U);
+    assert(r.curve_cmd > 2.99f);
+    for (;i<120U;i++) cmd = Track_Step(&r,NULL,0,0,0.005f,0,0,1,5U+i*5U);
+    assert(r.curve_cmd < 1.0f);
+    {
+        float mps = 6.2831853f*TRACK_RADIUS_M/60.0f*0.5f*(cmd.rpm[0]+cmd.rpm[1]);
+        assert(fabsf(mps - 0.55f*TRACK_CURVE_LOST_SPEED_FACTOR) < 0.01f);
+    }
+
 }
 
 /* 档位判据：κ_track 优先、迟滞保持、单边补线迟滞 2×。 */
@@ -307,9 +315,27 @@ static void yaw_bench_step(void) {
     cmd = Track_BenchStep(&r, 0.5f, 1.0f, 1.0f, 0, 0.005f);
     assert(r.omega_cmd == r.omega_ref && r.yaw_integral == 0.0f);
 
-    /* 曲率硬限幅 ±15 /m。 */
+    /* 曲率硬限幅默认 15 /m。 */
     cmd = Track_BenchStep(&r, 0.5f, 50.0f, 0.0f, 0, 0.005f);
     assert(fabsf(r.curve_cmd - 15.0f) < 1e-6f);
+
+    /* 菜单限幅生效：曲率 5 /m、总角速度 2 rad/s。 */
+    Track_Start(&r);
+    r.curve.curve_limit_milli = 5000U;
+    r.curve.omega_limit_milli = 2000U;
+    cmd = Track_BenchStep(&r, 0.5f, 50.0f, 0.0f, 0, 0.005f);
+    assert(fabsf(r.curve_cmd - 5.0f) < 1e-6f);
+    assert(fabsf(r.omega_cmd - 2.0f) < 1e-6f);
+
+    /* 非法限幅整组回退默认。 */
+    {
+        TrackCurveParams p;
+        Track_CurveDefaults(&p);
+        p.curve_limit_milli = 999U;
+        Track_SetCurveParams(&r, &p);
+        assert(r.curve.curve_limit_milli == TRACK_CURVE_LIMIT_MILLI);
+        assert(r.curve.omega_limit_milli == TRACK_YAW_COMMAND_LIMIT_MILLI);
+    }
 }
 
 /* 赛段故障必须带原因，供菜单“故障 7”显示。 */

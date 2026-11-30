@@ -221,5 +221,5 @@ UART 溢出或错误使道路观测失效，比赛状态机不再直接停车：
 `--vision-uart <设备> --publish-curvature`（自动握手，不需要 `--hello`）->
 观察 `[link] phase=BOUND`、`OK` 递增且显示会话号 -> 发车页变为“视觉: 已开启”。
 没有反向线（PC10 -> 香橙派 RX）时才临时使用 `--legacy-hello`，且必须人工确认 F407 在 STOP。
-`--publish-curvature` 是发车前提：F407 要求实测曲率有效；`--single-edge-send` 的 bit4
-单边估计永远不会被允许发车。
+`--publish-curvature` 不再是发车前提：控制端已简化为只要视觉握手 BOUND 即可发车；
+但巡线转向仍需要它。`--single-edge-send` 的 bit4 只作降级转向，不用于发车判断。

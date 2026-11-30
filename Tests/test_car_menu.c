@@ -95,75 +95,39 @@ int main(void)
     assert(VisionHs_Phase(1,1,1,0,VISION_REJECT_NONE) == VISION_HS_STALE);
     assert(VisionHs_Phase(1,1,1,1,VISION_REJECT_NONE) == VISION_HS_BOUND);
 #if BOARD_VISION_ENABLE
-    road.sequence = 65534U;
+    /* 简化发车条件：视觉握手 BOUND 就 READY，不再看道路/曲率/元素/会话/帧数。 */
+    road.session = 0U;
+    road.valid_mask = 0U;
+    road.confidence = 0.0f;
+    road.element = VISION_ELEMENT_CROSS;
+    road.sequence = 0U;
     road.received_ms = 10U;
-    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_NO_ROAD);
-    for (unsigned tick = 0; tick < 4; ++tick)
-        assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_NO_ROAD);
-    road.sequence = 0U;                 /* 序号回绕，但中间夹着非道路业务帧 */
-    road.received_ms = 20U;
-    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_NO_ROAD);
-    road.sequence = 1U;
-    road.received_ms = 30U;
-    /* 元素只显示、不阻止发车：CROSS 走同一套 3 帧确认后 READY。 */
-    {
-        MenuRoadConfirm cross = {0};
-        road.element = VISION_ELEMENT_CROSS;
-        for (unsigned i = 1; i <= 3; ++i) {
-            ++road.sequence;
-            road.received_ms += 40U;
-            assert(Menu_StartCondition(&cross,&car,1,0,&hs,&road,11) ==
-                   (i == 3 ? START_READY : START_NO_ROAD));
-        }
-        road.element = VISION_ELEMENT_NONE;
-    }
-    memset(&confirm,0,sizeof confirm);
-    for (unsigned i = 1; i <= 3; ++i) { /* 连续 3 帧有效赛道才 READY */
-        ++road.sequence;
-        road.received_ms += 40U;
-        assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) ==
-               (i == 3 ? START_READY : START_NO_ROAD));
-    }
     assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_READY);
-    ++road.sequence;
-    road.received_ms += VIS_MAX_AGE_MS + 1U; /* 帧间隔超时：重新计数 */
-    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_NO_ROAD);
-    ++road.sequence;
-    road.received_ms += VIS_MAX_AGE_MS;
-    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_NO_ROAD);
-    ++road.sequence;
-    road.received_ms += 10U;
-    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_READY);
-    road.session = 13U;                 /* 会话切换：重新确认 */
-    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_NO_ROAD);
-    road.session = 12U;
-    /* Single-side estimated curvature may steer, but must never launch. */
-    road.valid_mask = VISION_CURVATURE_VALID | VISION_CURVATURE_ESTIMATED;
-    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_NO_ROAD);
-    road.valid_mask = VISION_CURVATURE_VALID;
+    for (unsigned i = 0; i < 3; ++i)
+        assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_READY);
+    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,NULL,11) == START_READY);
+
+    /* 非视觉条件仍然拦截。 */
     assert(Menu_StartCondition(&confirm,&car,0,0,&hs,&road,11) == START_MOVING);
     assert(Menu_StartCondition(&confirm,&car,1,1,&hs,&road,11) == START_RESULT);
-    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,NULL,11) == START_NO_FRAME);
-    road.session = 0U;
-    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_NO_FRAME);
-    road.session = 12U;
-    road.confidence = NAN;
-    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_NO_ROAD);
-    road.confidence = 0.9f;
-    road.valid_mask = 0;
-    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,12) == START_NEW_SESSION);
-    road.valid_mask = VISION_CURVATURE_VALID;
-    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,12) == START_NEW_SESSION);
-
-    /* 握手阶段拆分：未握手、无新帧、协议错误必须给出不同原因。 */
-    hs.phase = VISION_HS_WAIT_HELLO; hs.session_valid = 0U; hs.fresh = 0U;
-    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,NULL,11) == START_NO_SESSION);
+    {
+        uint8_t saved_state = car.state;
+        car.state = CAR_RUN;
+        assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_STOP_FIRST);
+        car.state = saved_state;
+    }
     hs.phase = VISION_HS_STALE; hs.session_valid = 1U; hs.fresh = 0U;
-    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,NULL,11) == START_NO_FRAME);
+    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_NO_FRAME);
+    hs.phase = VISION_HS_WAIT_HELLO; hs.session_valid = 0U; hs.fresh = 0U;
+    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_NO_SESSION);
     hs.phase = VISION_HS_ERROR; hs.reject = VISION_REJECT_PAYLOAD;
-    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,NULL,11) == START_VISION_ERROR);
+    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_VISION_ERROR);
+    hs.phase = VISION_HS_OFFLINE; hs.session_valid = 0U;
+    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_NO_SESSION);
+    hs.phase = VISION_HS_OFFLINE; hs.session_valid = 1U;
+    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_NO_FRAME);
     hs.phase = VISION_HS_OFF; hs.enabled = 0U;
-    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,NULL,11) == START_NO_VISION);
+    assert(Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11) == START_NO_VISION);
     /* 恢复 BOUND，后续发车/预备用例继续使用。 */
     hs.enabled = BOARD_VISION_ENABLE;
     hs.session_valid = 1U; hs.fresh = 1U; hs.reject = VISION_REJECT_NONE;
@@ -258,7 +222,8 @@ int main(void)
         ++road.sequence;
         road.received_ms += 40U;
         state = Menu_StartCondition(&confirm,&car,1,0,&hs,&road,11);
-        assert(Menu_PollArmed(&menu,state) == (i == 3 ? MENU_LAUNCH : MENU_IDLE));
+        /* 简化条件：第一帧 BOUND 就 READY，立即触发预备发车。 */
+        assert(Menu_PollArmed(&menu,state) == (i == 1 ? MENU_LAUNCH : MENU_IDLE));
     }
     assert(menu.race_armed == 0U && menu.item[MENU_RACE] == 1U && Menu_GetRaceRpm(&menu) == 120U);
     menu.item[MENU_RACE] = 0U;
@@ -416,7 +381,7 @@ int main(void)
     assert(Car_SetPid(&car,0,NAN,1,1) == 2);
     assert(car.pid_speed[0].kp == before);
 
-    /* 曲率滤波页：8 项（开关 + 6 参数 + 保存）。 */
+    /* 曲率滤波页：10 项（开关 + 6 参数 + 2 限幅 + 保存）。 */
     Menu_Init(&menu);
     car.state = CAR_STOP;
     menu.group = MENU_CURVE;
@@ -470,6 +435,25 @@ int main(void)
     press(&menu,&car,KEY_OK,START_READY);
     assert(menu.curve.kappa1_milli == TRACK_CURVE_KAPPA1_MILLI);
 
+    /* 曲率限幅 / 总角速度限幅：菜单可调 0.1 步进并写回菜单参数。 */
+    menu.depth = 1;
+    menu.item[MENU_CURVE] = CURVE_ITEM_LIMIT_KAPPA;
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 2);
+    assert(menu.candidate == TRACK_CURVE_LIMIT_MILLI);
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.candidate == TRACK_CURVE_LIMIT_MILLI + 100U);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.curve.curve_limit_milli == TRACK_CURVE_LIMIT_MILLI + 100U);
+
+    menu.depth = 1;
+    menu.item[MENU_CURVE] = CURVE_ITEM_LIMIT_OMEGA;
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 2);
+    assert(menu.candidate == TRACK_YAW_COMMAND_LIMIT_MILLI);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.candidate == TRACK_YAW_COMMAND_LIMIT_MILLI - 100U);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.curve.omega_limit_milli == TRACK_YAW_COMMAND_LIMIT_MILLI - 100U);
+
     /* 保存页入口与 PID 共用 MENU_SAVE_PARAMS。 */
     menu.depth = 1;
     menu.item[MENU_CURVE] = CURVE_ITEM_SAVE;
@@ -516,11 +500,23 @@ int main(void)
     Track_CurveDefaults(&view.menu.curve);
     for (group=0; group<MENU_GROUPS; ++group) {
         view.menu.group = (uint8_t)group;
-        for (item=0; item<8U; ++item) {
+        for (item=0; item<CURVE_ITEM_COUNT; ++item) {
             view.menu.item[group] = (uint8_t)item;
             for (row=0; row<LCD_ROWS; ++row) Menu_DrawRow(&view,row,board,2);
         }
     }
+
+    /* 曲率页 10 项超过 7 行可见区：窗口滚动后选中项必须出现在列表里。 */
+    view.menu.depth = 1;
+    view.menu.group = MENU_CURVE;
+    view.menu.item[MENU_CURVE] = CURVE_ITEM_LIMIT_OMEGA;
+    for (row=0; row<LCD_ROWS; ++row) Menu_DrawRow(&view,row,board,0);
+    assert(strstr(rows[1],"中弯时间常数"));
+    assert(strstr(rows[7],"角速度限幅") && strstr(rows[7],">"));
+    view.menu.item[MENU_CURVE] = CURVE_ITEM_SAVE;
+    for (row=0; row<LCD_ROWS; ++row) Menu_DrawRow(&view,row,board,0);
+    assert(strstr(rows[7],"保存参数") && strstr(rows[7],">"));
+    view.menu.depth = 2;
     view.menu.group=MENU_RIGHT_PID;
     view.menu.item[MENU_RIGHT_PID]=3;
     for(item=PARAMS_DEFAULTS;item<=PARAMS_STOP_FIRST;item++) {

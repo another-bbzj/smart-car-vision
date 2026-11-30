@@ -22,7 +22,8 @@
  *       左轮速度环：Kp / Ki / Kd / Save parameters
  *       右轮速度环：同上
  *       偏航率外环：外环开关 / 比例 Kp / 积分 Ki
- *     Curve filter：滤波开关 / 直道 τ / 中弯 τ / 急弯 τ / κ1 / κ2 / 变化率 / Save
+ *     Curve filter：滤波开关 / 直道 τ / 中弯 τ / 急弯 τ / κ1 / κ2 / 变化率 /
+ *                   曲率限幅 / 角速度限幅 / Save
  *
  *   导航结构
  *     组和组内项都组织成环形双向链表：节点表定义名字/所属组/项号，
@@ -47,6 +48,18 @@
  * ------------------------------------------------------------------------- */
 #define MENU_REFRESH_MS          120U   /* 单行刷新间隔，毫秒 */
 
+/* ---------------------------------------------------------------------------
+ * 发车条件严格度
+ * 功能：1 = 原来的严格条件（曲率有效、非单边估计、置信度 ≥0.35、
+ *          会话与上一场不同、连续 3 帧确认）；
+ *       0 = 只要视觉握手进入 BOUND（链路在线、会话已绑定、有新鲜 TYPE=1）
+ *          就放行，不再检查道路/曲率/置信度/帧数。
+ * 取值：当前需求为 0；需要恢复严格条件时改成 1。
+ * ------------------------------------------------------------------------- */
+#ifndef MENU_LAUNCH_REQUIRE_ROAD
+#define MENU_LAUNCH_REQUIRE_ROAD 0
+#endif
+
 typedef enum {
     MENU_RACE,        /* 比赛控制 */
     MENU_SENSORS,     /* 传感器监控 */
@@ -66,7 +79,7 @@ enum {
     YAW_ITEM_COUNT
 };
 
-/* 曲率滤波页的项号：开关 + 6 个参数 + 保存页。 */
+/* 曲率滤波页的项号：开关 + 6 个参数 + 2 个限幅 + 保存页。 */
 enum {
     CURVE_ITEM_ENABLE = 0,
     CURVE_ITEM_TAU_STRAIGHT,
@@ -75,6 +88,8 @@ enum {
     CURVE_ITEM_KAPPA1,
     CURVE_ITEM_KAPPA2,
     CURVE_ITEM_RATE,
+    CURVE_ITEM_LIMIT_KAPPA,   /* 曲率硬限幅，0.001/m */
+    CURVE_ITEM_LIMIT_OMEGA,   /* 总角速度限幅，0.001 rad/s */
     CURVE_ITEM_SAVE,
     CURVE_ITEM_COUNT
 };

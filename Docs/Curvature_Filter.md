@@ -40,8 +40,11 @@
 | κ1（中弯阈值） | 0.50 | 1/m | 0.05 / 0.20 |
 | κ2（急弯阈值） | 1.50 | 1/m | 0.05 / 0.20 |
 | 变化率 | 30.0 | 1/(m·s) | 5.0 / 10.0 |
+| 曲率限幅 | 15.0 | 1/m | 0.1 / 0.5 |
+| 总角速度限幅 | 8.0 | rad/s | 0.1 / 0.5 |
 
-- 硬限幅：±15 /m。
+- 曲率硬限幅：菜单可调 1.00..25.00 /m；关掉滤波时它仍然生效。
+- 总角速度限幅：菜单可调 1.00..25.00 rad/s；关掉偏航率环时它仍然生效。
 - 档位迟滞：普通 0.05 /m；`CurvatureEstimated`（单边补线）时 2× = 0.10 /m。
 - 判档输入：`TrackCurvatureValid`（bit5）置位时用 `κ_track`，否则用
   `κ_shaped`；**不读 `κ_cmd`**，避免“档位 → τ → κ_cmd → 档位”的代数环。
@@ -59,7 +62,7 @@
 | `TRACK_YAW_KP` | 0.7 |
 | `TRACK_YAW_KI` | 22.0 1/s |
 | 修正量限幅 | ±3 rad/s |
-| 总指令限幅 | ±8 rad/s |
+| 总指令限幅 | ±8 rad/s（菜单 `角速度限幅` 可调，旁路时也生效） |
 | 低速旁路 | v < 0.2 m/s |
 
 - 陀螺无效或低速：`ω_cmd = ω_ref`，积分清零。
@@ -69,6 +72,14 @@
 **注意：以上只是台架初值。** 提示词 C5 要求的开环辨识和实车整定
 （符号/量纲、K/τ/L 辨识、阶跃验收、工况矩阵）尚未在实车完成，烧录前
 必须按 C5 的 11 步复核并回写常数。
+
+## 曲率失效兜底
+
+- 正常巡线段连续 200 ms 没有实测有效曲率（丢帧、曲率无效、只有单边估计）后，
+  `last_curve` 按 20 /(m·s) 向 0 衰减，同时速度乘 0.90。GAP/BYPASS 段不衰减。
+- 首帧没有参考值，仍按原行为直接采纳；起步防甩头还需要软起步/首帧确认。
+- 参数集中在 `Track_Fsm.h`：`TRACK_CURVE_LOST_DECAY_MS` / `_INV_M_S` /
+  `_SPEED_FACTOR`。
 
 ## 4. 协议改动
 
@@ -103,44 +114,63 @@ speed_mmps = round(v_mps · 1000)
 
 周期仍 100 ms；状态/会话/flags 变化可提前发送，最小间隔 20 ms。
 
-## 5. Flash 记录 v2
+## 5. Flash 记录 v3
 
-`CarParams` 增加 `TrackCurveParams`（6×uint16），记录版本 2、`count=9`：
+`CarParams` 含 `TrackCurveParams`（8×uint16）和两个开关，记录版本 3、`count=10`：
 
 ```text
 w[0]  magic 0x50494431
-w[1]  version = 2
+w[1]  version = 3
 w[2]  sequence
-w[3]  count = 9
+w[3]  count = 10
 w[4..9]  左右轮 Kp/Ki/Kd
 w[10] tau0 | tau1<<16
 w[11] tau2 | kappa1<<16
 w[12] kappa2 | rate<<16
-w[13] 0xFFFFFFFF
+w[13] flags | curveLimit<<8 | omegaLimit<<16
 w[14] CRC32（覆盖 w[0..13]）
 w[15] commit 0x434F4D54
 ```
 
-- 解码同时接受 v1（`version=1`、`count=6`，曲率参数取默认）和 v2；
-- `valid()` / `CarParams_Equal()` 覆盖曲率参数；
-- 保存路径 `poll_params()` 用 `menu.curve` 覆盖 `CarParams_Capture()` 的默认值；
-- 上电加载后若 PID 参数应用成功，`menu.curve = saved_params.curve`。
+`w[13]` 的打包：
+
+- bit0 = 曲率滤波开关，bit1 = 偏航率外环开关，bit2..7 保留 0；
+- byte1/byte2 = 曲率限幅、角速度限幅，单位 0.1（15.0 /m → 150，8.0 rad/s → 80）；
+- byte3 保留 0。
+
+兼容与一致性：
+
+- 解码同时接受 v1（`count=6`）、v2（`count=9`）和 v3；v1/v2 缺失的开关和
+  限幅回退默认值（开关=开、15 /m、8 rad/s）；
+- `valid()` / `CarParams_Equal()` 覆盖限幅和两个开关；
+- 保存路径 `poll_params()` 用 `menu.curve` 与 `menu.curve_enable` 覆盖
+  `CarParams_Capture()`；偏航率开关从 `Car_Core` 抓取；
+- 上电加载后若参数应用成功，`menu.curve` 与 `menu.curve_enable` 恢复，
+  `CarParams_Apply()` 同时恢复偏航率开关并置 `yaw_configured=1`；
+- 偏航率 Kp/Ki 仍不落 Flash，上电恢复为编译默认值；本上电已在线整定过
+  增益时保留 RAM 值。
 
 ## 6. 菜单
 
-顶层菜单为 比赛控制 / 传感器监控 / 闭环 / 曲率滤波。“曲率滤波”8 项：滤波开关 /
+顶层菜单为 比赛控制 / 传感器监控 / 闭环 / 曲率滤波。“曲率滤波”10 项：滤波开关 /
 直道时间常数 / 中弯时间常数 / 急弯时间常数 / 中弯阈值 κ1 / 急弯阈值 κ2 /
-曲率变化率 / 保存参数到Flash。
+曲率变化率 / 曲率限幅 / 角速度限幅 / 保存参数到Flash。
 “闭环”下为左轮速度环 / 右轮速度环 / 偏航率外环三个子页。
 
 - 滤波开关：关闭时直接使用硬限幅后的 `last_curve`，变化率和三档低通都不生效；
-  默认开启，只写 RAM，发车时拷进 `TrackState.curve_enable`，重启回默认开启；
+  默认开启，发车时拷进 `TrackState.curve_enable`；开关状态随保存页写入
+  Flash，重启自动恢复；
+- 曲率限幅 / 角速度限幅：0.1 步进，范围 1.00..25.00；发车时由
+  `Track_SetCurveParams()` 拷进 `TrackState.curve`，同时参与滤波和旁路路径；
 - 编辑沿用 PID 页：UP/DOWN 改候选值，OK 生效，BACK 放弃；只在停车时可改
   （与 PID 一致，运行中应用会被拒绝）；
 - 闭环页增益步进：Kp 单按 0.10、长按 0.50；Ki/Kd 单按 0.01、长按 0.10；
 - κ1 的上限受 κ2 约束、κ2 的下限受 κ1 约束，非法组合按 OK 给出“参数非法”；
-- 保存页与 PID 共用 `MENU_SAVE_PARAMS`，一次写入速度环 PID + 曲率参数；
-  滤波开关不参与 Flash 保存；
+- 保存页与 PID 共用 `MENU_SAVE_PARAMS`，一次写入速度环 PID + 曲率参数 +
+  两个限幅 + 滤波/偏航率开关；
+- 偏航率 Kp/Ki 仍只写 RAM，重启回编译默认；开关随保存页持久化；
+- 列表区固定 7 行（行 1–7）；组内项超过 7 个时按选中项滚动，
+  曲率页第 8/9/10 项（曲率限幅/角速度限幅/保存）因此仍可见；
 - 首页布局：第 1–4 行顶层组，第 5 行闭环提示，第 6 行
   “摄像头 + 香橙派”合并显示，第 7 行蓝牙。
 

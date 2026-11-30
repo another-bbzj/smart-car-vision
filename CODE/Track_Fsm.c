@@ -31,6 +31,8 @@
  *
  * 函数列表
  *   static float      limit(float x, float bound)
+ *   static float      curve_limit_inv_m(const TrackState *r)
+ *   static float      omega_limit_rad_s(const TrackState *r)
  *   float             Track_ClampRpm(float target_rpm)
  *   void              Track_Start(TrackState *r)
  *   void              Track_StartWithRpm(TrackState *r, float target_rpm)
@@ -59,6 +61,32 @@
  */
 static float limit(float x, float bound) {
     return fmaxf(-bound, fminf(bound, x));
+}
+
+/*
+ * 函数名称：curve_limit_inv_m
+ * 函数功能：取本次发车使用的曲率硬限幅，单位 1/m。
+ * 参数说明：r —— 巡线状态。
+ * 返回参数：限幅值；字段为 0（旧测试或未初始化）时回退编译默认值。
+ * 备注信息：限幅值来自菜单并经 Flash 恢复，曲率链路各处硬限幅共用它。
+ */
+static float curve_limit_inv_m(const TrackState *r) {
+    const uint16_t milli = r->curve.curve_limit_milli;
+    return (milli >= TRACK_CURVE_LIMIT_MIN_MILLI && milli <= TRACK_CURVE_LIMIT_MAX_MILLI)
+         ? (float)milli * 0.001f : TRACK_CURVE_LIMIT_INV_M;
+}
+
+/*
+ * 函数名称：omega_limit_rad_s
+ * 函数功能：取本次发车使用的总角速度限幅，单位 rad/s。
+ * 参数说明：r —— 巡线状态。
+ * 返回参数：限幅值；字段为 0 时回退编译默认值。
+ * 备注信息：即使偏航率环旁路，该限幅也作用在 ω_cmd 上。
+ */
+static float omega_limit_rad_s(const TrackState *r) {
+    const uint16_t milli = r->curve.omega_limit_milli;
+    return (milli >= TRACK_OMEGA_LIMIT_MIN_MILLI && milli <= TRACK_OMEGA_LIMIT_MAX_MILLI)
+         ? (float)milli * 0.001f : TRACK_YAW_COMMAND_LIMIT;
 }
 
 /*
@@ -93,7 +121,11 @@ void Track_Start(TrackState *r) {
 void Track_SetCurveParams(TrackState *r, const TrackCurveParams *p) {
     if (!r || !p) return;
     if (p->tau_straight_ms == 0U || p->tau_medium_ms == 0U || p->tau_sharp_ms == 0U ||
-        p->kappa2_milli <= p->kappa1_milli || p->rate_milli == 0U) {
+        p->kappa2_milli <= p->kappa1_milli || p->rate_milli == 0U ||
+        p->curve_limit_milli < TRACK_CURVE_LIMIT_MIN_MILLI ||
+        p->curve_limit_milli > TRACK_CURVE_LIMIT_MAX_MILLI ||
+        p->omega_limit_milli < TRACK_OMEGA_LIMIT_MIN_MILLI ||
+        p->omega_limit_milli > TRACK_OMEGA_LIMIT_MAX_MILLI) {
         Track_CurveDefaults(&r->curve);
         return;
     }
@@ -235,7 +267,7 @@ static void curve_filter_tick(TrackState *r, float dt) {
     float k, delta, step, tau, alpha;
     uint8_t gear;
 
-    k = limit(r->last_curve, TRACK_CURVE_LIMIT_INV_M);
+    k = limit(r->last_curve, curve_limit_inv_m(r));
     r->curve_target = k;
 
     if (!r->have_curve) {
@@ -276,7 +308,7 @@ static void curve_filter_tick(TrackState *r, float dt) {
 
     alpha = dt / (tau + dt);
     r->curve_cmd += alpha * (r->curve_shaped - r->curve_cmd);
-    r->curve_cmd = limit(r->curve_cmd, TRACK_CURVE_LIMIT_INV_M);
+    r->curve_cmd = limit(r->curve_cmd, curve_limit_inv_m(r));
 }
 
 /*
@@ -295,14 +327,15 @@ static void curve_filter_tick(TrackState *r, float dt) {
  *           4) 只改差速，平均速度仍由 drive() 的 v 决定。
  */
 static float yaw_rate_tick(TrackState *r, float ref, float gyro, uint8_t gyro_ok, float v, float dt) {
-    float e, integ, raw, corr;
+    float e, integ, raw, corr, cap;
 
     r->omega_ref = ref;
     r->omega_gyro = (gyro_ok && isfinite(gyro)) ? gyro : 0.0f;
+    cap = omega_limit_rad_s(r);
 
     if (!r->yaw_enable || !gyro_ok || !isfinite(gyro) || v < TRACK_YAW_MIN_SPEED_MPS) {
         r->yaw_integral = 0.0f;
-        return limit(ref, TRACK_YAW_COMMAND_LIMIT);
+        return limit(ref, cap);
     }
 
     e = ref - gyro;
@@ -316,7 +349,7 @@ static float yaw_rate_tick(TrackState *r, float ref, float gyro, uint8_t gyro_ok
     } else {
         r->yaw_integral = integ;
     }
-    return limit(ref + corr, TRACK_YAW_COMMAND_LIMIT);
+    return limit(ref + corr, cap);
 }
 
 /*
@@ -329,7 +362,7 @@ static float yaw_rate_tick(TrackState *r, float ref, float gyro, uint8_t gyro_ok
  *           yaw_kp/ki/enable 来自 Track_Start 默认值或命令 9 在线值。
  */
 TrackDrive Track_BenchStep(TrackState *r, float v, float curvature, float gyro, uint8_t gyro_ok, float dt) {
-    float k = limit(curvature, TRACK_CURVE_LIMIT_INV_M);
+    float k = limit(curvature, curve_limit_inv_m(r));
 
     r->speed_cmd = v;
     r->curve_target = r->curve_shaped = r->curve_cmd = k;
@@ -360,6 +393,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o, float dl, fl
     float v_target, lap_v;                     /* 菜单巡航速度/第二圈上限 */
     int road, measured_road, new_frame, in_window; /* 看到路/实测路/新帧/断路窗口 */
     int action_ready, yellow;                  /* 元素动作条件/黄灯候选 */
+    int curve_lost = 0;                        /* 是否已进入曲率失效兜底 */
 
     /* 完赛或已判故障后不再推进，重复调用保持停车输出。 */
     if (r->phase == TRACK_SEGMENT_FINISHED || r->phase == TRACK_SEGMENT_FAULT) return stop;
@@ -401,7 +435,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o, float dl, fl
         measured_road = road && !(o->valid_mask & VISION_CURVATURE_ESTIMATED);
         if (measured_road || (road && r->phase == TRACK_SEGMENT_TRACK)) {
             r->curve_pp = o->curvature_inv_m;                     /* 未限幅原值，仅遥测 */
-            r->last_curve = limit(o->curvature_inv_m, TRACK_CURVE_LIMIT_INV_M);
+            r->last_curve = limit(o->curvature_inv_m, curve_limit_inv_m(r));
             r->curve_estimated = (o->valid_mask & VISION_CURVATURE_ESTIMATED) ? 1U : 0U;
             r->have_curve = 1;
         }
@@ -482,6 +516,18 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o, float dl, fl
     }
 
     s = r->distance - r->entry;   /* 进入当前赛段后走过的距离，米 */
+
+    /* 曲率失效兜底：连续 N ms 没有实测有效曲率（丢帧、曲率无效、
+     * 只有单边估计），把最后曲率向 0 衰减，避免一直保持大曲率。
+     * 只在正常巡线段生效；GAP/BYPASS 有自己的航向控制。 */
+    if (r->phase == TRACK_SEGMENT_TRACK && !measured_road && r->have_curve &&
+        (uint32_t)(now - r->last_road_ms) >= TRACK_CURVE_LOST_DECAY_MS) {
+        const float step = TRACK_CURVE_LOST_DECAY_INV_M_S * dt;
+        curve_lost = 1;
+        if (r->last_curve > step) r->last_curve -= step;
+        else if (r->last_curve < -step) r->last_curve += step;
+        else r->last_curve = 0.0f;
+    }
 
     /* 曲率滤波在赛段判定之后、任何 drive() 之前推进：
      * GAP/BYPASS/RED 期间照常运行，保证回到 TRACK 时滤波器状态连续。 */
@@ -580,6 +626,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o, float dl, fl
     lap_v = (r->lap == 1) ? v_target
           : fminf(v_target, fmaxf(0.32f, v_target * (0.32f / 0.55f)));
     speed = lap_v;
+    if (curve_lost) speed *= TRACK_CURVE_LOST_SPEED_FACTOR;
     r->speed_cmd = speed;
 
     /* 期望角速度 = 速度 × 滤波后曲率（自行车模型），再经陀螺偏航率内环修正，

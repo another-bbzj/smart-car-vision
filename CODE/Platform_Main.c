@@ -442,6 +442,7 @@ static void poll_menu(void)
             CarParams current;
             CarParams_Capture(&car, &current);
             current.curve = menu.curve;   /* 与保存时一致：曲率参数来自菜单 */
+            current.curve_enable = menu.curve_enable;
             view.params_saved = params_saved;
             view.params_dirty = !params_saved || !CarParams_Equal(&current, &saved_params);
         }
@@ -645,7 +646,8 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
 
         if (!bench_was_on)
         {
-            Track_Start(&track);          /* 清积分/航向，应用默认滤波参数 */
+            Track_Start(&track);          /* 清积分/航向，应用默认值 */
+            Track_SetCurveParams(&track, &menu.curve); /* 台架也使用菜单限幅 */
             Track_SetCurveEnable(&track, menu.curve_enable);
             bench_was_on = 1U;
         }
@@ -736,6 +738,7 @@ static void poll_params(void)
     }
     CarParams_Capture(&car, &current);
     current.curve = menu.curve;   /* 曲率参数不在 Car_Core 里，从菜单取当前值 */
+    current.curve_enable = menu.curve_enable;
     Motor_Apply(0, 0);
     Motor_Apply(1, 0);
     __set_PRIMASK(mask);
@@ -874,7 +877,10 @@ static void telemetry_yaw_frame(void)
     }
     if (track.yaw_enable) status |= 1U;
     if (Gyro_Fresh()) status |= 2U;
-    if (track.yaw_enable && fabsf(cmd) >= TRACK_YAW_COMMAND_LIMIT - 1e-3f) status |= 4U;
+    if (track.yaw_enable &&
+        fabsf(cmd) >= (float)(track.curve.omega_limit_milli ? track.curve.omega_limit_milli
+                                                            : TRACK_YAW_COMMAND_LIMIT_MILLI) * 0.001f - 1e-3f)
+        status |= 4U;
     if (track.yaw_enable && fabsf(cmd - ref) >= TRACK_YAW_CORRECTION_LIMIT - 1e-3f) status |= 8U;
     if (car.motion == CAR_MOTION_RACE) status |= 16U;
     if (car.state == CAR_RUN) status |= 32U;
@@ -1285,8 +1291,12 @@ void Car_Main(void)
     Menu_Init(&menu);                                /* 链表式菜单复位到组页 */
     loaded = CarParams_Load(&CarParams_FlashIO, &saved_params);
     params_saved = (uint8_t)(loaded == 1 && CarParams_Apply(&car, &saved_params));
-    /* v1 记录加载时 saved_params.curve 已被解码器填成默认值。 */
-    if (params_saved) menu.curve = saved_params.curve;
+    /* v1/v2 记录加载时 saved_params.curve 与开关已被解码器填成默认值。 */
+    if (params_saved)
+    {
+        menu.curve = saved_params.curve;
+        menu.curve_enable = saved_params.curve_enable;
+    }
     menu.params_status = params_saved ? PARAMS_LOADED :
                          (loaded == 0 ? PARAMS_DEFAULTS : PARAMS_ERROR);
     CarVision_Init(&vision);

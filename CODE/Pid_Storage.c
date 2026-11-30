@@ -7,16 +7,20 @@
  * 内环 PID 增益的掉电保存。分三层：
  *
  *   第一层  参数搬运    CarParams_Capture / Apply / Equal
- *           在“控制对象里的 pid_speed[]”和“6 个 float 的参数结构”之间转换。
+ *           在“控制对象里的 pid_speed[] / 偏航率开关”和参数结构之间转换；
+ *           曲率参数与滤波开关由平台层从菜单补入。
  *
  *   第二层  记录编解码   valid / crc / decode / scan / Load / Save
  *           一条记录 64 字节 = 16 个 32 位字：
- *             [0] magic 0x50494431        [1] 版本 = 2（v1 只含 6 个增益）
- *             [2] 序号（越大越新）         [3] 参数个数 = 9
+ *             [0] magic 0x50494431        [1] 版本 = 3
+ *             [2] 序号（越大越新）         [3] 数据字数 = 10
  *             [4..9] 左右轮 Kp/Ki/Kd
  *             [10] tau0 | tau1<<16        [11] tau2 | kappa1<<16
- *             [12] kappa2 | rate<<16      [13] 保留 0xFFFFFFFF
+ *             [12] kappa2 | rate<<16
+ *             [13] flags | curveLimit<<8 | omegaLimit<<16（限幅单位为 0.1）
  *             [14] CRC32（覆盖前 14 字）  [15] commit 0x434F4D54
+ *           v2（count=9）的 [13] 为 0xFFFFFFFF，v1（count=6）没有曲率字段；
+ *           两者仍可加载，缺失的开关和限幅回退默认值。
  *           写入顺序固定：先写数据，最后写 commit。掉电时只要 commit 没写进去，
  *           这条记录就作废，上一份有效记录仍在另一个扇区。
  *
@@ -78,28 +82,37 @@ static int valid_curve(const TrackCurveParams *c) {
            c->tau_sharp_ms >= 5U && c->tau_sharp_ms <= 500U &&
            c->kappa1_milli >= 50U && c->kappa1_milli <= 5000U &&
            c->kappa2_milli > c->kappa1_milli && c->kappa2_milli <= 20000U &&
-           c->rate_milli >= 1000U;
+           c->rate_milli >= 1000U &&
+           c->curve_limit_milli >= TRACK_CURVE_LIMIT_MIN_MILLI &&
+           c->curve_limit_milli <= TRACK_CURVE_LIMIT_MAX_MILLI &&
+           c->omega_limit_milli >= TRACK_OMEGA_LIMIT_MIN_MILLI &&
+           c->omega_limit_milli <= TRACK_OMEGA_LIMIT_MAX_MILLI;
 }
 
 static int valid(const CarParams *p) {
     unsigned w,k;
     for(w=0;w<2;w++) for(k=0;k<3;k++)
         if(!isfinite(p->gain[w][k]) || p->gain[w][k]<0 || p->gain[w][k]>655.35f) return 0;
-    return valid_curve(&p->curve);
+    return p->curve_enable <= 1U && p->yaw_enable <= 1U && valid_curve(&p->curve);
 }
 
 /*
  * 函数名称：CarParams_Capture
- * 函数功能：从控制对象抓取左右轮内环增益。
- * 参数说明：c —— 控制对象；p —— 抓取结果（6 个 float）。
+ * 函数功能：从控制对象抓取左右轮内环增益和偏航率外环开关。
+ * 参数说明：c —— 控制对象；p —— 抓取结果。
  * 返回参数：无。
- * 备注信息：只读写 pid_speed[]（速度环增量式），无其他环参数参与掉电保存。
+ * 备注信息：增益来自 pid_speed[]（速度环增量式），偏航率开关来自
+ *           yaw_configured/yaw_enable；曲率参数和滤波开关不在 Car_Core 里，
+ *           平台层随后用 MenuState 覆盖。
  */
 void CarParams_Capture(const Car_Core *c, CarParams *p) {
     unsigned w;
     for(w=0;w<2;w++) { p->gain[w][0]=c->pid_speed[w].kp; p->gain[w][1]=c->pid_speed[w].ki; p->gain[w][2]=c->pid_speed[w].kd; }
-    /* 曲率参数不在 Car_Core 里：平台层随后用 menu.curve 覆盖。 */
+    /* 曲率参数与滤波开关不在 Car_Core 里：平台层随后用 menu 覆盖。 */
     Track_CurveDefaults(&p->curve);
+    p->curve_enable = 1U;
+    /* 偏航率开关在 Car_Core 里；从未写过命令 9/菜单时按编译默认启用。 */
+    p->yaw_enable = (!c->yaw_configured || c->yaw_enable) ? 1U : 0U;
 }
 
 /*
@@ -119,6 +132,14 @@ int CarParams_Apply(Car_Core *c,const CarParams *p) {
     if(c->state!=CAR_STOP || !valid(p)) return 0;
     next=*c;
     for(w=0;w<2;w++) if(Car_SetPid(&next,w,p->gain[w][0],p->gain[w][1],p->gain[w][2])) return 0;
+    /* 偏航率增益不落 Flash：上电用编译默认值，只恢复开关。
+     * 若本次上电已在线整定过增益，则保留 RAM 值。 */
+    if(!next.yaw_configured) {
+        next.yaw_kp = TRACK_YAW_KP;
+        next.yaw_ki = TRACK_YAW_KI;
+    }
+    next.yaw_enable = p->yaw_enable ? 1U : 0U;
+    next.yaw_configured = 1U;
     *c=next; return 1;
 }
 
@@ -133,7 +154,8 @@ int CarParams_Apply(Car_Core *c,const CarParams *p) {
 int CarParams_Equal(const CarParams *a,const CarParams *b) {
     unsigned w,k;
     for(w=0;w<2;w++) for(k=0;k<3;k++) if(a->gain[w][k]!=b->gain[w][k]) return 0;
-    return memcmp(&a->curve,&b->curve,sizeof a->curve)==0;
+    return a->curve_enable==b->curve_enable && a->yaw_enable==b->yaw_enable &&
+           memcmp(&a->curve,&b->curve,sizeof a->curve)==0;
 }
 
 /*
@@ -165,19 +187,42 @@ static uint32_t crc(const uint32_t *words) {
  *           这样“写了一半”的记录不必算 CRC 就能快速丢弃。
  */
 static int decode(const uint32_t *r,CarParams *p) {
+    uint32_t w;
     if(r[0]!=PID_PARAM_MAGIC || r[15]!=PID_PARAM_COMMIT || r[14]!=crc(r)) return 0;
     memcpy(p->gain,r+4,sizeof p->gain);
     if(r[1]==1U && r[3]==6U) {
-        /* v1：只有 6 个增益，曲率参数取默认。 */
+        /* v1：只有 6 个增益，曲率参数、限幅和开关取默认。 */
         Track_CurveDefaults(&p->curve);
+        p->curve_enable=1U; p->yaw_enable=1U;
     } else if(r[1]==2U && r[3]==9U && r[13]==0xffffffffU) {
-        /* v2：w[10..12] 打包 6 个 uint16，w[13] 保留 0xFFFFFFFF。 */
+        /* v2：w[10..12] 打包 6 个 uint16，w[13] 保留 0xFFFFFFFF。
+         * 没有开关和限幅字段，回退默认。 */
+        Track_CurveDefaults(&p->curve);
         p->curve.tau_straight_ms=(uint16_t)(r[10]&0xffffU);
         p->curve.tau_medium_ms=(uint16_t)(r[10]>>16);
         p->curve.tau_sharp_ms=(uint16_t)(r[11]&0xffffU);
         p->curve.kappa1_milli=(uint16_t)(r[11]>>16);
         p->curve.kappa2_milli=(uint16_t)(r[12]&0xffffU);
         p->curve.rate_milli=(uint16_t)(r[12]>>16);
+        p->curve_enable=1U; p->yaw_enable=1U;
+    } else if(r[1]==3U && r[3]==10U) {
+        /* v3：在 v2 基础上用 w[13] 保存开关和两个限幅。
+         *   bit0=滤波开关、bit1=偏航率开关，bit2..7 保留 0；
+         *   byte1=曲率限幅（0.1 /m）、byte2=角速度限幅（0.1 rad/s）；
+         *   byte3 保留 0。 */
+        Track_CurveDefaults(&p->curve);
+        p->curve.tau_straight_ms=(uint16_t)(r[10]&0xffffU);
+        p->curve.tau_medium_ms=(uint16_t)(r[10]>>16);
+        p->curve.tau_sharp_ms=(uint16_t)(r[11]&0xffffU);
+        p->curve.kappa1_milli=(uint16_t)(r[11]>>16);
+        p->curve.kappa2_milli=(uint16_t)(r[12]&0xffffU);
+        p->curve.rate_milli=(uint16_t)(r[12]>>16);
+        w=r[13];
+        if((w>>24)!=0U || (w&0xFCU)!=0U) return 0;
+        p->curve_enable=(uint8_t)(w&1U);
+        p->yaw_enable=(uint8_t)((w>>1)&1U);
+        p->curve.curve_limit_milli=(uint16_t)(((w>>8)&0xFFU)*100U);
+        p->curve.omega_limit_milli=(uint16_t)(((w>>16)&0xFFU)*100U);
     } else {
         return 0;
     }
@@ -254,12 +299,15 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
         if(s.used[bank] && !io->erase(io->ctx,bank)) return PARAMS_ERROR;
     }
     memset(r,0xff,sizeof r);
-    r[0]=PID_PARAM_MAGIC; r[1]=2; r[2]=s.found?s.sequence+1U:1U; r[3]=9;
+    r[0]=PID_PARAM_MAGIC; r[1]=3; r[2]=s.found?s.sequence+1U:1U; r[3]=10;
     memcpy(r+4,p->gain,sizeof p->gain);
     r[10]=(uint32_t)p->curve.tau_straight_ms | ((uint32_t)p->curve.tau_medium_ms<<16);
     r[11]=(uint32_t)p->curve.tau_sharp_ms | ((uint32_t)p->curve.kappa1_milli<<16);
     r[12]=(uint32_t)p->curve.kappa2_milli | ((uint32_t)p->curve.rate_milli<<16);
-    r[13]=0xffffffffU;
+    /* [13]：开关 + 两个限幅，限幅按 0.1 单位存一个字节（valid 已保证在 1.0..25.0）。 */
+    r[13]=(uint32_t)(p->curve_enable?1U:0U) | (uint32_t)(p->yaw_enable?2U:0U) |
+          ((uint32_t)((p->curve.curve_limit_milli+50U)/100U)<<8) |
+          ((uint32_t)((p->curve.omega_limit_milli+50U)/100U)<<16);
     r[14]=crc(r); r[15]=PID_PARAM_COMMIT;
     /* 提交字最后写：先写数据再写 commit，半途掉电时这条记录不算数。 */
     for(i=0;i<16;i++) if(r[i]!=0xffffffffU && !io->program(io->ctx,bank,off+i*4,r[i])) return PARAMS_ERROR;
