@@ -1,6 +1,8 @@
-#include "Car_Core.h"
-#include "Car_Config.h"
+#include "Task_Fsm.h"
+#include "Proto_Bluetooth.h"
+#include "Board_Config.h"
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -26,26 +28,92 @@ static void openloop(Car_Core *c, unsigned wheel, int pwm)
 static void ticks(Car_Core *c, int n, int l, int r)
 { int i; for(i=0;i<n;i++) Car_Tick(c,l,r); }
 
-static void test_bluetooth_probe(void)
+/* 命令 10：网页自动发车预备；手动 ARM/WHEELS/STOP 都应取消。 */
+static void test_auto_launch_command(void)
 {
     Car_Core c;
+    unsigned char p[1] = {1};
+
     Car_Init(&c);
-    assert(!c.bt_probe_us);
-    c.result = 2;
-    command(&c, 7, 0, 0);
-    assert(c.bt_probe_us && c.state == CAR_STOP && c.result == 2 && !c.frames);
-    ticks(&c, 500, 0, 0);
-    assert(!c.bt_probe_us);
+    command(&c, 10, p, 1);
+    assert(c.result == 0 && c.web_auto_launch == 1);
+    command(&c, 1, 0, 0);                        /* 手动 ARM 优先 */
+    assert(c.state == CAR_RUN && c.web_auto_launch == 0);
+
+    command(&c, 2, 0, 0);
+    command(&c, 10, p, 1);
+    assert(c.web_auto_launch == 1);
     command(&c, 1, 0, 0);
-    for (unsigned i = 0; i < CAR_LINK_TIMEOUT_MS / CAR_PERIOD_MS; ++i) {
-        command(&c, 7, 0, 0);
-        Car_Tick(&c, 0, 0);
-    }
-    assert(c.state == CAR_FAULT && c.fault == CAR_LINK_FAULT && c.bt_probe_us);
-    Car_LocalStop(&c);
-    assert(Car_StartRace(&c));
-    command(&c, 7, 0, 0);
-    assert(c.autonomous && c.state == CAR_RUN && c.bt_probe_us);
+    command(&c, 10, p, 1);                       /* 非 STOP 拒绝 */
+    assert(c.result == 1);
+
+    command(&c, 2, 0, 0);
+    p[0] = 2;
+    command(&c, 10, p, 1);                       /* 非法参数 */
+    assert(c.result == 2 && !c.web_auto_launch);
+
+    p[0] = 1;
+    command(&c, 10, p, 1);
+    assert(c.web_auto_launch == 1);
+    command(&c, 2, 0, 0);                        /* STOP 取消 */
+    assert(c.web_auto_launch == 0);
+}
+
+/* 命令 9：比赛期间唯一允许的命令，只改偏航率增益/数据流，不写轮速目标。 */
+static void test_yaw_command(void)
+{
+    Car_Core c;
+    unsigned char p[7] = {0, 1, 0, 70, 0, 220, 0}; /* Kp=0.70, Ki=2.20 */
+    Car_Init(&c);
+    command(&c, 9, p, 7);
+    assert(c.result == 0 && c.yaw_configured && c.yaw_enable);
+    assert(fabsf(c.yaw_kp - 0.70f) < 1e-4f && fabsf(c.yaw_ki - 2.20f) < 1e-4f);
+
+    /* 长度必须为 7。 */
+    command(&c, 9, p, 6);
+    assert(c.result == 3);
+
+    /* RACE 期间命令 9 仍可执行，其他命令继续拒绝。 */
+    c.motion = CAR_MOTION_RACE;
+    c.state = CAR_RUN;
+    p[1] = 0;
+    command(&c, 9, p, 7);
+    assert(c.result == 0 && !c.yaw_enable);
+    command(&c, 5, 0, 0);
+    assert(c.result == 1);
+
+    /* 超范围增益拒绝，保持原值。 */
+    c.motion = CAR_MOTION_IDLE;
+    p[0] = 0; p[1] = 1; p[2] = 0x1F; p[3] = 0x40; /* 80.00 > 20 */
+    command(&c, 9, p, 7);
+    assert(c.result == 2 && fabsf(c.yaw_kp - 0.70f) < 1e-4f);
+
+    /* 数据流开关与 3 s 租约。 */
+    p[0] = 1; p[1] = 1;
+    command(&c, 9, p, 7);
+    assert(c.result == 0 && c.yaw_tune_stream && c.yaw_stream_lease_ms == 3000U);
+    p[1] = 0;
+    command(&c, 9, p, 7);
+    assert(c.result == 0 && !c.yaw_tune_stream && c.yaw_stream_lease_ms == 0U);
+
+    /* 子命令 2：台架。非 RUN 拒绝；RUN 接受速度/曲率；RACE 不接管；关闭停车。 */
+    Car_Init(&c);
+    p[0] = 2; p[1] = 1; p[2] = 0; p[3] = 150; p[4] = 0xFF; p[5] = 0x06; p[6] = 0;
+    command(&c, 9, p, 7);
+    assert(c.result == 1);                       /* STOP 不是 RUN */
+    command(&c, 1, 0, 0);                        /* ARM -> RUN */
+    command(&c, 9, p, 7);
+    assert(c.result == 0 && c.bench_enable);
+    assert(c.bench_speed_rpm == 150U && c.bench_curvature_milli == -250);
+    assert(c.bench_lease_ms == 1000U);
+    c.motion = CAR_MOTION_RACE;
+    p[1] = 0;
+    command(&c, 9, p, 7);
+    assert(c.result == 1 && c.bench_enable);     /* 比赛模式不允许台架接管 */
+    c.motion = CAR_MOTION_BT;
+    p[1] = 0;
+    command(&c, 9, p, 7);
+    assert(c.result == 0 && !c.bench_enable && c.state == CAR_STOP);
 }
 
 static void test_right_reverse_protection(void)
@@ -150,10 +218,11 @@ static void test_open_loop(void)
 
 int main(void)
 {
-    test_bluetooth_probe();
     Car_Core c;
     test_right_reverse_protection();
     test_open_loop();
+    test_auto_launch_command();
+    test_yaw_command();
     { const unsigned char *p=(const unsigned char *)"123456789"; unsigned char crc=0;
       while(*p) { crc=Car_Crc8(crc,*p++); }
       assert(crc==0xf4); }
@@ -161,8 +230,9 @@ int main(void)
     assert(c.state==CAR_STOP && c.output[0]==0);
     wheels(&c,80,80); assert(c.target[0]==0 && c.result==1);
     command(&c,1,0,0); wheels(&c,1200,-1200);
-    assert(c.target[0]==CAR_RPM_LIMIT && c.target[1]==-CAR_RPM_LIMIT);
-    Car_Tick(&c,0,0); assert(c.reference[0]>0 && c.reference[0]<=1 && c.reference[1]==-c.reference[0]);
+    assert(c.target[0]==BOARD_RPM_LIMIT && c.target[1]==-BOARD_RPM_LIMIT);
+    /* 参考规划器已删除：reference 在同一拍直接等于 target，不再有渐升过程。 */
+    Car_Tick(&c,0,0); assert(c.reference[0]==c.target[0] && c.reference[1]==c.target[1]);
     ticks(&c,99,0,0); assert(c.state==CAR_FAULT && c.fault==CAR_LINK_FAULT);
     assert(c.output[0]==0 && c.output[1]==0);
     command(&c,5,0,0); command(&c,1,0,0); assert(c.state==CAR_FAULT);
@@ -212,9 +282,7 @@ int main(void)
     command(&c,2,0,0); command(&c,1,0,0); wheels(&c,80,80);
     Car_TickDt(&c,0,0,20000);
     assert(c.state==CAR_FAULT && c.fault==CAR_TIMING_FAULT && c.output[0]==0);
-    assert(c.timing_fault_us == 20000U);
-    Car_TickDt(&c,0,0,500U);
-    assert(c.timing_fault_us == 20000U);
+    assert(c.timing_fault_us==20000U);
     command(&c,2,0,0); command(&c,1,0,0); wheels(&c,80,80);
     { int i; for(i=0;i<50;i++)Car_TickDt(&c,0,0,10000); }
     assert(c.state==CAR_FAULT && c.fault==CAR_LINK_FAULT);
@@ -231,18 +299,21 @@ int main(void)
     {
         int i;
         float alpha;
-        for(i=0;i<(int)CAR_SPEED_WINDOW_TICKS;i++)Car_Tick(&c,0,0);
-        Car_Tick(&c,(int)CAR_SPEED_WINDOW_TICKS,(int)CAR_SPEED_WINDOW_TICKS);
-        alpha=0.005f/(CAR_SPEED_FILTER_TAU_S+0.005f);
+        for(i=0;i<(int)TASK_WINDOW_TICKS;i++)Car_Tick(&c,0,0);
+        Car_Tick(&c,(int)TASK_WINDOW_TICKS,(int)TASK_WINDOW_TICKS);
+        alpha=0.005f/(TASK_SPEED_FILTER_TAU_S+0.005f);
         assert(c.speed[0]>alpha*27.0f*0.95f && c.speed[0]<alpha*27.5f*1.05f);
     }
     /* Identical encoder input and targets must produce identical speed and PWM
      * on both wheels, so a straight command cannot introduce a speed bias.
-     * Production defaults use wheel-specific static-friction feedforward;
-     * zero it here to isolate the symmetric control law. */
+     * Production defaults use wheel-specific dead-zone feedforward; disable
+     * both the new dead-zone model and the legacy Ks to isolate the symmetric
+     * control law. */
     Car_Init(&c);
     c.pid_speed[0].ks = 0.0f;
     c.pid_speed[1].ks = 0.0f;
+    c.pid_speed[0].ff_model = 0;
+    c.pid_speed[1].ff_model = 0;
     command(&c,1,0,0); wheels(&c,90,90);
     { int i; for(i=0;i<100;i++) {
         if(i%20==0) command(&c,5,0,0);

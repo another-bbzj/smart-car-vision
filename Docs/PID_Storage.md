@@ -1,18 +1,18 @@
 # PID 掉电保存
 
-当前版本在左右轮 PID 子菜单中均提供第四项 `Save parameters`。任一入口都会保存左右两轮全部 6 个已生效参数，不需要分别保存两次。
+当前版本在 闭环 → 左轮速度环 / 右轮速度环 子页以及 曲率滤波 页均提供 `Save parameters`。任一入口都会保存左右两轮全部 6 个已生效增益、曲率滤波参数、曲率/角速度限幅，以及曲率滤波开关和偏航率外环开关，不需要分别保存。偏航率外环的 Kp/Ki 仍只写 RAM，重启回编译默认值；开关状态随记录恢复。
 
 ## 调车操作
 
-1. 停车，在 `Left wheel PID` / `Right wheel PID` 的 `Kp`、`Ki`、`Kd` 页面调值，按 PE7（OK）应用。`Active` 是当前值，`Edit` 是待应用值；PE9 返回会放弃尚未应用的编辑。
-2. 调好两轮后，保持停车且车轮静止，进入任一 PID 子菜单的 `Save parameters`，再按 PE7 保存。
+1. 停车，进入 闭环 → 左轮速度环 / 右轮速度环，在 `Kp`、`Ki`、`Kd` 页面调值，按 PE7（OK）应用。`Active` 是当前值，`Edit` 是待应用值；PE9 返回会放弃尚未应用的编辑。
+2. 调好两轮后，保持停车且车轮静止，进入任一速度环子页的 `Save parameters`，再按 PE7 保存。
 3. 等待 `Saved / reboot ready`。重启后程序会自动加载，保存页显示 `Loaded from Flash`，各 PID 页的 `Active` 显示恢复的数值。
 
 PE10 上，PE8 下，PE7 确认，PE9 返回。运行中 PE10 仍用于停车。保存页仅接受单次确认，不因长按重复写入。保存条件为 STOP、左右测得轮速均小于 2 RPM、没有待完成的比赛结果处理。
 
 | 显示 | 含义 |
 |---|---|
-| Using defaults / No saved parameters | 首次使用或没有有效记录，使用 Car_Config.h 编译默认值 |
+| Using defaults / No saved parameters | 首次使用或没有有效记录，使用 Board_Config.h 编译默认值 |
 | Loaded from Flash | 本次启动已恢复记录 |
 | Unsaved changes | 当前已生效 PID 与上一份保存值不同 |
 | Saving... keep power on | 正在写入，等待结果 |

@@ -1,5 +1,4 @@
-#include "Car_PID.h"
-#include "Car_Reference.h"
+#include "Pid.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -163,13 +162,112 @@ static void test_incremental_matches_positional(void)
     }
 }
 
+static void test_incremental_low_speed_schedule(void)
+{
+    Car_PidInc_Struct p;
+    assert(Car_PidInc_init(&p, 10, 1, 0, 1000));
+    assert(Car_PidInc_set_low_speed(&p, 50, 100, 0.8f, 0.5f, 0, 1, 0));
+
+    (void)Car_PidInc_update(&p, 50, 50);      /* 调度起点：blend=0 */
+    check_incremental(p.kp_effective, 8.0f, "low-speed kp at start");
+    check_incremental(p.ki_effective, 0.5f, "low-speed ki at start");
+
+    (void)Car_PidInc_update(&p, 60, 60);      /* blend=0.2 */
+    check_incremental(p.kp_effective, 8.4f, "low-speed kp blend");
+    check_incremental(p.ki_effective, 0.6f, "low-speed ki blend");
+
+    (void)Car_PidInc_update(&p, 100, 100);    /* 调度终点：blend=1 */
+    check_incremental(p.kp_effective, 10.0f, "high-speed kp");
+    check_incremental(p.ki_effective, 1.0f, "high-speed ki");
+
+    (void)Car_PidInc_update(&p, 200, 200);    /* 高速不缩放 */
+    check_incremental(p.kp_effective, 10.0f, "above-high kp");
+    check_incremental(p.ki_effective, 1.0f, "above-high ki");
+
+    /* 非法端点不得覆盖原配置。 */
+    assert(!Car_PidInc_set_low_speed(&p, 100, 50, 0.8f, 0.5f, 0, 1, 0));
+    assert(p.low_speed_rpm == 50.0f && p.high_speed_rpm == 100.0f);
+}
+
+static void test_incremental_integral_softening(void)
+{
+    Car_PidInc_Struct p;
+    assert(Car_PidInc_init(&p, 0, 1, 0, 1000));
+    assert(Car_PidInc_set_low_speed(&p, 0, 0, 1, 1, 5, 0.3f, 100));
+
+    /* 误差 2、带宽 5：软化系数 = 0.3 + 0.7×(2/5) = 0.58，增量 = 1.16。 */
+    (void)Car_PidInc_update(&p, 50, 48);
+    check_incremental(p.ki_effective, 0.58f, "softening ki scale");
+    check_incremental(p.integral, 1.16f, "softening increment");
+
+    /* 误差 6（超过带宽）：恢复全增益，增量 = 6。 */
+    (void)Car_PidInc_update(&p, 50, 44);
+    check_incremental(p.ki_effective, 1.0f, "outside band ki full");
+    check_incremental(p.integral, 7.16f, "outside band increment");
+
+    /* 目标 150（>100）：即使误差小也不软化。 */
+    (void)Car_PidInc_update(&p, 150, 150);
+    check_incremental(p.ki_effective, 1.0f, "above band speed ki full");
+
+    /* 非法缩放系数不得覆盖原配置。 */
+    assert(!Car_PidInc_set_low_speed(&p, 0, 0, 1, 1, 5, -0.1f, 100));
+    assert(p.integral_scale == 0.3f);
+}
+
+static void test_incremental_integral_cut(void)
+{
+    Car_PidInc_Struct p;
+    assert(Car_PidInc_init(&p, 0, 1, 0, 1000));
+    assert(Car_PidInc_set_integral_cut(&p, 60, 40));
+
+    /* 误差 100（>60）：冻结积分。 */
+    (void)Car_PidInc_update(&p, 100, 0);
+    check_incremental(p.ki_effective, 0.0f, "cut freezes ki");
+    check_incremental(p.integral, 0.0f, "cut freezes integral");
+
+    /* 误差 50（在 40~60 滞回区）：保持冻结。 */
+    (void)Car_PidInc_update(&p, 50, 0);
+    check_incremental(p.ki_effective, 0.0f, "cut hysteresis holds");
+    check_incremental(p.integral, 0.0f, "cut hysteresis integral");
+
+    /* 误差 30（<40）：恢复，增量 = 30。 */
+    (void)Car_PidInc_update(&p, 30, 0);
+    check_incremental(p.ki_effective, 1.0f, "cut releases ki");
+    check_incremental(p.integral, 30.0f, "cut releases integral");
+
+    /* 非法阈值不得覆盖原配置。 */
+    assert(!Car_PidInc_set_integral_cut(&p, 40, 60));
+    assert(p.integral_cut_in_rpm == 60.0f && p.integral_cut_out_rpm == 40.0f);
+}
+
+static void test_incremental_friction_ff(void)
+{
+    Car_PidInc_Struct p;
+    assert(Car_PidInc_init(&p, 0, 0, 0, 1000));
+    assert(Car_PidInc_set_friction_ff(&p, 200, 500, 10, 10));
+
+    /* 零目标：不输出前馈。 */
+    check_incremental(Car_PidInc_update(&p, 0, 0), 0, "ff zero target");
+
+    /* 10 rpm：ratio=1，decay=0.5，dead=350，ff=350+100=450。 */
+    check_incremental(Car_PidInc_update(&p, 10, 10), 450, "ff start region");
+
+    /* 60 rpm：ratio=6，decay=1/37，dead=208.108，ff=808.108。 */
+    check_incremental(Car_PidInc_update(&p, 60, 60), 808.11f, "ff run region");
+
+    /* 反向：符号对称。 */
+    check_incremental(Car_PidInc_update(&p, -60, -60), -808.11f, "ff reverse");
+
+    /* 断裂值小于运行死区：拒绝，保持旧配置。 */
+    assert(!Car_PidInc_set_friction_ff(&p, 500, 400, 10, 10));
+    assert(p.ff_dead_start == 500.0f);
+}
+
 int main(void)
 {
     Car_Pid_Struct a,b;
-    CarReference r;
-    float x,y,old_ref[2]={0,0},old_acc[2]={0,0};
-    float goal[2]={180,90};
-    unsigned i,j;
+    float x,y;
+    unsigned i;
     assert(Car_Pid_init(&a,0,0.01f,0,1000));
     assert(Car_Pid_init(&b,0,0.01f,0,1000));
     for(i=0;i<200;i++)x=Car_Pid_update_dt(&a,100,0,0,0.005f);
@@ -193,47 +291,7 @@ int main(void)
     Car_Pid_reset(&a);
     assert(Car_Pid_update_dt(&a,10,0,0,0)==0 && a.fault);
     assert(!Car_Pid_init(&a,-1,0,0,1000));
-    CarReference_Init(&r,180,200,800);
-    for(i=0;i<1800;i++) {
-        if(i==47){goal[0]=-180;goal[1]=100;}
-        if(i==167){goal[0]=120;goal[1]=-160;}
-        if(i==500){goal[0]=180;goal[1]=90;}
-        CarReference_Update(&r,goal,0.005f);
-        for(j=0;j<2;j++) {
-            assert(fabsf(r.value[j])<=180.001f);
-            assert(fabsf(r.acceleration[j])<=200.001f);
-            assert(fabsf(r.acceleration[j]-old_acc[j])<=800*0.005f+0.05f);
-            assert(fabsf(r.value[j]-old_ref[j])<=200*0.005f+0.01f);
-            old_ref[j]=r.value[j];old_acc[j]=r.acceleration[j];
-        }
-    }
-    assert(fabsf(r.value[0]-180)<0.01f && fabsf(r.value[1]-90)<0.01f);
-    CarReference_Reset(&r);
-    for(i=0;i<100;i++) {
-        CarReference_Update(&r,goal,0.005f);
-        assert(fabsf(r.value[0]-2*r.value[1])<0.01f); /* Shared progress preserves initial ratio. */
-    }
-    CarReference_Reset(&r);assert(r.value[0]==0 && r.acceleration[0]==0);
-    /* Jitter and rapid retargeting: exercise the actual planner, not a model. */
-    { unsigned seed=12345;
-      CarReference_Reset(&r);old_ref[0]=old_ref[1]=old_acc[0]=old_acc[1]=0;
-      for(i=0;i<20000;i++) {
-        float dt;
-        seed=seed*1664525U+1013904223U;dt=(1U+seed%15U)*0.001f;
-        if(i%17U==0) {
-            seed=seed*1664525U+1013904223U;goal[0]=(float)((int)(seed%361U)-180);
-            seed=seed*1664525U+1013904223U;goal[1]=(float)((int)(seed%361U)-180);
-        }
-        CarReference_Update(&r,goal,dt);
-        for(j=0;j<2;j++) {
-            assert(fabsf(r.value[j])<=180.01f);
-            assert(fabsf(r.acceleration[j])<=200.01f);
-            assert(fabsf(r.acceleration[j]-old_acc[j])<=800*dt+0.1f);
-            assert(fabsf(r.value[j]-old_ref[j])<=200*dt+0.01f);
-            old_ref[j]=r.value[j];old_acc[j]=r.acceleration[j];
-        }
-      }
-    }
+    /* 参考规划器已删除：原先的 value/acceleration 限幅与共享进度断言一并移除。 */
     test_incremental_saturation_recovery();
     test_incremental_rejected_integration();
     test_incremental_integral_limit();
@@ -241,11 +299,15 @@ int main(void)
     test_incremental_terms_and_timing();
     test_incremental_periodic_no_drift();
     test_incremental_matches_positional();
+    test_incremental_low_speed_schedule();
+    test_incremental_integral_softening();
+    test_incremental_integral_cut();
+    test_incremental_friction_ff();
     if (incremental_failures)
     {
         fprintf(stderr, "incremental PID: %u failed checks\n", incremental_failures);
         return 1;
     }
-    puts("advanced speed controller: all checks passed (including 7 incremental PID scenarios)");
+    puts("advanced speed controller: all checks passed (including 10 incremental PID scenarios)");
     return 0;
 }

@@ -2,7 +2,7 @@
 
 适用：NEUQ_STM32F407VET6 双轮差速底盘，网页调试台的内环速度环自动调参。
 
-相关代码：[Car_Config.h](../CODE/Car_Config.h)、[Car_Core.c](../CODE/Car_Core.c)、[car_console.html](../Tools/car_console.html)。
+相关代码：[Board_Config.h](../CODE/Board_Config.h)、[task/Task_Fsm.c](../CODE/Task_Fsm.c)、[car_console.html](../Tools/car_console.html)。
 配套文档：[蓝牙调试协议](Bluetooth_Car.md)、[转速—PID 调参指引](Speed_PID_Tuning_Guide.md)、[速度控制升级](Speed_Control_Upgrade.md)。
 
 ---
@@ -26,8 +26,7 @@
 3. 用同一组 CHR/IMC/AIMC 公式，但把增益换算到固件的 PWM/rpm 和 5 ms 离散 Ki/Kd 约定；
 4. 自动加安全系数和整车上限，Kd 默认不启用。
 
-外环位置环不适配：它的被控对象是 rpm→位置（积分型），FOPDT 的有限稳态增益模型不适用；当前固件也没有
-外环增益/位置目标协议，因此网页把外环分区保留但置灰。
+位置外环已从固件删除（命令 7/8 一并移除），网页只保留速度环一组，因此不存在外环适配问题。
 
 ---
 
@@ -38,12 +37,12 @@ C3 3C | 06 | 03 | wheel u8 | pwm int16 大端 | CRC8
 ```
 
 - `wheel`：0 左轮、1 右轮；一次只测试一轮。
-- `pwm`：带符号 PWM 数值，范围 `[-CAR_OPENLOOP_PWM_LIMIT, +CAR_OPENLOOP_PWM_LIMIT]`，
+- `pwm`：带符号 PWM 数值，范围 `[-BT_OPENLOOP_PWM_LIMIT, +BT_OPENLOOP_PWM_LIMIT]`，
   默认 3000（满量程 10000 的 30%）。
 - 只在 `RUN` 状态接受；首次进入还要求双轮目标为零且实测转速低于 10 rpm，
   防止行驶中直接切换；周期刷新不受此限制。
 - `STOP`、故障、轮速命令和超时都会撤去开环输出。
-- 上位机必须每 `CAR_OPENLOOP_TIMEOUT_MS`（默认 500 ms）内刷新，否则该轮自动回零。
+- 上位机必须每 `BT_OPENLOOP_TIMEOUT_MS`（默认 500 ms）内刷新，否则该轮自动回零。
 - 开环期间仍保留超速、堵转和方向保护；参考转速按 0 处理，堵转/方向条件改用开环标志。
 - 开环命令会清空规划器和另一轮的开环状态，并刷新通信看门狗。
 
@@ -64,9 +63,9 @@ C3 3C | 06 | 03 | wheel u8 | pwm int16 大端 | CRC8
    - 发送 STOP，等待停止回传；
    - 拟合 FOPDT，计算增益并填入所选轮的输入框，然后自动写入一次。
 4. 核对模型、实际增益和“实际内环 PID”回传；如果手动改了滑块，再点“应用并写入所选轮”重写。
-5. 需要掉电保留时，在板端 PID 菜单执行 `Save parameters`。
+5. 需要掉电保留时，在板端 闭环 → 左轮/右轮速度环 子页执行 `Save parameters`。
 
-网页的“应用并写入”只写内环；外环当前不能写。
+网页的“应用并写入”只写速度环。
 
 ---
 
