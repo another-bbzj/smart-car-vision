@@ -381,76 +381,39 @@ int main(void)
     assert(Car_SetPid(&car,0,NAN,1,1) == 2);
     assert(car.pid_speed[0].kp == before);
 
-    /* 曲率滤波页：10 项（开关 + 6 参数 + 2 限幅 + 保存）。 */
+    /* 转向限幅页：3 项（曲率限幅 + 角速度限幅 + 保存；曲率滤波已删除）。 */
     Menu_Init(&menu);
     car.state = CAR_STOP;
     menu.group = MENU_CURVE;
-    menu.depth = 1;
-    menu.item[MENU_CURVE] = CURVE_ITEM_ENABLE;
-    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 2);
-    assert(menu.candidate == 1U && menu.curve_enable == 1U);
-    press(&menu,&car,KEY_DOWN,START_READY);
-    assert(menu.candidate == 0U);
-    press(&menu,&car,KEY_OK,START_READY);
-    assert(menu.curve_enable == 0U);
-    menu.depth = 1;
-    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE);
-    press(&menu,&car,KEY_UP,START_READY);
-    press(&menu,&car,KEY_OK,START_READY);
-    assert(menu.curve_enable == 1U);                    /* OK 重新开启 */
-
-    menu.depth = 1;
-    menu.item[MENU_CURVE] = CURVE_ITEM_TAU_STRAIGHT;
-    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 2);
-    assert(menu.candidate == TRACK_CURVE_TAU_STRAIGHT_MS);
-    press(&menu,&car,KEY_UP,START_READY);
-    assert(menu.candidate == TRACK_CURVE_TAU_STRAIGHT_MS + 5U);
-    press(&menu,&car,KEY_BACK,START_READY);
-    assert(menu.curve.tau_straight_ms == TRACK_CURVE_TAU_STRAIGHT_MS); /* BACK 丢弃 */
-    menu.depth = 1;
-    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE);
-    press(&menu,&car,KEY_UP,START_READY);
-    press(&menu,&car,KEY_OK,START_READY);
-    assert(menu.curve.tau_straight_ms == TRACK_CURVE_TAU_STRAIGHT_MS + 5U); /* OK 生效 */
-
-    /* 运行中只改候选值，不允许生效（与 PID 页一致）。 */
-    menu.depth = 1;
-    menu.item[MENU_CURVE] = CURVE_ITEM_TAU_MEDIUM;
-    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE);
-    press(&menu,&car,KEY_UP,START_READY);
-    {
-        unsigned before_val = menu.curve.tau_medium_ms;
-        car.state = CAR_RUN;
-        press(&menu,&car,KEY_OK,START_STOP_FIRST);
-        assert(menu.curve.tau_medium_ms == before_val);
-        car.state = CAR_STOP;
-    }
-
-    /* κ1 不得越过 κ2：非法候选值被拒绝，原值保持。 */
-    menu.depth = 1;
-    menu.item[MENU_CURVE] = CURVE_ITEM_KAPPA1;
-    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE);
-    assert(menu.candidate == TRACK_CURVE_KAPPA1_MILLI);
-    menu.candidate = TRACK_CURVE_KAPPA2_MILLI;
-    press(&menu,&car,KEY_OK,START_READY);
-    assert(menu.curve.kappa1_milli == TRACK_CURVE_KAPPA1_MILLI);
-
-    /* 曲率限幅 / 总角速度限幅：菜单可调 0.1 步进并写回菜单参数。 */
     menu.depth = 1;
     menu.item[MENU_CURVE] = CURVE_ITEM_LIMIT_KAPPA;
     assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 2);
     assert(menu.candidate == TRACK_CURVE_LIMIT_MILLI);
     press(&menu,&car,KEY_UP,START_READY);
     assert(menu.candidate == TRACK_CURVE_LIMIT_MILLI + 100U);
+    press(&menu,&car,KEY_BACK,START_READY);
+    assert(menu.curve.curve_limit_milli == TRACK_CURVE_LIMIT_MILLI); /* BACK 丢弃 */
+
+    menu.depth = 1;
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE);
+    press(&menu,&car,KEY_UP,START_READY);
     press(&menu,&car,KEY_OK,START_READY);
     assert(menu.curve.curve_limit_milli == TRACK_CURVE_LIMIT_MILLI + 100U);
 
+    /* 运行中只改候选值，不允许生效（与 PID 页一致）。 */
     menu.depth = 1;
     menu.item[MENU_CURVE] = CURVE_ITEM_LIMIT_OMEGA;
     assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 2);
     assert(menu.candidate == TRACK_YAW_COMMAND_LIMIT_MILLI);
     press(&menu,&car,KEY_DOWN,START_READY);
     assert(menu.candidate == TRACK_YAW_COMMAND_LIMIT_MILLI - 100U);
+    {
+        unsigned before_val = menu.curve.omega_limit_milli;
+        car.state = CAR_RUN;
+        press(&menu,&car,KEY_OK,START_STOP_FIRST);
+        assert(menu.curve.omega_limit_milli == before_val);
+        car.state = CAR_STOP;
+    }
     press(&menu,&car,KEY_OK,START_READY);
     assert(menu.curve.omega_limit_milli == TRACK_YAW_COMMAND_LIMIT_MILLI - 100U);
 
@@ -495,8 +458,12 @@ int main(void)
 
     /* Render every detail page through the actual formatter and fixed row width. */
     view.menu.depth = 2;
-    view.samples = 100;
+    view.samples = GYRO_BIAS_SAMPLES;
     view.imu_present = 1;
+    view.gyro_ok = 1;
+    view.bias_dps = 0.567f;
+    view.gyro_dps = -12.34f;
+    view.gyro_angle_deg = 45.25f;
     Track_CurveDefaults(&view.menu.curve);
     for (group=0; group<MENU_GROUPS; ++group) {
         view.menu.group = (uint8_t)group;
@@ -506,16 +473,16 @@ int main(void)
         }
     }
 
-    /* 曲率页 10 项超过 7 行可见区：窗口滚动后选中项必须出现在列表里。 */
+    /* 转向限幅页 3 项：曲率限幅、角速度限幅、保存参数。 */
     view.menu.depth = 1;
     view.menu.group = MENU_CURVE;
     view.menu.item[MENU_CURVE] = CURVE_ITEM_LIMIT_OMEGA;
     for (row=0; row<LCD_ROWS; ++row) Menu_DrawRow(&view,row,board,0);
-    assert(strstr(rows[1],"中弯时间常数"));
-    assert(strstr(rows[7],"角速度限幅") && strstr(rows[7],">"));
+    assert(strstr(rows[1],"曲率限幅"));
+    assert(strstr(rows[2],"角速度限幅") && strstr(rows[2],">"));
     view.menu.item[MENU_CURVE] = CURVE_ITEM_SAVE;
     for (row=0; row<LCD_ROWS; ++row) Menu_DrawRow(&view,row,board,0);
-    assert(strstr(rows[7],"保存参数") && strstr(rows[7],">"));
+    assert(strstr(rows[3],"保存参数") && strstr(rows[3],">"));
     view.menu.depth = 2;
     view.menu.group=MENU_RIGHT_PID;
     view.menu.item[MENU_RIGHT_PID]=3;
@@ -535,7 +502,28 @@ int main(void)
     view.menu.item[MENU_SENSORS] = 1;
     view.gyro_ok = 0;
     Menu_DrawRow(&view,5,board,0);
-    assert(!rows[5][0]); /* stale gyro values are hidden */
+    Menu_DrawRow(&view,6,board,0);
+    assert(!rows[5][0] && !rows[6][0]); /* stale gyro values are hidden */
+    /* 校零进行中：显示采样进度，隐藏未定型的零偏。 */
+    view.imu_present = 1;
+    view.samples = 1200U;
+    for (row=2; row<=7; ++row) Menu_DrawRow(&view,row,board,0);
+    assert(strstr(rows[2],"校零中"));
+    assert(strstr(rows[3],"1200/2000"));
+    assert(!rows[4][0]);
+    assert(strstr(rows[7],"复位自动校零(2s)"));
+    /* 校零完成且数据新鲜：完整打印 Z 轴零偏、速率和角度。 */
+    view.samples = GYRO_BIAS_SAMPLES;
+    view.gyro_ok = 1;
+    view.bias_dps = 0.567f;
+    view.gyro_dps = -12.34f;
+    view.gyro_angle_deg = 45.25f;
+    for (row=2; row<=7; ++row) Menu_DrawRow(&view,row,board,0);
+    assert(strstr(rows[2],"陀螺仪数据正常"));
+    assert(strstr(rows[3],"2000/2000"));
+    assert(strstr(rows[4],"Z轴零偏") && strstr(rows[4],"+0.567"));
+    assert(strstr(rows[5],"Z轴速率") && strstr(rows[5],"-12.34"));
+    assert(strstr(rows[6],"Z轴角度") && strstr(rows[6],"+45.25"));
     view.menu.group = MENU_RACE;
     view.menu.item[MENU_RACE] = 2;
     view.tile_mask = 5;
@@ -574,13 +562,24 @@ int main(void)
     view.vision_phase = VISION_HS_OFF;
     Menu_DrawRow(&view,6,board,0);
     assert(strstr(rows[6],"已关闭"));
-    /* 顶层只剩 4 组：第 4 行是曲率滤波，第 5 行提示闭环子页。 */
+    /* 顶层 4 组：第 4 行是转向限幅，第 5 行显示 MPU6050 校零与 Z 轴角度/角速度。 */
     view.vision_enabled = 1;
     view.vision_phase = VISION_HS_BOUND;
     Menu_DrawRow(&view,4,board,0);
-    assert(strstr(rows[4],"曲率滤波"));
+    assert(strstr(rows[4],"转向限幅"));
+    view.imu_present = 0;
     Menu_DrawRow(&view,5,board,0);
-    assert(strstr(rows[5],"闭环"));
+    assert(strstr(rows[5],"MPU6050不可用"));
+    view.imu_present = 1;
+    view.samples = 1200U;
+    Menu_DrawRow(&view,5,board,0);
+    assert(strstr(rows[5],"MPU校零") && strstr(rows[5],"1200/2000"));
+    view.samples = GYRO_BIAS_SAMPLES;
+    view.gyro_ok = 1;
+    view.gyro_angle_deg = 45.2f;
+    view.gyro_dps = -12.3f;
+    Menu_DrawRow(&view,5,board,0);
+    assert(strstr(rows[5],"Z角:") && strstr(rows[5],"+45.2deg") && strstr(rows[5],"-12.3d/s"));
     view.bt_connected = 1;
     Menu_DrawRow(&view,7,board,0);
     assert(strstr(rows[7],"已连接"));
@@ -686,7 +685,7 @@ int main(void)
     Menu_DrawRow(&view,9,board,0);
     assert(strstr(rows[9],"OK清空"));
 
-    /* 闭环页列出三个子页；偏航率页显示开关与有效增益。 */
+    /* 闭环页列出三个子页；角速度环页显示开关与有效增益。 */
     memset(&view,0,sizeof view);
     view.menu.depth = 1;
     view.menu.group = MENU_LOOP;
@@ -696,7 +695,7 @@ int main(void)
     Menu_DrawRow(&view,2,board,0);
     assert(strstr(rows[2],"右轮速度环"));
     Menu_DrawRow(&view,3,board,0);
-    assert(strstr(rows[3],"偏航率外环"));
+    assert(strstr(rows[3],"角速度环"));
 
     view.menu.depth = 2;
     view.menu.group = MENU_YAW;

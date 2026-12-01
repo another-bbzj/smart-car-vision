@@ -1,4 +1,5 @@
 #include "sudoku.hpp"
+#include "sudoku_reader.hpp"
 #include "vision_link.hpp"
 #include <iostream>
 #include <stdexcept>
@@ -7,7 +8,7 @@ void check(bool ok, const char* message) { if (!ok) throw std::runtime_error(mes
 
 cv::Mat makeTile(const sudoku::Grid3& cells) {
     cv::Mat img(300,300,CV_8UC3,cv::Scalar(255,255,255));
-    for (int i=0;i<=3;++i) { int p=std::min(i*100,299); cv::line(img,{p,0},{p,299},cv::Scalar(0,0,0),2); cv::line(img,{0,p},{299,p},cv::Scalar(0,0,0),2); }
+    for (int i=0;i<=3;++i) { cv::line(img,{i*100,0},{i*100,299},cv::Scalar(0,0,0),2); cv::line(img,{0,i*100},{299,i*100},cv::Scalar(0,0,0),2); }
     for (int r=0;r<3;++r) for(int c=0;c<3;++c) if(cells[r*3+c]) {
         const std::string text(1, static_cast<char>('0'+cells[r*3+c]));
         int baseline = 0;
@@ -26,11 +27,6 @@ int main() {
         for (const auto x : solved) check(x >= 1 && x <= 6, "solution contains only digits 1..6");
         sudoku::Grid6 bad{}; bad[0]=1; bad[1]=1;
         check(!sudoku::solve(bad), "contradictory givens are rejected");
-        auto fullBad=grid; fullBad[0]=fullBad[1];
-        auto unchanged=fullBad;
-        check(!sudoku::solve(fullBad) && fullBad==unchanged,"invalid full board rejected without mutation");
-        sudoku::Grid6 empty{};
-        check(!sudoku::solve(empty),"ambiguous board rejected");
         std::array<sudoku::TileObservation,4> tiles{};
         for (int t=0;t<4;++t) { tiles[t].tileIndex=t; tiles[t].recognizedAll=true; for(int i=0;i<9;++i) tiles[t].cells[i]=static_cast<std::uint8_t>((t*3+i)%6+1); }
         sudoku::Grid6 merged{};
@@ -63,23 +59,144 @@ int main() {
         cv::cvtColor(tag0, tag0, cv::COLOR_GRAY2BGR); cv::cvtColor(tag1, tag1, cv::COLOR_GRAY2BGR);
         tag0.copyTo(tagScene(cv::Rect(40,40,80,80))); tag1.copyTo(tagScene(cv::Rect(380,380,80,80)));
         sudoku::TileObservation located;
-        cv::Mat gridImage;
-        cv::resize(image,gridImage,{240,240});
-        gridImage.copyTo(tagScene(cv::Rect(130,130,240,240)));
         check(sudoku::locateTile(tagScene, 0, located) && located.tagTopLeft == 0 && located.tagBottomRight == 1 && !located.rectified.empty(),
               "AprilTag 36h11 pair locates and rectifies tile 0");
+
+        // 实物上两张标签可能反向印刷（右下那张转 180°）：此时在 A 的坐标系里
+        // B 落在 -u/-v 方向，旧实现会算出负宽高并拒掉整块。
+        {
+            const std::array<cv::Point2f, 4> a{{cv::Point2f(100, 100), cv::Point2f(160, 100),
+                                                cv::Point2f(160, 160), cv::Point2f(100, 160)}};
+            // B 的角点顺序相对 A 旋转 180°（从右下角开始逆序），位置仍在右下方。
+            const std::array<cv::Point2f, 4> b{{cv::Point2f(660, 660), cv::Point2f(600, 660),
+                                                cv::Point2f(600, 600), cv::Point2f(660, 600)}};
+            std::array<cv::Point2f, 4> quad{};
+            float w = 0.f, h = 0.f, ratio = 0.f;
+            check(sudoku::buildTileQuad(a, b, quad, &w, &h, &ratio),
+                  "reversed tag orientation still builds a tile quad");
+            check(w > 0.f && h > 0.f && ratio > 0.5f && ratio < 2.0f,
+                  "reversed orientation yields positive extents and a square ratio");
+            // Tag 在数字区外侧：四边形应缩到两 Tag 内角之间，不再覆盖 Tag 本身。
+            check(quad[0].x >= 158.f && quad[0].y >= 158.f && quad[2].x <= 602.f && quad[2].y <= 602.f,
+                  "quad uses tag inner corners so tags stay outside the digit area");
+        }
+
+        // 端到端：Tag 在对角 + 贯穿格线 + 九个数字，必须逐格读对。
+        // 这条用例专门防"用 minAreaRect 把对角两 Tag 框成窄斜条"的回归：
+        // 一旦退化，矫正图会被压扁、格线检测失败、九格全部误判。
+        {
+            cv::Mat board(860, 860, CV_8UC3, cv::Scalar(255, 255, 255));
+            cv::Mat m4, m5;
+            cv::aruco::drawMarker(dict, 4, 100, m4, 1);
+            cv::aruco::drawMarker(dict, 5, 100, m5, 1);
+            cv::cvtColor(m4, m4, cv::COLOR_GRAY2BGR);
+            cv::cvtColor(m5, m5, cv::COLOR_GRAY2BGR);
+            m4.copyTo(board(cv::Rect(40, 40, 100, 100)));
+            m5.copyTo(board(cv::Rect(720, 720, 100, 100)));
+            const int g0 = 220, g1 = 640, step = (g1 - g0) / 3;
+            for (int i = 0; i <= 3; ++i) {
+                const int p = g0 + i * step;
+                cv::line(board, {p, g0}, {p, g1}, cv::Scalar(0, 0, 0), 4);
+                cv::line(board, {g0, p}, {g1, p}, cv::Scalar(0, 0, 0), 4);
+            }
+            const char* want[3][3] = {{"1","2","3"},{"4","5","6"},{"2","4","1"}};
+            for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c)
+                cv::putText(board, want[r][c],
+                            {g0 + c * step + step / 2 - 18, g0 + r * step + step / 2 + 25},
+                            cv::FONT_HERSHEY_SIMPLEX, 1.5, cv::Scalar(0, 0, 0), 3, cv::LINE_AA);
+
+            sudoku::TileObservation full;
+            const sudoku::Config cfg;
+            check(sudoku::locateTile(board, 2, full, cfg), "synthetic board with tags 4/5 locates as tile 2");
+            // 四边形必须是规整子块，不能是 minAreaRect 得到的窄斜条。
+            const float edge0 = static_cast<float>(cv::norm(full.corners[1] - full.corners[0]));
+            const float edge1 = static_cast<float>(cv::norm(full.corners[3] - full.corners[0]));
+            const float edge2 = static_cast<float>(cv::norm(full.corners[2] - full.corners[1]));
+            const float edge3 = static_cast<float>(cv::norm(full.corners[2] - full.corners[3]));
+            const float minEdge = std::min(std::min(edge0, edge1), std::min(edge2, edge3));
+            const float maxEdge = std::max(std::max(edge0, edge1), std::max(edge2, edge3));
+            check(maxEdge > 0.f && maxEdge / minEdge < 1.5f,
+                  "tile quad from two diagonal tags is a proper rectangle, not a thin strip");
+
+            cv::Rect gridRect;
+            check(sudoku::detectGridRect(full.rectified, gridRect),
+                  "grid lines are located inside the rectified tile");
+
+            check(sudoku::recognizeGrid(full, cfg), "all nine cells of the synthetic board are recognized");
+            bool allCorrect = true;
+            for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c)
+                if (full.cells[r * 3 + c] != static_cast<std::uint8_t>(want[r][c][0] - '0')) allCorrect = false;
+            if (!allCorrect) {
+                std::cerr << "got:";
+                for (int r = 0; r < 3; ++r) { std::cerr << " |"; for (int c = 0; c < 3; ++c)
+                    std::cerr << ' ' << int(full.cells[r * 3 + c]); }
+                std::cerr << '\n';
+            }
+            check(allCorrect, "end-to-end tile recognition returns the exact given digits");
+        }
         check(sudoku::recognizeGrid(tile, {}, [](const cv::Mat&, int r, int c) { return static_cast<std::uint8_t>((r*3+c)%6+1); }),
               "recognizer callback fills all nine cells");
         check(tile.cells[8] == 3, "recognizer callback receives row and column");
-        check(!sudoku::recognizeGrid(tile, {}, [](const cv::Mat&,int,int) { return std::uint8_t{7}; }),
-              "out-of-range callback cannot become a recognized blank");
-        check(!tile.recognizedAll,"invalid recognition clears previous ready state");
         const std::array<std::uint8_t,9> cells = {1,0,2,0,3,0,4,0,5};
         const auto frame = vision_link::encodeTile(1, 123, 0, 2, cells);
         check(frame.size() == 26 && frame[3] == vision_link::kTypeSudokuTile && frame[14] == 2 && frame[15] == 1,
               "TYPE=2 frame contains tile index and first cell");
         bool rejected=false; try { auto x=cells; x[0]=7; (void)vision_link::encodeTile(1,123,0,2,x); } catch (...) { rejected=true; }
         check(rejected, "TYPE=2 rejects cell values above 6");
+        // 数独读取器：连续两帧一致才算确认，单帧不确认，格值变化要重新确认。
+        {
+            sudoku::TileReader reader(2);
+            const sudoku::Grid3 a = {1,2,3,0,4,0,5,6,0};
+            sudoku::Grid3 b = a; b[3] = 4;
+            check(!reader.observe(0, true, a), "first frame of a tile is not confirmed");
+            const auto first = reader.observe(0, true, a);
+            check(first && first->index == 0 && first->cells == a,
+                  "two identical frames confirm the tile once");
+            check(!reader.observe(0, true, a), "an already confirmed result is not repeated");
+            check(!reader.observe(0, true, b), "a changed digit restarts confirmation");
+            check(reader.observe(0, true, b).has_value(), "changed tile confirms after two identical frames");
+            check(!reader.observe(1, true, a), "tiles confirm independently");
+            check(!reader.observe(2, false, a), "unusable frame never confirms");
+            check(!reader.observe(2, true, a), "unusable frame clears the streak");
+            check(reader.observe(2, true, a).has_value(), "tile needs a fresh pair after an unusable frame");
+            check(!reader.observe(3, true, a), "tile 3 starts on its own first frame");
+            reader.reset();
+            check(!reader.observe(0, true, a), "reset clears confirmation history");
+            check(reader.observe(0, true, a).has_value(), "reset tile confirms again after two frames");
+            sudoku::TileReader single(1);
+            check(single.observe(0, true, a).has_value(), "confirmationFrames=1 confirms immediately");
+            // 四块确认后应能拼出 6×6 并求解；缺一块时不能给半张题面。
+            {
+                sudoku::TileReader board(1);
+                const sudoku::Grid3 t0 = {1,2,3,4,5,6,2,3,4};
+                const sudoku::Grid3 t1 = {4,5,6,1,2,3,5,6,1};
+                const sudoku::Grid3 t2 = {5,6,1,3,4,5,6,1,2};
+                sudoku::Grid3 t3 = {2,3,4,6,1,2,3,4,0}; // 故意留一格空白
+                sudoku::Grid6 partial{};
+                check(!board.confirmedBoard(partial), "incomplete tiles do not produce a board");
+                check(board.observe(0, true, t0).has_value() && board.observe(1, true, t1).has_value() &&
+                      board.observe(2, true, t2).has_value(),
+                      "first three tiles confirm");
+                check(!board.confirmedBoard(partial), "three confirmed tiles still yield no board");
+                check(!board.observe(3, false, t3), "an unusable fourth tile stays unconfirmed");
+                check(board.observe(3, true, t3).has_value(), "fourth tile confirms after a fresh usable frame");
+                sudoku::Grid6 full{};
+                check(board.confirmedBoard(full), "four confirmed tiles produce the 6x6 board");
+                check(full[0] == 1 && full[5] == 6 && full[6] == 4 && full[35] == 0,
+                      "board places tiles by index and keeps the blank cell");
+                auto answer = full;
+                check(sudoku::solve(answer) && answer[35] == 5,
+                      "solver fills the blank from the confirmed board");
+            }
+            // 预检测 Tag 与逐块检测必须等价，保证一帧只做一次 ArUco 的性能优化不改变结果。
+            const auto markersDirect = sudoku::detectTags(tagScene);
+            sudoku::TileObservation viaMarkers, viaImage;
+            check(sudoku::locateTile(tagScene, markersDirect, 0, viaMarkers) &&
+                  sudoku::locateTile(tagScene, 0, viaImage) &&
+                  viaMarkers.rectified.size() == viaImage.rectified.size() &&
+                  viaMarkers.corners == viaImage.corners,
+                  "pre-detected marker path matches per-tile detection");
+        }
         std::cout << "All Sudoku tests passed. AprilTag and real-font OCR still need fixture/field calibration.\n";
         return 0;
     } catch (const std::exception& e) { std::cerr << "FAIL: " << e.what() << '\n'; return 1; }

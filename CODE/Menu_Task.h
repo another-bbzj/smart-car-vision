@@ -18,12 +18,11 @@
  *   菜单结构（与实车一致）
  *     Race        ：Start race / Race status / Sudoku result / Race RPM
  *     Sensors     ：Wheel speeds / IMU / Vision / Fault log
- *     闭环        ：左轮速度环 / 右轮速度环 / 偏航率外环（子页入口）
+ *     闭环        ：左轮速度环 / 右轮速度环 / 角速度环（子页入口）
  *       左轮速度环：Kp / Ki / Kd / Save parameters
  *       右轮速度环：同上
- *       偏航率外环：外环开关 / 比例 Kp / 积分 Ki
- *     Curve filter：滤波开关 / 直道 τ / 中弯 τ / 急弯 τ / κ1 / κ2 / 变化率 /
- *                   曲率限幅 / 角速度限幅 / Save
+ *       角速度环  ：闭环开关 / 比例 Kp / 积分 Ki
+ *     转向限幅    ：曲率限幅 / 角速度限幅 / Save
  *
  *   导航结构
  *     组和组内项都组织成环形双向链表：节点表定义名字/所属组/项号，
@@ -34,6 +33,7 @@
 
 #include <stdint.h>
 
+#include "Drv_Gyro.h"
 #include "Drv_Key.h"
 #include "Task_Fsm.h"
 #include "Track_Fsm.h"
@@ -66,12 +66,12 @@ typedef enum {
     MENU_LOOP,        /* 闭环：子页入口 */
     MENU_LEFT_PID,    /* 闭环子页：左轮速度环 */
     MENU_RIGHT_PID,   /* 闭环子页：右轮速度环 */
-    MENU_YAW,         /* 闭环子页：偏航率外环 */
-    MENU_CURVE,       /* 曲率滤波 */
+    MENU_YAW,         /* 闭环子页：角速度环 */
+    MENU_CURVE,       /* 转向限幅 */
     MENU_GROUPS
 } MenuGroup;
 
-/* 偏航率外环子页的项号，顺序参与菜单显示与测试。 */
+/* 角速度环子页的项号，顺序参与菜单显示与测试。 */
 enum {
     YAW_ITEM_ENABLE = 0,
     YAW_ITEM_KP,
@@ -79,17 +79,10 @@ enum {
     YAW_ITEM_COUNT
 };
 
-/* 曲率滤波页的项号：开关 + 6 个参数 + 2 个限幅 + 保存页。 */
+/* 转向限幅页的项号：曲率限幅 + 角速度限幅 + 保存页（曲率滤波已删除）。 */
 enum {
-    CURVE_ITEM_ENABLE = 0,
-    CURVE_ITEM_TAU_STRAIGHT,
-    CURVE_ITEM_TAU_MEDIUM,
-    CURVE_ITEM_TAU_SHARP,
-    CURVE_ITEM_KAPPA1,
-    CURVE_ITEM_KAPPA2,
-    CURVE_ITEM_RATE,
-    CURVE_ITEM_LIMIT_KAPPA,   /* 曲率硬限幅，0.001/m */
-    CURVE_ITEM_LIMIT_OMEGA,   /* 总角速度限幅，0.001 rad/s */
+    CURVE_ITEM_LIMIT_KAPPA = 0, /* 曲率硬限幅，0.001/m */
+    CURVE_ITEM_LIMIT_OMEGA,     /* 总角速度限幅，0.001 rad/s */
     CURVE_ITEM_SAVE,
     CURVE_ITEM_COUNT
 };
@@ -151,7 +144,8 @@ typedef struct {
     StartCondition start;
     uint8_t state, fault, motion, lap, phase, fresh, degraded; /* 整车/赛段/视觉状态 */
     uint8_t fault_derate;                                      /* 1=当前处于故障降额（参考轮速 90%） */
-    uint8_t imu_present, gyro_ok, samples;                     /* 陀螺状态 */
+    uint8_t imu_present, gyro_ok;                              /* 陀螺在位/数据新鲜 */
+    uint16_t samples;                                          /* 零偏标定已采样本数 */
     uint8_t tile_mask;                                         /* 已收到的数独子块位图 */
     uint8_t params_dirty, params_saved;                        /* 参数是否与 Flash 一致 */
     uint8_t launch_road_count;                                 /* 发车已连续确认的有效赛道帧数 */
@@ -167,7 +161,7 @@ typedef struct {
     uint32_t timing_fault_us;                                  /* 首次故障 5 的控制周期 */
     TrackFaultReason race_fault_reason;                        /* 故障 7 的赛段原因 */
     CarFaultRecord fault_log[CAR_FAULT_CODES];                 /* 每个故障码的计数/首末时间 */
-    float distance, yaw_deg, gyro_dps, bias_dps;
+    float distance, yaw_deg, gyro_dps, gyro_angle_deg, bias_dps;
     float speed[2], reference[2], pwm[2], gains[3];
     float yaw_kp, yaw_ki;                                      /* 偏航率环有效增益 */
     uint8_t yaw_enable, yaw_configured;                        /* 开关 / 是否已写入 */

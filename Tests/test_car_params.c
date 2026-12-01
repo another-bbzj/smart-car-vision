@@ -44,7 +44,7 @@ int main(void) {
     Flash f, baseline;
     CarParamsIO io={&f,128,rd,erase,prog};
     CarParams a={{{1.25f,0.12f,0.03f},{2.5f,0.23f,0.04f}},
-                 {80U,40U,20U,500U,1500U,30000U,15000U,8000U}, 1U, 1U}, b=a, got=a;
+                 {80U,40U,20U,500U,1500U,30000U,TRACK_CURVE_LIMIT_MILLI,TRACK_YAW_COMMAND_LIMIT_MILLI}, 1U, 1U}, b=a, got=a;
     Car_Core car;
     int writes, erases, cut;
     reset(&f);

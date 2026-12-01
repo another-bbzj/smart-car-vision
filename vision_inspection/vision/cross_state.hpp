@@ -21,6 +21,8 @@ struct CrossStateMachine {
     int recoveredFrames = 0;
     int crossLostFrames = 0;
     bool sawBothLinesLost = false;
+    int inFrames = 0;
+    int straightInFrames = 0;
 
     CrossState update(bool crossFound, const cv::Point2f& leftCorner,
         const cv::Point2f& rightCorner, const cv::Point2f& vehiclePoint,
@@ -31,7 +33,6 @@ struct CrossStateMachine {
         constexpr std::size_t shortLineCount = 20;
         constexpr int lostConfirmFrames = 2;
         constexpr int recoveredConfirmFrames = 3;
-        constexpr int falseCrossRecoveryFrames = 6;
 
         const float leftDistance = static_cast<float>(cv::norm(leftCorner - vehiclePoint));
         const float rightDistance = static_cast<float>(cv::norm(rightCorner - vehiclePoint));
@@ -43,9 +44,6 @@ struct CrossStateMachine {
         const bool bothLinesShort =
             leftCount < shortLineCount &&
             rightCount < shortLineCount;
-        const bool bothLinesLong =
-            leftCount >= shortLineCount &&
-            rightCount >= shortLineCount;
 
         switch (state) {
         case CrossState::None:
@@ -69,6 +67,8 @@ struct CrossStateMachine {
 
                 if (cornerNear || bothLinesShort) {
                     state = CrossState::In;
+                    inFrames = 0;
+                    straightInFrames = 0;
                 }
             } else {
                 ++crossLostFrames;
@@ -82,8 +82,13 @@ struct CrossStateMachine {
             break;
 
         case CrossState::In:
-            // A false entry may never see the loss of both edges expected at a real cross.
-            crossLostFrames = !crossFound && bothLinesLong ? crossLostFrames + 1 : 0;
+            ++inFrames;
+            if (!crossFound && !bothLinesShort && leftCount >= 40 && rightCount >= 40) {
+                ++straightInFrames;
+            } else {
+                straightInFrames = 0;
+            }
+
             if (bothLinesShort) {
                 ++lostFrames;
                 recoveredFrames = 0;
@@ -94,16 +99,24 @@ struct CrossStateMachine {
             } else {
                 lostFrames = 0;
 
-                if (sawBothLinesLost && bothLinesLong) {
+                if (sawBothLinesLost &&
+                    leftCount >= shortLineCount &&
+                    rightCount >= shortLineCount) {
                     ++recoveredFrames;
                 } else {
                     recoveredFrames = 0;
                 }
             }
 
-            if (recoveredFrames >= recoveredConfirmFrames ||
-                crossLostFrames >= falseCrossRecoveryFrames) {
-                *this = CrossStateMachine{};
+            if ((sawBothLinesLost && recoveredFrames >= recoveredConfirmFrames) ||
+                straightInFrames >= 6 || inFrames >= 90) {
+                state = CrossState::None;
+                seenFrames = 0;
+                lostFrames = 0;
+                recoveredFrames = 0;
+                sawBothLinesLost = false;
+                inFrames = 0;
+                straightInFrames = 0;
             }
             break;
         }

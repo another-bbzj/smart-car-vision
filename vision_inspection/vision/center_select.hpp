@@ -14,43 +14,12 @@ struct CenterLineSelection {
     const std::vector<cv::Point2f>* line = nullptr;
     const char* side = "NONE";
 };
-
-inline bool sampleEdgeAtY(const std::vector<cv::Point2f>& edge, float y, float& x)
-{
-    for (std::size_t i = 1; i < edge.size(); ++i) {
-        const auto& a = edge[i - 1];
-        const auto& b = edge[i];
-        if (a.y >= y && b.y < y) {
-            x = a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y);
-            return true;
-        }
-    }
-    return false;
-}
-
-inline cv::Point2f straightRoadPreview(const std::vector<cv::Point2f>& left,
-                                       const std::vector<cv::Point2f>& right,
-                                       const cv::Point2f& vehicle, const cv::Point2f& near,
-                                       float nearWidth)
-{
-    if (!hasStraightCorridor(left, right)) return near;
-    const float farY = vehicle.y - config::kStraightLookahead;
-    float midX, farX;
-    const auto centerAt = [&](float y, float& center) {
-        float l, r;
-        if (!sampleEdgeAtY(left, y, l) || !sampleEdgeAtY(right, y, r)) return false;
-        const float width_m = (r - l) * config::kMetersPerPixel;
-        if (width_m <= 0.22f || width_m >= 0.72f ||
-            std::abs((r - l - nearWidth) * config::kMetersPerPixel) >= 0.06f) return false;
-        center = (l + r) * 0.5f;
-        return true;
-    };
-    /* Keep the short target on curves or without two measured boundaries.
-     * The longer target retains the measured lateral offset and heading. */
-    if (!centerAt((near.y + farY) * 0.5f, midX) || !centerAt(farY, farX) ||
-        std::abs(near.x + farX - 2.f * midX) * config::kMetersPerPixel > 0.008f)
-        return near;
-    return {farX, farY};
+// 只有一侧补线成功时，用该侧内推的中线；双侧和无补线仍交给常规选线。
+inline CenterLineSelection selectSingleCrossFill(bool leftFilled, bool rightFilled,
+    const std::vector<cv::Point2f>& leftCenter, const std::vector<cv::Point2f>& rightCenter) {
+    if (leftFilled && !rightFilled && leftCenter.size() >= 2) return {&leftCenter, "LEFT"};
+    if (rightFilled && !leftFilled && rightCenter.size() >= 2) return {&rightCenter, "RIGHT"};
+    return {};
 }
 
 // 给候选中线评分：优先考虑向前延伸较远、横向跳变较小的那条线。
@@ -127,24 +96,45 @@ inline CenterLineSelection selectCenterLine(
 
     return result;
 }
-//选择中线函数
+// 环岛阶段选线：首选边缺失或过短时，平滑回退到另一侧可用边线推算的中线。
 inline CenterLineSelection selectRingCenter(RingState state,
     const std::vector<cv::Point2f>& leftCenter,const std::vector<cv::Point2f>& rightCenter)
 {
     CenterLineSelection result;
 
-    const bool useLeft =state == RingState::LeftIn ||state == RingState::LeftRunning ||
-        state == RingState::LeftOut ||state == RingState::RightBegin ||state == RingState::RightEnd;
+    const bool useLeft = state == RingState::LeftIn || state == RingState::LeftRunning ||
+        state == RingState::LeftOut || state == RingState::RightBegin || state == RingState::RightEnd;
 
-    const bool useRight =state == RingState::LeftBegin ||state == RingState::LeftEnd ||
-        state == RingState::RightIn ||state == RingState::RightRunning ||state == RingState::RightOut;
+    const bool useRight = state == RingState::LeftBegin || state == RingState::LeftEnd ||
+        state == RingState::RightIn || state == RingState::RightRunning || state == RingState::RightOut;
 
-    if (useLeft && !leftCenter.empty()) {
-        result.line = &leftCenter;
-        result.side = "LEFT_RING";
-    } else if (useRight && !rightCenter.empty()) {
+    if (state == RingState::LeftRunning && leftCenter.size() < 12 && rightCenter.size() >= 12) {
         result.line = &rightCenter;
-        result.side = "RIGHT_RING";
+        result.side = "RIGHT_RING_OUTER";
+        return result;
+    }
+    if (state == RingState::RightRunning && rightCenter.size() < 12 && leftCenter.size() >= 12) {
+        result.line = &leftCenter;
+        result.side = "LEFT_RING_OUTER";
+        return result;
+    }
+
+    if (useLeft) {
+        if (leftCenter.size() >= 2) {
+            result.line = &leftCenter;
+            result.side = "LEFT_RING";
+        } else if (rightCenter.size() >= 2) {
+            result.line = &rightCenter;
+            result.side = "RIGHT_RING_FB";
+        }
+    } else if (useRight) {
+        if (rightCenter.size() >= 2) {
+            result.line = &rightCenter;
+            result.side = "RIGHT_RING";
+        } else if (leftCenter.size() >= 2) {
+            result.line = &leftCenter;
+            result.side = "LEFT_RING_FB";
+        }
     }
 
     return result;

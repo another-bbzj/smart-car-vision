@@ -1,4 +1,6 @@
 #include "vision_link.hpp"
+#include "frame_freshness.hpp"
+#include <limits>
 #include <iostream>
 #include <stdexcept>
 
@@ -12,6 +14,13 @@ int main() {
         const char* test = "123456789";
         check(vision_link::crc16(reinterpret_cast<const std::uint8_t*>(test), 9) == 0x29b1,
               "CRC-16/CCITT-FALSE standard check vector matches 0x29B1");
+        check(vision_link::checkFreshness(199.1).send && vision_link::checkFreshness(199.1).ageMs == 200,
+              "age is rounded upward without understating fractional milliseconds");
+        check(vision_link::checkFreshness(200).send && !vision_link::checkFreshness(200.1).send &&
+              !vision_link::checkFreshness(10000).send, "stale frames are dropped rather than clamped to 200ms");
+        check(!vision_link::checkFreshness(-1).send &&
+              !vision_link::checkFreshness(std::numeric_limits<double>::quiet_NaN()).send,
+              "invalid frame ages rejected");
         vision_link::TrackObservation o;
         const std::vector<std::uint8_t> expected = {
             0xa5,0x5a,0x01,0x01,0x00,0x10,0x00,0x01,0x00,0x00,0x00,0x7b,0x00,0x00,
@@ -26,12 +35,67 @@ int main() {
             0xa5,0x5a,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x7b,0x00,0x00,0xaf,0x75
         };
         check(hello == expectedHello, "HELLO frame matches expected v1 layout and CRC");
-        const auto status = vision_link::encodeCameraStatus(123, false);
-        const auto statusCrc = vision_link::crc16(status.data() + 2, status.size() - 4);
-        check(status.size() == 17 && status[3] == 3 && status[5] == 1 && status[11] == 123 &&
-              status[14] == 0 && status[15] == statusCrc >> 8 && status[16] == (statusCrc & 0xff) &&
-              vision_link::encodeCameraStatus(123, true)[14] == 1,
-              "camera status reports both conditions independently of business sequence");
+        // 冻结契约里的 HELLO 黄金向量（session=0x11223344，CRC=0xE2C7）。
+        // 这条向量是两侧对齐基准，锁在这里防止以后改字段顺序或 CRC 覆盖范围。
+        const std::vector<std::uint8_t> frozenHello = {
+            0xa5,0x5a,0x01,0x00,0x00,0x00,0x00,0x00,0x11,0x22,0x33,0x44,0x00,0x00,0xe2,0xc7
+        };
+        check(vision_link::encodeHello(0x11223344u) == frozenHello,
+              "HELLO matches the frozen golden vector (session 0x11223344, CRC 0xE2C7)");
+        // 冻结回传向量：逐字节保留原文，不能用本地 CRC 重写尾部。
+        using namespace vision_link;
+        const std::array<std::uint8_t, 36> status1 = {
+            0x5a,0xa5,0x01,0x01,0x00,0x1a,0x12,0x34,0x00,0x00,0x03,0x00,0x11,0x22,0x33,0x44,
+            0x00,0x00,0x00,0x64,0x00,0x00,0x00,0x05,0x00,0x00,0x00,0x02,0x00,0x20,0x00,0x00,
+            0xab,0xcd,0x31,0xd2
+        };
+        const std::array<std::uint8_t, 36> status2 = {
+            0x5a,0xa5,0x01,0x01,0x00,0x1a,0x00,0x01,0x01,0x00,0x20,0x03,0x00,0x00,0x00,0x00,
+            0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x07,0x00,0x00,0x00,0x00,0xff,0xff,0x00,0x00,
+            0x00,0x10,0x7c,0xb6
+        };
+        F407Status s;
+        check(decodeStatus(status1.data(), status1.size(), s) && s.seq == 0x1234 &&
+              s.state == F407State::Stop && s.fault == 0 && s.flags == 3 && s.reject == Reject::None &&
+              s.boundSession == 0x11223344 && s.accepted == 100 && s.rejected == 5 && s.bad == 2 &&
+              s.obsAgeMs == 32 && s.uptimeMs == 0xabcd, "STATUS golden #1: all fields and CRC");
+        check(decodeStatus(status2.data(), status2.size(), s) && s.seq == 1 &&
+              s.state == F407State::Run && s.fault == 0 && s.flags == 0x20 && s.reject == Reject::SessionMismatch &&
+              s.boundSession == 0 && s.accepted == 0 && s.rejected == 7 && s.bad == 0 &&
+              s.obsAgeMs == kNoObservation && s.uptimeMs == 16, "STATUS golden #2: all fields and CRC");
+        for (const int offset : {2, 3, 5, 34}) {
+            auto broken = status1;
+            broken[offset] ^= 1;
+            if (offset != 34) {
+                const auto crc = crc16(broken.data() + 2, 32);
+                broken[34] = static_cast<std::uint8_t>(crc >> 8); broken[35] = static_cast<std::uint8_t>(crc);
+            }
+            check(!decodeStatus(broken.data(), broken.size(), s) && s.seq == 1 && s.rejected == 7,
+                  "invalid STATUS does not overwrite last good snapshot");
+        }
+        check(!decodeStatus(status1.data(), 35, s) && s.seq == 1, "truncated STATUS rejected");
+        // 实机抓到的 STATUS v2：38 字节、version=2、载荷 28、速度在偏移 34。
+        // 旧解析器只认 v1（36 B），会把这类帧全部丢掉，导致永远不握手。
+        const std::array<std::uint8_t, 38> statusV2 = {
+            0x5a,0xa5,0x02,0x01,0x00,0x1c,0x22,0x9d,0x00,0x05,0x01,0x00,0x00,0x00,0x00,0x00,
+            0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xff,0xff,0x00,0x0d,
+            0x86,0x39,0x00,0x00,0xbd,0xd6
+        };
+        check(decodeStatus(statusV2.data(), statusV2.size(), s) && s.hasSpeed && s.speedMmps == 0 &&
+              s.seq == 0x229d && s.state == F407State::Stop && s.flags == 1 && s.uptimeMs == 0x0d8639u,
+              "STATUS v2 (38 bytes, version 2) is decoded instead of being dropped");
+        check(decodeStatus(statusV2.data(), 36, s) == false, "v2 frame truncated to 36 bytes is rejected");
+        auto v1Again = status1;
+        check(decodeStatus(v1Again.data(), v1Again.size(), s) && !s.hasSpeed,
+              "v1 STATUS still decodes for bench comparison");
+        for (bool streaming : {false, true}) {
+            const auto camera = encodeCameraStatus(0x11223344, streaming);
+            check(camera.size() == 17 && camera[0] == 0xa5 && camera[1] == 0x5a && camera[2] == 1 &&
+                  camera[3] == 3 && readU16(camera.data() + 4) == 1 && readU16(camera.data() + 6) == 0 &&
+                  readU32(camera.data() + 8) == 0x11223344 && readU16(camera.data() + 12) == 0 &&
+                  camera[14] == streaming && crc16(camera.data() + 2, 13) == readU16(camera.data() + 15),
+                  "17-byte CAMERA_STATUS carries 0/1 with independent sequence and CRC");
+        }
         o.element = vision_link::Element::RedObstacle;
         o.confidence = 875;
         const auto red = vision_link::encodeTrack(7, 0x12345678, 30, o);

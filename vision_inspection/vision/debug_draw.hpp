@@ -7,6 +7,7 @@
 #include "cross_state.hpp"
 #include "pure_pursuit.hpp"
 #include "ring_state.hpp"
+#include "vision_link.hpp"
 //本文件中定义了调试绘制函数，包括绘制中线、预瞄点、十字路口状态、Pure Pursuit 结果和环形赛道状态
 namespace debug_draw {
 
@@ -93,5 +94,61 @@ inline void drawRingState(cv::Mat& canvas, bird::RingState state)
 {
     cv::putText(canvas, bird::ringStateName(state), cv::Point(10, 150),
         cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(255, 200, 0), 2);
+}
+
+// 在原图/maze调试画面上显示控制调试信息；曲率是内部 Pure Pursuit 符号约定：右转为正。
+inline void drawMazeStatus(cv::Mat& canvas, bird::CrossState cross, bird::RingState ring,
+                            const control::PurePursuitResult& pp, bool previewFound,
+                            const std::vector<cv::Point>& selectedCenterImage = {},
+                            const cv::Point& previewImage = cv::Point(-1, -1),
+                            const vision_link::TrackObservation* wire = nullptr)
+{
+    if (canvas.empty()) return;
+    if (!selectedCenterImage.empty()) {
+        int previousValid = -2;
+        for (std::size_t i = 0; i < selectedCenterImage.size(); ++i) {
+            const auto& point = selectedCenterImage[i];
+            const bool valid = point.x >= 0 && point.x < canvas.cols && point.y >= 0 && point.y < canvas.rows;
+            if (!valid) { previousValid = -2; continue; }
+            if (previousValid >= 0 && static_cast<int>(i) == previousValid + 1)
+                cv::line(canvas, selectedCenterImage[static_cast<std::size_t>(previousValid)], point,
+                         cv::Scalar(255, 0, 255), 2, cv::LINE_AA);
+            previousValid = static_cast<int>(i);
+        }
+    }
+    if (previewImage.x >= 0 && previewImage.x < canvas.cols && previewImage.y >= 0 && previewImage.y < canvas.rows) {
+        cv::circle(canvas, previewImage, 8, cv::Scalar(0, 0, 0), 3, cv::LINE_AA);
+        cv::circle(canvas, previewImage, 6, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
+        cv::putText(canvas, "PREVIEW", previewImage + cv::Point(8, -8), cv::FONT_HERSHEY_SIMPLEX, 0.45,
+                    cv::Scalar(0, 0, 0), 3, cv::LINE_AA);
+        cv::putText(canvas, "PREVIEW", previewImage + cv::Point(8, -8), cv::FONT_HERSHEY_SIMPLEX, 0.45,
+                    cv::Scalar(0, 255, 255), 1, cv::LINE_AA);
+    }
+    const char* crossText = cross == bird::CrossState::Begin ? "BEGIN" :
+        cross == bird::CrossState::In ? "IN" : "NONE";
+    const cv::Scalar white(255, 255, 255), black(0, 0, 0);
+    auto label = [&](const std::string& text, const cv::Point& pos, double scale, const cv::Scalar& color) {
+        cv::putText(canvas, text, pos, cv::FONT_HERSHEY_SIMPLEX, scale, black, 3, cv::LINE_AA);
+        cv::putText(canvas, text, pos, cv::FONT_HERSHEY_SIMPLEX, scale, color, 1, cv::LINE_AA);
+    };
+    label(previewFound && pp.valid ? cv::format("Pure Pursuit k=%.3f 1/m (right+), steer=%.1f deg",
+          pp.curvature, pp.steeringDegrees) : "Pure Pursuit: INVALID", cv::Point(10, 28), 0.55,
+          previewFound && pp.valid ? white : cv::Scalar(0, 180, 255));
+    label(std::string("Cross: ") + crossText, cv::Point(10, 53), 0.55,
+          cross == bird::CrossState::None ? white : cv::Scalar(0, 255, 0));
+    label(std::string("Ring: ") + bird::ringStateName(ring), cv::Point(10, 78), 0.55,
+          ring == bird::RingState::None ? white : cv::Scalar(255, 200, 0));
+    if (wire != nullptr) {
+        if (wire->validMask & vision_link::CurvatureValid) {
+            const bool est = (wire->validMask & vision_link::EstimatedCurvature) != 0;
+            const std::string txText = cv::format("TX: k_wire=%+.3f 1/m%s",
+                static_cast<double>(wire->curvatureMilli) * 0.001, est ? " [EST]" : "");
+            label(txText, cv::Point(10, 103), 0.55,
+                  est ? cv::Scalar(0, 255, 255) : cv::Scalar(0, 255, 0));
+        } else {
+            label(cv::format("TX: BLOCKED (mask=%u)", static_cast<unsigned>(wire->validMask)),
+                  cv::Point(10, 103), 0.55, cv::Scalar(0, 0, 255));
+        }
+    }
 }
 } // namespace debug_draw

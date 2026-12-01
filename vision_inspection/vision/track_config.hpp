@@ -18,12 +18,18 @@ constexpr int kMazeStallLimit = 50;
 
 // 鸟瞰边线处理
 constexpr int kSmoothRadius = 2;
+// 只抑制相邻采样点中的孤立横向尖峰；不沿整条边线做大窗口平滑。
+constexpr int kLateralMedianRadius = 1; // 1=3点中值滤波，0=关闭
+constexpr float kLateralMedianMaxDeviationPx = 4.f; // 仅替换明显偏离中值的点
 constexpr float kSampleSpacing = 5.f;
 constexpr float kRoadHalfWidth = 96.f;
 
+// 鸟瞰车辆参考点（像素）；当前调试默认值，实测后可由运行参数覆盖。
+constexpr float kVehicleX = 320.f;
+constexpr float kVehicleY = 513.f;
+
 // 预瞄
 constexpr float kLookahead = 80.f;
-constexpr float kStraightLookahead = 140.f;
 constexpr float kMetersPerPixel = 0.45/192.f;
-constexpr float kWheelBaseMeters = 0.152f;
+constexpr float kWheelBaseMeters = 0.1625f; // 实测前轮中心至后轴中点轴距：16.25 cm
 } // namespace config

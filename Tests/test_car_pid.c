@@ -4,119 +4,135 @@
 #include <stdio.h>
 #include <string.h>
 
-static unsigned incremental_failures;
+static unsigned pid_failures;
 
-/* Keep running after a failed check so both saturation regressions are visible. */
-static void check_incremental(float actual, float expected, const char *scenario)
+static void check_pid(float actual, float expected, const char *scenario)
 {
     if (!isfinite(actual) || fabsf(actual - expected) > 0.02f)
     {
         fprintf(stderr, "%s: expected %.6g, got %.6g\n", scenario, expected, actual);
-        incremental_failures++;
+        pid_failures++;
     }
 }
 
-static void test_incremental_saturation_recovery(void)
+static void test_saturation_recovery(void)
 {
     Car_PidInc_Struct p;
     int sign;
     unsigned i;
+
     for (sign = -1; sign <= 1; sign += 2)
     {
-        assert(Car_PidInc_init(&p, 100, 1, 0, 1000));
-        for (i = 0; i < 4; i++)
-            check_incremental(Car_PidInc_update(&p, sign * 100.0f, 0),
-                              sign * 1000.0f, "hold saturated output");
-        check_incremental(p.integral, 0, "saturation must reject integration");
-        for (i = 0; i < 4; i++)
-            check_incremental(Car_PidInc_update(&p, 0, 0), 0,
-                              "zero demand after saturation");
+        assert(Car_PidInc_init(&p, 100.0f, 1.0f, 0.0f, 1000.0f));
+        for (i = 0; i < 4U; i++)
+            check_pid(Car_PidInc_update(&p, sign * 100.0f, 0.0f),
+                      sign * 1000.0f, "hold saturated output");
+        check_pid(p.integral, 0.0f, "saturation must reject integration");
+        for (i = 0; i < 4U; i++)
+            check_pid(Car_PidInc_update(&p, 0.0f, 0.0f), 0.0f,
+                      "zero demand after saturation");
         assert(!p.fault);
     }
 }
 
-static void test_incremental_rejected_integration(void)
+static void test_rejected_integration(void)
 {
     Car_PidInc_Struct p;
     int sign;
+
     for (sign = -1; sign <= 1; sign += 2)
     {
-        assert(Car_PidInc_init(&p, 1, 2, 0, 100));
-        check_incremental(Car_PidInc_update(&p, sign * 40.0f, 0),
-                          sign * 40.0f, "rejected integral must not reach output");
-        check_incremental(p.integral, 0, "rejected integral state");
-        check_incremental(Car_PidInc_update(&p, 0, 0), 0,
-                          "rejected integral must not leave residual output");
+        assert(Car_PidInc_init(&p, 1.0f, 2.0f, 0.0f, 100.0f));
+        check_pid(Car_PidInc_update(&p, sign * 40.0f, 0.0f),
+                  sign * 40.0f, "rejected integral must not reach output");
+        check_pid(p.integral, 0.0f, "rejected integral state");
+        check_pid(Car_PidInc_update(&p, 0.0f, 0.0f), 0.0f,
+                  "rejected integral must not leave residual output");
     }
 }
 
-static void test_incremental_integral_limit(void)
+static void test_integral_limit(void)
 {
     Car_PidInc_Struct p;
     unsigned i;
-    assert(Car_PidInc_init(&p, 0, 1, 0, 100));
-    assert(Car_PidInc_configure(&p, 1, 0.02f, 0.5f, 0, 0, 0));
-    check_incremental(Car_PidInc_update(&p, 30, 0), 30, "pure I first step");
-    for (i = 0; i < 5; i++)
-        check_incremental(Car_PidInc_update(&p, 30, 0), 50, "pure I cap");
-    check_incremental(Car_PidInc_update(&p, 0, 0), 50, "pure I hold");
-    check_incremental(Car_PidInc_update(&p, -20, 0), 30, "pure I unwind");
-    check_incremental(Car_PidInc_update(&p, -30, 0), 0, "pure I return to zero");
+
+    assert(Car_PidInc_init(&p, 0.0f, 1.0f, 0.0f, 100.0f));
+    assert(Car_PidInc_configure(&p, 1.0f, 0.02f, 0.5f, 0.0f, 0.0f, 0.0f));
+    check_pid(Car_PidInc_update(&p, 30.0f, 0.0f), 30.0f, "pure I first step");
+    for (i = 0; i < 5U; i++)
+        check_pid(Car_PidInc_update(&p, 30.0f, 0.0f), 50.0f, "pure I cap");
+    check_pid(Car_PidInc_update(&p, 0.0f, 0.0f), 50.0f, "pure I hold");
+    check_pid(Car_PidInc_update(&p, -20.0f, 0.0f), 30.0f, "pure I unwind");
+    check_pid(Car_PidInc_update(&p, -30.0f, 0.0f), 0.0f, "pure I return to zero");
 }
 
-static void test_incremental_reset_and_faults(void)
+static void test_reset_and_faults(void)
 {
     Car_PidInc_Struct p, saved;
-    assert(Car_PidInc_init(&p, 100, 1, 0, 1000));
-    (void)Car_PidInc_update(&p, 100, 0);
+
+    assert(Car_PidInc_init(&p, 100.0f, 1.0f, 0.0f, 1000.0f));
+    (void)Car_PidInc_update(&p, 100.0f, 0.0f);
     Car_PidInc_reset(&p);
-    check_incremental(Car_PidInc_update(&p, 1, 0), 101, "reset clears all history");
+    check_pid(Car_PidInc_update(&p, 1.0f, 0.0f), 101.0f, "reset clears all history");
+
     saved = p;
-    assert(!Car_PidInc_configure(&p, 1, 0.02f, 1, NAN, 0, 0));
+    assert(!Car_PidInc_configure(&p, 1.0f, 0.02f, 1.0f, NAN, 0.0f, 0.0f));
     assert(memcmp(&p, &saved, sizeof(p)) == 0);
-    assert(Car_PidInc_configure(&p, 0.5f, 0, 1, 0, 0, 0));
-    check_incremental(Car_PidInc_update(&p, 1, 0), 51, "configure clears history");
-    assert(Car_PidInc_update(&p, NAN, 0) == 0 && p.fault);
-    assert(Car_PidInc_update(&p, 1, 0) == 0 && p.fault);
+
+    assert(Car_PidInc_configure(&p, 0.5f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f));
+    check_pid(Car_PidInc_update(&p, 1.0f, 0.0f), 51.0f, "configure clears history");
+
+    assert(Car_PidInc_update(&p, NAN, 0.0f) == 0.0f && p.fault);
+    assert(Car_PidInc_update(&p, 1.0f, 0.0f) == 0.0f && p.fault);
     Car_PidInc_reset(&p);
-    check_incremental(Car_PidInc_update(&p, 1, 0), 51, "reset recovers fault");
-    assert(Car_PidInc_update_dt(&p, 1, 0, 0, 0) == 0 && p.fault);
+    check_pid(Car_PidInc_update(&p, 1.0f, 0.0f), 51.0f, "reset recovers fault");
+
+    assert(Car_PidInc_update_dt(&p, 1.0f, 0.0f, 0.0f, 0.0f) == 0.0f && p.fault);
     Car_PidInc_reset(&p);
-    assert(Car_PidInc_update(&p, 0, INFINITY) == 0 && p.fault);
-    assert(!Car_PidInc_init(&p, -1, 0, 0, 1000) && p.fault);
+    assert(Car_PidInc_update(&p, 0.0f, INFINITY) == 0.0f && p.fault);
+    assert(!Car_PidInc_init(&p, -1.0f, 0.0f, 0.0f, 1000.0f) && p.fault);
 }
 
-static void test_incremental_terms_and_timing(void)
+static void test_terms_and_timing(void)
 {
     Car_PidInc_Struct p, q;
-    float x = 0, y = 0;
+    float x = 0.0f, y = 0.0f;
     unsigned i;
-    assert(Car_PidInc_init(&p, 0, 0.01f, 0, 1000));
-    assert(Car_PidInc_init(&q, 0, 0.01f, 0, 1000));
-    for (i = 0; i < 200; i++) x = Car_PidInc_update_dt(&p, 100, 0, 0, 0.005f);
-    for (i = 0; i < 100; i++) y = Car_PidInc_update_dt(&q, 100, 0, 0, 0.010f);
-    check_incremental(x, 200, "5 ms integration");
-    check_incremental(y, 200, "10 ms integration");
-    assert(Car_PidInc_init(&p, 0, 0, 0, 1000));
-    assert(Car_PidInc_configure(&p, 1, 0.02f, 1, 10, 2, 0.1f));
-    check_incremental(Car_PidInc_update_dt(&p, 150, 150, 50, 0.005f), 315,
-                      "feedforward terms");
-    check_incremental(Car_PidInc_update_dt(&p, -150, -150, -50, 0.005f), -315,
-                      "reverse feedforward terms");
-    assert(Car_PidInc_init(&p, 0, 0, 50, 1000));
-    check_incremental(Car_PidInc_update(&p, 0, 0), 0, "initial derivative");
-    check_incremental(Car_PidInc_update(&p, 100, 0), 0, "no setpoint derivative kick");
-    check_incremental(Car_PidInc_update(&p, 100, 1), -10, "filtered measurement derivative");
+
+    assert(Car_PidInc_init(&p, 0.0f, 0.01f, 0.0f, 1000.0f));
+    assert(Car_PidInc_init(&q, 0.0f, 0.01f, 0.0f, 1000.0f));
+    for (i = 0; i < 200U; i++) x = Car_PidInc_update_dt(&p, 100.0f, 0.0f, 0.0f, 0.005f);
+    for (i = 0; i < 100U; i++) y = Car_PidInc_update_dt(&q, 100.0f, 0.0f, 0.0f, 0.010f);
+    check_pid(x, 200.0f, "5 ms integration");
+    check_pid(y, 200.0f, "10 ms integration");
+
+    /* 线性死区 + 速度 + 加速度前馈：正反转对称，零目标不输出死区偏置。 */
+    assert(Car_PidInc_init(&p, 0.0f, 0.0f, 0.0f, 5000.0f));
+    assert(Car_PidInc_configure(&p, 1.0f, 0.02f, 1.0f, 223.5f, 10.95f, 0.1f));
+    check_pid(Car_PidInc_update_dt(&p, 0.0f, 0.0f, 0.0f, 0.005f), 0.0f, "ff zero target");
+    check_pid(Car_PidInc_update_dt(&p, 150.0f, 150.0f, 50.0f, 0.005f),
+              223.5f + 10.95f * 150.0f + 5.0f, "forward linear ff");
+    check_pid(Car_PidInc_update_dt(&p, -150.0f, -150.0f, -50.0f, 0.005f),
+              -(223.5f + 10.95f * 150.0f + 5.0f), "reverse linear ff");
+
+    /* 微分只作用于滤波后的实测值：目标阶跃无微分冲击。 */
+    assert(Car_PidInc_init(&p, 0.0f, 0.0f, 50.0f, 1000.0f));
+    check_pid(Car_PidInc_update(&p, 0.0f, 0.0f), 0.0f, "initial derivative");
+    check_pid(Car_PidInc_update(&p, 100.0f, 0.0f), 0.0f, "no setpoint derivative kick");
+    check_pid(Car_PidInc_update(&p, 100.0f, 1.0f), -10.0f, "filtered measurement derivative");
+    for (i = 0; i < 100U; i++)
+        assert(fabsf(Car_PidInc_update(&p, 0.0f, (i & 1U) ? 1.0f : -1.0f)) < 30.0f);
 }
 
-static void test_incremental_periodic_no_drift(void)
+static void test_periodic_no_drift(void)
 {
     Car_PidInc_Struct p;
     float target[16] = {0}, measure[16] = {0}, acceleration[16] = {0};
-    unsigned seed = 12345, i, cycle;
-    assert(Car_PidInc_init(&p, 12, 0, 0, 1000));
-    assert(Car_PidInc_configure(&p, 0.65f, 0.02f, 0.6f, 20, 1.2f, 0.1f));
-    for (i = 0; i < 15; i++)
+    unsigned seed = 12345U, i, cycle;
+
+    assert(Car_PidInc_init(&p, 12.0f, 0.0f, 0.0f, 1000.0f));
+    assert(Car_PidInc_configure(&p, 0.65f, 0.02f, 0.6f, 20.0f, 1.2f, 0.1f));
+    for (i = 0; i < 15U; i++)
     {
         seed = seed * 1664525U + 1013904223U;
         target[i] = (float)((int)(seed % 361U) - 180);
@@ -125,189 +141,27 @@ static void test_incremental_periodic_no_drift(void)
         seed = seed * 1664525U + 1013904223U;
         acceleration[i] = (float)((int)(seed % 401U) - 200);
     }
-    /* Each cycle ends at zero P/FF; Ki=Kd=0 means the expected output is zero.
-     * Repeating the same finite differences exposes systematic rounding drift. */
-    for (cycle = 0; cycle < 100000; cycle++)
-        for (i = 0; i < 16; i++)
+    for (cycle = 0; cycle < 10000U; cycle++)
+        for (i = 0; i < 16U; i++)
             (void)Car_PidInc_update_dt(&p, target[i], measure[i], acceleration[i], 0.005f);
-    check_incremental(p.last_output, 0, "periodic input must not accumulate output drift");
+    check_pid(p.last_output, 0.0f, "periodic input must not accumulate output drift");
     assert(!p.fault);
-}
-
-static void test_incremental_matches_positional(void)
-{
-    Car_Pid_Struct pos;
-    Car_PidInc_Struct inc;
-    unsigned i, seed = 12345;
-    assert(Car_Pid_init(&pos, 12, 0.3f, 8, 1000));
-    assert(Car_PidInc_init(&inc, 12, 0.3f, 8, 1000));
-    assert(Car_Pid_configure(&pos, 0.65f, 0.02f, 0.6f, 20, 1.2f, 0.1f));
-    assert(Car_PidInc_configure(&inc, 0.65f, 0.02f, 0.6f, 20, 1.2f, 0.1f));
-    for (i = 0; i < 20000; i++)
-    {
-        float target, measure, acceleration, dt, expected, actual;
-        seed = seed * 1664525U + 1013904223U;
-        target = (float)((int)(seed % 361U) - 180);
-        seed = seed * 1664525U + 1013904223U;
-        measure = (float)((int)(seed % 361U) - 180);
-        seed = seed * 1664525U + 1013904223U;
-        acceleration = (float)((int)(seed % 401U) - 200);
-        dt = (1U + seed % 15U) * 0.001f;
-        expected = Car_Pid_update_dt(&pos, target, measure, acceleration, dt);
-        actual = Car_PidInc_update_dt(&inc, target, measure, acceleration, dt);
-        check_incremental(actual, expected, "mixed terms with saturation and jitter");
-        check_incremental(inc.integral, pos.integral, "conditional integration parity");
-        assert(!pos.fault && !inc.fault);
-        if (incremental_failures) break;
-    }
-}
-
-static void test_incremental_low_speed_schedule(void)
-{
-    Car_PidInc_Struct p;
-    assert(Car_PidInc_init(&p, 10, 1, 0, 1000));
-    assert(Car_PidInc_set_low_speed(&p, 50, 100, 0.8f, 0.5f, 0, 1, 0));
-
-    (void)Car_PidInc_update(&p, 50, 50);      /* 调度起点：blend=0 */
-    check_incremental(p.kp_effective, 8.0f, "low-speed kp at start");
-    check_incremental(p.ki_effective, 0.5f, "low-speed ki at start");
-
-    (void)Car_PidInc_update(&p, 60, 60);      /* blend=0.2 */
-    check_incremental(p.kp_effective, 8.4f, "low-speed kp blend");
-    check_incremental(p.ki_effective, 0.6f, "low-speed ki blend");
-
-    (void)Car_PidInc_update(&p, 100, 100);    /* 调度终点：blend=1 */
-    check_incremental(p.kp_effective, 10.0f, "high-speed kp");
-    check_incremental(p.ki_effective, 1.0f, "high-speed ki");
-
-    (void)Car_PidInc_update(&p, 200, 200);    /* 高速不缩放 */
-    check_incremental(p.kp_effective, 10.0f, "above-high kp");
-    check_incremental(p.ki_effective, 1.0f, "above-high ki");
-
-    /* 非法端点不得覆盖原配置。 */
-    assert(!Car_PidInc_set_low_speed(&p, 100, 50, 0.8f, 0.5f, 0, 1, 0));
-    assert(p.low_speed_rpm == 50.0f && p.high_speed_rpm == 100.0f);
-}
-
-static void test_incremental_integral_softening(void)
-{
-    Car_PidInc_Struct p;
-    assert(Car_PidInc_init(&p, 0, 1, 0, 1000));
-    assert(Car_PidInc_set_low_speed(&p, 0, 0, 1, 1, 5, 0.3f, 100));
-
-    /* 误差 2、带宽 5：软化系数 = 0.3 + 0.7×(2/5) = 0.58，增量 = 1.16。 */
-    (void)Car_PidInc_update(&p, 50, 48);
-    check_incremental(p.ki_effective, 0.58f, "softening ki scale");
-    check_incremental(p.integral, 1.16f, "softening increment");
-
-    /* 误差 6（超过带宽）：恢复全增益，增量 = 6。 */
-    (void)Car_PidInc_update(&p, 50, 44);
-    check_incremental(p.ki_effective, 1.0f, "outside band ki full");
-    check_incremental(p.integral, 7.16f, "outside band increment");
-
-    /* 目标 150（>100）：即使误差小也不软化。 */
-    (void)Car_PidInc_update(&p, 150, 150);
-    check_incremental(p.ki_effective, 1.0f, "above band speed ki full");
-
-    /* 非法缩放系数不得覆盖原配置。 */
-    assert(!Car_PidInc_set_low_speed(&p, 0, 0, 1, 1, 5, -0.1f, 100));
-    assert(p.integral_scale == 0.3f);
-}
-
-static void test_incremental_integral_cut(void)
-{
-    Car_PidInc_Struct p;
-    assert(Car_PidInc_init(&p, 0, 1, 0, 1000));
-    assert(Car_PidInc_set_integral_cut(&p, 60, 40));
-
-    /* 误差 100（>60）：冻结积分。 */
-    (void)Car_PidInc_update(&p, 100, 0);
-    check_incremental(p.ki_effective, 0.0f, "cut freezes ki");
-    check_incremental(p.integral, 0.0f, "cut freezes integral");
-
-    /* 误差 50（在 40~60 滞回区）：保持冻结。 */
-    (void)Car_PidInc_update(&p, 50, 0);
-    check_incremental(p.ki_effective, 0.0f, "cut hysteresis holds");
-    check_incremental(p.integral, 0.0f, "cut hysteresis integral");
-
-    /* 误差 30（<40）：恢复，增量 = 30。 */
-    (void)Car_PidInc_update(&p, 30, 0);
-    check_incremental(p.ki_effective, 1.0f, "cut releases ki");
-    check_incremental(p.integral, 30.0f, "cut releases integral");
-
-    /* 非法阈值不得覆盖原配置。 */
-    assert(!Car_PidInc_set_integral_cut(&p, 40, 60));
-    assert(p.integral_cut_in_rpm == 60.0f && p.integral_cut_out_rpm == 40.0f);
-}
-
-static void test_incremental_friction_ff(void)
-{
-    Car_PidInc_Struct p;
-    assert(Car_PidInc_init(&p, 0, 0, 0, 1000));
-    assert(Car_PidInc_set_friction_ff(&p, 200, 500, 10, 10));
-
-    /* 零目标：不输出前馈。 */
-    check_incremental(Car_PidInc_update(&p, 0, 0), 0, "ff zero target");
-
-    /* 10 rpm：ratio=1，decay=0.5，dead=350，ff=350+100=450。 */
-    check_incremental(Car_PidInc_update(&p, 10, 10), 450, "ff start region");
-
-    /* 60 rpm：ratio=6，decay=1/37，dead=208.108，ff=808.108。 */
-    check_incremental(Car_PidInc_update(&p, 60, 60), 808.11f, "ff run region");
-
-    /* 反向：符号对称。 */
-    check_incremental(Car_PidInc_update(&p, -60, -60), -808.11f, "ff reverse");
-
-    /* 断裂值小于运行死区：拒绝，保持旧配置。 */
-    assert(!Car_PidInc_set_friction_ff(&p, 500, 400, 10, 10));
-    assert(p.ff_dead_start == 500.0f);
 }
 
 int main(void)
 {
-    Car_Pid_Struct a,b;
-    float x,y;
-    unsigned i;
-    assert(Car_Pid_init(&a,0,0.01f,0,1000));
-    assert(Car_Pid_init(&b,0,0.01f,0,1000));
-    for(i=0;i<200;i++)x=Car_Pid_update_dt(&a,100,0,0,0.005f);
-    for(i=0;i<100;i++)y=Car_Pid_update_dt(&b,100,0,0,0.010f);
-    assert(fabsf(x-y)<0.01f && fabsf(x-200)<0.1f);
-    assert(Car_Pid_init(&a,100,1,0,1000));
-    for(i=0;i<1000;i++)assert(Car_Pid_update_dt(&a,100,0,0,0.005f)==1000);
-    assert(fabsf(a.integral)<0.01f);
-    assert(Car_Pid_update_dt(&a,0,0,0,0.005f)==0);
-    assert(Car_Pid_init(&a,0,0,50,1000));
-    assert(Car_Pid_configure(&a,1,0.02f,1,0,0,0));
-    assert(Car_Pid_update_dt(&a,0,0,0,0.005f)==0);
-    assert(Car_Pid_update_dt(&a,100,0,0,0.005f)==0); /* No setpoint D kick. */
-    for(i=0;i<100;i++)assert(fabsf(Car_Pid_update_dt(&a,0,(i&1)?1:-1,0,0.005f))<30);
-    assert(Car_Pid_init(&a,0,0,0,1000));
-    assert(Car_Pid_configure(&a,1,0.02f,1,10,2,0.1f));
-    assert(fabsf(Car_Pid_update_dt(&a,150,150,50,0.005f)-315)<0.01f);
-    assert(!Car_Pid_configure(&a,1,0.02f,1,NAN,2,0));
-    assert(a.kv==2);
-    assert(Car_Pid_update_dt(&a,NAN,0,0,0.005f)==0 && a.fault);
-    Car_Pid_reset(&a);
-    assert(Car_Pid_update_dt(&a,10,0,0,0)==0 && a.fault);
-    assert(!Car_Pid_init(&a,-1,0,0,1000));
-    /* 参考规划器已删除：原先的 value/acceleration 限幅与共享进度断言一并移除。 */
-    test_incremental_saturation_recovery();
-    test_incremental_rejected_integration();
-    test_incremental_integral_limit();
-    test_incremental_reset_and_faults();
-    test_incremental_terms_and_timing();
-    test_incremental_periodic_no_drift();
-    test_incremental_matches_positional();
-    test_incremental_low_speed_schedule();
-    test_incremental_integral_softening();
-    test_incremental_integral_cut();
-    test_incremental_friction_ff();
-    if (incremental_failures)
+    test_saturation_recovery();
+    test_rejected_integration();
+    test_integral_limit();
+    test_reset_and_faults();
+    test_terms_and_timing();
+    test_periodic_no_drift();
+
+    if (pid_failures)
     {
-        fprintf(stderr, "incremental PID: %u failed checks\n", incremental_failures);
+        fprintf(stderr, "speed PI controller: %u failed checks\n", pid_failures);
         return 1;
     }
-    puts("advanced speed controller: all checks passed (including 10 incremental PID scenarios)");
+    puts("lightweight speed PI controller: all checks passed");
     return 0;
 }

@@ -63,6 +63,32 @@ int main() {
               "short disappearance allows the stable track to recover");
         for (int i = 0; i < c.maxMissedFrames + 1; ++i) miss = stabilizer.update(obstacle::detect(scene(), c));
         check(!miss.hasPrimary, "long disappearance removes stale track");
+
+        // 同一帧出现两个位置相近的同色候选时，只能有一条轨迹被延续，
+        // 否则另一条会被当成"再次命中"而虚增 hits（曾导致 1 帧就判稳定）。
+        {
+            obstacle::Stabilizer dup(c);
+            auto anchor = scene();
+            cv::circle(anchor, {320, 350}, 24, cv::Scalar(0, 220, 220), cv::FILLED);
+            (void)dup.update(obstacle::detect(anchor, c)); // 建立唯一轨迹，hits=1
+
+            // 手工构造两个相距 10 px 的黄色候选，二者都在关联距离内。
+            obstacle::Observation pair;
+            obstacle::Detection a;
+            a.color = obstacle::Color::Yellow; a.center = {320.f, 350.f}; a.bbox = {296, 326, 48, 48};
+            a.areaPx = 1800; a.circularity = 0.9; a.extent = 0.78; a.colorPurity = 0.99; a.confidence = 0.9;
+            obstacle::Detection b = a;
+            b.center = {330.f, 350.f};
+            pair.candidates = {a, b};
+            const auto merged = dup.update(pair);
+            // 只允许一条候选延续旧轨迹（hits=2），另一条必须新建（hits=1）。
+            check(merged.candidates.size() == 2, "two nearby same-colour candidates stay two tracks");
+            int maxHits = 0;
+            for (const auto& d : merged.candidates) maxHits = std::max(maxHits, d.hits);
+            check(maxHits == 2, "a single old track is advanced once per frame");
+            check(!merged.primary.stable || merged.primary.hits >= c.confirmationFrames,
+                  "stability never comes from duplicate hits on one track");
+        }
         std::cout << "All obstacle tests passed. Color thresholds need venue calibration.\n";
         return 0;
     } catch (const std::exception& e) { std::cerr << "FAIL: " << e.what() << '\n'; return 1; }

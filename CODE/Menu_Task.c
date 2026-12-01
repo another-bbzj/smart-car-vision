@@ -68,9 +68,9 @@ enum {
     NODE_LOOP_BASE    = NODE_SENSORS_BASE + 4,   /* 15：闭环子页入口第一项 */
     NODE_LEFT_BASE    = NODE_LOOP_BASE + 3,      /* 18：左轮速度环第一项 */
     NODE_RIGHT_BASE   = NODE_LEFT_BASE + 4,      /* 22：右轮速度环第一项 */
-    NODE_YAW_BASE     = NODE_RIGHT_BASE + 4,     /* 26：偏航率外环第一项 */
-    NODE_CURVE_BASE   = NODE_YAW_BASE + 3,       /* 29：曲率滤波第一项 */
-    MENU_NODE_COUNT   = NODE_CURVE_BASE + 10     /* 39：节点总数 */
+    NODE_YAW_BASE     = NODE_RIGHT_BASE + 4,     /* 26：角速度环第一项 */
+    NODE_CURVE_BASE   = NODE_YAW_BASE + 3,       /* 29：转向限幅第一项 */
+    MENU_NODE_COUNT   = NODE_CURVE_BASE + 3      /* 32：节点总数 */
 };
 
 static MenuNode s_nodes[MENU_NODE_COUNT] = {
@@ -80,8 +80,8 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"闭环",           MENU_LOOP,      0, NODE_LOOP_BASE,    3, 0, 0},
     {"左轮速度环",     MENU_LEFT_PID,  0, NODE_LEFT_BASE,    4, 0, 0},
     {"右轮速度环",     MENU_RIGHT_PID, 0, NODE_RIGHT_BASE,   4, 0, 0},
-    {"偏航率外环",     MENU_YAW,       0, NODE_YAW_BASE,     3, 0, 0},
-    {"曲率滤波",       MENU_CURVE,     0, NODE_CURVE_BASE,   10, 0, 0},
+    {"角速度环",       MENU_YAW,       0, NODE_YAW_BASE,     3, 0, 0},
+    {"转向限幅",       MENU_CURVE,     0, NODE_CURVE_BASE,   3, 0, 0},
     /* Race 项（7..10） */
     {"发车启动",       MENU_RACE, 0, 0, 0, 0, 0},
     {"比赛状态",       MENU_RACE, 1, 0, 0, 0, 0},
@@ -95,7 +95,7 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     /* 闭环子页入口（15..17） */
     {"左轮速度环",     MENU_LOOP, 0, 0, 0, 0, 0},
     {"右轮速度环",     MENU_LOOP, 1, 0, 0, 0, 0},
-    {"偏航率外环",     MENU_LOOP, 2, 0, 0, 0, 0},
+    {"角速度环",       MENU_LOOP, 2, 0, 0, 0, 0},
     /* 左轮速度环项（18..21） */
     {"比例 Kp",           MENU_LEFT_PID, 0, 0, 0, 0, 0},
     {"积分 Ki",           MENU_LEFT_PID, 1, 0, 0, 0, 0},
@@ -106,18 +106,11 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"积分 Ki",           MENU_RIGHT_PID, 1, 0, 0, 0, 0},
     {"微分 Kd",           MENU_RIGHT_PID, 2, 0, 0, 0, 0},
     {"保存参数到Flash",   MENU_RIGHT_PID, 3, 0, 0, 0, 0},
-    /* 偏航率外环项（26..28） */
-    {"外环开关",          MENU_YAW, YAW_ITEM_ENABLE, 0, 0, 0, 0},
+    /* 角速度环项（26..28） */
+    {"闭环开关",          MENU_YAW, YAW_ITEM_ENABLE, 0, 0, 0, 0},
     {"比例 Kp",           MENU_YAW, YAW_ITEM_KP,     0, 0, 0, 0},
     {"积分 Ki",           MENU_YAW, YAW_ITEM_KI,     0, 0, 0, 0},
-    /* 曲率滤波项（29..38） */
-    {"滤波开关",          MENU_CURVE, CURVE_ITEM_ENABLE,       0, 0, 0, 0},
-    {"直道时间常数",      MENU_CURVE, CURVE_ITEM_TAU_STRAIGHT, 0, 0, 0, 0},
-    {"中弯时间常数",      MENU_CURVE, CURVE_ITEM_TAU_MEDIUM,   0, 0, 0, 0},
-    {"急弯时间常数",      MENU_CURVE, CURVE_ITEM_TAU_SHARP,    0, 0, 0, 0},
-    {"中弯阈值κ1",        MENU_CURVE, CURVE_ITEM_KAPPA1,       0, 0, 0, 0},
-    {"急弯阈值κ2",        MENU_CURVE, CURVE_ITEM_KAPPA2,       0, 0, 0, 0},
-    {"曲率变化率",        MENU_CURVE, CURVE_ITEM_RATE,         0, 0, 0, 0},
+    /* 转向限幅项（29..31） */
     {"曲率限幅",          MENU_CURVE, CURVE_ITEM_LIMIT_KAPPA,  0, 0, 0, 0},
     {"角速度限幅",        MENU_CURVE, CURVE_ITEM_LIMIT_OMEGA,  0, 0, 0, 0},
     {"保存参数到Flash",   MENU_CURVE, CURVE_ITEM_SAVE,         0, 0, 0, 0},
@@ -308,7 +301,7 @@ void Menu_Init(MenuState *m)
     m->race_rpm = TRACK_DEFAULT_RPM;
     m->params_status = PARAMS_DEFAULTS;
     Track_CurveDefaults(&m->curve);
-    m->curve_enable = 1U;                              /* 默认启用曲率滤波 */
+    m->curve_enable = 0U;                              /* 曲率滤波已删除，固定直通 */
 }
 
 /* 视觉功能是否编译进固件：关闭视觉时不允许“预备”，也不能发车。 */
@@ -420,64 +413,28 @@ static uint8_t yaw_apply(Car_Core *car, unsigned item, unsigned candidate)
     return result == 0U ? FB_APPLIED : (result == 1U ? FB_STOP : FB_INVALID);
 }
 
-/* 曲率参数项当前值：τ 单位 ms，κ 与变化率单位 0.001。 */
+/* 转向限幅项当前值：单位 0.001（曲率 /m，角速度 rad/s）。 */
 static unsigned curve_value(const TrackCurveParams *c, unsigned item)
 {
     switch (item) {
-    case CURVE_ITEM_TAU_STRAIGHT: return c->tau_straight_ms;
-    case CURVE_ITEM_TAU_MEDIUM:   return c->tau_medium_ms;
-    case CURVE_ITEM_TAU_SHARP:    return c->tau_sharp_ms;
-    case CURVE_ITEM_KAPPA1:       return c->kappa1_milli;
-    case CURVE_ITEM_KAPPA2:       return c->kappa2_milli;
-    case CURVE_ITEM_RATE:         return c->rate_milli;
     case CURVE_ITEM_LIMIT_KAPPA:  return c->curve_limit_milli;
     case CURVE_ITEM_LIMIT_OMEGA:  return c->omega_limit_milli;
     default:                      return 0U;
     }
 }
 
-/*
- * 曲率参数步进：时间常数 5 ms/20 ms，阈值 0.05/0.20 /m，变化率 5.0/10.0 /m/s。
- * κ1 的上限受 κ2 约束、κ2 的下限受 κ1 约束，避免出现“中弯阈值高于急弯”的
- * 非法组合。
- */
+/* 转向限幅步进：单按 0.10、连发 0.50。 */
 static unsigned curve_step(const MenuState *m, unsigned item, unsigned current,
                            uint8_t key_id, uint8_t key_type)
 {
-    unsigned lo = 5U, hi = 500U;
-    unsigned step = key_type == KEY_EVENT_REPEAT ? 20U : 5U;
+    unsigned lo = TRACK_CURVE_LIMIT_MIN_MILLI;
+    unsigned hi = TRACK_CURVE_LIMIT_MAX_MILLI;
+    unsigned step = key_type == KEY_EVENT_REPEAT ? 500U : 100U;
 
-    if (item == CURVE_ITEM_ENABLE) {
-        return key_id == KEY_UP ? 1U : 0U;
-    }
-    switch (item) {
-    case CURVE_ITEM_KAPPA1:
-        lo = 50U;
-        hi = m->curve.kappa2_milli > 51U ? (unsigned)m->curve.kappa2_milli - 1U : 50U;
-        step = key_type == KEY_EVENT_REPEAT ? 200U : 50U;
-        break;
-    case CURVE_ITEM_KAPPA2:
-        lo = (unsigned)m->curve.kappa1_milli + 1U;
-        hi = 20000U;
-        step = key_type == KEY_EVENT_REPEAT ? 200U : 50U;
-        break;
-    case CURVE_ITEM_RATE:
-        lo = 1000U;
-        hi = 65535U;
-        step = key_type == KEY_EVENT_REPEAT ? 10000U : 5000U;
-        break;
-    case CURVE_ITEM_LIMIT_KAPPA:
-        lo = TRACK_CURVE_LIMIT_MIN_MILLI;
-        hi = TRACK_CURVE_LIMIT_MAX_MILLI;
-        step = key_type == KEY_EVENT_REPEAT ? 500U : 100U;
-        break;
-    case CURVE_ITEM_LIMIT_OMEGA:
+    (void)m;
+    if (item == CURVE_ITEM_LIMIT_OMEGA) {
         lo = TRACK_OMEGA_LIMIT_MIN_MILLI;
         hi = TRACK_OMEGA_LIMIT_MAX_MILLI;
-        step = key_type == KEY_EVENT_REPEAT ? 500U : 100U;
-        break;
-    default:
-        break;
     }
     if (current < lo) current = lo;
     if (current > hi) current = hi;
@@ -485,52 +442,22 @@ static unsigned curve_step(const MenuState *m, unsigned item, unsigned current,
     return current < lo + step ? lo : current - step;
 }
 
-/* 把编辑值写回 menu.curve；跨字段合法性在提交时再检查一次。 */
+/* 把转向限幅编辑值写回 menu.curve。 */
 static int curve_apply(MenuState *m, unsigned item, unsigned value)
 {
     TrackCurveParams *c = &m->curve;
 
-    if (item == CURVE_ITEM_ENABLE) {
-        if (value > 1U) return 0;
-        m->curve_enable = (uint8_t)value;
+    if (item == CURVE_ITEM_LIMIT_KAPPA) {
+        if (value < TRACK_CURVE_LIMIT_MIN_MILLI || value > TRACK_CURVE_LIMIT_MAX_MILLI) return 0;
+        c->curve_limit_milli = (uint16_t)value;
         return 1;
     }
-    switch (item) {
-    case CURVE_ITEM_TAU_STRAIGHT:
-    case CURVE_ITEM_TAU_MEDIUM:
-    case CURVE_ITEM_TAU_SHARP:
-        if (value < 5U || value > 500U) return 0;
-        break;
-    case CURVE_ITEM_KAPPA1:
-        if (value < 50U || value > 5000U || value >= c->kappa2_milli) return 0;
-        break;
-    case CURVE_ITEM_KAPPA2:
-        if (value <= c->kappa1_milli || value > 20000U) return 0;
-        break;
-    case CURVE_ITEM_RATE:
-        if (value < 1000U) return 0;
-        break;
-    case CURVE_ITEM_LIMIT_KAPPA:
-        if (value < TRACK_CURVE_LIMIT_MIN_MILLI || value > TRACK_CURVE_LIMIT_MAX_MILLI) return 0;
-        break;
-    case CURVE_ITEM_LIMIT_OMEGA:
+    if (item == CURVE_ITEM_LIMIT_OMEGA) {
         if (value < TRACK_OMEGA_LIMIT_MIN_MILLI || value > TRACK_OMEGA_LIMIT_MAX_MILLI) return 0;
-        break;
-    default:
-        return 0;
+        c->omega_limit_milli = (uint16_t)value;
+        return 1;
     }
-    switch (item) {
-    case CURVE_ITEM_TAU_STRAIGHT: c->tau_straight_ms = (uint16_t)value; break;
-    case CURVE_ITEM_TAU_MEDIUM:   c->tau_medium_ms = (uint16_t)value; break;
-    case CURVE_ITEM_TAU_SHARP:    c->tau_sharp_ms = (uint16_t)value; break;
-    case CURVE_ITEM_KAPPA1:       c->kappa1_milli = (uint16_t)value; break;
-    case CURVE_ITEM_KAPPA2:       c->kappa2_milli = (uint16_t)value; break;
-    case CURVE_ITEM_RATE:         c->rate_milli = (uint16_t)value; break;
-    case CURVE_ITEM_LIMIT_KAPPA:  c->curve_limit_milli = (uint16_t)value; break;
-    case CURVE_ITEM_LIMIT_OMEGA:  c->omega_limit_milli = (uint16_t)value; break;
-    default:                      return 0;
-    }
-    return 1;
+    return 0;
 }
 
 /*
@@ -843,9 +770,7 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
                 if (rpm_page) {
                     m->candidate = Menu_GetRaceRpm(m);
                 } else if (curve_page && item < CURVE_ITEM_SAVE) {
-                    m->candidate = (item == CURVE_ITEM_ENABLE)
-                                 ? (unsigned)m->curve_enable
-                                 : curve_value(&m->curve, item);
+                    m->candidate = curve_value(&m->curve, item);
                 } else if (pid && item < 3U) {
                     Car_PidInc_Struct *p = &car->pid_speed[m->group - MENU_LEFT_PID];
                     float gains[] = {p->kp, p->ki, p->kd};
@@ -949,6 +874,15 @@ void Menu_ShowResult(MenuState *m)
     menu_sanitize(m);
 }
 
+/* 屏幕浮点显示夹紧：过滤 NaN/Inf 并限制位数，保证整行不超过 32 半角列。 */
+static float clamp_display(float val, float lim)
+{
+    if (!isfinite(val)) return 0.0f;
+    if (val > lim) return lim;
+    if (val < -lim) return -lim;
+    return val;
+}
+
 /*
  * 函数名称：Menu_DrawRow
  * 函数功能：按当前快照画第 row 行（0..9）。
@@ -1015,8 +949,6 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             snprintf(s,sizeof s,"OK清空 上下翻页  返回");
         } else if (group == MENU_RACE && item == 0U) {
             snprintf(s,sizeof s,"上下调RPM  OK发车  返回");
-        } else if (group == MENU_CURVE && item == CURVE_ITEM_ENABLE) {
-            snprintf(s,sizeof s,"上下选择  OK应用  返回放弃");
         } else if ((group == MENU_RACE && item == 3U) ||
                    (is_pid_group(group) && item < 3U) ||
                    (group == MENU_YAW) ||
@@ -1072,10 +1004,25 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             snprintf(s,sizeof s,"OK进入子页");
         } else if (depth == 1U && group == MENU_LOOP && row == 6U) {
             style = UI_STYLE_HINT;
-            snprintf(s,sizeof s,"偏航率: 开关 Kp Ki");
+            snprintf(s,sizeof s,"角速度: 开关 Kp Ki");
         } else if (depth == 0U && row == 5U) {
-            style = UI_STYLE_HINT;
-            snprintf(s,sizeof s,"闭环: 左轮/右轮/偏航率");
+            /* 首页第 5 行：开机/复位后直接显示 MPU6050 2 秒校零进度与 Z 轴角度/角速度。 */
+            if (!v->imu_present) {
+                style = UI_STYLE_WARN;
+                snprintf(s,sizeof s,"MPU6050不可用");
+            } else if (v->samples < GYRO_BIAS_SAMPLES) {
+                style = UI_STYLE_WARN;
+                snprintf(s,sizeof s,"MPU校零 %u/%u",
+                         (unsigned)v->samples,(unsigned)GYRO_BIAS_SAMPLES);
+            } else if (v->gyro_ok) {
+                float ang = clamp_display(v->gyro_angle_deg, 9999.9f);
+                float dps = clamp_display(v->gyro_dps, 999.9f);
+                style = UI_STYLE_GOOD;
+                snprintf(s,sizeof s,"Z角:%+.1fdeg %+.1fd/s",(double)ang,(double)dps);
+            } else {
+                style = UI_STYLE_WARN;
+                snprintf(s,sizeof s,"陀螺仪过期/不可用");
+            }
         } else if (depth == 0U && row == 6U) {
             /* 顶层 4 组占第 1..4 行；摄像头与香橙派共用第 6 行，蓝牙保留第 7 行。
              * 摄像头由 TYPE=3 状态帧报告，不依赖比赛会话；没有状态帧但道路帧
@@ -1276,7 +1223,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         if (status >= (unsigned)(sizeof messages / sizeof messages[0])) {
             status = (unsigned)PARAMS_ERROR;
         }
-        if (row == 2) snprintf(s,sizeof s,"保存增益/曲率/限幅/开关");
+        if (row == 2) snprintf(s,sizeof s,"保存增益/限幅/开关");
         if (row == 3) {
             style = (status == (unsigned)PARAMS_ERROR || status == (unsigned)PARAMS_INVALID)
                     ? UI_STYLE_WARN : UI_STYLE_NORMAL;
@@ -1292,56 +1239,29 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                      (start == START_RESULT ? "请等待数独求解完成" : "请停车并保持轮静止"));
         }
         if (row == 6) snprintf(s,sizeof s,"仅保存已按OK生效的参数");
-    } else if (group == MENU_CURVE && item == CURVE_ITEM_ENABLE) {
-        if (row == 2) snprintf(s,sizeof s,"当前 %s", m->curve_enable ? "开启" : "关闭");
-        if (row == 3) {
-            style = UI_STYLE_EDIT;
-            snprintf(s,sizeof s,"编辑 %s", m->candidate ? "开启" : "关闭");
-        }
-        if (row == 4) snprintf(s,sizeof s,"上下选择  OK应用");
-        if (row == 6) snprintf(s,sizeof s,"%s",m->feedback == FB_APPLIED ? "已生效" :
-                               (v->state != CAR_STOP || m->feedback == FB_STOP ? "请先停车再应用" :
-                               (m->feedback == FB_INVALID ? "参数无效" : "按返回键放弃修改")));
-        if (row == 7) snprintf(s,sizeof s,"开关随保存页写入Flash");
     } else if (group == MENU_CURVE && item < CURVE_ITEM_SAVE) {
         unsigned cur = curve_value(&m->curve, item);
         unsigned edit = m->candidate ? m->candidate : cur;
 
         if (row == 2) {
-            if (item <= CURVE_ITEM_TAU_SHARP)
-                snprintf(s,sizeof s,"当前 %u ms",cur);
-            else if (item == CURVE_ITEM_RATE)
-                snprintf(s,sizeof s,"当前 %.1f /m/s",cur / 1000.0);
-            else if (item == CURVE_ITEM_LIMIT_OMEGA)
+            if (item == CURVE_ITEM_LIMIT_OMEGA)
                 snprintf(s,sizeof s,"当前 %.2f rad/s",cur / 1000.0);
             else
                 snprintf(s,sizeof s,"当前 %.2f /m",cur / 1000.0);
         }
         if (row == 3) {
             style = UI_STYLE_EDIT;
-            if (item <= CURVE_ITEM_TAU_SHARP)
-                snprintf(s,sizeof s,"编辑 %u ms",edit);
-            else if (item == CURVE_ITEM_RATE)
-                snprintf(s,sizeof s,"编辑 %.1f /m/s",edit / 1000.0);
-            else if (item == CURVE_ITEM_LIMIT_OMEGA)
+            if (item == CURVE_ITEM_LIMIT_OMEGA)
                 snprintf(s,sizeof s,"编辑 %.2f rad/s",edit / 1000.0);
             else
                 snprintf(s,sizeof s,"编辑 %.2f /m",edit / 1000.0);
         }
         if (row == 4) snprintf(s,sizeof s,"上下调节 OK应用 返回放弃");
         if (row == 5) {
-            if (item == CURVE_ITEM_KAPPA1)
-                snprintf(s,sizeof s,"范围 0.05..%.2f /m",(m->curve.kappa2_milli - 1U) / 1000.0);
-            else if (item == CURVE_ITEM_KAPPA2)
-                snprintf(s,sizeof s,"范围 %.2f..20.00 /m",(m->curve.kappa1_milli + 1U) / 1000.0);
-            else if (item == CURVE_ITEM_RATE)
-                snprintf(s,sizeof s,"范围 1.0..65.5 /m/s");
-            else if (item == CURVE_ITEM_LIMIT_KAPPA)
-                snprintf(s,sizeof s,"范围 1.00..25.00 /m");
-            else if (item == CURVE_ITEM_LIMIT_OMEGA)
+            if (item == CURVE_ITEM_LIMIT_OMEGA)
                 snprintf(s,sizeof s,"范围 1.00..25.00 rad/s");
             else
-                snprintf(s,sizeof s,"范围 5..500 ms");
+                snprintf(s,sizeof s,"范围 1.00..25.00 /m");
         }
         if (row == 6) snprintf(s,sizeof s,"%s",m->feedback == FB_APPLIED ? "已生效" :
                                (m->feedback == FB_STOP || v->state != CAR_STOP) ? "请先停车再应用" :
@@ -1404,11 +1324,33 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             snprintf(s,sizeof s,"%s %6.1f %6.1f %6.1f", w ? "右" : "左",v->reference[w],v->speed[w],v->pwm[w]);
         }
     } else if (item == 1U) {
-        if (row == 2) snprintf(s,sizeof s,"%s",!v->imu_present ? "MPU6050不可用" :
-                               (v->samples < 100 ? "校零中: 请保持静止" : (v->gyro_ok ? "陀螺仪数据正常" : "陀螺仪过期/不可用")));
-        if (row == 3) snprintf(s,sizeof s,"零偏采样 %u/100",(unsigned)v->samples);
-        if (row == 4 && v->samples == 100) snprintf(s,sizeof s,"Z轴零偏 %+.2f deg/s",v->bias_dps);
-        if (row == 5 && v->gyro_ok) snprintf(s,sizeof s,"Z轴速率 %+.2f deg/s",v->gyro_dps);
+        if (row == 2) {
+            style = (!v->imu_present || v->samples < GYRO_BIAS_SAMPLES || !v->gyro_ok)
+                    ? UI_STYLE_WARN : UI_STYLE_GOOD;
+            snprintf(s,sizeof s,"%s",!v->imu_present ? "MPU6050不可用" :
+                     (v->samples < GYRO_BIAS_SAMPLES ? "校零中: 请保持静止" :
+                      (v->gyro_ok ? "陀螺仪数据正常" : "陀螺仪过期/不可用")));
+        }
+        if (row == 3) {
+            snprintf(s,sizeof s,"零偏采样 %u/%u",
+                     (unsigned)v->samples,(unsigned)GYRO_BIAS_SAMPLES);
+        }
+        if (row == 4 && v->samples >= GYRO_BIAS_SAMPLES) {
+            float bias = clamp_display(v->bias_dps, 999.999f);
+            snprintf(s,sizeof s,"Z轴零偏 %+.3f deg/s",(double)bias);
+        }
+        if (row == 5 && v->gyro_ok) {
+            float dps = clamp_display(v->gyro_dps, 9999.99f);
+            snprintf(s,sizeof s,"Z轴速率 %+.2f deg/s",(double)dps);
+        }
+        if (row == 6 && v->gyro_ok) {
+            float ang = clamp_display(v->gyro_angle_deg, 9999.99f);
+            snprintf(s,sizeof s,"Z轴角度 %+.2f deg",(double)ang);
+        }
+        if (row == 7) {
+            style = UI_STYLE_HINT;
+            snprintf(s,sizeof s,"复位自动校零(2s)");
+        }
     } else if (!v->fresh) {
         if (row == 2) snprintf(s,sizeof s,"无新鲜视觉帧");
     } else {

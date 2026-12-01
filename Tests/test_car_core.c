@@ -216,6 +216,57 @@ static void test_open_loop(void)
     assert(c.state == CAR_FAULT && c.fault == CAR_DIRECTION_FAULT);
 }
 
+/* 解耦模式：平均速度环 PI + 陀螺直出差速 PWM，含转向优先防饱和与前进防内轮倒转。 */
+static void test_decoupled_avg_speed_and_turn_pwm(void)
+{
+    Car_Core c;
+    const float ref_rpm[2] = {200.0f, 400.0f};
+    float avg_out, diff_out;
+
+    Car_Init(&c);
+    /* 修改左右轮速度环增益时，平均速度环 pid_avg 必须同步为均值。 */
+    assert(Car_SetPid(&c, 0U, 8.0f, 0.6f, 0.0f) == 0U);
+    assert(Car_SetPid(&c, 1U, 12.0f, 1.0f, 0.0f) == 0U);
+    assert(fabsf(c.pid_avg.kp - 10.0f) < 1e-4f);
+    assert(fabsf(c.pid_avg.ki - 0.8f) < 1e-4f);
+
+    /* 中速巡航 + 差速 PWM：输出严格满足 L = base - turn, R = base + turn。 */
+    assert(Car_StartRace(&c));
+    Car_RaceDirect(&c, 300.0f, 1000.0f, ref_rpm);
+    Car_Tick(&c, 11, 11); /* 两轮约 300 rpm，avg_speed 接近目标 */
+    avg_out = 0.5f * (c.output[0] + c.output[1]);
+    diff_out = c.output[1] - c.output[0];
+    assert(avg_out > 2500.0f && avg_out < 7000.0f);
+    assert(fabsf(diff_out - 2000.0f) < 1.0f);
+    assert(c.output[0] >= 0.0f && c.output[1] > c.output[0]);
+
+    /* 高速外轮触顶：转向优先防饱和，平移 base 以保留完整 2*turn 差速力矩。 */
+    Car_Init(&c);
+    assert(Car_StartRace(&c));
+    Car_RaceDirect(&c, 800.0f, 3000.0f, ref_rpm);
+    Car_Tick(&c, 0, 0); /* pwm_base 顶到 9000 -> 平移到 6000，L=3000, R=9000 */
+    assert(fabsf(c.output[1] - BOARD_PWM_LIMIT) < 1.0f);
+    assert(fabsf((c.output[1] - c.output[0]) - 6000.0f) < 1.0f);
+    assert(c.output[0] >= 0.0f);
+
+    /* 低速轻度越零死区（< 300 PWM）：内轮钳到 0，防止方向脚高频翻转抖动。 */
+    Car_Init(&c);
+    assert(Car_StartRace(&c));
+    Car_RaceDirect(&c, 50.0f, 1250.0f, ref_rpm);
+    Car_Tick(&c, 2, 2);
+    assert(fabsf(c.output[0]) < 1e-4f && c.output[1] > 1500.0f);
+
+    /* 低速急弯大差速：越零超过死区后允许内轮主动反刹（受 TASK_INNER_REV_MAX_PWM 约束）。 */
+    Car_RaceDirect(&c, 50.0f, 4000.0f, ref_rpm);
+    Car_Tick(&c, 2, 2);
+    assert(c.output[0] < -500.0f && c.output[0] >= -TASK_INNER_REV_MAX_PWM - 1.0f && c.output[1] > 3000.0f);
+
+    /* 零目标零差速：立即归零并复位 pid_avg。 */
+    Car_RaceDirect(&c, 0.0f, 0.0f, ref_rpm);
+    Car_Tick(&c, 0, 0);
+    assert(c.output[0] == 0.0f && c.output[1] == 0.0f && c.pid_avg.integral == 0.0f);
+}
+
 int main(void)
 {
     Car_Core c;
@@ -223,6 +274,7 @@ int main(void)
     test_open_loop();
     test_auto_launch_command();
     test_yaw_command();
+    test_decoupled_avg_speed_and_turn_pwm();
     { const unsigned char *p=(const unsigned char *)"123456789"; unsigned char crc=0;
       while(*p) { crc=Car_Crc8(crc,*p++); }
       assert(crc==0xf4); }
@@ -312,8 +364,8 @@ int main(void)
     Car_Init(&c);
     c.pid_speed[0].ks = 0.0f;
     c.pid_speed[1].ks = 0.0f;
-    c.pid_speed[0].ff_model = 0;
-    c.pid_speed[1].ff_model = 0;
+    c.pid_speed[0].kv = 0.0f;
+    c.pid_speed[1].kv = 0.0f;
     command(&c,1,0,0); wheels(&c,90,90);
     { int i; for(i=0;i<100;i++) {
         if(i%20==0) command(&c,5,0,0);

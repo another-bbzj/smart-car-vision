@@ -181,6 +181,7 @@ static void execute(Car_Core *c)
             }
 
             Car_OpenLoopClear(c);
+            c->direct_mix = 0U;          /* 蓝牙手动双轮调速退出解耦模式 */
             c->bench_enable = 0U;        /* 正常轮速命令优先，退出台架 */
             c->bench_lease_ms = 0U;
             c->web_auto_launch = 0U;     /* 手动轮速命令取消自动发车预备 */

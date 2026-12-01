@@ -4,23 +4,28 @@
  * ============================================================================
  * 模块功能
  * ----------------------------------------------------------------------------
- * MPU6050 的 Z 轴角速度读取与零偏标定：
- *   1. Gyro_Init()  ：初始化器件，记录在位标志；
- *   2. Gyro_Poll()  ：主循环里每 10 ms 读一次，前 100 个静止样本求零偏，
- *                     之后把去零偏的角速度写进快照（临界区保护）；
- *   3. Gyro_*()     ：给控制中断/菜单提供只读快照。
+ * MPU6050 的 Z 轴角速度读取、每次复位 2 秒高精度零偏标定与 Z 轴角度积分：
+ *   1. Gyro_Init()  ：初始化器件，清零标定状态与 Z 轴角度，记录在位标志；
+ *   2. Gyro_Poll()  ：标定阶段主循环以 1 kHz（1 ms）丢弃 25 个唤醒预热样本后
+ *                     采满 2000 个静止样本（约 2.0 s），用 double 累加求精确零偏；
+ *                     完成后切回 200 Hz（5 ms）去零偏输出并做梯形积分得 Z 轴角度；
+ *   3. Gyro_*()     ：给控制中断/菜单提供原子快照。
  *
  * 为什么标定要求“车静止”：
  *   零偏是静止时的读数均值。标定期间车身一动，均值里就混进真实角速度，
- *   整段比赛的 yaw 都会漂，所以一动就清零重来。
+ *   整段比赛的 yaw 都会漂，所以相对均值跳动超限或车轮转动就清零重来。
  *
  * 函数列表
- *   void    Gyro_Init(void)
- *   void    Gyro_Poll(uint8_t chassis_still)
- *   uint8_t Gyro_Present(void)
- *   uint8_t Gyro_Fresh(void)
- *   float   Gyro_RateRad(void)
- *   float   Gyro_BiasRad(void)
+ *   void     Gyro_Init(void)
+ *   void     Gyro_Poll(uint8_t chassis_still)
+ *   uint8_t  Gyro_Present(void)
+ *   uint8_t  Gyro_Fresh(void)
+ *   float    Gyro_RateRad(void)
+ *   float    Gyro_AngleRad(void)
+ *   float    Gyro_AngleDeg(void)
+ *   void     Gyro_ResetAngle(void)
+ *   unsigned Gyro_Samples(void)
+ *   float    Gyro_BiasRad(void)
  * ============================================================================
  */
 #include "NEUQ_lib_include.h"
@@ -28,47 +33,68 @@
 #include "Drv_Gyro.h"
 #include <math.h>
 
+#define GYRO_DEG_TO_RAD_D   0.017453292519943295
+#define GYRO_RAD_TO_DEG_F   57.2957795f
+
 /* 1 表示 MPU6050 初始化成功。 */
 static uint8_t s_present;
 
-/* 1 表示 s_rate 是有效快照（控制中断读它）。 */
+/* 1 表示 s_rate / s_angle_out 是有效快照（控制中断和菜单读它）。 */
 static volatile uint8_t s_valid;
 
-/* 去零偏后的 Z 轴角速度，rad/s；由主循环写、控制中断读。 */
+/* 去零偏后的 Z 轴角速度（rad/s，无死区）和 Z 轴角度快照（rad）。 */
 static volatile float s_rate;
+static volatile float s_angle_out;
 
 /* 快照时间，单位毫秒。 */
 static volatile uint32_t s_stamp;
 
-/* 零偏估计，rad/s。 */
-static float s_bias;
+/* 双精度零偏估计、标定样本和与角度积分器（避免 2000 样本累加与长时间积分舍入误差）。 */
+static double s_bias;
+static double s_sum;
+static double s_angle_rad;
+static double s_prev_angle_rate;
 
-/* 已累计的标定样本数与样本和。 */
+/* 预热计数与已累计的标定样本数。 */
+static unsigned s_warmup;
 static unsigned s_samples;
-static float s_sum;
 
-/* 上一次采样时间，单位毫秒（仅主循环访问）。 */
+/* 上一次采样与角度积分时间，单位毫秒（仅主循环访问）。 */
 static uint32_t s_last_ms;
+static uint32_t s_angle_stamp_ms;
 
 /*
  * 函数名称：Gyro_Init
- * 函数功能：初始化 MPU6050 并记录在位标志。
+ * 函数功能：初始化 MPU6050 并复位标定状态与 Z 轴角度。
  * 参数说明：无。
  * 返回参数：无。
- * 备注信息：必须在 I²C 初始化之后调用；失败不影响其他模块启动。
+ * 备注信息：必须在 I²C 初始化之后调用；每次 MCU 复位调用一次，自动执行
+ *           2 秒 2000 样本静止校零；失败不影响其他模块启动。
  */
 void Gyro_Init(void)
 {
+    uint32_t now;
+
     s_present = NEUQ_MPU6050_init();
-    s_valid = 0;
-    s_samples = 0;
-    s_sum = 0.0f;
-    s_bias = 0.0f;
+    now = HAL_GetTick();
+    s_valid = 0U;
+    s_rate = 0.0f;
+    s_angle_out = 0.0f;
+    s_stamp = 0U;
+    s_bias = 0.0;
+    s_sum = 0.0;
+    s_angle_rad = 0.0;
+    s_prev_angle_rate = 0.0;
+    s_warmup = 0U;
+    s_samples = 0U;
+    s_last_ms = now;
+    s_angle_stamp_ms = now;
 }
 
 /*
  * 函数名称：Gyro_Poll
- * 函数功能：读一次 Z 轴角速度；标定阶段累计静止样本求零偏。
+ * 函数功能：读一次 Z 轴角速度；标定阶段以 1 kHz 累计 2000 个静止样本求零偏，
+ *           标定完成后以 200 Hz 输出去零偏角速度并梯形积分 Z 轴角度。
  * 参数说明：chassis_still —— 1 表示整车静止。
  * 返回参数：无。
  * 备注信息：读数失败把 s_valid 清零（数据过期），巡线自动退回轮速推算；
@@ -77,10 +103,13 @@ void Gyro_Init(void)
 void Gyro_Poll(uint8_t chassis_still)
 {
     uint8_t raw[2];          /* 原始高/低字节 */
-    float rate;              /* 本次读数，rad/s */
+    int16_t raw_z;           /* 有符号 16 位原始 Z 轴读数 */
+    double rate;             /* 本次双精度读数，rad/s */
+    float rate_f;            /* 本次单精度读数，供静止门限判断 */
     uint32_t now = HAL_GetTick();
+    uint32_t poll_ms = (s_samples < GYRO_BIAS_SAMPLES) ? GYRO_CALIB_POLL_MS : GYRO_POLL_MS;
 
-    if (!s_present || now - s_last_ms < GYRO_POLL_MS)
+    if (!s_present || (uint32_t)(now - s_last_ms) < poll_ms)
     {
         return;
     }
@@ -89,36 +118,78 @@ void Gyro_Poll(uint8_t chassis_still)
     if (!NEUQ_Hard_IIC_read_8bit_reg(MPU6050_HARD_IIC_USE, MPU6050_ADDR,
                                      MPU6050_GYRO_ZOUT_H, raw, 2))
     {
-        s_valid = 0;
+        s_valid = 0U;
+        s_prev_angle_rate = 0.0;
+        s_angle_stamp_ms = now;
         return;
     }
 
-    rate = GYRO_SIGN * MPU6050_gyro_transition((int16_t)((raw[0] << 8) | raw[1]))
-         * 0.017453293f;
+    raw_z = (int16_t)(((uint16_t)raw[0] << 8) | (uint16_t)raw[1]);
+    rate = (double)GYRO_SIGN * (double)MPU6050_gyro_transition(raw_z) * GYRO_DEG_TO_RAD_D;
+    rate_f = (float)rate;
 
-    /* 标定阶段：只有静止且角速度足够小才累计样本。 */
+    /* 标定阶段：先丢弃唤醒初期预热样本，再采满 2000 个静止样本（约 2.0 s）。 */
     if (s_samples < GYRO_BIAS_SAMPLES)
     {
-        if (!chassis_still || fabsf(rate) > GYRO_STILL_RATE_RAD_S)
+        if (!chassis_still || fabsf(rate_f) > GYRO_STILL_ABS_MAX_RAD_S)
         {
-            s_samples = 0;
-            s_sum = 0.0f;
+            s_warmup = 0U;
+            s_samples = 0U;
+            s_sum = 0.0;
             return;
         }
+        if (s_warmup < GYRO_WARMUP_SAMPLES)
+        {
+            s_warmup++;
+            return;
+        }
+        if (s_samples > 0U &&
+            fabsf(rate_f - (float)(s_sum / (double)s_samples)) > GYRO_STILL_RATE_RAD_S)
+        {
+            s_samples = 0U;
+            s_sum = 0.0;
+            return;
+        }
+
         s_sum += rate;
         if (++s_samples == GYRO_BIAS_SAMPLES)
         {
-            s_bias = s_sum / (float)GYRO_BIAS_SAMPLES;
+            uint32_t mask = __get_PRIMASK();
+            s_bias = s_sum / (double)GYRO_BIAS_SAMPLES;
+            s_angle_rad = 0.0;
+            s_prev_angle_rate = 0.0;
+            s_angle_stamp_ms = now;
+            __disable_irq();
+            s_rate = 0.0f;
+            s_angle_out = 0.0f;
+            s_stamp = now;
+            s_valid = 1U;
+            __set_PRIMASK(mask);
         }
         return;
     }
 
+    /* 常规运行：双精度扣零偏；控制角速度保持零死区线性，显示角度做带微死区梯形积分。 */
     {
-        uint32_t mask = __get_PRIMASK();
+        double corrected = rate - s_bias;
+        double rate_for_angle = (fabs(corrected) < (double)GYRO_ANGLE_DEADBAND_RAD_S)
+                                ? 0.0 : corrected;
+        uint32_t dt_ms = (uint32_t)(now - s_angle_stamp_ms);
+        uint32_t mask;
+
+        if (dt_ms > 0U && dt_ms <= 100U)
+        {
+            s_angle_rad += 0.5 * (s_prev_angle_rate + rate_for_angle) * ((double)dt_ms * 0.001);
+        }
+        s_prev_angle_rate = rate_for_angle;
+        s_angle_stamp_ms = now;
+
+        mask = __get_PRIMASK();
         __disable_irq();
-        s_rate = rate - s_bias;
+        s_rate = (float)corrected;
+        s_angle_out = (float)s_angle_rad;
         s_stamp = now;
-        s_valid = 1;
+        s_valid = 1U;
         __set_PRIMASK(mask);
     }
 }
@@ -142,18 +213,57 @@ uint8_t Gyro_Present(void)
  */
 uint8_t Gyro_Fresh(void)
 {
-    return (s_valid && (HAL_GetTick() - s_stamp) <= GYRO_STALE_MS) ? 1U : 0U;
+    return (s_valid && (uint32_t)(HAL_GetTick() - s_stamp) <= GYRO_STALE_MS) ? 1U : 0U;
 }
 
 /*
  * 函数名称：Gyro_RateRad
- * 函数功能：取去零偏后的 Z 轴角速度。
+ * 函数功能：取去零偏后的 Z 轴角速度（无死区）。
  * 参数说明：无。
  * 返回参数：rad/s，逆时针为正。
  */
 float Gyro_RateRad(void)
 {
     return s_rate;
+}
+
+/*
+ * 函数名称：Gyro_AngleRad
+ * 函数功能：取标定完成后的 Z 轴累计角度（弧度）。
+ * 参数说明：无。
+ * 返回参数：rad，逆时针为正。
+ */
+float Gyro_AngleRad(void)
+{
+    return s_angle_out;
+}
+
+/*
+ * 函数名称：Gyro_AngleDeg
+ * 函数功能：取标定完成后的 Z 轴累计角度（角度）。
+ * 参数说明：无。
+ * 返回参数：deg，逆时针为正。
+ */
+float Gyro_AngleDeg(void)
+{
+    return s_angle_out * GYRO_RAD_TO_DEG_F;
+}
+
+/*
+ * 函数名称：Gyro_ResetAngle
+ * 函数功能：把 Z 轴累计角度清零（不重新标定零偏）。
+ * 参数说明：无。
+ * 返回参数：无。
+ */
+void Gyro_ResetAngle(void)
+{
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    s_angle_rad = 0.0;
+    s_prev_angle_rate = 0.0;
+    s_angle_out = 0.0f;
+    s_angle_stamp_ms = HAL_GetTick();
+    __set_PRIMASK(mask);
 }
 
 /*
@@ -175,5 +285,5 @@ unsigned Gyro_Samples(void)
  */
 float Gyro_BiasRad(void)
 {
-    return s_bias;
+    return (float)s_bias;
 }

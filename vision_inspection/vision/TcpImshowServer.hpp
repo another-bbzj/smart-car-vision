@@ -71,6 +71,12 @@ public:
         if (listeningFd_ >= 0) ::close(listeningFd_);
     }
 
+    // 查询电脑端当前是否订阅某张图，避免无人查看时仍绘制整幅调试图。
+    bool wants(const std::string& name) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return clientFd_ >= 0 && requestedName_ == name && !stop_.load();
+    }
+
     // Drop-in logical replacement for cv::imshow(name, image).
     // Only frames matching the viewer's requested name are copied.
     // Sending + JPEG encoding run in a background worker: slow TCP won't freeze processing.

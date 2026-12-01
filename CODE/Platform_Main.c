@@ -499,10 +499,11 @@ static void poll_menu(void)
         __set_PRIMASK(mask);
 
         view.imu_present = Gyro_Present();
-        view.samples = (uint8_t)Gyro_Samples();
+        view.samples = (uint16_t)Gyro_Samples();
         view.gyro_ok = Gyro_Fresh();
-        view.bias_dps = Gyro_BiasRad() * 57.29578f;
-        view.gyro_dps = Gyro_RateRad() * 57.29578f;
+        view.bias_dps = Gyro_BiasRad() * 57.2957795f;
+        view.gyro_dps = Gyro_RateRad() * 57.2957795f;
+        view.gyro_angle_deg = Gyro_AngleDeg();
         row = 0;
     }
 
@@ -630,8 +631,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
     if (launch && Car_StartRace(&car))
     {
         Track_StartWithRpm(&track, (float)Menu_GetRaceRpm(&menu));
-        Track_SetCurveParams(&track, &menu.curve);   /* 发车时把菜单参数拷进巡线状态 */
-        Track_SetCurveEnable(&track, menu.curve_enable);
+        Track_SetCurveParams(&track, &menu.curve);   /* 发车时把菜单转向限幅拷进巡线状态 */
         display_session = o.session;
         race_session = o.session;
         result_status = SUDOKU_COLLECTING;
@@ -640,15 +640,14 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
 
     if (car.bench_enable)
     {
-        /* 偏航率台架：手动速度 + 滑块曲率，复用同一套 yaw_rate_tick/drive()。 */
+        /* 角速度台架：平均速度 PI + 陀螺角速度环直出差速 PWM。 */
         float v;
         TrackDrive bcmd;
 
         if (!bench_was_on)
         {
-            Track_Start(&track);          /* 清积分/航向，应用默认值 */
-            Track_SetCurveParams(&track, &menu.curve); /* 台架也使用菜单限幅 */
-            Track_SetCurveEnable(&track, menu.curve_enable);
+            Track_Start(&track);
+            Track_SetCurveParams(&track, &menu.curve);
             bench_was_on = 1U;
         }
         if (car.yaw_configured)           /* 命令 9 可在台架中在线改增益 */
@@ -661,7 +660,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         bcmd = Track_BenchStep(&track, v,
                                (float)car.bench_curvature_milli * 0.001f,
                                Gyro_RateRad(), Gyro_Fresh(), dt_us * 0.000001f);
-        Car_BenchWheels(&car, bcmd.rpm);
+        Car_BenchDirect(&car, bcmd.target_rpm, bcmd.turn_pwm, bcmd.rpm);
     }
     else
     {
@@ -671,7 +670,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
     if (car.motion == CAR_MOTION_RACE)
     {
         float metres = 6.2831853f * TRACK_RADIUS_M / ENCODER_CPR;
-        /* 命令 9 可在比赛期间在线改偏航率增益；每拍同步进巡线状态。 */
+        /* 命令 9 可在比赛期间在线改角速度环增益；每拍同步进巡线状态。 */
         if (car.yaw_configured)
         {
             track.yaw_kp = car.yaw_kp;
@@ -686,9 +685,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         if (track.phase == TRACK_SEGMENT_FAULT)
         {
             Car_Fault(&car, CAR_RACE_FAULT);
-            /* 记录模式下保护故障不停车；但赛段 FAULT 是 Track_Fsm 自己的
-             * 任务级安全停车，仍写入 0 目标，避免保持上一拍目标继续跑。 */
-            Car_RaceWheels(&car, cmd.rpm);
+            Car_RaceDirect(&car, 0.0f, 0.0f, cmd.rpm);
         }
         else if (track.phase == TRACK_SEGMENT_FINISHED)
         {
@@ -701,7 +698,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         }
         else
         {
-            Car_RaceWheels(&car, cmd.rpm);
+            Car_RaceDirect(&car, cmd.target_rpm, cmd.turn_pwm, cmd.rpm);
         }
     }
 }
@@ -877,11 +874,8 @@ static void telemetry_yaw_frame(void)
     }
     if (track.yaw_enable) status |= 1U;
     if (Gyro_Fresh()) status |= 2U;
-    if (track.yaw_enable &&
-        fabsf(cmd) >= (float)(track.curve.omega_limit_milli ? track.curve.omega_limit_milli
-                                                            : TRACK_YAW_COMMAND_LIMIT_MILLI) * 0.001f - 1e-3f)
-        status |= 4U;
-    if (track.yaw_enable && fabsf(cmd - ref) >= TRACK_YAW_CORRECTION_LIMIT - 1e-3f) status |= 8U;
+    if (fabsf(track.turn_pwm) >= TRACK_GYRO_PWM_LIMIT - 1.0f) status |= 4U;
+    if (track.yaw_enable && fabsf(track.yaw_integral) >= TRACK_GYRO_I_LIMIT_PWM - 1.0f) status |= 8U;
     if (car.motion == CAR_MOTION_RACE) status |= 16U;
     if (car.state == CAR_RUN) status |= 32U;
     if (car.motion == CAR_MOTION_RACE && track.phase == TRACK_SEGMENT_TRACK) status |= 64U;
@@ -920,11 +914,11 @@ static void telemetry_diag_frame(void)
 
     frame[0] = 0xA7U;
     telemetry_put_i16(frame + i, telemetry_i16(track.curve_target, 1000.0f)); i += 2U;
-    telemetry_put_i16(frame + i, telemetry_i16(track.curve_shaped, 1000.0f)); i += 2U;
+    telemetry_put_i16(frame + i, telemetry_i16(track.curve_cmd, 1000.0f)); i += 2U;
     telemetry_put_i16(frame + i, telemetry_i16(track.curve_cmd, 1000.0f)); i += 2U;
     telemetry_put_i16(frame + i, telemetry_i16(track.curve_track, 1000.0f)); i += 2U;
     telemetry_put_i16(frame + i, telemetry_i16(track.curve_pp, 1000.0f)); i += 2U;
-    frame[i++] = track.curve_gear;
+    frame[i++] = 0U;   /* 曲率三档滤波已删除，占位 0 */
     telemetry_put_i16(frame + i, telemetry_i16(track.omega_ref, 1000.0f)); i += 2U;
     telemetry_put_i16(frame + i, telemetry_i16(track.omega_gyro, 1000.0f)); i += 2U;
     telemetry_put_i16(frame + i, telemetry_i16(track.omega_cmd, 1000.0f)); i += 2U;
@@ -1095,26 +1089,12 @@ void Car_PIT_Handler(void)
         if (car.frames != frames) bt_last_ms = now;
     }
 
-    /* 用实测周期更新控制器，并把双轮输出应用到电机。 */
-    if (dt_us >= TASK_MIN_CONTROL_US && dt_us <= TASK_MAX_CONTROL_US)
-    {
-        track_tick(l, r, dt_us);
-    }
-    else
-    {
-        /* 控制周期异常：本拍不受理发车/菜单，并由 Car_TickDt 锁存故障 5。
-         * 与上位机库保持一致，避免坏周期里先受理一次发车再进故障。 */
-        Menu_Disarm(&menu);
-        Key_ClearEvents();
-    }
-    Car_TickDt(&car, l, r, dt_us);
-    Motor_Apply(0, car.output[0]);
-    Motor_Apply(1, car.output[1]);
-
     /*
-     * 输出之后再解析视觉，每拍最多 64 字节；视觉只更新缓存，不直接控制。
-     * 蓝牙故障停车，视觉故障只让缓存失效。
+     * 视觉先于控制解析（每拍最多 64 字节，168 MHz 仅约 15 us）：
+     * 刚进 FIFO 的最新视觉帧在本拍立刻参与 Track_Step，减少整整 5 ms 死区延迟。
      */
+    chassis_still = (uint8_t)(car.state == CAR_STOP &&
+                              fabsf(car.speed[0]) < 2.0f && fabsf(car.speed[1]) < 2.0f);
     if (Uart_VisionFault())
     {
         CarVision_Invalidate(&vision);
@@ -1136,7 +1116,7 @@ void Car_PIT_Handler(void)
                            (car.state == CAR_STOP && !finish_pending) ? 1U : 0U);
             if (vision.accepted_frames == accepted) continue;
 
-            /* 每接受一帧就推进一次发车确认，避免一拍拍内多帧被漏计。 */
+            /* 每接受一帧就推进一次发车确认，避免一拍内多帧被漏计。 */
             road_fresh = CarVision_GetObservation(&vision, now, &road);
             vision_handshake_snapshot(&hs, now,
                                       (uint8_t)(road_fresh && !Uart_VisionFault()));
@@ -1153,6 +1133,22 @@ void Car_PIT_Handler(void)
         display_session = vision.session;
         result_status = SUDOKU_COLLECTING;
     }
+
+    /* 用实测周期更新控制器，并把双轮输出应用到电机。 */
+    if (dt_us >= TASK_MIN_CONTROL_US && dt_us <= TASK_MAX_CONTROL_US)
+    {
+        track_tick(l, r, dt_us);
+    }
+    else
+    {
+        /* 控制周期异常：本拍不受理发车/菜单，并由 Car_TickDt 锁存故障 5。
+         * 与上位机库保持一致，避免坏周期里先受理一次发车再进故障。 */
+        Menu_Disarm(&menu);
+        Key_ClearEvents();
+    }
+    Car_TickDt(&car, l, r, dt_us);
+    Motor_Apply(0, car.output[0]);
+    Motor_Apply(1, car.output[1]);
 
     finish_tick(HAL_GetTick());
 
@@ -1349,7 +1345,7 @@ void Car_Main(void)
         Vofa_Poll();
         Gyro_Poll(chassis_still);
         Lcd_Poll(HAL_GetTick());                     /* 周期整屏重画 / SPI 超时后重初始化 */
-        poll_menu();
+        poll_menu();                                 /* 每轮最多画 1 行，行间穿插 200 Hz 陀螺采样 */
         iwdg_feed();                                 /* 只有主循环完整走完一轮才喂狗 */
     }
 }

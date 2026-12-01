@@ -121,9 +121,13 @@ inline void addColorCandidates(const cv::Mat& hsv, const cv::Mat& mask, Color co
                                  static_cast<float>(moments.m01 / moments.m00));
         if (std::abs(center.x / hsv.cols - 0.5) > c.maxCenterXRatio ||
             center.y / hsv.rows < c.minCenterYRatio) continue;
-        cv::Mat contourMask = cv::Mat::zeros(mask.size(), CV_8UC1);
-        cv::drawContours(contourMask, std::vector<std::vector<cv::Point>>{contour}, 0, 255, cv::FILLED);
-        const double purity = cv::mean(mask, contourMask)[0] / 255.0;
+        // 纯度只需轮廓外接框中的像素。平移轮廓到 ROI，避免每个目标创建整幅掩膜。
+        cv::Mat contourMask = cv::Mat::zeros(box.size(), CV_8UC1);
+        std::vector<cv::Point> localContour;
+        localContour.reserve(contour.size());
+        for (const auto& p : contour) localContour.emplace_back(p - box.tl());
+        cv::drawContours(contourMask, std::vector<std::vector<cv::Point>>{localContour}, 0, 255, cv::FILLED);
+        const double purity = cv::mean(mask(box), contourMask)[0] / 255.0;
         const double sizeScore = std::clamp(std::sqrt(area / 500.0), 0.0, 1.0);
         Detection d;
         d.color = color; d.center = center; d.bbox = box; d.areaPx = area;
@@ -135,13 +139,16 @@ inline void addColorCandidates(const cv::Mat& hsv, const cv::Mat& mask, Color co
 
 // 单帧检测入口：BGR 转 HSV，生成红/黄/绿掩膜，提取形状候选并画调试框。
 // 返回的坐标仍是相机像素；本函数不估算实际距离，也不决定绕行/停车。
-inline Observation detect(const cv::Mat& bgr, const Config& c = {}) {
+inline Observation detect(const cv::Mat& bgr, const Config& c = {}, const cv::Mat& sharedHsv = {},
+                          bool renderOverlay = true) {
     if (!c.valid()) throw std::invalid_argument("Invalid obstacle detector configuration");
     Observation out;
     if (bgr.empty()) return out;
     if (bgr.type() != CV_8UC3) throw std::invalid_argument("Obstacle detector requires CV_8UC3 BGR input");
     cv::Mat hsv;
-    cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
+    if (!sharedHsv.empty() && sharedHsv.type() == CV_8UC3 &&
+        sharedHsv.size() == bgr.size()) hsv = sharedHsv;
+    else cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
     cv::Mat redLow, redHigh;
     cv::inRange(hsv, cv::Scalar(0, c.minS, c.minV), cv::Scalar(c.redLowMaxH, 255, 255), redLow);
     cv::inRange(hsv, cv::Scalar(c.redHighMinH, c.minS, c.minV), cv::Scalar(179, 255, 255), redHigh);
@@ -161,6 +168,7 @@ inline Observation detect(const cv::Mat& bgr, const Config& c = {}) {
         });
         out.hasPrimary = true;
     }
+    if (renderOverlay) {
     out.overlay = bgr.clone();
     for (const auto& d : out.candidates) {
         const cv::Scalar color = d.color == Color::Red ? cv::Scalar(0, 0, 255) :
@@ -168,6 +176,7 @@ inline Observation detect(const cv::Mat& bgr, const Config& c = {}) {
         cv::rectangle(out.overlay, d.bbox, color, 2);
         cv::putText(out.overlay, std::string(colorName(d.color)) + cv::format(" %.2f", d.confidence),
                     d.bbox.tl() + cv::Point(0, -5), cv::FONT_HERSHEY_SIMPLEX, 0.5, color, 1);
+    }
     }
     return out;
 }
@@ -189,10 +198,21 @@ public:
     Observation update(Observation observation) {
         if (!config_.valid()) throw std::invalid_argument("Invalid obstacle stabilizer configuration");
         for (auto& track : tracks_) track.missed++;
+        const double maxDistance2 = static_cast<double>(config_.associationDistancePx) *
+                                    static_cast<double>(config_.associationDistancePx);
         for (auto& candidate : observation.candidates) {
-            auto found = std::find_if(tracks_.begin(), tracks_.end(), [&](const Detection& t) {
-                return t.color == candidate.color && cv::norm(t.center - candidate.center) <= config_.associationDistancePx;
-            });
+            // 每条旧轨迹一帧最多匹配一次；本帧刚创建的轨迹 missed 为 0，不会再次命中。
+            auto found = tracks_.end();
+            double bestDistance2 = maxDistance2;
+            for (auto it = tracks_.begin(); it != tracks_.end(); ++it) {
+                if (it->missed == 0 || it->color != candidate.color) continue;
+                const auto delta = it->center - candidate.center;
+                const double distance2 = static_cast<double>(delta.x) * delta.x + static_cast<double>(delta.y) * delta.y;
+                if (distance2 <= maxDistance2 && (found == tracks_.end() || distance2 < bestDistance2)) {
+                    found = it;
+                    bestDistance2 = distance2;
+                }
+            }
             if (found == tracks_.end()) {
                 // 没找到附近同色旧轨迹：将其作为新目标，从第 1 次命中开始。
                 candidate.hits = 1;

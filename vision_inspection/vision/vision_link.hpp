@@ -13,8 +13,44 @@ constexpr std::uint8_t kVersion = 1;
 constexpr std::uint8_t kTypeHello = 0;
 constexpr std::uint8_t kTypeTrack = 1;
 constexpr std::uint8_t kTypeSudokuTile = 2;
-constexpr std::uint8_t kTypeCameraStatus = 3;
+// 冻结 v1：两种方向的帧头和长度独立，不能套用 TRACK 的偏移解析 STATUS。
+constexpr std::uint8_t kTypeCameraStatus = 3, kTypeStatus = 0x01;
+constexpr std::uint8_t kPiSync0 = 0xa5, kPiSync1 = 0x5a;
+constexpr std::uint8_t kStatusSync0 = 0x5a, kStatusSync1 = 0xa5;
+constexpr std::size_t kHelloFrameSize = 16, kTileFrameSize = 26;
+constexpr std::size_t kCameraPayloadSize = 1, kCameraFrameSize = 17;
+constexpr std::size_t kStatusPayloadSize = 26, kStatusFrameSize = 36;
+// STATUS v2：载荷追加 speed_mmps（偏移 34），整帧 38 字节，CRC 覆盖 2..35。
+// F407 当前实机发出的是 v2，v1 常量保留供台架对照。
+constexpr std::uint8_t kStatusVersionV1 = 1, kStatusVersionV2 = 2;
+constexpr std::size_t kStatusV2PayloadSize = 28, kStatusV2FrameSize = 38;
+constexpr unsigned kStatusPeriodMs = 100, kStatusChangeMinMs = 20;
+constexpr unsigned kHelloRetryMs = 300, kCameraStatusPeriodMs = 250;
+constexpr unsigned kLinkTimeoutMs = 1500, kStatusOfflineMs = 1000, kMaxObservationAgeMs = 200;
+constexpr std::uint16_t kNoObservation = 0xffff;
+
+enum class F407State : std::uint8_t { Stop = 0, Run = 1, Fault = 2 };
+enum StatusFlag : std::uint8_t {
+    AllowHello = 1, SessionValid = 2, FinishPending = 4, UartFault = 8,
+    ObsFresh = 16, Autonomous = 32, VisionLinkAlive = 64
+};
+enum class Reject : std::uint8_t {
+    None = 0, VersionOrSession = 1, HelloDenied = 2, SessionMismatch = 3,
+    Age = 4, Sequence = 5, Field = 6, TypeOrLength = 7, Tile = 8
+};
+struct F407Status {
+    std::uint16_t seq = 0;
+    F407State state = F407State::Stop;
+    std::uint8_t fault = 0, flags = 0;
+    Reject reject = Reject::None;
+    std::uint32_t boundSession = 0, accepted = 0, rejected = 0, bad = 0;
+    std::uint16_t obsAgeMs = kNoObservation;
+    std::uint32_t uptimeMs = 0;
+    std::int16_t speedMmps = 0; // v2 才有；前进为正，mm/s
+    bool hasSpeed = false;      // 该帧是否带 speed_mmps（v2）
+};
 constexpr std::size_t kTrackPayloadSize = 16;
+constexpr std::size_t kTilePayloadSize = 10;
 constexpr std::size_t kTrackFrameSize = 32; // 2 sync + 12 header + 16 payload + 2 CRC
 
 enum class Element : std::uint8_t {
@@ -28,7 +64,9 @@ enum ValidMask : std::uint16_t {
     HeadingValid = 1u << 1,
     CurvatureValid = 1u << 2,
     DistanceValid = 1u << 3,
-    CurvatureEstimated = 1u << 4
+    // 单边补线估计的曲率；必须与 CurvatureValid 同时置位。
+    // 控制端只把它当降级曲率使用：不刷新丢线计时、不用于发车或确认断路接回。
+    EstimatedCurvature = 1u << 4
 };
 
 // Fields use the units/ranges defined by the control repository's TYPE=1 contract.
@@ -70,8 +108,51 @@ inline std::uint16_t crc16(const std::uint8_t* data, std::size_t size) {
     return crc;
 }
 
+inline std::uint16_t readU16(const std::uint8_t* p) {
+    return static_cast<std::uint16_t>((p[0] << 8) | p[1]);
+}
+inline std::uint32_t readU32(const std::uint8_t* p) {
+    return (static_cast<std::uint32_t>(readU16(p)) << 16) | readU16(p + 2);
+}
+
+// 必须先验证整帧，再发布新状态；失败不修改调用方的上一份快照。
+// 同时接受 v1（36 B）和 v2（38 B）；公共字段偏移相同，v2 只多 speed_mmps。
+inline bool decodeStatus(const std::uint8_t* data, std::size_t size, F407Status& out) {
+    if (!data || size < 6 || data[0] != kStatusSync0 || data[1] != kStatusSync1 ||
+        data[3] != kTypeStatus) return false;
+    std::size_t frameSize = 0, payloadSize = 0, crcAt = 0;
+    if (data[2] == kStatusVersionV1) { frameSize = kStatusFrameSize; payloadSize = kStatusPayloadSize; crcAt = 34; }
+    else if (data[2] == kStatusVersionV2) { frameSize = kStatusV2FrameSize; payloadSize = kStatusV2PayloadSize; crcAt = 36; }
+    else return false;
+    if (size != frameSize || readU16(data + 4) != payloadSize ||
+        crc16(data + 2, crcAt - 2) != readU16(data + crcAt) || data[8] > 2 || data[11] > 8 ||
+        (data[10] & 0x80u) || (!(data[10] & SessionValid) && readU32(data + 12) != 0)) return false;
+    out = {readU16(data + 6), static_cast<F407State>(data[8]), data[9], data[10],
+           static_cast<Reject>(data[11]), readU32(data + 12), readU32(data + 16),
+           readU32(data + 20), readU32(data + 24), readU16(data + 28), readU32(data + 30),
+           data[2] == kStatusVersionV2 ? static_cast<std::int16_t>(readU16(data + 34)) : std::int16_t{0},
+           data[2] == kStatusVersionV2};
+    return true;
+}
+
+// 相机状态独立于业务序号，帧头偏移 6 的 SEQ 和偏移 12 的 AGE 均为 0。
+inline std::vector<std::uint8_t> encodeCameraStatus(std::uint32_t session, bool streaming) {
+    if (session == 0) throw std::invalid_argument("Vision session must be nonzero");
+    std::vector<std::uint8_t> out{kPiSync0, kPiSync1, kVersion, kTypeCameraStatus};
+    out.reserve(kCameraFrameSize);
+    appendU16(out, kCameraPayloadSize);
+    appendU16(out, 0);
+    appendU32(out, session);
+    appendU16(out, 0);
+    out.push_back(streaming ? 1 : 0);
+    appendU16(out, crc16(out.data() + 2, out.size() - 2));
+    return out;
+}
+
 inline void validate(const TrackObservation& o) {
-    if (o.validMask > 31 || ((o.validMask & CurvatureEstimated) && !(o.validMask & CurvatureValid)) ||
+    // bit0..4 已定义；bit4 是单边估计，必须与曲率有效位同时置位。
+    if (o.validMask > 31 ||
+        ((o.validMask & EstimatedCurvature) && !(o.validMask & CurvatureValid)) ||
         o.confidence > 1000 ||
         o.lateralMm < -1000 || o.lateralMm > 1000 ||
         o.headingMrad < -3142 || o.headingMrad > 3142 ||
@@ -124,28 +205,20 @@ inline std::vector<std::uint8_t> encodeHello(std::uint32_t session) {
     return out;
 }
 
-// Diagnostic only. Zero sequence and age keep it separate from race observations.
-inline std::vector<std::uint8_t> encodeCameraStatus(std::uint32_t session, bool streaming) {
-    if (session == 0) throw std::invalid_argument("Vision session must be nonzero");
-    std::vector<std::uint8_t> out{0xa5,0x5a,kVersion,kTypeCameraStatus};
-    appendU16(out, 1);
-    appendU16(out, 0);
-    appendU32(out, session);
-    appendU16(out, 0);
-    out.push_back(streaming ? 1 : 0);
+// Encode TYPE=2: tile index 0..3 followed by nine row-major cells 0..6.
+inline std::vector<std::uint8_t> encodeTile(std::uint16_t sequence, std::uint32_t session,
+                                             std::uint16_t processingAgeMs, std::uint8_t tileIndex,
+                                             const std::array<std::uint8_t, 9>& cells) {
+    if (session == 0 || processingAgeMs > 200 || tileIndex > 3)
+        throw std::invalid_argument("Invalid TYPE=2 session, age or tile index");
+    for (const auto cell : cells) if (cell > 6) throw std::invalid_argument("TYPE=2 cell outside 0..6");
+    std::vector<std::uint8_t> out;
+    out.reserve(26);
+    out.push_back(0xa5); out.push_back(0x5a); out.push_back(kVersion); out.push_back(kTypeSudokuTile);
+    appendU16(out, static_cast<std::uint16_t>(kTilePayloadSize));
+    appendU16(out, sequence); appendU32(out, session); appendU16(out, processingAgeMs);
+    out.push_back(tileIndex); for (const auto cell : cells) out.push_back(cell);
     appendU16(out, crc16(out.data() + 2, out.size() - 2));
-    return out;
-}
-
-inline std::vector<uint8_t> encodeTile(uint16_t sequence, uint32_t session, uint16_t age,
-                                       uint8_t index, const std::array<uint8_t,9>& cells) {
-    if (!session || age > 200 || index > 3 ||
-        std::any_of(cells.begin(),cells.end(),[](uint8_t x){return x>6;}))
-        throw std::invalid_argument("Invalid sudoku observation");
-    std::vector<uint8_t> out{0xa5,0x5a,kVersion,kTypeSudokuTile};
-    appendU16(out,10); appendU16(out,sequence); appendU32(out,session); appendU16(out,age);
-    out.push_back(index); out.insert(out.end(),cells.begin(),cells.end());
-    appendU16(out,crc16(out.data()+2,out.size()-2));
     return out;
 }
 
