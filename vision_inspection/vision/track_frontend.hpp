@@ -78,31 +78,29 @@ struct Observation {
 
 // 阶段 3：修补赛道区域里的小型封闭缺口（如彩色薄片造成的洞）。
 // 连通到图像边缘的背景和含蓝色像素的区域都不填，防止把蓝底断口补成赛道。
+// 性能：只在"通过尺寸/边界筛选"的候选外接框内做蓝底检查和填充，
+// 不再对整幅图扫两遍（原来每像素还要访问位压缩的 vector<bool>，很慢）。
 inline void fillSmallNonBlueHoles(cv::Mat& mask, const cv::Mat& blue, int maxArea) {
     if (maxArea == 0) return;
     cv::Mat inverse, labels, stats, centroids;
     cv::bitwise_not(mask, inverse);
     const int count = cv::connectedComponentsWithStats(inverse, labels, stats, centroids, 8, CV_32S);
-    std::vector<bool> allowed(count, false);
     for (int id = 1; id < count; ++id) {
         const int x = stats.at<int>(id, cv::CC_STAT_LEFT);
         const int y = stats.at<int>(id, cv::CC_STAT_TOP);
         const int w = stats.at<int>(id, cv::CC_STAT_WIDTH);
         const int h = stats.at<int>(id, cv::CC_STAT_HEIGHT);
         const int area = stats.at<int>(id, cv::CC_STAT_AREA);
-        allowed[id] = area <= maxArea && x > 0 && y > 0 &&
-            x + w < mask.cols && y + h < mask.rows;
-    }
-    // Never fill a component containing blue pixels (including blue gaps).
-    for (int y = 0; y < mask.rows; ++y) {
-        const int* ids = labels.ptr<int>(y);
-        const uchar* b = blue.ptr<uchar>(y);
-        for (int x = 0; x < mask.cols; ++x) if (b[x]) allowed[ids[x]] = false;
-    }
-    for (int y = 0; y < mask.rows; ++y) {
-        const int* ids = labels.ptr<int>(y);
-        uchar* dst = mask.ptr<uchar>(y);
-        for (int x = 0; x < mask.cols; ++x) if (allowed[ids[x]]) dst[x] = 255;
+        // 太大（背景/断口）或贴边的连通域一律不填。
+        if (area > maxArea || x <= 0 || y <= 0 || x + w >= mask.cols || y + h >= mask.rows) continue;
+        const cv::Rect roi(x, y, w, h);
+        cv::Mat component;
+        cv::compare(labels(roi), id, component, cv::CMP_EQ);
+        // 含蓝底像素（蓝底断口）不填。
+        cv::Mat blueInRoi;
+        cv::bitwise_and(component, blue(roi), blueInRoi);
+        if (cv::countNonZero(blueInRoi) != 0) continue;
+        mask(roi).setTo(255, component);
     }
 }
 
@@ -122,6 +120,8 @@ inline void findClippedSeed(Observation& out, const FrontendConfig& c) {
             const int left = x;
             while (x < width && road[x]) ++x;
             const int right = x - 1;
+            // 用 margin 而不是 0/width-1 判断"贴边"：紧贴画面的窄条带容易把
+            // 边缘噪声误当成可信边界，留出与蓝底探测一致的盲区更稳。
             const bool leftClipped = left < margin;
             const bool rightClipped = right >= width - margin;
             if (right - left + 1 < minWidth || leftClipped == rightClipped) continue;
@@ -191,10 +191,12 @@ inline Observation segment(const cv::Mat& bgr, const FrontendConfig& c) {
     cv::inRange(hsv, cv::Scalar(0, 0, c.whiteMinV), cv::Scalar(179, c.whiteMaxS, 255), out.whiteMask);
     cv::inRange(hsv, cv::Scalar(c.blueMinH, c.blueMinS, c.blueMinV),
                 cv::Scalar(c.blueMaxH, 255, 255), out.blueMask);
-    out.roadMask = out.whiteMask.clone();
+    // 形态学直接写到 roadMask，省掉 whiteMask 的整帧 clone。
     if (c.closeKernel > 1) {
-        cv::morphologyEx(out.roadMask, out.roadMask, cv::MORPH_CLOSE,
+        cv::morphologyEx(out.whiteMask, out.roadMask, cv::MORPH_CLOSE,
             cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(c.closeKernel, c.closeKernel)));
+    } else {
+        out.roadMask = out.whiteMask.clone();
     }
     out.roadMask.setTo(0, out.blueMask);
     fillSmallNonBlueHoles(out.roadMask, out.blueMask, c.maxHoleArea);

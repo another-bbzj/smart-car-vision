@@ -4,6 +4,7 @@
 #include "img_show.hpp"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <string>
@@ -176,6 +177,9 @@ static bird::RingStateMachine ringMachine;
 // 处理连续帧时复用状态机，保留断路阶段和路障轨迹；resetVisionState 会清空它们。
 static task::GapStateMachine gapMachine;
 static obstacle::Stabilizer obstacleStabilizer;
+// 路障隔帧检测的跨帧缓存：只在检测帧推进稳定器，跳帧帧复用上一帧结果。
+static obstacle::Observation lastObstacleObservation;
+static int obstacleFrameCounter = 0;
 static obstacle_task::Machine obstacleTaskMachine;
 // 图像处理入口可选择原灰度算法或新增 HSV 前端，便于同一数据集对比。
 enum class TrackMode { Gray, Hsv };
@@ -184,10 +188,20 @@ struct ProcessOptions {
     TrackMode mode = TrackMode::Gray; // retain the old behavior for old callers
     track::FrontendConfig frontend;
     cv::Point2f vehiclePoint{config::kVehicleX, config::kVehicleY}; // 鸟瞰坐标系中的车辆参考点。
+    float lookaheadPx = config::kLookahead; // 预瞄距离（鸟瞰像素）；场上可用 --lookahead 覆盖。
+    // 路障检测默认**关闭**：当前只调巡线/元素，不做路障绕行，省下每帧约 2 ms。
+    // 需要路障时用 --obstacle（或 --obstacle-every N）打开。
+    bool enableObstacle = false;
+    // 打开后每隔 N 帧做一次（N>=1）。跳帧时沿用上一帧候选，稳定器不被推进，
+    // 因此确认延迟按 N 放大：N=2 时 3 次命中约需 5-6 帧而不是 3 帧。
+    int obstacleEvery = 1;
     bool singleEdgePreview = false; // HSV 双边检测失败时，允许用可信单边生成调试预瞄。
+    // true：单边推算曲率按“实测”发布（mask=bit2、置信度 1000，不带 bit4）。
+    // 这是控制端安全语义的变更：控制端将不再对它做 200 ms 衰减兜底。
+    bool singleEdgeTrusted = false;
+    // true：单边可见长度不足时，沿末端圆弧延长出模拟边线再推中线/预瞄。
+    bool singleEdgeArcExtend = false;
     bool crossFill = true; // 十字路口按拐点前走向延长左右边线再推算中线。
-    bool enableRing = true; // 允许环岛状态机识别与进出环选线。
-    bool enableCross = true; // 允许十字状态机识别与十字补线。
     bool adaptiveLookahead = true; // 急弯自动收缩预瞄弦长、直道随速小幅前伸。
     float vehicleSpeedMps = 0.f; // 由 F407 STATUS v2 反馈的实测车速（m/s），未知时为 0。
     vision_link::CurvatureOptions curvature; // 默认关闭；确认几何标定后才允许曲率进入通信观测。
@@ -216,6 +230,7 @@ struct FrameResult {
     bool trackCurvatureValid = false;
     task::GapOutput gap;
     obstacle::Observation obstacles; // 当前帧三色障碍候选、主目标和可视化图。
+    bool obstaclesStale = false; // true 表示本帧跳过了路障检测，候选沿用上一帧。
     obstacle_task::Event obstacleEvent; // 路障策略输出给控制组的单个待处理事件。
     vision_link::TrackObservation wireObservation; // 映射到 F407 TYPE=1 协议的本帧道路/元素观测。
     cv::Mat mask, blueMask, overlay, birdImage; // 循线前端和鸟瞰处理的调试图像。
@@ -228,6 +243,8 @@ inline void resetVisionState() {
     gapMachine.reset();
     obstacleStabilizer.reset();
     obstacleTaskMachine.reset();
+    lastObstacleObservation = obstacle::Observation{};
+    obstacleFrameCounter = 0;
 }
 // 单帧主处理链：图像检查与预处理 -> 选择前端并跟踪左右边线 -> 鸟瞰映射/
 // 平滑/重采样 -> 识别十字和环岛并选中线 -> 预瞄及 Pure Pursuit -> 调试输出。
@@ -250,10 +267,17 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         img.rows != bird::kInputHeight) {
         CV_Error(cv::Error::StsBadSize,"Calibration tables require a 640x480 input image");
     }
-    // 灰度化。
-    cv::cvtColor(img, gray, cv::COLOR_BGR2GRAY);
-    // 高斯滤波。
-    cv::GaussianBlur(gray, blurred, cv::Size(5, 5), 1.4);
+    // 灰度与模糊只服务 Gray 前端和 maze 调试图；HSV 实车运行且不看 maze 时
+    // 省掉这两步整帧运算（640x480 上约 2-3 ms）。
+    if (options.mode == TrackMode::Gray || renderMaze) {
+        // 灰度化。
+        cv::cvtColor(img, gray, cv::COLOR_BGR2GRAY);
+        // 高斯滤波。
+        cv::GaussianBlur(gray, blurred, cv::Size(5, 5), 1.4);
+    } else {
+        gray.release();
+        blurred.release();
+    }
     // 起点使用逐行 OTSU，巡线使用局部阈值。
     // 以下固定阈值调用仅保留作对照，不参与运行。
     //cv::threshold(gray, binary, 200, 255, cv::THRESH_BINARY);
@@ -269,7 +293,10 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     // Gray 模式保留考核算法，方便对同一帧做公平对照。
     if (options.mode == TrackMode::Hsv) {
         auto observation = track::segment(img, options.frontend);
-        if (options.singleEdgePreview && !observation.seedFound) {
+        // 双边起点失败时自动找一侧可信的裁切边：环岛内侧暂时消失时，
+        // 只要另一侧仍可见就继续巡线；两侧都无法确认时 observation 仍保持丢线。
+        // 单边结果标为估计值，通信是否允许上报仍由单独的 bit4 开关控制。
+        if (!observation.seedFound) {
             track::findClippedSeed(observation, options.frontend);
             result.singleEdge = observation.seedFound;
         }
@@ -281,13 +308,12 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
             seedY = observation.seedY; leftX = observation.leftX; rightX = observation.rightX;
             if (leftX >= 0) leftLine = mazeWalk(result.mask, leftX + 1, seedY, +1, true);
             if (rightX >= 0) rightLine = mazeWalk(result.mask, rightX - 1, seedY, -1, true);
-        } else if (renderBird || renderMaze) {
-            // 未开控制用单边回退时，也尝试找到可信的贴边种子，仅用于图传。
-            track::findClippedSeed(observation, options.frontend);
-            if (observation.seedFound && observation.leftX >= 0)
-                debugLeft = mazeWalk(result.mask, observation.leftX + 1, observation.seedY, +1, true);
-            if (observation.seedFound && observation.rightX >= 0)
-                debugRight = mazeWalk(result.mask, observation.rightX - 1, observation.seedY, -1, true);
+            // 只有一侧起点时也留存实际追出的边线供图传，避免控制中线门槛
+            // 未通过时调试画面变空；这些副本不参与边线状态和曲率计算。
+            if (renderBird || renderMaze) {
+                if (leftX < 0) debugRight = rightLine;
+                if (rightX < 0) debugLeft = leftLine;
+            }
         }
     } else if (findMazeStartRow(blurred, seedY, leftX, rightX)) {
         leftLine  = mazeWalk(blurred, leftX + 1, seedY, +1);
@@ -297,7 +323,22 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     result.seedY = seedY;
     // 路障单独处理，不混入白色赛道掩膜：先按颜色和形状找候选，再跨帧关联。
     // 输出坐标仍是图像像素；此处不根据颜色触发绕行或停车动作。
-    result.obstacles = obstacleStabilizer.update(obstacle::detect(img, {}, sharedHsv, renderObstacles));
+    // 路障检测可按帧间隔跳过：跳帧时复用上一帧候选（稳定器不推进），
+    // 但丢弃其调试图，避免把上一帧的画面叠加到当前帧。
+    if (!options.enableObstacle) {
+        result.obstacles = obstacle::Observation{};
+    } else {
+        const int obstacleEvery = std::max(1, options.obstacleEvery);
+        if (obstacleFrameCounter++ % obstacleEvery == 0) {
+            lastObstacleObservation =
+                obstacleStabilizer.update(obstacle::detect(img, {}, sharedHsv, renderObstacles));
+            result.obstacles = lastObstacleObservation;
+        } else {
+            result.obstacles = lastObstacleObservation;
+            result.obstacles.overlay.release();
+            result.obstaclesStale = true;
+        }
+    }
     // 将稳定主目标映射为控制仓库定义的 TYPE=1 元素码；未标定字段保持无效。
     if (result.obstacles.hasPrimary && result.obstacles.primary.stable) {
         const auto& target = result.obstacles.primary;
@@ -380,85 +421,75 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
 
     // 阶段 3：检测十字/环岛并推进对应状态机；特殊场景下据状态选择
     // 可用的单侧推算中线，普通赛道则沿常规中线继续。
-    const bool crossFound = options.enableCross && bird::detectCross(
+    const bool crossFound = bird::detectCross(
         sampleL, sampleR, leftCorner, rightCorner);
 
+    // 十字口另一侧角点常因车身偏斜暂时看不到，只看得到单侧直角。
+    // 这种情况先按十字处理，避免它落进"单侧角点 + 对侧长直"的环岛入口判据。
+    cv::Point2f leftCrossOnly(0.f, 0.f), rightCrossOnly(0.f, 0.f);
+    const bool leftCrossOnlyFound = !crossFound && bird::hasRightAngleCorner(sampleL, leftCrossOnly);
+    const bool rightCrossOnlyFound = !crossFound && bird::hasRightAngleCorner(sampleR, rightCrossOnly);
+    const bool singleSideCrossCorner = leftCrossOnlyFound != rightCrossOnlyFound;
+    // 十字信号：双侧角点，或仅一侧直角角点。
+    const bool crossSignal = crossFound || singleSideCrossCorner;
+    if (!crossFound && singleSideCrossCorner) {
+        if (leftCrossOnlyFound) leftCorner = leftCrossOnly; else rightCorner = rightCrossOnly;
+    }
+
+    cv::Point2f ringCorner(0.f, 0.f);
+    const bool checkRingEntry = !crossSignal && ringMachine.state == bird::RingState::None &&
+        crossMachine.state == bird::CrossState::None;
+    const bool leftRingBegin = checkRingEntry &&
+        bird::detectLeftRingBegin(sampleL, sampleR, ringCorner);
+    const bool rightRingBegin = checkRingEntry &&
+        bird::detectRightRingBegin(sampleL, sampleR, ringCorner);
     cv::Point2f ringLeftCorner(0.f, 0.f);
     cv::Point2f ringRightCorner(0.f, 0.f);
     float ringLeftAngle = 0.f;
     float ringRightAngle = 0.f;
 
-    bool ringLeftCornerFound =
+    const bool ringLeftCornerFound =
         bird::findCorner(sampleL, ringLeftCorner, ringLeftAngle);
 
-    bool ringRightCornerFound =
+    const bool ringRightCornerFound =
         bird::findCorner(sampleR, ringRightCorner, ringRightAngle);
-    bird::RingState ringState = options.enableRing ? ringMachine.state : bird::RingState::None;
+    bird::RingState ringState = ringMachine.state;
 
-    // 直道远端接缝可在一侧边线上留下折角。近端双边确认直道后，
-    // 只让两个预瞄距离以内的单侧角点参与入口、入口恢复及单侧十字补线。
-    const bool beforeRingTurn = ringState == bird::RingState::None ||
-        ringState == bird::RingState::LeftBegin || ringState == bird::RingState::RightBegin ||
-        ringState == bird::RingState::LeftIn || ringState == bird::RingState::RightIn;
-    if (beforeRingTurn && crossMachine.state == bird::CrossState::None &&
-        ringLeftCornerFound != ringRightCornerFound && bird::straightApproach(sampleL, sampleR)) {
-        if (ringLeftCornerFound)
-            ringLeftCornerFound = bird::findCorner(sampleL, ringLeftCorner, ringLeftAngle, 4, 55.f, 135.f, bird::kApproachSamples);
-        else
-            ringRightCornerFound = bird::findCorner(sampleR, ringRightCorner, ringRightAngle, 4, 55.f, 135.f, bird::kApproachSamples);
-    }
-    const bool checkRingEntry = options.enableRing && !crossFound && ringState == bird::RingState::None &&
-        (!options.enableCross || crossMachine.state == bird::CrossState::None);
-    cv::Point2f entryCorner;
-    const bool leftRingBegin = checkRingEntry && ringLeftCornerFound &&
-        bird::detectLeftRingBegin(sampleL, sampleR, entryCorner);
-    const bool rightRingBegin = checkRingEntry && ringRightCornerFound &&
-        bird::detectRightRingBegin(sampleL, sampleR, entryCorner);
-    if (options.enableRing) {
-        const bool ringActive = ringState != bird::RingState::None;
-        if (ringActive || (!crossFound && (!options.enableCross || crossMachine.state == bird::CrossState::None))) {
-            ringState = ringMachine.update(ringActive ? false : leftRingBegin,
-                ringActive ? false : rightRingBegin, ringLeftCornerFound,
-                ringRightCornerFound, sampleL, sampleR);
-        } else {
-            ringMachine.entryFrames = ringMachine.entrySide = 0;
-        }
-    } else {
-        ringMachine = bird::RingStateMachine{};
-        ringState = bird::RingState::None;
-    }
     const bool ringActive = ringState != bird::RingState::None;
+    if (ringActive || (!crossSignal && crossMachine.state == bird::CrossState::None)) {
+        ringState = ringMachine.update(ringActive ? false : leftRingBegin,
+            ringActive ? false : rightRingBegin, ringLeftCornerFound,
+            ringRightCornerFound, sampleL, sampleR);
+    } else {
+        ringMachine.entryFrames = ringMachine.entrySide = 0;
+    }
     // 车辆参考点：供状态机和预瞄计算使用。
     cv::Point2f previewPoint;
 
     // 更新十字状态；已激活的环岛屏蔽新的十字检测。
-    const bird::CrossState state = options.enableCross
-        ? crossMachine.update(!ringActive && crossFound, leftCorner, rightCorner,
-                              vehiclePoint, sampleL.size(), sampleR.size())
-        : (crossMachine = bird::CrossStateMachine{}, bird::CrossState::None);
+    const bird::CrossState state = crossMachine.update(!ringActive && crossSignal, leftCorner,
+        rightCorner, vehiclePoint, sampleL.size(), sampleR.size());
 
-    // 几何补线：已确认十字时直接延长；仅单侧角点时要求外张且对侧为真长直道，防止把普通弯道拉直。
-    auto opensOutward = [](const std::vector<cv::Point2f>& edge, const cv::Point2f& corner, bool isLeft) {
-        const auto at = std::find(edge.begin(), edge.end(), corner);
-        if (at == edge.end()) return false;
-        const std::size_t idx = static_cast<std::size_t>(std::distance(edge.begin(), at));
-        if (idx + 4 >= edge.size()) return false;
-        return isLeft ? (edge[idx + 4].x < corner.x - 8.f) : (edge[idx + 4].x > corner.x + 8.f);
-    };
+    // 几何补线不要求双角点确认；环岛已激活或本帧有环岛入口候选时，不把环岛角点拉直。
+    // 已确认十字时按角点直接补；仅单侧角点时还要求对侧是真长直道、且角点处确实向外张开，
+    // 否则普通弯道会被拉直成假直道。
     std::vector<cv::Point2f> fillL, fillR;
     bird::CrossFillSides filled;
-    if (options.crossFill && options.enableCross && !ringActive && ringState == bird::RingState::None &&
-        !leftRingBegin && !rightRingBegin) {
+    if (options.crossFill && !ringActive && ringState == bird::RingState::None &&
+        !leftRingBegin && !rightRingBegin &&
+        (crossSignal || ringLeftCornerFound != ringRightCornerFound)) {
         bool allowL = false, allowR = false;
-        if (crossFound || state != bird::CrossState::None) {
+        if (crossSignal) {
             allowL = ringLeftCornerFound;
             allowR = ringRightCornerFound;
         } else if (ringLeftCornerFound != ringRightCornerFound) {
-            allowL = ringLeftCornerFound && bird::isLongStraight(sampleR) && opensOutward(sampleL, ringLeftCorner, true);
-            allowR = ringRightCornerFound && bird::isLongStraight(sampleL) && opensOutward(sampleR, ringRightCorner, false);
+            allowL = ringLeftCornerFound && bird::isLongStraight(sampleR) &&
+                     bird::edgeOpensOutward(sampleL, ringLeftCorner, true);
+            allowR = ringRightCornerFound && bird::isLongStraight(sampleL) &&
+                     bird::edgeOpensOutward(sampleR, ringRightCorner, false);
         }
         if (allowL || allowR) {
-            const float targetY = vehiclePoint.y - (config::kLookahead + 60.f);
+            const float targetY = vehiclePoint.y - (options.lookaheadPx + 60.f);
             filled = bird::fillCrossCorners(sampleL, sampleR, allowL, ringLeftCorner,
                                            allowR, ringRightCorner, targetY, fillL, fillR);
         }
@@ -472,21 +503,28 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
 
     const auto singleFillCenter = bird::selectSingleCrossFill(filled.left, filled.right, centerL, centerR);
     bird::CenterLineSelection selected;
+    // 单边可见长度不足时，先沿末端圆弧延长出"模拟边线"，再内推中线；
+    // 这样快弯里只剩一小段边线时，预瞄点和曲率仍能算出来。
+    std::vector<cv::Point2f> extEdgeBuffer, extCenterBuffer;
     if (result.singleEdge) {
-        // 单边种子在非断路/无主路障时保持可用；环岛阶段优先沿环岛选线回退。
+        // 单边路况（包括环岛内侧线暂时消失）仍用可见边线推中线，不能被
+        // Cross/Ring/Gap/Obstacle 场景标志清空；只保留几何长度与点数下限。
         const bool visibleLeft = leftX >= 0;
-        const auto& center = visibleLeft ? centerL : centerR;
-        const auto& edge = visibleLeft ? sampleL : sampleR;
-        if (result.gap.phase == task::GapPhase::Disabled && !result.obstacles.hasPrimary) {
-            if (ringState != bird::RingState::None) {
-                selected = bird::selectRingCenter(ringState, centerL, centerR);
-            }
-            if (!selected.line && edge.size() >= 12 &&
-                edge.front().y - edge.back().y >= 40.f && center.size() >= 2) {
-                // 复用已经按半个标定路宽向内偏移的候选中线。
-                selected = {&center, visibleLeft ? "SINGLE_LEFT" : "SINGLE_RIGHT"};
-            }
+        const auto& edge0 = visibleLeft ? sampleL : sampleR;
+        const bool longEnough = edge0.size() >= 12 && edge0.front().y - edge0.back().y >= 40.f;
+        const std::vector<cv::Point2f>* edgeUse = &edge0;
+        if (!longEnough && options.singleEdgeArcExtend && edge0.size() >= 6) {
+            // 按"边线自身近端"往前延长一个预瞄距离，再留 10 px 保证预瞄点有落点。
+            // 不能用 vehiclePoint.y 作基准：车辆参考点可能落在画布之外，
+            // 那样两者之间那段空档会吃掉有效弧长，使预瞄点退化到线末端。
+            const float targetY = edge0.front().y - (options.lookaheadPx + 10.f);
+            extEdgeBuffer = bird::extendEdgeAlongArc(edge0, targetY);
+            edgeUse = &extEdgeBuffer;
         }
+        extCenterBuffer = bird::offsetToCenter(*edgeUse, roadHalfWidth, visibleLeft ? +1 : -1);
+        if (edgeUse->size() >= 12 && edgeUse->front().y - edgeUse->back().y >= 40.f &&
+            extCenterBuffer.size() >= 2)
+            selected = {&extCenterBuffer, visibleLeft ? "SINGLE_LEFT_EST" : "SINGLE_RIGHT_EST"};
     } else if (singleFillCenter.line) {
         // 只有一侧补线成功时优先用它，不让普通选线的左侧优先盖掉右侧补线。
         selected = singleFillCenter;
@@ -507,7 +545,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     std::vector<cv::Point2f> debugSample, debugCenter;
     cv::Point2f debugPreview(0.f, 0.f);
     bool hasDebugPreview = false;
-    if (selectedCenter == nullptr && (renderBird || renderMaze) &&
+    if ((selectedCenter == nullptr || result.singleEdge) && (renderBird || renderMaze) &&
         (!debugLeft.empty() || !debugRight.empty())) {
         const bool debugVisibleLeft = !debugLeft.empty();
         std::vector<cv::Point2f> ipmDebug;
@@ -521,7 +559,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
                                                debugVisibleLeft ? +1 : -1);
             if (debugCenter.size() >= 2)
                 hasDebugPreview = bird::findPreviewPoint(
-                    debugCenter, vehiclePoint, debugPreview, config::kLookahead);
+                    debugCenter, vehiclePoint, debugPreview, options.lookaheadPx);
         }
     }
 
@@ -539,12 +577,12 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         if (options.adaptiveLookahead) {
             hasPreview = bird::findAdaptivePreviewPoint(
                 *selectedCenter, vehiclePoint, previewPoint,
-                config::kLookahead, config::kLookaheadMin,
+                options.lookaheadPx, config::kLookaheadMin,
                 config::kLookaheadCurvatureGainPx, options.vehicleSpeedMps,
                 config::kLookaheadSpeedGainPxPerMps, &signedTrackKappaPx, &trackKappaOk);
         } else {
             hasPreview = bird::findPreviewPoint(
-                *selectedCenter, vehiclePoint, previewPoint, config::kLookahead);
+                *selectedCenter, vehiclePoint, previewPoint, options.lookaheadPx);
             signedTrackKappaPx = bird::estimateSignedPathCurvaturePx(
                 *selectedCenter, 0, config::kTrackCurvatureStride,
                 config::kTrackCurvatureMaxSamples, &trackKappaOk);
@@ -577,6 +615,8 @@ if (hasPreview) {
     // 单边调试线用青色边线 + 品红中线，和正式选中的白色中线区分开。
     bird::drawPoints(birdView, debugSample, cv::Scalar(0, 255, 255));
     bird::drawPoints(birdView, debugCenter, cv::Scalar(255, 0, 255));
+    if (result.singleEdge && selectedCenter != nullptr)
+        bird::drawPoints(birdView, *selectedCenter, cv::Scalar(255, 0, 255));
     if (hasDebugPreview)
         cv::circle(birdView, cv::Point(cvRound(debugPreview.x), cvRound(debugPreview.y)),
                    6, cv::Scalar(0, 255, 255), cv::FILLED);
@@ -586,7 +626,7 @@ if (hasPreview) {
     }
     debug_draw::drawPreview(birdView,hasPreview,vehiclePoint,previewPoint,previewAngle);
 
-    debug_draw::drawCross(birdView,crossFound,
+    debug_draw::drawCross(birdView,crossSignal,
     leftCorner,rightCorner);
 
     debug_draw::drawState(birdView,state);
@@ -594,34 +634,27 @@ if (hasPreview) {
     const bool ppCalibrated = config::kMetersPerPixel > 0.f && config::kWheelBaseMeters > 0.f;
     debug_draw::drawPurePursuit(birdView, pp, hasPreview, ppCalibrated);
     }
-    result.previewFound = hasPreview;
-    result.leftPoints = sampleL.size(); result.rightPoints = sampleR.size();
-    result.cross = state; result.ring = ringState;
-    result.crossFilled = crossFilled;
-    result.selectedSide = selected.side;
-    result.pursuit = pp;
-    // 普通赛道与允许上报的环岛/十字路线都输出曲率观测；断路盲走活动期间不覆盖。
-    const bool ordinaryTrack = state == bird::CrossState::None && !crossFound && !crossFilled &&
+    // 曲率上报：普通赛道默认发布；环岛/十字等元素阶段默认**不**发布（保守策略），
+    // 现场要测元素曲率时用 --publish-elements 手动打开。断路盲走期间一律不发布。
+    // 单边帧沿用 estimated(bit4) 语义，仍需 --single-edge-send 才真正上线。
+    const bool ordinaryTrack = state == bird::CrossState::None && !crossSignal && !crossFilled &&
         ringState == bird::RingState::None && !leftRingBegin && !rightRingBegin &&
         result.gap.phase == task::GapPhase::Disabled;
-    const bool elementRoute = state != bird::CrossState::None || crossFound || crossFilled ||
+    const bool elementRoute = state != bird::CrossState::None || crossSignal || crossFilled ||
         ringState != bird::RingState::None || leftRingBegin || rightRingBegin;
     const bool publishRoute = result.gap.phase == task::GapPhase::Disabled &&
         (ordinaryTrack || (options.curvature.publishElements && elementRoute));
+    // 单边帧默认按估计值(bit4)发送；--single-edge-trusted 时改按实测语义发送。
+    const bool estimated = result.singleEdge && !options.singleEdgeTrusted;
     const bool published = vision_link::mapCurvature(
         pp, result.seedFound, hasPreview, publishRoute,
-        options.curvature, result.wireObservation, result.singleEdge);
+        options.curvature, result.wireObservation, estimated);
     vision_link::mapRoadPose(
         result.roadPose.valid, result.roadPose.lateralMeters, result.roadPose.headingRad,
         result.trackCurvatureInvM, result.trackCurvatureValid,
         published, result.singleEdge, options.curvature, result.wireObservation);
-    if (published && result.wireObservation.element == vision_link::Element::None) {
-        if (ringState != bird::RingState::None)
-            result.wireObservation.element = vision_link::Element::Ring;
-        else if (state != bird::CrossState::None)
-            result.wireObservation.element = vision_link::Element::Cross;
-    }
-    // maze画面叠加选中中线及本帧曲率、十字/环岛状态和串口TX状态。
+
+    // maze画面叠加选中中线及本帧曲率、十字状态与环岛状态。
     if (renderMaze) {
         // 单边调试：无论是否参与控制都画出该侧边线、内推中线和预瞄点。
         imgviz::drawPoints(vis, debugLeft, cv::Scalar(0, 255, 255), 2);
@@ -649,6 +682,12 @@ if (hasPreview) {
     if (remote.wants("mask") && !result.mask.empty()) remote.imshow("mask", result.mask);
     if (remote.wants("blue") && !result.blueMask.empty()) remote.imshow("blue", result.blueMask);
     if (saveBirdImage && renderBird) cv::imwrite("out_bird.png", birdView);
+    result.previewFound = hasPreview;
+    result.leftPoints = sampleL.size(); result.rightPoints = sampleR.size();
+    result.cross = state; result.ring = ringState;
+    result.crossFilled = crossFilled;
+    result.selectedSide = selected.side;
+    result.pursuit = pp;
     result.overlay = vis; result.birdImage = birdView;
     if (!result.obstacles.overlay.empty()) remote.imshow("obstacles", result.obstacles.overlay);
     return result;

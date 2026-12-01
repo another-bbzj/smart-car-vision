@@ -29,7 +29,7 @@ constexpr float kVehicleX = 320.f;
 constexpr float kVehicleY = 513.f;
 
 // 预瞄与局部道路几何默认参数
-constexpr float kLookahead = 80.f;
+constexpr float kLookahead = 120.f; // 鸟瞰像素；按 0.00234 m/px 约 0.28 m（直道基准，急弯自动收缩）
 constexpr float kLookaheadMin = 50.f;
 constexpr float kLookaheadCurvatureGainPx = 45.f;
 constexpr float kLookaheadSpeedGainPxPerMps = 15.f;

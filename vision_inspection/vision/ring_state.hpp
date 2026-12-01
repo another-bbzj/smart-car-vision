@@ -1,10 +1,9 @@
 #pragma once
 
 #include <opencv2/opencv.hpp>
-#include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include "bird_view.hpp"
+#include <algorithm>
 namespace bird {
 
 enum class RingState {
@@ -25,6 +24,8 @@ inline bool isLongStraight(const std::vector<cv::Point2f>& line)
 {
     if (line.size() < 40) return false;
 
+    // 只靠局部平均转角判断"直"，弯道边也可能混过去；再加弦长、最大偏离和
+    // 首尾方向差三项几何约束，确保它描述的是一条真的直边。
     const std::size_t endIdx = std::min(line.size() - 1, std::size_t(40));
     const cv::Point2f chord = line[endIdx] - line[0];
     const float chordLen = static_cast<float>(cv::norm(chord));
@@ -46,8 +47,7 @@ inline bool isLongStraight(const std::vector<cv::Point2f>& line)
     if (len0 <= 1e-3f || len1 <= 1e-3f) return false;
     float cosEnd = v0.dot(v1) / (len0 * len1);
     cosEnd = std::max(-1.f, std::min(1.f, cosEnd));
-    const float totalAngle = std::acos(cosEnd) * 180.f / static_cast<float>(CV_PI);
-    if (totalAngle > 18.f) return false;
+    if (std::acos(cosEnd) * 180.f / static_cast<float>(CV_PI) > 18.f) return false;
 
     const int window = 4;
     const std::size_t end = std::min(line.size() - window, std::size_t(40));
@@ -63,21 +63,26 @@ inline bool isLongStraight(const std::vector<cv::Point2f>& line)
 
     return count >= 20 && angleSum / count <= 10.f && sharpCount <= count / 5;
 }
-// 两个预瞄距离内，两条边都沿同一方向延伸，车道宽度接近标定值。
-constexpr std::size_t kApproachSamples = static_cast<std::size_t>(2.f * config::kLookahead / config::kSampleSpacing);
+// 判定"直道接近"的采样点数。独立常量，不随预瞄距离变化，
+// 否则调预瞄会连带改变环岛判据（隐式耦合）。32 点 ≈ 160 鸟瞰像素。
+constexpr std::size_t kStraightApproachSamples = 32;
+
+// 两个预瞄距离内，两条边同向延伸且宽度接近标定值，才算真的在直道上接近路口。
 inline bool straightApproach(const std::vector<cv::Point2f>& left,
                              const std::vector<cv::Point2f>& right)
 {
-    if (left.size() <= kApproachSamples || right.size() <= kApproachSamples) return false;
-    const auto leftSpan = left[kApproachSamples] - left.front();
-    const auto rightSpan = right[kApproachSamples] - right.front();
+    if (left.size() <= kStraightApproachSamples || right.size() <= kStraightApproachSamples) return false;
+    const auto leftSpan = left[kStraightApproachSamples] - left.front();
+    const auto rightSpan = right[kStraightApproachSamples] - right.front();
+    // 采样点须整体朝车前方（y 减小）推进足够距离。
     if (-leftSpan.y < config::kLookahead || -rightSpan.y < config::kLookahead) return false;
     const auto direction = leftSpan + rightSpan;
+    if (cv::norm(direction) <= 1e-3f) return false;
     const cv::Point2f normal = cv::Point2f(-direction.y, direction.x) / cv::norm(direction);
     const float width = (right.front() - left.front()).dot(normal);
     if (std::abs(width - 2.f * config::kRoadHalfWidth) > 0.5f * config::kRoadHalfWidth) return false;
     const float tolerance = 0.18f * config::kRoadHalfWidth;
-    for (std::size_t i = 1; i <= kApproachSamples; ++i) {
+    for (std::size_t i = 1; i <= kStraightApproachSamples; ++i) {
         if (std::abs((left[i] - left.front()).dot(normal)) > tolerance ||
             std::abs((right[i] - right.front()).dot(normal)) > tolerance) return false;
     }
@@ -85,15 +90,67 @@ inline bool straightApproach(const std::vector<cv::Point2f>& left,
 }
 
 // 入口识别阶段：一侧出现明显角点、另一侧保持长直线时，提出对应环岛候选。
+// 十字直角角点与环岛入口候选分开：只让明显偏离 90° 的折角进入环岛状态。
+// 75°..105° 留作直角排除带，特意让角度落在不确定带时“不判环岛”，
+// 避免车身轻微倾斜/边线缺失把十字口误切到环岛中线策略。
+constexpr float kRingEntryAcuteMinDeg = 40.f;
+constexpr float kRingEntryAcuteMaxDeg = 60.f;
+constexpr float kRingEntryObtuseMinDeg = 120.f;
+constexpr float kRingEntryObtuseMaxDeg = 140.f;
+
+// 在指定角度区间内找"局部峰值"拐点：只接受比相邻采样点转角更大的位置。
+// 不加峰值约束时，一个直角拐点的过渡采样点会测出 45° 之类的中间值，
+// 从而被误当成环岛角点（区间放宽后尤其明显）。
+inline bool findPeakCorner(const std::vector<cv::Point2f>& line, float minDeg, float maxDeg,
+                           int window, cv::Point2f& corner, float& angle) {
+    if (line.size() < 2 * static_cast<std::size_t>(window) + 3) return false;
+    const std::size_t end = std::min(line.size() - static_cast<std::size_t>(window) - 1,
+                                     std::size_t(100));
+    float best = 0.f;
+    std::size_t bestIndex = 0;
+    for (std::size_t i = static_cast<std::size_t>(window) + 1; i + 1 <= end; ++i) {
+        const float a = turnAngleDegrees(line, i, window);
+        if (!(a >= minDeg && a <= maxDeg) || a <= best) continue;
+        const float prev = turnAngleDegrees(line, i - 1, window);
+        const float next = turnAngleDegrees(line, i + 1, window);
+        if (a < prev || a < next) continue;  // 不是局部峰值 → 只是拐点的过渡采样
+        best = a;
+        bestIndex = i;
+    }
+    if (best <= 0.f) return false;
+    corner = line[bestIndex];
+    angle = best;
+    return true;
+}
+
+inline bool findRingEntryCorner(const std::vector<cv::Point2f>& line,
+                                cv::Point2f& corner, float& angle) {
+    cv::Point2f acuteCorner, obtuseCorner;
+    float acuteAngle = 0.f, obtuseAngle = 0.f;
+    const bool acute = findPeakCorner(line, kRingEntryAcuteMinDeg, kRingEntryAcuteMaxDeg, 4,
+                                      acuteCorner, acuteAngle);
+    const bool obtuse = findPeakCorner(line, kRingEntryObtuseMinDeg, kRingEntryObtuseMaxDeg, 4,
+                                       obtuseCorner, obtuseAngle);
+    if (!acute && !obtuse) return false;
+    if (obtuse && (!acute || obtuseAngle > acuteAngle)) {
+        corner = obtuseCorner;
+        angle = obtuseAngle;
+    } else {
+        corner = acuteCorner;
+        angle = acuteAngle;
+    }
+    return true;
+}
+
 inline bool detectLeftRingBegin(
     const std::vector<cv::Point2f>& leftLine,
     const std::vector<cv::Point2f>& rightLine,
     cv::Point2f& corner)
 {
-    float angle = 0.f;
+    float angle = 0.f, otherAngle = 0.f;
     cv::Point2f otherCorner;
-    const bool leftCorner = findCorner(leftLine, corner, angle);
-    const bool rightCorner = findCorner(rightLine, otherCorner, angle);
+    const bool leftCorner = findRingEntryCorner(leftLine, corner, angle);
+    const bool rightCorner = findCorner(rightLine, otherCorner, otherAngle);
     return leftCorner && !rightCorner && isLongStraight(rightLine);
 }
 
@@ -102,10 +159,10 @@ inline bool detectRightRingBegin(
     const std::vector<cv::Point2f>& rightLine,
     cv::Point2f& corner)
 {
-    float angle = 0.f;
+    float angle = 0.f, otherAngle = 0.f;
     cv::Point2f otherCorner;
-    const bool rightCorner = findCorner(rightLine, corner, angle);
-    const bool leftCorner = findCorner(leftLine, otherCorner, angle);
+    const bool rightCorner = findRingEntryCorner(rightLine, corner, angle);
+    const bool leftCorner = findCorner(leftLine, otherCorner, otherAngle);
     return rightCorner && !leftCorner && isLongStraight(leftLine);
 }
 
@@ -118,9 +175,9 @@ struct RingStateMachine {
     int outFrames = 0;
     int entryFrames = 0;
     int entrySide = 0;
-    int straightFrames = 0;
-    int stateFrames = 0;
-    int curvedOuterFrames = 0;
+    int straightFrames = 0;      // 入口/入环阶段"直道接近"连续帧数，用于撤销误判。
+    int stateFrames = 0;         // 当前状态持续帧数，用于超时解锁。
+    int curvedOuterFrames = 0;   // 入口阶段对侧外线呈弯道弧线的连续帧数。
     RingState update(bool leftBegin, bool rightBegin, bool leftCornerFound, bool rightCornerFound,
     const std::vector<cv::Point2f>& leftLine, const std::vector<cv::Point2f>& rightLine)
     {
@@ -128,7 +185,8 @@ struct RingStateMachine {
         const std::size_t leftCount = leftLine.size(), rightCount = rightLine.size();
         const bool leftLost = leftCount < 20, rightLost = rightCount < 20;
 
-        // 入口角点消失、双边连续恢复长直，且尚未确认内侧丢边时，撤销入口误判。
+        // 入口角点消失、双边连续恢复"直道接近"，且尚未确认内侧丢边时，
+        // 撤销入口误判；入环阶段同向倾斜的双直边也不构成入环转弯。
         const bool atEntrance = state == RingState::LeftBegin || state == RingState::RightBegin;
         const bool entering = state == RingState::LeftIn || state == RingState::RightIn;
         if (!leftCornerFound && !rightCornerFound &&
@@ -139,14 +197,14 @@ struct RingStateMachine {
                 return state;
             }
             if (entering) {
-                turnFrames = 0; // 同向倾斜的双直边不构成入环转弯。
+                turnFrames = 0;
                 return state;
             }
         } else {
             straightFrames = 0;
         }
 
-        // 入口候选阶段若对侧外线已明显呈弯道弧线，说明是普通急弯而非环岛，及时撤销防锁死。
+        // 入口候选阶段若对侧外线已连续 4 帧不是长直（普通急弯的特征），撤销防锁死。
         if (atEntrance) {
             const auto& outerLine = (state == RingState::LeftBegin) ? rightLine : leftLine;
             if (outerLine.size() >= 40 && !isLongStraight(outerLine)) {
@@ -185,7 +243,9 @@ struct RingStateMachine {
                 const int candidate = leftBegin && !rightBegin ? -1 : (rightBegin && !leftBegin ? 1 : 0);
                 entryFrames = candidate != 0 && candidate == entrySide ? entryFrames + 1 : (candidate != 0 ? 1 : 0);
                 entrySide = candidate;
-                if (entryFrames >= 4) {
+                // 入口确认帧数：先用 2 帧试车，噪声大时改回 4。
+                constexpr int kRingEntryConfirmFrames = 2;
+                if (entryFrames >= kRingEntryConfirmFrames) {
                     state = candidate == -1 ? RingState::LeftBegin : RingState::RightBegin;
                     entryFrames = entrySide = 0;
                 }
@@ -294,6 +354,8 @@ struct RingStateMachine {
             break;
         }
 
+        // 状态切换时清零计数；Begin/End 停留过久说明已丢失环岛几何，强制解锁，
+        // 否则状态机会一直卡住、车沿错误的中线跑出去。
         if (state != prevState) {
             stateFrames = 0;
             curvedOuterFrames = 0;
@@ -307,7 +369,6 @@ struct RingStateMachine {
             }
         } else {
             stateFrames = 0;
-            curvedOuterFrames = 0;
         }
 
         return state;

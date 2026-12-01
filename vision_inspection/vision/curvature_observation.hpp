@@ -12,7 +12,8 @@ struct CurvatureOptions {
     // 允许把单边补线估计按 bit4 上报。控制端只把它当降级曲率：
     // 0.18 m/s 上限、不刷新丢线计时、不用于发车和确认断路接回。
     bool publishSingleEdge = false;
-    // 允许环岛/十字等元素阶段继续按路线状态上报有效曲率。
+    // 允许环岛/十字等元素阶段继续上报曲率。默认关闭（保守策略）；
+    // 现场测元素时用 --publish-elements 手动打开。
     bool publishElements = false;
     // 允许同时发布道路系横向偏差 (bit0)、航向误差 (bit1) 与赛道局部曲率 (bit5, TYPE=1 v2)。
     bool publishPose = false;

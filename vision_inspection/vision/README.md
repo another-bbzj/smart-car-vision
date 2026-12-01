@@ -36,27 +36,50 @@ bash build.sh test_vision_link
 输入图像需为标定尺寸 `640x480`，并按 BGR 读取。
 
 ```bash
+# === 实车正式跑（当前推荐，camera 0 + MJPG + 自动握手 + 曲率 + 可信单边） ===
+./vision --camera 0 --camera-mjpg --vision-uart /dev/ttyS5 \
+  --publish-curvature --single-edge-trusted --status
+# 只调视觉、不接车 / 不推流：把上面整行的 --vision-uart ... --publish-curvature 去掉即可
+./vision --camera 0 --camera-mjpg --status
+
 ./vision --image /path/to/frame.png --output /path/to/new-output-dir
 ./vision --video /path/to/recording.avi --output /path/to/new-output-dir --save-every 10
 # SSH 终端显示视觉状态，同时通过 TCP 看图
-./vision --camera 0 --tcp --status
-# 相机轻微倾斜、只能看到一侧边线时，用该边线内推半路宽生成本地预瞄
-./vision --camera 0 --tcp --status --single-edge-preview
-# 自动握手：只给串口设备，由 F407 STATUS 决定何时 HELLO、何时发 TYPE=1
-./vision --camera 1 --vision-uart /dev/ttyS5 --tcp --status
+./vision --camera 0 --camera-mjpg --tcp --status
 # 旧部署兜底：没有 F407 TX 反向线时，人工确认车已 STOP 后只发一次 HELLO
-./vision --camera 1 --vision-uart /dev/ttyS5 --legacy-hello
-# 并允许把单边估计按 TYPE=1 bit4 上报（控制端按降级曲率、限速 0.18 m/s 处理）
-./vision --camera 1 --vision-uart /dev/ttyS5 --single-edge-send
+./vision --camera 0 --vision-uart /dev/ttyS5 --legacy-hello
+# 单边估计只发 bit4（保留控制端 200 ms~6 s 衰减兜底），不按实测发
+./vision --camera 0 --camera-mjpg --vision-uart /dev/ttyS5 --single-edge-send
 # 开启数独识别（每 2 帧一次），确认块按 TYPE=2 发送
-./vision --camera 1 --sudoku --tcp --status
+./vision --camera 0 --camera-mjpg --sudoku --tcp --status
 # 在 WSL 回放并检查协议曲率字段
 bash build.sh test_curvature
 ./test_curvature
 ./vision --video test_fixtures/sequence.avi --publish-curvature --output /tmp/vision-curvature --save-every 5
 ```
 
-`--vehicle-point X Y` 覆盖鸟瞰图中的车辆参考点，当前调试默认值为 `320 513`，不代表已测得真实后轴位置。可用 `./vision --camera 1 --tcp --status --vehicle-point 300 460` 对比旧参考点（不开串口）。允许点在画布外（此时 `bird` 不会绘出车点本身）。先用地面标记测量后轴投影；参考点同时影响选线、预瞄、曲率和元素的距离判定，未核实前不要用新坐标上车。预瞄距离仍为 80 px。
+## 相机模式：必须加 `--camera-mjpg`
+
+实测（DECXIN UVC，640×480）：
+
+| 模式 | 循环帧率 | capture_ms | processing_ms |
+|---|---|---|---|
+| YUYV（默认） | **15 fps** | 50 | 15 |
+| MJPG | **30 fps** | 20 | 13.5 |
+
+YUYV 只有 30 fps 的传输规格、实际掉到 20 fps；MJPG 同样 640×480 却能稳定 30 fps，且解码开销可忽略。`--camera-fps 60` 与 `v4l2-ctl --set-parm=60` 都试过，实际仍锁在 30 fps，**30 是这颗相机的上限**。
+
+`--vehicle-point X Y` 覆盖鸟瞰图中的车辆参考点，当前调试默认值为 `320 513`，不代表已测得真实后轴位置。可用 `--vehicle-point 300 460` 对比旧参考点。允许点在画布外（此时 `bird` 不会绘出车点本身）。参考点同时影响选线、预瞄、曲率和元素距离判定，未核实前不要用新坐标上车。预瞄距离默认 120 px，用 `--lookahead` 调整。
+
+默认开关（与早期版本不同，注意）：
+
+| 项 | 默认 | 开关 |
+|---|---|---|
+| 元素段曲率（环岛/十字） | **发** | `--no-publish-elements` 关 |
+| 路障检测 | **关** | `--obstacle` / `--obstacle-every N` 开 |
+| 单边曲率 | 不发 | `--single-edge-send`（bit4）或 `--single-edge-trusted`（按实测发） |
+| 预瞄距离 | 120 px | `--lookahead PX` |
+| 车辆参考点 | 320,513 | `--vehicle-point X Y` |
 
 输出目录必须不存在，程序不会覆盖现有数据。`frames.csv` 对所有处理帧留记录；PNG 按 `--save-every` 抽样。`--show` 打开本机窗口，`q` 或 ESC 退出、空格暂停视频。默认 HSV 阈值在 `track_frontend.yml`，或用 `--config` 指定另一份配置。运行灰度对照时添加 `--mode gray`。
 

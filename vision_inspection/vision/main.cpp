@@ -26,20 +26,30 @@ struct Arguments {
     std::string source, path, output, configPath, visionUart, sudokuDump;
     TrackMode mode = TrackMode::Hsv;
     cv::Point2f vehiclePoint{config::kVehicleX, config::kVehicleY};
+    float lookaheadPx = config::kLookahead; // --lookahead 覆盖；单位鸟瞰像素。
+    int obstacleEvery = 1; // --obstacle-every：路障检测帧间隔，>1 时按跳帧省算力。
+    bool enableObstacle = false; // 路障检测默认关闭；--obstacle 打开。
     bool tcp = false, show = false, sendHello = false, status = false;
     bool publishCurvature = false; // 显式开启曲率观测，默认关闭。
     bool publishPose = true; // 开启曲率上报时，默认同时发道路横偏 (bit0)、航向 (bit1) 与赛道曲率 (bit5)。
     bool adaptiveLookahead = true; // 急弯自适应收缩预瞄弦长，可用 --fixed-lookahead 关闭。
     bool singleEdgePreview = false; // 显式允许普通赛道单边内推，仅作本地预瞄。
+    // 单边推算曲率按“实测”发布（不带 bit4）。控制端将不再对它做 200 ms 衰减兜底，
+    // 属于安全语义变更，默认关闭，需与 F407 侧一起确认后再开。
+    bool singleEdgeTrusted = false;
+    // 单边太短时按末端圆弧延长出模拟边线，使快弯里仍能得到预瞄与曲率。
+    bool singleEdgeArcExtend = false;
     bool singleEdgeSend = false; // 允许把单边估计按 bit4 上报（控制端按降级曲率处理）。
     bool legacyHello = false; // 仅用于没有 STATUS 反向线的旧部署，人工确认 STOP。
     bool racePreset = false;  // --race：等价于 --publish-curvature + --sudoku。
+    // 元素段曲率默认**开启**：控制端没有环岛/十字赛段，元素里唯一的方向来源就是
+    // 我们发的曲率；不发的话 200 ms 后控制端会衰减到 0 并把车带直冲出赛道。
+    // 只想验证普通赛道时用 --no-publish-elements 关掉。
+    bool publishElements = true;
     bool crossFill = true; // 十字补线默认开启；--no-cross-fill 可关闭。
-    bool enableRing = true; // 环岛状态机默认开启；--no-ring 可关闭。
-    bool enableCross = true; // 十字状态机默认开启；--no-cross 可关闭。
-    bool ordinaryOnly = false; // 仅在普通赛道上报曲率（屏蔽元素阶段曲率）。
     int maxFrames = 0, saveEvery = 1;
     bool cameraMjpg = false; // 仅显式指定时请求 MJPG，不改变其他摄像头的默认格式。
+    int cameraFps = 0; // 0=不请求帧率；>0 时向驱动请求该帧率（不一定被接受）。
     bool sudoku = false; // 显式开启数独识别；默认关闭，避免持续占用 CPU。
     int sudokuEvery = 2; // 每 N 帧做一次数独识别。
 };
@@ -47,9 +57,14 @@ struct Arguments {
 void usage() {
     std::cout << "Usage: ./vision (--image FILE | --video FILE | --camera INDEX) [options]\n"
         "  --camera-mjpg        explicitly request MJPG after opening a live camera\n"
+        "  --camera-fps N       request N fps from the camera driver (0 = leave default)\n"
         "  --mode hsv|gray       default hsv; gray uses the assessment pipeline\n"
         "  --config FILE         HSV thresholds (otherwise built-in defaults)\n"
         "  --vehicle-point X Y   vehicle reference in bird-view pixels (default 320 513)\n"
+        "  --lookahead PX        preview distance in bird-view pixels (default 120)\n"
+        "  --obstacle-every N    run colour obstacle detection every Nth frame (default off)\n"
+        "  --obstacle           enable colour obstacle detection (default OFF)\n"
+        "  --no-obstacle        keep colour obstacle detection off\n"
         "  --output NEW_DIR      CSV and diagnostic PNGs; directory must not exist\n"
         "  --save-every N        save every Nth frame, default 1 (CSV keeps all)\n"
         "  --max-frames N        stop after N frames, 0 means unlimited\n"
@@ -58,12 +73,9 @@ void usage() {
         "  --status             print first frame and periodic vision state in the terminal\n"
         "  --single-edge-preview  HSV only: estimate a local preview from one visible edge\n"
         "  --no-cross-fill      disable extending both edges through a crossroad\n"
-        "  --no-ring            disable roundabout state machine\n"
-        "  --no-cross           disable crossroad state machine\n"
-        "  --ordinary-only      block TYPE=1 curvature during ring/cross elements\n"
-        "  --no-pose            disable TYPE=1 lateral/heading/v2-track-curvature fields\n"
-        "  --fixed-lookahead    use fixed 80px arc-length preview instead of adaptive preview\n"
         "  --single-edge-send     also publish that estimate as TYPE=1 bit4 (degraded, 0.18 m/s)\n"
+        "  --single-edge-trusted  publish single-edge curvature as measured (no bit4, conf 1000)\n"
+        "  --single-edge-arc-extend  extrapolate a short single edge along its arc before preview\n"
         "  --sudoku               enable Tag36h11 3x3 tile reading and TYPE=2 sending\n"
         "  --sudoku-every N       run Sudoku recognition every Nth frame, default 2\n"
         "  --sudoku-dump NEW_DIR  save rectified tile, cell and glyph images once per tile\n"
@@ -71,6 +83,10 @@ void usage() {
         "  --hello              legacy fallback: one-shot HELLO without STATUS feedback\n"
         "  --legacy-hello       same as --hello; only for boards without the F407 TX wire\n"
         "  --publish-curvature  opt in to calibrated ordinary-track TYPE=1 curvature\n"
+        "  --publish-elements   publish curvature during ring/cross elements (default ON)\n"
+        "  --no-publish-elements  block curvature in ring/cross elements (bench only)\n"
+        "  --no-pose            disable TYPE=1 lateral/heading/v2-track-curvature fields\n"
+        "  --fixed-lookahead    use fixed arc-length preview instead of adaptive preview\n"
         "No actuator commands are transmitted. Inputs must be 640x480.\n";
 }
 
@@ -104,6 +120,7 @@ Arguments parse(int argc, char** argv) {
             if (!a.source.empty()) throw std::invalid_argument("Choose exactly one input source");
             a.source = key; a.path = value();
         } else if (key == "--camera-mjpg") a.cameraMjpg = true;
+        else if (key == "--camera-fps") a.cameraFps = integer(value(), "--camera-fps", 0);
         else if (key == "--mode") {
             const auto v = value();
             if (v != "hsv" && v != "gray") throw std::invalid_argument("Mode must be hsv or gray");
@@ -114,6 +131,15 @@ Arguments parse(int argc, char** argv) {
             const float y = vehicleCoordinate(value());
             a.vehiclePoint = {x, y};
         }
+        else if (key == "--lookahead") {
+            const float px = vehicleCoordinate(value());
+            if (!(px > 10.f && px < 460.f))
+                throw std::invalid_argument("--lookahead must be within (10, 460) bird-view pixels");
+            a.lookaheadPx = px;
+        }
+        else if (key == "--obstacle-every") { a.enableObstacle = true; a.obstacleEvery = integer(value(), "--obstacle-every", 1); }
+        else if (key == "--obstacle") a.enableObstacle = true;
+        else if (key == "--no-obstacle") a.enableObstacle = false;
         else if (key == "--output") a.output = value();
         else if (key == "--max-frames") a.maxFrames = integer(value(), "--max-frames", 0);
         else if (key == "--save-every") a.saveEvery = integer(value(), "--save-every", 1);
@@ -124,12 +150,15 @@ Arguments parse(int argc, char** argv) {
         else if (key == "--sudoku-every") { a.sudoku = true; a.sudokuEvery = integer(value(), "--sudoku-every", 1); }
         else if (key == "--single-edge-preview") a.singleEdgePreview = true;
         else if (key == "--no-cross-fill") a.crossFill = false;
-        else if (key == "--no-ring") a.enableRing = false;
-        else if (key == "--no-cross") a.enableCross = false;
-        else if (key == "--ordinary-only") a.ordinaryOnly = true;
-        else if (key == "--no-pose") a.publishPose = false;
-        else if (key == "--fixed-lookahead") a.adaptiveLookahead = false;
         else if (key == "--single-edge-send") { a.singleEdgeSend = true; a.singleEdgePreview = true; a.publishCurvature = true; }
+        else if (key == "--single-edge-arc-extend") { a.singleEdgeArcExtend = true; a.singleEdgePreview = true; }
+        // 可信单边隐含“允许发送单边估计”和“开启曲率”，否则开关不会产生任何效果。
+        else if (key == "--single-edge-trusted") {
+            a.singleEdgeTrusted = true;
+            a.singleEdgeSend = true;
+            a.singleEdgePreview = true;
+            a.publishCurvature = true;
+        }
         else if (key == "--show") a.show = true;
         else if (key == "--vision-uart") a.visionUart = value();
         else if (key == "--hello") a.sendHello = true;
@@ -138,6 +167,10 @@ Arguments parse(int argc, char** argv) {
         // 只改这两个开关，自动握手流程完全不变。
         else if (key == "--race") { a.racePreset = true; a.publishCurvature = true; a.sudoku = true; }
         else if (key == "--publish-curvature") a.publishCurvature = true;
+        else if (key == "--publish-elements") { a.publishElements = true; a.publishCurvature = true; }
+        else if (key == "--no-publish-elements") a.publishElements = false;
+        else if (key == "--no-pose") a.publishPose = false;
+        else if (key == "--fixed-lookahead") a.adaptiveLookahead = false;
         else throw std::invalid_argument("Unknown argument: " + key);
     }
     if (a.source.empty()) throw std::invalid_argument("An input source is required; use --help");
@@ -195,17 +228,24 @@ int main(int argc, char** argv) {
         ProcessOptions options;
         options.mode = args.mode;
         options.vehiclePoint = args.vehiclePoint;
+        options.lookaheadPx = args.lookaheadPx;
+        options.obstacleEvery = args.obstacleEvery;
+        options.enableObstacle = args.enableObstacle;
         if (args.status)
-            std::cout << "[vision] vehicle_point_px=" << args.vehiclePoint.x << ',' << args.vehiclePoint.y << '\n';
+            std::cerr << "[vision] obstacle_detection=" << (args.enableObstacle ? "on" : "off")
+                      << " every=" << args.obstacleEvery << '\n';
+        if (args.status)
+            std::cout << "[vision] vehicle_point_px=" << args.vehiclePoint.x << ',' << args.vehiclePoint.y
+                      << " lookahead_px=" << args.lookaheadPx << '\n';
         // 没有窗口订阅、--show 或输出图目录时跳过诊断绘图，保留数值处理结果。
         options.renderDiagnostics = args.show || !args.output.empty();
         options.curvature.enabled = args.publishCurvature;
         options.singleEdgePreview = args.singleEdgePreview;
+        options.singleEdgeTrusted = args.singleEdgeTrusted;
+        options.singleEdgeArcExtend = args.singleEdgeArcExtend;
         options.crossFill = args.crossFill;
-        options.enableRing = args.enableRing;
-        options.enableCross = args.enableCross;
         options.curvature.publishSingleEdge = args.singleEdgeSend;
-        options.curvature.publishElements = args.publishCurvature && !args.ordinaryOnly;
+        options.curvature.publishElements = args.publishElements;
         options.curvature.publishPose = args.publishPose;
         options.adaptiveLookahead = args.adaptiveLookahead;
         if (args.singleEdgeSend)
@@ -236,6 +276,8 @@ int main(int argc, char** argv) {
             }
             capture.set(cv::CAP_PROP_FRAME_WIDTH, config::kInputWidth);
             capture.set(cv::CAP_PROP_FRAME_HEIGHT, config::kInputHeight);
+            // 只按需请求帧率；驱动可能忽略，实际值以启动日志上报为准。
+            if (args.cameraFps > 0) capture.set(cv::CAP_PROP_FPS, args.cameraFps);
             // 尽量减少驱动排队；驱动可能忽略此请求，需实测确认延迟。
             const bool bufferAccepted = capture.set(cv::CAP_PROP_BUFFERSIZE, 1);
             const auto format = static_cast<unsigned>(capture.get(cv::CAP_PROP_FOURCC));

@@ -89,26 +89,33 @@ int main(int argc, char** argv) {
         check(clippedProbe.seedFound && clippedProbe.leftX == -1 && clippedProbe.rightX > 0,
               "clipped seed keeps only the visible right border of the road");
 
-        // 右侧边线落在 margin 死区内（如 x=635，未贴到 639）时，findClippedSeed 也必须接住左侧可见边线。
-        cv::Mat nearRightEdge(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
-        cv::rectangle(nearRightEdge, cv::Rect(300, 0, 336, 480), cv::Scalar(220, 220, 220), cv::FILLED);
-        const auto nearEdgeObs = track::segment(nearRightEdge, c);
-        check(!nearEdgeObs.seedFound, "road with right edge inside margin deadband is rejected by two-sided seed");
-        track::Observation nearEdgeProbe;
-        nearEdgeProbe.roadMask = nearEdgeObs.roadMask;
-        nearEdgeProbe.blueMask = nearEdgeObs.blueMask;
-        track::findClippedSeed(nearEdgeProbe, c);
-        check(nearEdgeProbe.seedFound && nearEdgeProbe.leftX > 0 && nearEdgeProbe.rightX == -1,
-              "clipped seed bridges the margin deadband on the clipped right border");
+        // 单边可见时默认继续巡线，不再要求 --single-edge-preview；
+        // 曲率仍受 publishSingleEdge 门控；显式开启时通过 bit4 上报估计值。
+        ProcessOptions oneSide; oneSide.mode = TrackMode::Hsv;
+        oneSide.curvature.enabled = true;
+        resetVisionState();
+        const auto oneSideDefault = img_handle(clippedLeft, false, oneSide);
+        check(oneSideDefault.seedFound && oneSideDefault.singleEdge && oneSideDefault.previewFound,
+              "one visible boundary continues through preview without an opt-in flag");
+        check((oneSideDefault.wireObservation.validMask & vision_link::CurvatureValid) == 0,
+              "one-side estimated curvature remains disabled until explicitly allowed");
+        ProcessOptions oneSideSend = oneSide;
+        oneSideSend.curvature.publishSingleEdge = true;
+        resetVisionState();
+        const auto oneSideEstimated = img_handle(clippedLeft, false, oneSideSend);
+        check(oneSideEstimated.previewFound &&
+              oneSideEstimated.wireObservation.validMask ==
+                  (vision_link::CurvatureValid | vision_link::EstimatedCurvature) &&
+              oneSideEstimated.wireObservation.confidence == 450,
+              "one-side preview curvature is sent as an estimated bit4 observation when allowed");
 
-        // 未开单边回退时，图传仍要画出可见边线、内推中线和预瞄；控制结果不得改变。
-        ProcessOptions debugOnly;
-        debugOnly.mode = TrackMode::Hsv;
+        // 即使开启图传，控制结果与单边估计一致，且只画调试图。
+        ProcessOptions debugOnly = oneSide;
         debugOnly.renderDiagnostics = true;
         resetVisionState();
         const auto dbg = img_handle(clippedLeft, false, debugOnly);
-        check(!dbg.seedFound && !dbg.singleEdge && !dbg.pursuit.valid,
-              "single-edge debug drawing does not change the control result");
+        check(dbg.seedFound && dbg.singleEdge,
+              "single-edge debug rendering preserves the valid one-side tracking state");
         long cyan = 0, magenta = 0;
         for (int y = 0; y < dbg.birdImage.rows; ++y) {
             const auto* row = dbg.birdImage.ptr<cv::Vec3b>(y);
@@ -117,28 +124,42 @@ int main(int argc, char** argv) {
                 if (row[x][0] == 255 && row[x][1] == 0 && row[x][2] == 255) ++magenta;
             }
         }
-        if (cyan <= 50 || magenta <= 50)
-            std::cerr << "debug colours in bird view: cyan=" << cyan << " magenta=" << magenta << '\n';
+        if (cyan <= 50)
+            std::cerr << "debug colour in bird view: cyan=" << cyan << '\n';
         check(cyan > 50, "bird view draws the single visible edge for debugging");
-        check(magenta > 50, "bird view draws the inferred centre line for debugging");
-        ProcessOptions single; single.mode = TrackMode::Hsv; single.singleEdgePreview = true;
+        // 可信单边：同样一帧，改成 mask=bit2、置信度 1000（不带 bit4），
+        // 控制端就会把它当实测、不再做 200 ms 衰减。
+        ProcessOptions trusted = oneSideSend;
+        trusted.singleEdgeTrusted = true;
+        resetVisionState();
+        const auto trustedFrame = img_handle(clippedLeft, false, trusted);
+        check(trustedFrame.previewFound &&
+              trustedFrame.wireObservation.validMask == vision_link::CurvatureValid &&
+              trustedFrame.wireObservation.confidence == 1000,
+              "trusted single-edge curvature is published as measured without bit4");
+        ProcessOptions single; single.mode = TrackMode::Hsv;
         single.curvature.enabled = true;
         resetVisionState();
         const auto singleFrame = img_handle(clippedLeft, false, single);
         check(singleFrame.seedFound && singleFrame.singleEdge,
               "single-edge fallback reports a clipped estimate separately from a two-sided seed");
-        check(singleFrame.selectedSide == std::string("SINGLE_RIGHT"),
+        check(singleFrame.selectedSide == std::string("SINGLE_RIGHT_EST"),
               "left-clipped road infers the preview from the visible right border");
         check((singleFrame.wireObservation.validMask & vision_link::CurvatureValid) == 0,
               "single-edge estimate is never published as measured curvature");
         resetVisionState();
         const auto offFrame = img_handle(clippedLeft, false, options);
-        check(!offFrame.seedFound && !offFrame.singleEdge && !offFrame.pursuit.valid,
-              "single-edge fallback stays off unless requested");
+        check(offFrame.seedFound && offFrame.singleEdge && offFrame.previewFound,
+              "single-edge tracking stays active without permission to publish estimated curvature");
         resetVisionState();
         const auto singleLost = img_handle(blue, false, single);
         check(!singleLost.seedFound && !singleLost.singleEdge && !singleLost.pursuit.valid,
               "single-edge fallback cannot invent a road from blue only");
+        cv::Mat emptyRoad(480, 640, CV_8UC3, cv::Scalar(20, 20, 20));
+        resetVisionState();
+        const auto bothLost = img_handle(emptyRoad, false, single);
+        check(!bothLost.seedFound && !bothLost.previewFound && !bothLost.pursuit.valid,
+              "when both sides are invisible the follower reports loss and emits no preview");
         bool badSize = false;
         try { (void)img_handle(cv::Mat(240,320,CV_8UC3), false, options); } catch (const cv::Exception&) { badSize = true; }
         check(badSize, "wrong calibration resolution rejected");

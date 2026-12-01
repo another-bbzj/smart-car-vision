@@ -138,6 +138,8 @@ inline void drawMazeStatus(cv::Mat& canvas, bird::CrossState cross, bird::RingSt
           cross == bird::CrossState::None ? white : cv::Scalar(0, 255, 0));
     label(std::string("Ring: ") + bird::ringStateName(ring), cv::Point(10, 78), 0.55,
           ring == bird::RingState::None ? white : cv::Scalar(255, 200, 0));
+    // 串口实际要发出去的曲率值：BLOCKED 表示本帧被门禁挡掉，
+    // 现场就能一眼看出"画面有预瞄但控制端拿不到曲率"。
     if (wire != nullptr) {
         if (wire->validMask & vision_link::CurvatureValid) {
             const bool est = (wire->validMask & vision_link::EstimatedCurvature) != 0;

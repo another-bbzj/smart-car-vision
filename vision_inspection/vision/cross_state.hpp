@@ -2,8 +2,23 @@
 
 #include <opencv2/opencv.hpp>
 #include <cstddef>
+#include "bird_view.hpp"
 //本文件中定义了十字路口状态机的枚举类型和类，包括状态的更新逻辑
 namespace bird {
+
+// 十字的直角判定区间。环岛入口只认 40°–60° / 120°–140°，
+// 这里用 60°–120° 把中间整段（含原 60–65 / 115–120 空档）都算作十字，
+// 两段边界相接不留未分类区间；落在边界上时十字优先。
+constexpr float kCrossRightAngleMinDeg = 60.f;
+constexpr float kCrossRightAngleMaxDeg = 120.f;
+
+// 单侧是否存在直角角点。另一侧还没露出角点时，十字应当先进入状态，
+// 而不是继续按"单侧角点 + 对侧长直"去判环岛。
+inline bool hasRightAngleCorner(const std::vector<cv::Point2f>& line,
+                                cv::Point2f& corner) {
+    float angle = 0.f;
+    return findCorner(line, corner, angle, 4, kCrossRightAngleMinDeg, kCrossRightAngleMaxDeg);
+}
 
 // 十字状态阶段：None 为普通巡线，Begin 为接近/确认，In 为通过路口内部。
 enum class CrossState {
@@ -21,8 +36,8 @@ struct CrossStateMachine {
     int recoveredFrames = 0;
     int crossLostFrames = 0;
     bool sawBothLinesLost = false;
-    int inFrames = 0;
-    int straightInFrames = 0;
+    int inFrames = 0;            // CROSS_IN 持续帧数，用于超时解锁。
+    int straightInFrames = 0;    // 路口内双边恢复正常的连续帧数。
 
     CrossState update(bool crossFound, const cv::Point2f& leftCorner,
         const cv::Point2f& rightCorner, const cv::Point2f& vehiclePoint,
@@ -82,8 +97,10 @@ struct CrossStateMachine {
             break;
 
         case CrossState::In:
+            // 路口内双边恢复正常（有十字时就计数）：连续 6 帧说明已经穿过路口。
             ++inFrames;
-            if (!crossFound && !bothLinesShort && leftCount >= 40 && rightCount >= 40) {
+            if (!crossFound && !bothLinesShort &&
+                leftCount >= shortLineCount * 2 && rightCount >= shortLineCount * 2) {
                 ++straightInFrames;
             } else {
                 straightInFrames = 0;
@@ -108,6 +125,8 @@ struct CrossStateMachine {
                 }
             }
 
+            // 原判据要求"双边都丢过再恢复"；若某帧没触发双边丢失计数就会永久卡在路口内。
+            // 因此再加两条出路：连续 6 帧双边正常，或 IN 累计 90 帧超时。
             if ((sawBothLinesLost && recoveredFrames >= recoveredConfirmFrames) ||
                 straightInFrames >= 6 || inFrames >= 90) {
                 state = CrossState::None;

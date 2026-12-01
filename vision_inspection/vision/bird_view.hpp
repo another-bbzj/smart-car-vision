@@ -238,6 +238,61 @@ namespace bird {
         return {fill(left, hasLeft, leftCorner, filledLeft), fill(right, hasRight, rightCorner, filledRight)};
     }
 
+    // 沿边线末端的局部圆弧方向延长：用末端若干采样点定圆，按同一曲率继续向前推。
+    // 单边可见长度不足时，用它补出"模拟边线"，使预瞄点/曲率仍能算出来。
+    // 曲率过小退化为直线延长；曲率异常（噪声/半径过小）时截断到最小半径，避免乱甩。
+    inline std::vector<cv::Point2f> extendEdgeAlongArc(const std::vector<cv::Point2f>& edge,
+                                                       float targetY, int fitPoints = 8,
+                                                       float maxExtendPx = 220.f,
+                                                       float spacing = 5.f) {
+        if (edge.size() < 4 || !std::isfinite(targetY) || spacing <= 0.f) return edge;
+        if (!(targetY < edge.back().y)) return edge;
+        const int last = static_cast<int>(edge.size()) - 1;
+        const int span = std::max(3, fitPoints);
+        const int base = std::max(0, last - span);
+        const int mid = (base + last) / 2;
+        const cv::Point2f p0 = edge[static_cast<std::size_t>(base)];
+        const cv::Point2f p1 = edge[static_cast<std::size_t>(mid)];
+        const cv::Point2f p2 = edge[static_cast<std::size_t>(last)];
+        const cv::Point2f u = p1 - p0, v = p2 - p1;
+        const float la = static_cast<float>(cv::norm(u));
+        const float lb = static_cast<float>(cv::norm(v));
+        const float lc = static_cast<float>(cv::norm(p2 - p0));
+        if (la <= 1e-3f || lb <= 1e-3f || lc <= 1e-3f) return edge;
+        // 有符号曲率 1/px：三点定圆，符号决定向哪一侧弯。
+        float kappa = 2.f * (u.x * v.y - u.y * v.x) / (la * lb * lc);
+        if (!std::isfinite(kappa)) return edge;
+        // 半径小于 25 px（≈6 cm）认为不可信，按该下限继续，避免原地打圈。
+        const float kappaLimit = 1.f / 25.f;
+        kappa = std::max(-kappaLimit, std::min(kappaLimit, kappa));
+
+        cv::Point2f heading = p2 - p1;
+        heading *= 1.f / lb;
+        cv::Point2f point = p2;
+        std::vector<cv::Point2f> out = edge;
+        float travelled = 0.f;
+        while (point.y > targetY && travelled < maxExtendPx) {
+            const float dth = kappa * spacing;
+            const float c = std::cos(dth), s = std::sin(dth);
+            heading = cv::Point2f(heading.x * c - heading.y * s, heading.x * s + heading.y * c);
+            point += heading * spacing;
+            travelled += spacing;
+            out.push_back(point);
+        }
+        return out;
+    }
+
+    // 角点之后那段边线是否向外张开（左侧变小、右侧变大）。
+    // 只有向外张开才是十字口特征；普通弯道的单侧角点不会张开，不能补线拉直。
+    inline bool edgeOpensOutward(const std::vector<cv::Point2f>& edge,
+                                 const cv::Point2f& corner, bool isLeft) {
+        const auto at = std::find(edge.begin(), edge.end(), corner);
+        if (at == edge.end()) return false;
+        const std::size_t idx = static_cast<std::size_t>(std::distance(edge.begin(), at));
+        if (idx + 4 >= edge.size()) return false;
+        return isLeft ? (edge[idx + 4].x < corner.x - 8.f) : (edge[idx + 4].x > corner.x + 8.f);
+    }
+
     // 阶段 4：沿边线局部法向向赛道内部偏移半个路宽，得到候选中线。
     // side=+1 从左边线向内，side=-1 从右边线向内；halfWidth 单位为鸟瞰像素。
     inline std::vector<cv::Point2f> offsetToCenter(const std::vector<cv::Point2f>& edge,
@@ -437,12 +492,11 @@ namespace bird {
 
     // 在边线近端搜索符合角度区间的最大转折点。
     inline bool findCorner(const std::vector<cv::Point2f>& points, cv::Point2f& corner, float& bestAngle,
-                           int window = 4, float minAngle = 55.f, float maxAngle = 135.f,
-                           std::size_t maxIndex = 100) {
+                           int window = 4, float minAngle = 55.f, float maxAngle = 135.f) {
         if (points.size() < 2 * static_cast<std::size_t>(window) + 1) return false;
         bestAngle = 0.f;
         std::size_t bestIndex = 0;
-        const std::size_t searchEnd = std::min(points.size() - static_cast<std::size_t>(window) - 1, maxIndex);
+        const std::size_t searchEnd = std::min(points.size() - static_cast<std::size_t>(window) - 1, static_cast<std::size_t>(100));
         for (std::size_t i = static_cast<std::size_t>(window); i <= searchEnd; ++i) {
             const float angle = turnAngleDegrees(points, i, window);
             if (angle >= minAngle && angle <= maxAngle && angle > bestAngle) { bestAngle = angle; bestIndex = i; }
@@ -453,11 +507,18 @@ namespace bird {
     }
 
     // 左右边线都出现纵向位置接近的角点时，判定为十字候选。
+    // 与单侧十字、环岛入口共用同一套角度分工：十字认 60°–120° 的近似直角，
+    // 环岛入口只认 40°–60° / 120°–140°，两段边界相接、不留空档；
+    // 正好落在 60/120 时由十字优先（crossSignal 先算并屏蔽环岛入口）。
+    constexpr float kCrossAngleMinDeg = 60.f;
+    constexpr float kCrossAngleMaxDeg = 120.f;
     inline bool detectCross(const std::vector<cv::Point2f>& leftEdge, const std::vector<cv::Point2f>& rightEdge,
                             cv::Point2f& leftCorner, cv::Point2f& rightCorner) {
         float leftAngle = 0.f, rightAngle = 0.f;
-        const bool leftFound = findCorner(leftEdge, leftCorner, leftAngle);
-        const bool rightFound = findCorner(rightEdge, rightCorner, rightAngle);
+        const bool leftFound = findCorner(leftEdge, leftCorner, leftAngle, 4,
+                                          kCrossAngleMinDeg, kCrossAngleMaxDeg);
+        const bool rightFound = findCorner(rightEdge, rightCorner, rightAngle, 4,
+                                           kCrossAngleMinDeg, kCrossAngleMaxDeg);
         if (!leftFound || !rightFound) return false;
         return std::abs(leftCorner.y - rightCorner.y) <= 80.f;
     }

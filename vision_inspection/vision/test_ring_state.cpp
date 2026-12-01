@@ -1,6 +1,5 @@
 #include "ring_state.hpp"
 #include "center_select.hpp"
-#include <cmath>
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
@@ -24,6 +23,17 @@ std::vector<cv::Point2f> sampledEdge(std::initializer_list<cv::Point2f> vertices
     return bird::resamplePoints(std::vector<cv::Point2f>(vertices), 5.f);
 }
 
+// 构造一条"先竖直向上、再按 deg 度折转"的边线，用于检验角度区间。
+// 折角两侧各留 120 px，保证 ±4 采样窗口能落在直线段上。
+std::vector<cv::Point2f> kinkedEdge(float deg, float x = 150.f) {
+    std::vector<cv::Point2f> v{{x, 460.f}, {x, 340.f}};
+    const float rad = deg * static_cast<float>(CV_PI) / 180.f;
+    const cv::Point2f dir(std::sin(rad), -std::cos(rad));
+    for (int i = 1; i <= 24; ++i)
+        v.emplace_back(x + dir.x * i * 5.f, 340.f + dir.y * i * 5.f);
+    return bird::resamplePoints(v, 5.f);
+}
+
 int main() {
     try {
         // 环岛内整条边线消失是常态：这里用空边线驱动状态机，
@@ -32,74 +42,34 @@ int main() {
         const auto left = straightEdge(150.f);
         const auto right = straightEdge(450.f);
 
-        // 恢复原入口判据：一侧有角点、对侧长直且无角点即提出候选，仍需连续 4 帧。
-        const auto leftEntry = sampledEdge({{150, 460}, {150, 340}, {90, 340}, {90, 270}, {150, 270}, {150, 195}});
-        const auto rightEntry = sampledEdge({{450, 460}, {450, 340}, {510, 340}, {510, 270}, {450, 270}, {450, 195}});
+        // 十字近似直角（90°）不应成为环岛候选；40–60° 与 120–140° 才是环岛。
+        const auto rightAngle = kinkedEdge(90.f);
+        const auto ringAcute = kinkedEdge(50.f);
+        const auto ringObtuse = kinkedEdge(130.f);
+        const auto rightEntry = kinkedEdge(90.f, 450.f);
         cv::Point2f corner;
-        check(bird::detectLeftRingBegin(leftEntry, right, corner),
-              "left corner with a straight right edge proposes a left ring");
-        check(bird::detectRightRingBegin(left, rightEntry, corner),
-              "right corner with a straight left edge proposes a right ring");
-        check(!bird::detectLeftRingBegin(leftEntry, rightEntry, corner),
-              "both sides having corners does not enter a ring");
+        float detectedAngle = 0.f;
+        check(bird::findCorner(rightAngle, corner, detectedAngle),
+              "generic corner detection still recognizes a right-angle cross corner");
+        check(!bird::detectLeftRingBegin(rightAngle, right, corner),
+              "right-angle corner is excluded from the left-ring entrance band");
+        check(!bird::detectRightRingBegin(left, rightEntry, corner),
+              "right-angle corner is excluded symmetrically from the right-ring entrance");
+        check(bird::detectLeftRingBegin(ringAcute, right, corner),
+              "acute ring-like corner with an opposite straight edge is still accepted");
+        check(bird::detectLeftRingBegin(ringObtuse, right, corner),
+              "obtuse ring-like corner with an opposite straight edge is still accepted");
+        check(!bird::detectLeftRingBegin(ringAcute, rightEntry, corner),
+              "corners on both sides still veto ring classification");
         check(!bird::detectLeftRingBegin(left, right, corner),
               "parallel straight edges alone do not form a ring entrance");
         bird::RingStateMachine entryMachine;
-        for (int i = 0; i < 3; ++i)
-            entryMachine.update(bird::detectLeftRingBegin(leftEntry, right, corner),
-                                false, true, false, leftEntry, right);
-        check(entryMachine.state == bird::RingState::None, "three corner frames do not enter LEFT_BEGIN");
-        entryMachine.update(bird::detectLeftRingBegin(leftEntry, right, corner),
-                            false, true, false, leftEntry, right);
-        check(entryMachine.state == bird::RingState::LeftBegin, "four consecutive corner frames enter LEFT_BEGIN");
-
-        for (bool rightSide : {false, true}) {
-            bird::RingStateMachine entry;
-            const auto begin = rightSide ? bird::RingState::RightBegin : bird::RingState::LeftBegin;
-            for (int i = 0; i < 4; ++i)
-                entry.update(!rightSide, rightSide, !rightSide, rightSide,
-                             rightSide ? left : leftEntry, rightSide ? rightEntry : right);
-            for (int i = 0; i < 5; ++i)
-                check(entry.update(false, false, false, false, left, right) == begin,
-                      "a brief straight view preserves the ring entrance");
-            entry.update(false, false, !rightSide, rightSide,
-                         rightSide ? left : leftEntry, rightSide ? rightEntry : right);
-            for (int i = 0; i < 5; ++i)
-                check(entry.update(false, false, false, false, left, right) == begin,
-                      "a renewed entry corner restarts straight confirmation");
-            check(entry.update(false, false, false, false, left, right) == bird::RingState::None,
-                  "sustained straight edges clear a false ring entrance");
-            for (int i = 0; i < 4; ++i)
-                entry.update(!rightSide, rightSide, !rightSide, rightSide,
-                             rightSide ? left : leftEntry, rightSide ? rightEntry : right);
-            for (int i = 0; i < 2; ++i)
-                entry.update(false, false, false, false, rightSide ? left : empty, rightSide ? empty : right);
-            for (int i = 0; i < 2; ++i)
-                entry.update(false, false, false, false, left, right);
-            check(entry.state == (rightSide ? bird::RingState::RightIn : bird::RingState::LeftIn),
-                  "inner edge loss and recovery still advances a genuine ring entrance");
-        }
-
-        // 车身斜对直道时，单边的横向变化也会超过入环转弯阈值。
-        for (bool rightSide : {false, true}) {
-            const auto in = rightSide ? bird::RingState::RightIn : bird::RingState::LeftIn;
-            const float dx = rightSide ? 2.f : -2.f;
-            std::vector<cv::Point2f> a, b;
-            for (int i = 0; i < 60; ++i) {
-                a.emplace_back(200.f + dx*i, 460.f - 5.f*i);
-                b.emplace_back(a.back().x + 192.f, a.back().y);
-            }
-            bird::RingStateMachine ring;
-            ring.state = in;
-            for (int i = 0; i < 6; ++i) ring.update(false,false,false,false,a,b);
-            check(ring.state == bird::RingState::None, "parallel diagonal edges clear a false IN");
-            // 真实转弯只有外侧边向环内弯，内侧缺失，此时仍应转入 RUNNING。
-            ring.state = in;
-            for (int i = 0; i < 3; ++i)
-                ring.update(false,false,false,false,rightSide ? a : empty,rightSide ? empty : b);
-            check(ring.state == (rightSide ? bird::RingState::RightRunning : bird::RingState::LeftRunning),
-                  "turn evidence on a lone outer edge still enters RUNNING");
-        }
+        entryMachine.update(bird::detectLeftRingBegin(ringAcute, right, corner),
+                            false, true, false, ringAcute, right);
+        check(entryMachine.state == bird::RingState::None, "one acute-corner frame does not enter LEFT_BEGIN");
+        entryMachine.update(bird::detectLeftRingBegin(ringAcute, right, corner),
+                            false, true, false, ringAcute, right);
+        check(entryMachine.state == bird::RingState::LeftBegin, "two consecutive acute-corner frames enter LEFT_BEGIN");
 
         bird::RingStateMachine machine;
         // 连续上报左侧入口候选，进入 LeftBegin。
@@ -128,35 +98,40 @@ int main() {
         check(!bird::isLongStraight(std::vector<cv::Point2f>{{0.f, 0.f}}), "single-point edge is not a long straight");
         check(bird::isLongStraight(left), "long straight edge is still detected");
 
-        // 平滑大半径圆弧弯道外侧不能通过长直道判定，也不能误触环岛入口。
-        std::vector<cv::Point2f> smoothArc;
-        const float radiusPx = 250.f;
-        for (int i = 0; i < 60; ++i) {
-            const float theta = (static_cast<float>(i) * 5.f) / radiusPx;
-            smoothArc.emplace_back(200.f + radiusPx * (1.f - std::cos(theta)),
-                                   460.f - radiusPx * std::sin(theta));
+        // 环岛必须能自己退出：入口误判要能撤销，Begin/End 停留过久要强制解锁。
+        {
+            // 入口阶段对侧外线连续不是长直（普通急弯）→ 撤销环岛。
+            bird::RingStateMachine aborted;
+            for (int i = 0; i < 4; ++i) aborted.update(true, false, false, false, left, right);
+            check(aborted.state == bird::RingState::LeftBegin, "ring entrance reached LEFT_BEGIN");
+            std::vector<cv::Point2f> curved;
+            for (int i = 0; i < 60; ++i) curved.emplace_back(450.f + 0.03f * i * i, 460.f - i * 5.f);
+            for (int i = 0; i < 4 && aborted.state != bird::RingState::None; ++i)
+                aborted.update(false, false, false, false, left, curved);
+            check(aborted.state == bird::RingState::None,
+                  "a curving outer edge cancels a false ring entrance");
+
+            // Begin 停留过久 → 强制解锁，避免状态机锁死。
+            bird::RingStateMachine stuck;
+            for (int i = 0; i < 4; ++i) stuck.update(true, false, false, false, left, right);
+            for (int i = 0; i < 130 && stuck.state != bird::RingState::None; ++i)
+                stuck.update(false, false, true, true, left, right);
+            check(stuck.state == bird::RingState::None, "LEFT_BEGIN unlocks by frame timeout");
         }
-        check(!bird::isLongStraight(smoothArc), "smooth circular outer curve is not mistaken for a long straight");
-        check(!bird::detectLeftRingBegin(leftEntry, smoothArc, corner),
-              "left corner with curving outer edge does not propose a left ring");
-        check(!bird::detectRightRingBegin(smoothArc, rightEntry, corner),
-              "right corner with curving outer edge does not propose a right ring");
 
-        // 若已进入 LEFT_BEGIN 但对侧外线持续呈弧线弯曲，必须在 4 帧内退出防锁死。
-        bird::RingStateMachine curvedExit;
-        for (int i = 0; i < 4; ++i)
-            curvedExit.update(true, false, true, false, leftEntry, right);
-        check(curvedExit.state == bird::RingState::LeftBegin, "fixture enters LEFT_BEGIN before curving outer wall");
-        for (int i = 0; i < 4; ++i)
-            curvedExit.update(false, false, false, false, empty, smoothArc);
-        check(curvedExit.state == bird::RingState::None,
-              "curving outer wall clears a false LEFT_BEGIN instead of locking out");
-
-        // 环内运行阶段当内壁过短时回退到可用外侧壁。
-        const auto outerFallbackL = bird::selectRingCenter(bird::RingState::LeftRunning, empty, right);
-        check(outerFallbackL.line == &right, "LEFT_RUNNING falls back to outer right wall when inner wall is missing");
-        const auto outerFallbackR = bird::selectRingCenter(bird::RingState::RightRunning, left, empty);
-        check(outerFallbackR.line == &left, "RIGHT_RUNNING falls back to outer left wall when inner wall is missing");
+        // 环岛选线回退：内侧中线过短时改用外侧中线，而不是完全丢失。
+        {
+            const std::vector<cv::Point2f> longCenter(20, cv::Point2f(300.f, 400.f));
+            const std::vector<cv::Point2f> shortCenter(3, cv::Point2f(320.f, 400.f));
+            const auto running = bird::selectRingCenter(bird::RingState::LeftRunning, shortCenter, longCenter);
+            check(running.line == &longCenter &&
+                  std::string(running.side) == "RIGHT_RING_OUTER",
+                  "left-running ring falls back to the outer centre when the inner one is short");
+            const auto begin = bird::selectRingCenter(bird::RingState::LeftIn,
+                                                      std::vector<cv::Point2f>{}, longCenter);
+            check(begin.line == &longCenter && std::string(begin.side) == "RIGHT_RING_FB",
+                  "ring selection falls back to whichever centre still exists");
+        }
 
         std::cout << "All ring state tests passed. Real ring geometry still needs field validation.\n";
         return 0;

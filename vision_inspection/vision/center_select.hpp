@@ -96,18 +96,20 @@ inline CenterLineSelection selectCenterLine(
 
     return result;
 }
-// 环岛阶段选线：首选边缺失或过短时，平滑回退到另一侧可用边线推算的中线。
+// 环岛阶段选线：首选边缺失或过短时，平滑回退到另一侧可用边线推算的中线，
+// 避免某一侧暂时丢线就完全没有中线。
 inline CenterLineSelection selectRingCenter(RingState state,
     const std::vector<cv::Point2f>& leftCenter,const std::vector<cv::Point2f>& rightCenter)
 {
     CenterLineSelection result;
 
-    const bool useLeft = state == RingState::LeftIn || state == RingState::LeftRunning ||
-        state == RingState::LeftOut || state == RingState::RightBegin || state == RingState::RightEnd;
+    const bool useLeft =state == RingState::LeftIn ||state == RingState::LeftRunning ||
+        state == RingState::LeftOut ||state == RingState::RightBegin ||state == RingState::RightEnd;
 
-    const bool useRight = state == RingState::LeftBegin || state == RingState::LeftEnd ||
-        state == RingState::RightIn || state == RingState::RightRunning || state == RingState::RightOut;
+    const bool useRight =state == RingState::LeftBegin ||state == RingState::LeftEnd ||
+        state == RingState::RightIn ||state == RingState::RightRunning ||state == RingState::RightOut;
 
+    // 环内运行阶段内侧线常常整条消失：优先改用外侧可用中线。
     if (state == RingState::LeftRunning && leftCenter.size() < 12 && rightCenter.size() >= 12) {
         result.line = &rightCenter;
         result.side = "RIGHT_RING_OUTER";
