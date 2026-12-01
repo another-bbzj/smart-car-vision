@@ -28,8 +28,14 @@ constexpr float kRoadHalfWidth = 96.f;
 constexpr float kVehicleX = 320.f;
 constexpr float kVehicleY = 513.f;
 
-// 预瞄
+// 预瞄与局部道路几何默认参数
 constexpr float kLookahead = 80.f;
+constexpr float kLookaheadMin = 50.f;
+constexpr float kLookaheadCurvatureGainPx = 45.f;
+constexpr float kLookaheadSpeedGainPxPerMps = 15.f;
+constexpr float kPurePursuitMaxCurvature = 18.f;
+constexpr std::size_t kTrackCurvatureStride = 6;
+constexpr std::size_t kTrackCurvatureMaxSamples = 20;
 constexpr float kMetersPerPixel = 0.45/192.f;
 constexpr float kWheelBaseMeters = 0.1625f; // 实测前轮中心至后轴中点轴距：16.25 cm
 } // namespace config

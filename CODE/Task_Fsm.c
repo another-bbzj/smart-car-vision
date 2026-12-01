@@ -595,13 +595,28 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
                 }
             }
 
-            if (pwm_base + absolute(turn) > BOARD_PWM_LIMIT)
             {
-                pwm_base = BOARD_PWM_LIMIT - absolute(turn);
-            }
-            else if (pwm_base - absolute(turn) < -BOARD_PWM_LIMIT)
-            {
-                pwm_base = -BOARD_PWM_LIMIT + absolute(turn);
+                const float pwm_base_raw = pwm_base;
+                if (pwm_base + absolute(turn) > BOARD_PWM_LIMIT)
+                {
+                    pwm_base = BOARD_PWM_LIMIT - absolute(turn);
+                }
+                else if (pwm_base - absolute(turn) < -BOARD_PWM_LIMIT)
+                {
+                    pwm_base = -BOARD_PWM_LIMIT + absolute(turn);
+                }
+                if (pwm_base < pwm_base_raw && c->pid_avg.integral > 0.0f)
+                {
+                    float excess = pwm_base_raw - pwm_base;
+                    c->pid_avg.integral = (c->pid_avg.integral > excess)
+                                        ? (c->pid_avg.integral - excess) : 0.0f;
+                }
+                else if (pwm_base > pwm_base_raw && c->pid_avg.integral < 0.0f)
+                {
+                    float excess = pwm_base - pwm_base_raw;
+                    c->pid_avg.integral = (c->pid_avg.integral < -excess)
+                                        ? (c->pid_avg.integral + excess) : 0.0f;
+                }
             }
 
             c->output[0] = clamp(pwm_base - turn, BOARD_PWM_LIMIT);

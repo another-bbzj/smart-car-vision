@@ -28,6 +28,8 @@ struct Arguments {
     cv::Point2f vehiclePoint{config::kVehicleX, config::kVehicleY};
     bool tcp = false, show = false, sendHello = false, status = false;
     bool publishCurvature = false; // 显式开启曲率观测，默认关闭。
+    bool publishPose = true; // 开启曲率上报时，默认同时发道路横偏 (bit0)、航向 (bit1) 与赛道曲率 (bit5)。
+    bool adaptiveLookahead = true; // 急弯自适应收缩预瞄弦长，可用 --fixed-lookahead 关闭。
     bool singleEdgePreview = false; // 显式允许普通赛道单边内推，仅作本地预瞄。
     bool singleEdgeSend = false; // 允许把单边估计按 bit4 上报（控制端按降级曲率处理）。
     bool legacyHello = false; // 仅用于没有 STATUS 反向线的旧部署，人工确认 STOP。
@@ -59,6 +61,8 @@ void usage() {
         "  --no-ring            disable roundabout state machine\n"
         "  --no-cross           disable crossroad state machine\n"
         "  --ordinary-only      block TYPE=1 curvature during ring/cross elements\n"
+        "  --no-pose            disable TYPE=1 lateral/heading/v2-track-curvature fields\n"
+        "  --fixed-lookahead    use fixed 80px arc-length preview instead of adaptive preview\n"
         "  --single-edge-send     also publish that estimate as TYPE=1 bit4 (degraded, 0.18 m/s)\n"
         "  --sudoku               enable Tag36h11 3x3 tile reading and TYPE=2 sending\n"
         "  --sudoku-every N       run Sudoku recognition every Nth frame, default 2\n"
@@ -123,6 +127,8 @@ Arguments parse(int argc, char** argv) {
         else if (key == "--no-ring") a.enableRing = false;
         else if (key == "--no-cross") a.enableCross = false;
         else if (key == "--ordinary-only") a.ordinaryOnly = true;
+        else if (key == "--no-pose") a.publishPose = false;
+        else if (key == "--fixed-lookahead") a.adaptiveLookahead = false;
         else if (key == "--single-edge-send") { a.singleEdgeSend = true; a.singleEdgePreview = true; a.publishCurvature = true; }
         else if (key == "--show") a.show = true;
         else if (key == "--vision-uart") a.visionUart = value();
@@ -171,6 +177,12 @@ void printVisionStatus(int frame, const FrameResult& result, const ProcessOption
               << " wire_mask=" << wire.validMask;
     if (wire.validMask & vision_link::CurvatureValid)
         std::cout << " wire_curvature_milli=" << wire.curvatureMilli;
+    if (wire.validMask & vision_link::LateralValid)
+        std::cout << " wire_lat_mm=" << wire.lateralMm;
+    if (wire.validMask & vision_link::HeadingValid)
+        std::cout << " wire_hdg_mrad=" << wire.headingMrad;
+    if (wire.validMask & vision_link::TrackCurvatureValid)
+        std::cout << " wire_track_k_milli=" << wire.trackCurvatureMilli;
     std::cout << std::endl;
 }
 
@@ -194,6 +206,8 @@ int main(int argc, char** argv) {
         options.enableCross = args.enableCross;
         options.curvature.publishSingleEdge = args.singleEdgeSend;
         options.curvature.publishElements = args.publishCurvature && !args.ordinaryOnly;
+        options.curvature.publishPose = args.publishPose;
+        options.adaptiveLookahead = args.adaptiveLookahead;
         if (args.singleEdgeSend)
             std::cerr << "Single-edge estimates will be published as TYPE=1 bit4 with confidence 450; "
                          "F407 treats them as degraded (0.18 m/s, no restart, no gap recovery).\n";
@@ -374,6 +388,11 @@ int main(int argc, char** argv) {
             // 低延迟模式：只保留必要的数值处理，跳过调试图和数独识别。
             const bool lowLatency = handshake && handshake->lowLatency();
             options.renderDiagnostics = (args.show || !args.output.empty()) && !lowLatency;
+            if (handshake && handshake->status() && handshake->status()->hasSpeed) {
+                options.vehicleSpeedMps = static_cast<float>(handshake->status()->speedMmps) * 0.001f;
+            } else {
+                options.vehicleSpeedMps = 0.f;
+            }
 
             cv::Mat current;
             double sourceMs = 0;

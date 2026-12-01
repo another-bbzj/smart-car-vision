@@ -280,6 +280,140 @@ namespace bird {
         return true;
     }
 
+    struct RoadPoseError {
+        bool valid = false;
+        float lateralMeters = 0.f;   // 车在中线左侧为正，单位 m（对齐协议 lateral_m）
+        float headingRad = 0.f;      // 车头相对中线切向逆时针为正，单位 rad（对齐协议 heading_rad）
+    };
+
+    // 计算后轴参考点在道路 Frenet 坐标系下的横向偏差与航向误差。
+    // 鸟瞰图约定 x 向右、y 向下，车头朝 (0, -1)。
+    inline RoadPoseError calculateRoadPoseError(const std::vector<cv::Point2f>& center,
+                                                const cv::Point2f& vehiclePoint,
+                                                float metersPerPixel) {
+        RoadPoseError out;
+        if (center.size() < 4 || !std::isfinite(metersPerPixel) || metersPerPixel <= 0.f ||
+            !std::isfinite(vehiclePoint.x) || !std::isfinite(vehiclePoint.y)) {
+            return out;
+        }
+
+        const std::size_t searchEnd = std::max<std::size_t>(2, (center.size() * 2) / 5);
+        std::size_t nearest = 0;
+        float bestDistSq = std::numeric_limits<float>::max();
+        for (std::size_t i = 0; i < searchEnd; ++i) {
+            const cv::Point2f d = center[i] - vehiclePoint;
+            const float d2 = d.dot(d);
+            if (d2 < bestDistSq) { bestDistSq = d2; nearest = i; }
+        }
+
+        const std::size_t i0 = (nearest >= 2) ? (nearest - 2) : 0;
+        const std::size_t i1 = std::min(center.size() - 1, nearest + 4);
+        if (i1 <= i0) return out;
+        const cv::Point2f chord = center[i1] - center[i0];
+        const float chordLen = static_cast<float>(cv::norm(chord));
+        if (chordLen <= 1e-5f) return out;
+
+        const float tx = chord.x / chordLen;
+        const float ty = chord.y / chordLen;
+        out.headingRad = std::atan2(tx, -ty);
+
+        const cv::Point2f delta = center[nearest] - vehiclePoint;
+        const float lateralPx = delta.x * (-ty) + delta.y * tx;
+        out.lateralMeters = lateralPx * metersPerPixel;
+        out.valid = std::isfinite(out.lateralMeters) && std::isfinite(out.headingRad);
+        return out;
+    }
+
+    // 计算中线前方窗口的有符号 Menger 曲率（单位 1/px；鸟瞰图中右转为正，与 Pure Pursuit 一致）。
+    inline float estimateSignedPathCurvaturePx(const std::vector<cv::Point2f>& center,
+                                               std::size_t startIdx,
+                                               std::size_t stride = 6,
+                                               std::size_t maxSamples = 20,
+                                               bool* validOut = nullptr) {
+        if (validOut) *validOut = false;
+        if (stride == 0 || center.size() < startIdx + 2 * stride + 1) return 0.f;
+
+        float sumKappa = 0.f;
+        float maxAbsKappa = 0.f;
+        float signedPeak = 0.f;
+        int count = 0;
+        const std::size_t endIdx = std::min(center.size() - 1 - stride, startIdx + maxSamples);
+
+        for (std::size_t i = startIdx + stride; i <= endIdx; ++i) {
+            const cv::Point2f& p0 = center[i - stride];
+            const cv::Point2f& p1 = center[i];
+            const cv::Point2f& p2 = center[i + stride];
+            const float a = static_cast<float>(cv::norm(p1 - p0));
+            const float b = static_cast<float>(cv::norm(p2 - p1));
+            const float c = static_cast<float>(cv::norm(p2 - p0));
+            const float denom = a * b * c;
+            if (denom <= 1e-5f) continue;
+
+            const float cross = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
+            const float kappa = 2.f * cross / denom;
+            if (!std::isfinite(kappa)) continue;
+            sumKappa += kappa;
+            ++count;
+            if (std::abs(kappa) > maxAbsKappa) {
+                maxAbsKappa = std::abs(kappa);
+                signedPeak = kappa;
+            }
+        }
+        if (count == 0) return 0.f;
+        if (validOut) *validOut = true;
+        return 0.5f * (sumKappa / static_cast<float>(count)) + 0.5f * signedPeak;
+    }
+
+    // 急弯自适应预瞄：近端防跳支 + 弯度收缩 + 真实欧氏弦长选点。
+    inline bool findAdaptivePreviewPoint(const std::vector<cv::Point2f>& center,
+                                         const cv::Point2f& vehiclePoint,
+                                         cv::Point2f& previewPoint,
+                                         float baseLookahead,
+                                         float minLookahead,
+                                         float curvatureGainPx,
+                                         float speedMps,
+                                         float speedGainPxPerMps,
+                                         float* outSignedTrackKappaPx = nullptr,
+                                         bool* outTrackKappaValid = nullptr) {
+        if (outSignedTrackKappaPx) *outSignedTrackKappaPx = 0.f;
+        if (outTrackKappaValid) *outTrackKappaValid = false;
+        if (center.size() < 2 || !std::isfinite(baseLookahead) || baseLookahead <= 0.f ||
+            !std::isfinite(minLookahead) || minLookahead <= 0.f ||
+            !std::isfinite(vehiclePoint.x) || !std::isfinite(vehiclePoint.y)) return false;
+
+        const std::size_t searchEnd = std::max<std::size_t>(2, center.size() / 2);
+        std::size_t nearest = 0;
+        float nearestDistSq = std::numeric_limits<float>::max();
+        for (std::size_t i = 0; i < searchEnd; ++i) {
+            const cv::Point2f d = center[i] - vehiclePoint;
+            const float d2 = d.dot(d);
+            if (d2 < nearestDistSq) { nearestDistSq = d2; nearest = i; }
+        }
+
+        bool kappaOk = false;
+        const float signedKappaPx = estimateSignedPathCurvaturePx(center, nearest, 6, 20, &kappaOk);
+        if (outSignedTrackKappaPx) *outSignedTrackKappaPx = signedKappaPx;
+        if (outTrackKappaValid) *outTrackKappaValid = kappaOk;
+
+        const float speedBonus = (std::isfinite(speedMps) && speedMps > 0.f)
+                               ? std::min(30.f, speedMps * speedGainPxPerMps) : 0.f;
+        const float desiredLookahead = std::max(
+            minLookahead,
+            (baseLookahead + speedBonus) / (1.f + curvatureGainPx * std::abs(signedKappaPx)));
+
+        float arcAcc = 0.f;
+        for (std::size_t i = nearest + 1; i < center.size(); ++i) {
+            arcAcc += static_cast<float>(cv::norm(center[i] - center[i - 1]));
+            const float chord = static_cast<float>(cv::norm(center[i] - vehiclePoint));
+            if (chord >= desiredLookahead && arcAcc >= minLookahead * 0.45f) {
+                previewPoint = center[i];
+                return true;
+            }
+        }
+        previewPoint = center.back();
+        return true;
+    }
+
     // 车辆朝鸟瞰图上方行驶；返回预瞄点相对车辆的方向角，右偏为正，单位度。
     inline float calculatePreviewAngle(const cv::Point2f& vehiclePoint, const cv::Point2f& previewPoint) {
         const float dx = previewPoint.x - vehiclePoint.x;

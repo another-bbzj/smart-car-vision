@@ -124,6 +124,23 @@
 #define TRACK_HEADING_ERR_LIMIT_RAD 0.70f    /* 航向偏差限幅（±40°），防异常跳变甩头 */
 
 /* ---------------------------------------------------------------------------
+ * 赛道曲率前馈 + 偏航角/横向角与惯导融合 + 四维协同速度规划（默认启用）
+ * ------------------------------------------------------------------------- */
+#define TRACK_STANLEY_NAV_ENABLE    1U       /* 1=启用复合导航（有 bit0|bit1 时自动生效） */
+#define TRACK_STANLEY_K_PSI         4.5f     /* 偏航角 + 横向角合成误差增益，(rad/s)/rad */
+#define TRACK_STANLEY_K_Y           2.5f     /* 横向偏差转横向角斜率，(m/s)/m */
+#define TRACK_STANLEY_V0_MPS        0.25f    /* 低速软化偏置，m/s */
+#define TRACK_STANLEY_LAT_ANG_MAX   0.65f    /* 横向角硬限幅（±37°），rad */
+#define TRACK_STANLEY_VIS_ALPHA     0.45f    /* 新视觉帧互补融合权重 */
+#define TRACK_STANLEY_FF_GAIN       1.0f     /* 赛道本体曲率前馈系数 */
+#define TRACK_MAX_LAT_ACCEL_MPS2    2.2f     /* 轮胎抓地向心加速度上限 ay_max，m/s² */
+#define TRACK_OMEGA_MARGIN_RATIO    0.85f    /* 速度规划给角速度环预留 15% 纠偏裕度 */
+#define TRACK_ERR_SLOW_PSI_GAIN     1.5f     /* 航向误差主动降速系数 */
+#define TRACK_ERR_SLOW_LAT_GAIN     3.0f     /* 横向误差主动降速系数 */
+#define TRACK_ACCEL_UP_MPS2         2.0f     /* 出弯加速斜率上限，m/s² */
+#define TRACK_DECEL_DOWN_MPS2       4.5f     /* 入弯刹车减速度斜率上限，m/s² */
+
+/* ---------------------------------------------------------------------------
  * 丢失曲率回传保持策略
  * 说明：
  *   - TRACK_CURVE_LOST_DECAY_MS：0=丢失曲率回传时一直保持上次曲率运行，不衰减回零
@@ -220,6 +237,14 @@ typedef struct {
     float anchor_dist;          /* 最近有效视觉帧拍照时刻的历史里程，m */
     float heading_err;          /* 当前航向锁偏差 = κ·Δs - Δyaw，rad */
     uint8_t anchor_valid;       /* 1=航向锁锚点有效 */
+
+    /* 复合道路系状态（视觉 bit0/bit1 + 200 Hz 惯导增量 + 四维速度斜坡） */
+    float est_lateral_m;        /* 200 Hz 融合横向偏差，m，左正 */
+    float est_heading_rad;      /* 200 Hz 融合航向误差，rad，CCW 正 */
+    float v_meas_mps;           /* 滤波后的实测平均线速度，m/s */
+    uint32_t last_pose_ms;      /* 最近一次收到 bit0|bit1 道路位姿帧的时间，ms */
+    uint8_t est_pose_valid;     /* 1=已有有效道路系位姿融合状态 */
+    uint8_t speed_ramp_init;    /* 1=速度斜坡已初始化 */
 } TrackState;
 
 /* 巡线输出：解耦模式（target_rpm + turn_pwm）与运动学等效左右轮 rpm。 */

@@ -52,11 +52,11 @@ int main() {
             try { (void)vision_link::encodeTrack(1,123,0,broken); }
             catch (const std::invalid_argument&) { rejectedEstimate = true; }
             check(rejectedEstimate, "bit4 without the curvature bit is rejected");
-            broken.validMask = 1u << 5;
+            broken.validMask = 1u << 6;
             rejectedEstimate = false;
             try { (void)vision_link::encodeTrack(1,123,0,broken); }
             catch (const std::invalid_argument&) { rejectedEstimate = true; }
-            check(rejectedEstimate, "undefined valid_mask bit5 is rejected");
+            check(rejectedEstimate, "undefined valid_mask bit6 is rejected");
         }
         options.publishSingleEdge = false;
         auto invalid = right; invalid.curvature = std::numeric_limits<float>::quiet_NaN();
@@ -148,6 +148,75 @@ int main() {
               crossInPub.wireObservation.confidence == 1000 &&
               crossInPub.wireObservation.element == vision_link::Element::Cross,
               "publishElements transmits measured curvature and Cross element in CROSS_IN");
+
+        // 道路系横偏/偏航角、U 型急弯自适应预瞄、forward<=0 连续饱和、以及 TYPE=1 v2 bit0|bit1|bit5 映射。
+        {
+            const cv::Point2f veh(320.f, 513.f);
+            std::vector<cv::Point2f> leftOffsetStraight;
+            for (int i = 0; i < 40; ++i) {
+                leftOffsetStraight.emplace_back(360.f, 480.f - i * 5.f);
+            }
+            const auto poseLeft = bird::calculateRoadPoseError(leftOffsetStraight, veh, config::kMetersPerPixel);
+            check(poseLeft.valid &&
+                  std::abs(poseLeft.lateralMeters - 40.f * config::kMetersPerPixel) < 1e-4f &&
+                  std::abs(poseLeft.headingRad) < 1e-4f,
+                  "car left of centerline yields positive lateralMeters and zero headingRad");
+
+            std::vector<cv::Point2f> yawLeftLine;
+            const float angle = 0.25f;
+            for (int i = 0; i < 40; ++i) {
+                const float s = static_cast<float>(i) * 5.f;
+                yawLeftLine.emplace_back(320.f + s * std::sin(angle), 480.f - s * std::cos(angle));
+            }
+            const auto poseYaw = bird::calculateRoadPoseError(yawLeftLine, veh, config::kMetersPerPixel);
+            check(poseYaw.valid && std::abs(poseYaw.headingRad - angle) < 0.02f,
+                  "car CCW of centerline tangent yields positive headingRad");
+
+            // U 型急弯合成中线（左折返 180 deg，半径 45 px）：自适应预瞄收缩且不跳支
+            std::vector<cv::Point2f> uTurn;
+            for (int i = 0; i < 10; ++i) uTurn.emplace_back(365.f, 480.f - i * 5.f);
+            for (int deg = 0; deg <= 180; deg += 6) {
+                const float rad = static_cast<float>(deg) * static_cast<float>(CV_PI) / 180.f;
+                uTurn.emplace_back(320.f + 45.f * std::cos(rad), 435.f - 45.f * std::sin(rad));
+            }
+            for (int i = 1; i <= 10; ++i) uTurn.emplace_back(275.f, 435.f + i * 5.f);
+
+            cv::Point2f adaptiveTarget;
+            float signedTrackK = 0.f;
+            bool trackKValid = false;
+            check(bird::findAdaptivePreviewPoint(uTurn, cv::Point2f(365.f, 450.f), adaptiveTarget,
+                                                 config::kLookahead, config::kLookaheadMin,
+                                                 config::kLookaheadCurvatureGainPx, 0.f,
+                                                 config::kLookaheadSpeedGainPxPerMps,
+                                                 &signedTrackK, &trackKValid) &&
+                  trackKValid && signedTrackK < -0.005f &&
+                  cv::norm(adaptiveTarget - cv::Point2f(365.f, 450.f)) < 72.f,
+                  "U-turn adaptive preview shrinks lookahead and reports negative image-space left-turn track curvature");
+
+            // forward <= 0（目标在车侧后方）保持连续有效曲率，不断帧
+            const auto sideBack = control::calculatePurePursuit(
+                cv::Point2f(320.f, 450.f), cv::Point2f(270.f, 455.f),
+                config::kMetersPerPixel, config::kWheelBaseMeters, config::kPurePursuitMaxCurvature);
+            check(sideBack.valid && sideBack.curvature < -10.f,
+                  "Pure Pursuit stays valid and continuous when target wraps behind vehicle (forward <= 0)");
+
+            ProcessOptions poseOpts = process;
+            poseOpts.curvature.publishPose = true;
+            resetVisionState();
+            const auto poseFrame = img_handle(corridor, false, poseOpts);
+            check(poseFrame.pursuit.valid &&
+                  (poseFrame.wireObservation.validMask & vision_link::LateralValid) &&
+                  (poseFrame.wireObservation.validMask & vision_link::HeadingValid) &&
+                  (poseFrame.wireObservation.validMask & vision_link::CurvatureValid) &&
+                  (poseFrame.wireObservation.validMask & vision_link::TrackCurvatureValid),
+                  "img_handle publishes bit0|bit1|bit2|bit5 when publishPose is enabled");
+            const auto poseFrameLost = img_handle(cv::Mat(480, 640, CV_8UC3, cv::Scalar(180, 50, 20)), false, poseOpts);
+            check(poseFrameLost.wireObservation.validMask == 0 &&
+                  poseFrameLost.wireObservation.lateralMm == 0 &&
+                  poseFrameLost.wireObservation.headingMrad == 0 &&
+                  poseFrameLost.wireObservation.trackCurvatureMilli == 0,
+                  "lost track clears bit0|bit1|bit5 pose and track curvature fields");
+        }
         std::cout << "All curvature tests passed; real camera calibration and F407 integration remain unverified.\n";
         return 0;
     } catch (const std::exception& error) {

@@ -188,6 +188,8 @@ struct ProcessOptions {
     bool crossFill = true; // 十字路口按拐点前走向延长左右边线再推算中线。
     bool enableRing = true; // 允许环岛状态机识别与进出环选线。
     bool enableCross = true; // 允许十字状态机识别与十字补线。
+    bool adaptiveLookahead = true; // 急弯自动收缩预瞄弦长、直道随速小幅前伸。
+    float vehicleSpeedMps = 0.f; // 由 F407 STATUS v2 反馈的实测车速（m/s），未知时为 0。
     vision_link::CurvatureOptions curvature; // 默认关闭；确认几何标定后才允许曲率进入通信观测。
     task::GapInput gapInput; // 由路线/编码器/IMU/控制接口提供的断路输入。
     bool gapInputProvided = false; // 测试或实际集成层已提供本帧断路数据时设为 true。
@@ -209,6 +211,9 @@ struct FrameResult {
     bird::RingState ring = bird::RingState::None;
     std::string selectedSide = "NONE";
     control::PurePursuitResult pursuit;
+    bird::RoadPoseError roadPose;
+    float trackCurvatureInvM = 0.f;
+    bool trackCurvatureValid = false;
     task::GapOutput gap;
     obstacle::Observation obstacles; // 当前帧三色障碍候选、主目标和可视化图。
     obstacle_task::Event obstacleEvent; // 路障策略输出给控制组的单个待处理事件。
@@ -524,14 +529,35 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
 //    std::cout << "state=" << static_cast<int>(state)<< " selectedSide=" << selected.side
 //           << " leftCount=" << sampleL.size()<< " rightCount=" << sampleR.size()<< std::endl;
 
-    // 阶段 4：沿选中的中线寻找预瞄点，换算预瞄角与 Pure Pursuit 转向量。
+    // 阶段 4：沿选中的中线寻找预瞄点，换算预瞄角、Pure Pursuit 曲率以及道路系误差/赛道本体曲率。
     // 这里只计算候选控制量，不下发到底盘；点不足或丢线时结果保持无效。
-    // 沿选中的中线寻找预瞄点。
-    const float lookahead = config::kLookahead;
     bool hasPreview = false;
+    float signedTrackKappaPx = 0.f;
+    bool trackKappaOk = false;
 
-    if (selectedCenter != nullptr) {hasPreview = bird::findPreviewPoint
-        (*selectedCenter,vehiclePoint,previewPoint,lookahead);
+    if (selectedCenter != nullptr) {
+        if (options.adaptiveLookahead) {
+            hasPreview = bird::findAdaptivePreviewPoint(
+                *selectedCenter, vehiclePoint, previewPoint,
+                config::kLookahead, config::kLookaheadMin,
+                config::kLookaheadCurvatureGainPx, options.vehicleSpeedMps,
+                config::kLookaheadSpeedGainPxPerMps, &signedTrackKappaPx, &trackKappaOk);
+        } else {
+            hasPreview = bird::findPreviewPoint(
+                *selectedCenter, vehiclePoint, previewPoint, config::kLookahead);
+            signedTrackKappaPx = bird::estimateSignedPathCurvaturePx(
+                *selectedCenter, 0, config::kTrackCurvatureStride,
+                config::kTrackCurvatureMaxSamples, &trackKappaOk);
+        }
+        result.roadPose = bird::calculateRoadPoseError(
+            *selectedCenter, vehiclePoint, config::kMetersPerPixel);
+        if (trackKappaOk && config::kMetersPerPixel > 0.f) {
+            const float invM = signedTrackKappaPx / config::kMetersPerPixel;
+            if (std::isfinite(invM)) {
+                result.trackCurvatureInvM = invM;
+                result.trackCurvatureValid = true;
+            }
+        }
     }
     float previewAngle = 0.f;
 
@@ -542,7 +568,8 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
 
 if (hasPreview) {
     pp = control::calculatePurePursuit(vehiclePoint, previewPoint,
-        config::kMetersPerPixel, config::kWheelBaseMeters);
+        config::kMetersPerPixel, config::kWheelBaseMeters,
+        config::kPurePursuitMaxCurvature);
 }
     // 阶段 5：把左右推算中线、选用中线、预瞄点和状态画在鸟瞰图上，
     // 并把当前帧结果封装返回给离线日志或上层调用者。
@@ -584,6 +611,10 @@ if (hasPreview) {
     const bool published = vision_link::mapCurvature(
         pp, result.seedFound, hasPreview, publishRoute,
         options.curvature, result.wireObservation, result.singleEdge);
+    vision_link::mapRoadPose(
+        result.roadPose.valid, result.roadPose.lateralMeters, result.roadPose.headingRad,
+        result.trackCurvatureInvM, result.trackCurvatureValid,
+        published, result.singleEdge, options.curvature, result.wireObservation);
     if (published && result.wireObservation.element == vision_link::Element::None) {
         if (ringState != bird::RingState::None)
             result.wireObservation.element = vision_link::Element::Ring;

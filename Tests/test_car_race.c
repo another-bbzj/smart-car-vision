@@ -456,6 +456,138 @@ static void fault_reason_period(void)
     assert(r.fault_reason == TRACK_FAULT_PERIOD);
 }
 
+/* 复合导航（赛道曲率前馈 + 偏航角/横向角与惯导增量融合 + 四维速度协同 + 混控抗饱和）。 */
+static void stanley_feedforward_and_speed_synergy(void)
+{
+    TrackState r;
+    CarVisionObservation o = {0};
+    TrackDrive cmd;
+    Car_Core car;
+    unsigned i;
+    (void)cmd;
+
+    /* 1. 直道初始左偏 +0.10 m：STM32 200 Hz 积分模拟车体走过 1.2 m，横偏稳定收敛至 < 1.5 cm。 */
+    {
+        float lat = 0.10f;
+        float hdg = 0.0f;
+        float v = TRACK_RPM_TO_MPS(300.0f);
+        float omega = 0.0f;
+
+        Track_StartWithRpm(&r, 300.0f);
+        o.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
+                       VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID;
+        o.confidence = 1.0f;
+        o.track_curvature_inv_m = 0.0f;
+        o.curvature_inv_m = -0.8f;
+
+        for (i = 0; i < 240U; ++i)
+        {
+            float dl = (v - 0.5f * TRACK_WIDTH_M * omega) * 0.005f;
+            float dr = (v + 0.5f * TRACK_WIDTH_M * omega) * 0.005f;
+            const CarVisionObservation *frame = NULL;
+            if (i % 8U == 0U)
+            {
+                ++o.sequence;
+                o.lateral_m = lat;
+                o.heading_rad = hdg;
+                frame = &o;
+            }
+            cmd = Track_Step(&r, frame, dl, dr, 0.005f, omega, 1, 0, i * 5U);
+            omega = r.omega_ref;
+            hdg += omega * 0.005f;
+            lat += v * sinf(hdg) * 0.005f;
+        }
+        assert(r.est_pose_valid == 1U);
+        assert(fabsf(lat) < 0.015f && fabsf(hdg) < 0.03f);
+        assert(fabsf(r.est_lateral_m - lat) < 0.01f);
+    }
+
+    /* 2. 左弯 (k_track = 4.0 /m) + 20 ms 视觉处理延迟：惯导扣除 k_track*ds 后，偏航与横偏贴线不飘。 */
+    {
+        float k_path = 4.0f;
+        float v_sim = 0.72f;
+        float omega_sim = v_sim * k_path;
+        float lat_hist[12] = {0};
+        float hdg_hist[12] = {0};
+
+        Track_StartWithRpm(&r, 400.0f);
+        o.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
+                       VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID;
+        o.confidence = 1.0f;
+        o.track_curvature_inv_m = k_path;
+        o.curvature_inv_m = k_path;
+        o.processing_age_ms = 20U; /* 20 ms + 15 ms 固定 = 35 ms (7 拍) */
+
+        for (i = 0; i < 80U; ++i)
+        {
+            float dl = (v_sim - 0.5f * TRACK_WIDTH_M * omega_sim) * 0.005f;
+            float dr = (v_sim + 0.5f * TRACK_WIDTH_M * omega_sim) * 0.005f;
+            const CarVisionObservation *frame = NULL;
+            lat_hist[i % 12U] = 0.0f;
+            hdg_hist[i % 12U] = 0.0f;
+            if (i >= 8U && i % 8U == 0U)
+            {
+                unsigned idx_lag = (i - 7U) % 12U;
+                ++o.sequence;
+                o.lateral_m = lat_hist[idx_lag];
+                o.heading_rad = hdg_hist[idx_lag];
+                frame = &o;
+            }
+            cmd = Track_Step(&r, frame, dl, dr, 0.005f, omega_sim, 1, 0, i * 5U);
+        }
+        assert(fabsf(r.est_heading_rad) < 0.05f && fabsf(r.est_lateral_m) < 0.03f);
+        assert(fabsf(r.omega_ref - omega_sim) < 0.35f);
+        /* 四维速度规划：k_track=4.0 -> v_grip=sqrt(2.2/4)=0.742 m/s，显著低于 400 rpm (1.36 m/s) */
+        assert(r.speed_cmd < 0.85f && r.speed_cmd >= TRACK_CURVE_MIN_SPEED_MPS);
+    }
+
+    /* 3. U 型急弯 (k_track = 8.0 /m) 四维主动降速至抓地极限，且出弯斜坡慢于入弯刹车斜坡。 */
+    {
+        float v_brake, v_after_down, v_after_up;
+        Track_StartWithRpm(&r, 450.0f);
+        o.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
+                       VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID;
+        o.track_curvature_inv_m = 0.0f;
+        o.curvature_inv_m = 0.0f;
+        o.lateral_m = 0.0f;
+        o.heading_rad = 0.0f;
+        o.processing_age_ms = 0U;
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.007f, 0.007f, 0.005f, 0.0f, 1, 0, 0);
+        v_brake = r.speed_cmd;
+
+        o.track_curvature_inv_m = 8.0f;
+        o.curvature_inv_m = 8.0f;
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.006f, 0.006f, 0.005f, 0.0f, 1, 0, 5);
+        v_after_down = r.speed_cmd;
+        for (i = 2U; i < 60U; ++i)
+        {
+            ++o.sequence;
+            (void)Track_Step(&r, &o, 0.0025f, 0.0025f, 0.005f, 0.0f, 1, 0, i * 5U);
+        }
+        assert(v_brake - v_after_down > 0.015f); /* 4.5 m/s^2 * 0.005 s = 0.0225 m/s */
+        assert(r.speed_cmd <= sqrtf(TRACK_MAX_LAT_ACCEL_MPS2 / 8.0f) + 0.02f);
+
+        v_after_up = r.speed_cmd;
+        o.track_curvature_inv_m = 0.0f;
+        o.curvature_inv_m = 0.0f;
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.0025f, 0.0025f, 0.005f, 0.0f, 1, 0, 300);
+        assert(r.speed_cmd - v_after_up <= TRACK_ACCEL_UP_MPS2 * 0.005f + 1e-4f);
+        assert((v_brake - v_after_down) > (r.speed_cmd - v_after_up));
+    }
+
+    /* 4. 混控转向削顶时速度环抗积分饱和：pwm_base 被 BOARD_PWM_LIMIT - |turn| 裁剪后，pid_avg.integral 同步释放。 */
+    Car_Init(&car);
+    assert(Car_StartRace(&car));
+    car.pid_avg.integral = 4000.0f;
+    Car_RaceDirect(&car, 800.0f, 5000.0f, (float[2]){0.0f, 800.0f});
+    Car_Tick(&car, 0, 0);
+    assert(car.pid_avg.integral < 4000.0f);
+    assert(fabsf(car.output[1]) <= BOARD_PWM_LIMIT + 1e-3f);
+}
+
 int main(void)
 {
     TrackState r;
@@ -480,6 +612,7 @@ int main(void)
     gyro_bench_step();
     heading_lock_delay_compensation();
     sharp_curve_adaptive_braking();
+    stanley_feedforward_and_speed_synergy();
     yellow_confirmation();
     fault_reason_period();
 

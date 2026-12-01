@@ -141,6 +141,8 @@ static void enter(TrackState *r, TrackPhase phase, uint32_t now)
     r->clear_frames = 0U;
     r->anchor_valid = 0U;
     r->heading_err = 0.0f;
+    r->est_pose_valid = 0U;
+    r->speed_ramp_init = 0U;
 }
 
 /*
@@ -285,6 +287,19 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     r->distance += ds;
     history_push(r);
 
+    {
+        float v_inst = ds / dt;
+        r->v_meas_mps += (dt / (0.015f + dt)) * (v_inst - r->v_meas_mps);
+    }
+    if (r->est_pose_valid)
+    {
+        float k_path = (r->track_curve_valid && isfinite(r->curve_track))
+                     ? limit(r->curve_track, curve_limit_inv_m(r)) : 0.0f;
+        float prev_hdg = r->est_heading_rad;
+        r->est_heading_rad = limit(prev_hdg + dyaw - k_path * ds, 1.57f);
+        r->est_lateral_m = limit(r->est_lateral_m + ds * sinf(0.5f * (prev_hdg + r->est_heading_rad)), 1.0f);
+    }
+
     r->lap = r->distance >= TRACK_LAP_M ? 2U : 1U;
     if (r->distance >= TRACK_FINISH_M)
     {
@@ -338,6 +353,35 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             else
             {
                 r->track_curve_valid = 0U;
+            }
+
+            if ((o->valid_mask & VISION_LATERAL_VALID) &&
+                (o->valid_mask & VISION_HEADING_VALID) &&
+                !(o->valid_mask & VISION_CURVATURE_ESTIMATED) &&
+                o->confidence >= 0.35f)
+            {
+                float ds_lag, dyaw_lag, k_path, vis_hdg_now, vis_lat_now;
+
+                anchor_from_history(r, o->processing_age_ms);
+                ds_lag = fmaxf(0.0f, r->distance - r->anchor_dist);
+                dyaw_lag = r->yaw - r->anchor_yaw;
+                k_path = (o->valid_mask & VISION_TRACK_CURVATURE_VALID)
+                       ? limit(o->track_curvature_inv_m, curve_limit_inv_m(r)) : 0.0f;
+                vis_hdg_now = limit(o->heading_rad + dyaw_lag - k_path * ds_lag, 1.57f);
+                vis_lat_now = limit(o->lateral_m + ds_lag * sinf(0.5f * (o->heading_rad + vis_hdg_now)), 1.0f);
+
+                if (!r->est_pose_valid)
+                {
+                    r->est_heading_rad = vis_hdg_now;
+                    r->est_lateral_m = vis_lat_now;
+                    r->est_pose_valid = 1U;
+                }
+                else
+                {
+                    r->est_heading_rad += TRACK_STANLEY_VIS_ALPHA * (vis_hdg_now - r->est_heading_rad);
+                    r->est_lateral_m += TRACK_STANLEY_VIS_ALPHA * (vis_lat_now - r->est_lateral_m);
+                }
+                r->last_pose_ms = now;
             }
         }
         if (measured_road)
@@ -544,6 +588,58 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
      *   - 实测 200 Hz 陀螺航向变化 = yaw - anchor_yaw，实时修正万向轮甩尾、过冲与帧间漂移。
      */
     r->heading_err = 0.0f;
+#if TRACK_STANLEY_NAV_ENABLE
+    if (r->est_pose_valid && !curve_lost &&
+        (uint32_t)(now - r->last_pose_ms) < TRACK_CURVE_HOLD_ANCHOR_MS)
+    {
+        float k_track = (r->track_curve_valid && isfinite(r->curve_track))
+                      ? limit(r->curve_track, curve_limit_inv_m(r)) : 0.0f;
+        float k_plan = fmaxf(fabsf(k_track), fabsf(r->curve_cmd));
+        float min_v = fminf(speed, TRACK_CURVE_MIN_SPEED_MPS);
+        float v_des = speed;
+        float v_for_ctrl, theta_lat, angle_err, omega_target;
+
+        if (k_plan > 0.3f)
+        {
+            float v_grip = sqrtf(TRACK_MAX_LAT_ACCEL_MPS2 / k_plan);
+            float v_omega = (omega_limit_rad_s(r) * TRACK_OMEGA_MARGIN_RATIO) / k_plan;
+            if (v_grip < v_des) v_des = v_grip;
+            if (v_omega < v_des) v_des = v_omega;
+        }
+        {
+            float err_denom = 1.0f
+                            + TRACK_ERR_SLOW_PSI_GAIN * fabsf(r->est_heading_rad)
+                            + TRACK_ERR_SLOW_LAT_GAIN * fabsf(r->est_lateral_m);
+            float v_err = speed / err_denom;
+            if (v_err < v_des) v_des = v_err;
+        }
+        v_des = fmaxf(min_v, v_des);
+
+        if (!r->speed_ramp_init)
+        {
+            r->speed_cmd = v_des;
+            r->speed_ramp_init = 1U;
+        }
+        else
+        {
+            float max_up = TRACK_ACCEL_UP_MPS2 * dt;
+            float max_down = TRACK_DECEL_DOWN_MPS2 * dt;
+            if (v_des > r->speed_cmd + max_up) r->speed_cmd += max_up;
+            else if (v_des < r->speed_cmd - max_down) r->speed_cmd -= max_down;
+            else r->speed_cmd = v_des;
+        }
+        speed = r->speed_cmd;
+
+        v_for_ctrl = (r->v_meas_mps > 0.15f) ? r->v_meas_mps : fmaxf(0.15f, speed);
+        theta_lat = limit(
+            atanf((TRACK_STANLEY_K_Y * r->est_lateral_m) / (v_for_ctrl + TRACK_STANLEY_V0_MPS)),
+            TRACK_STANLEY_LAT_ANG_MAX);
+        angle_err = limit(r->est_heading_rad + theta_lat, TRACK_HEADING_ERR_LIMIT_RAD);
+        omega_target = TRACK_STANLEY_FF_GAIN * v_for_ctrl * k_track - TRACK_STANLEY_K_PSI * angle_err;
+        r->heading_err = -angle_err;
+        return make_drive(r, speed, omega_target, gyro, gyro_ok, dt);
+    }
+#endif
     {
         float abs_k = fabsf(r->curve_cmd);
         float omega_v = speed;
