@@ -44,9 +44,12 @@ int main(void) {
     Flash f, baseline;
     CarParamsIO io={&f,128,rd,erase,prog};
     CarParams a={{{1.25f,0.12f,0.03f},{2.5f,0.23f,0.04f}},
-                 {80U,40U,20U,500U,1500U,30000U,TRACK_CURVE_LIMIT_MILLI,TRACK_YAW_COMMAND_LIMIT_MILLI}, 1U, 1U}, b=a, got=a;
+                 {80U,40U,20U,500U,1500U,30000U,TRACK_CURVE_LIMIT_MILLI,TRACK_YAW_COMMAND_LIMIT_MILLI},
+                 1U, 1U, TRACK_YAW_KP, TRACK_YAW_KI, {0}}, b, got;
     Car_Core car;
     int writes, erases, cut;
+    Track_NavDefaults(&a.nav);
+    b=a; got=a;
     reset(&f);
     assert(CarParams_Load(&io,&got)==0 && CarParams_Equal(&got,&a));
     for(cut=0;cut<RECORD_WORDS;cut++) {
@@ -101,17 +104,63 @@ int main(void) {
     f.read_fail=1; assert(CarParams_Load(&io,&got)==-1);
     assert(CarParams_Save(&io,&a)==PARAMS_ERROR);
 
-    /* v3 记录必须完整往返曲率参数、两个限幅和两个开关。 */
+    /* v4 记录必须完整往返角速度Kp/Ki/Kd、转向限幅、开关与全部 TrackNavParams。 */
     reset(&f);
-    a.curve.tau_medium_ms=55U; a.curve.tau_sharp_ms=25U;
-    a.curve.kappa1_milli=600U; a.curve.kappa2_milli=1800U; a.curve.rate_milli=40000U;
     a.curve.curve_limit_milli=12500U; a.curve.omega_limit_milli=6500U;
     a.curve_enable=0U; a.yaw_enable=0U;
+    a.yaw_kp=12.35f; a.yaw_ki=4.25f;
+    a.nav.stanley_enable=0U; a.nav.vision_lag_ms=25U; a.nav.gyro_kd_x100=2400U;
+    a.nav.k_psi_x100=620U; a.nav.k_y_x100=310U; a.nav.ff_gain_x100=90U;
+    a.nav.vis_alpha_x100=35U; a.nav.v0_x100=30U; a.nav.ay_max_x100=180U;
+    a.nav.heading_kp_x100=400U; a.nav.decel_x100=550U; a.nav.accel_x100=150U;
+    a.nav.curve_slow_enable=0U; a.nav.err_slow_pct=30U; a.nav.curve_min_v_x100=45U;
     assert(CarParams_Save(&io,&a)==PARAMS_SAVED);
+    assert(CarParams_Save(&io,&a)==PARAMS_UNCHANGED);
     assert(CarParams_Load(&io,&got)==1 && CarParams_Equal(&got,&a));
     assert(got.curve.curve_limit_milli==12500U && got.curve.omega_limit_milli==6500U);
     assert(got.curve_enable==0U && got.yaw_enable==0U);
+    assert(fabsf(got.yaw_kp-12.35f)<0.005f && fabsf(got.yaw_ki-4.25f)<0.005f);
+    assert(got.nav.curve_slow_enable==0U && got.nav.err_slow_pct==30U && got.nav.curve_min_v_x100==45U);
+    assert(memcmp(&got.nav,&a.nav,sizeof a.nav)==0);
+    Car_Init(&car);
+    assert(CarParams_Apply(&car,&got));
+    assert(car.yaw_configured==1U && car.yaw_enable==0U &&
+           fabsf(car.yaw_kp-12.35f)<0.005f && fabsf(car.yaw_ki-4.25f)<0.005f);
+    {
+        CarParams bad=a;
+        bad.yaw_kp=25.0f; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
+        bad=a; bad.nav.ay_max_x100=900U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
+        bad=a; bad.nav.err_slow_pct=50U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
+        bad=a; bad.nav.curve_min_v_x100=15U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
+    }
     a.curve_enable=1U; a.yaw_enable=1U;
+    a.yaw_kp=TRACK_YAW_KP; a.yaw_ki=TRACK_YAW_KI;
+    Track_NavDefaults(&a.nav);
+
+    /* v3 记录（count=10）仍可加载：旧开关/限幅生效，新增角速度与导航字段回退默认。 */
+    {
+        uint32_t r[16]; unsigned i;
+        CarParams old; TrackCurveParams def; TrackNavParams def_nav;
+        memset(&old,0,sizeof old);
+        Track_CurveDefaults(&def);
+        Track_NavDefaults(&def_nav);
+        old.gain[0][0]=1.1f;
+        memset(r,0xff,sizeof r);
+        r[0]=0x50494431U; r[1]=3U; r[2]=97U; r[3]=10U;
+        memcpy(r+4,old.gain,sizeof old.gain);
+        r[10]=(uint32_t)def.tau_straight_ms | ((uint32_t)def.tau_medium_ms<<16);
+        r[11]=(uint32_t)def.tau_sharp_ms | ((uint32_t)def.kappa1_milli<<16);
+        r[12]=(uint32_t)def.kappa2_milli | ((uint32_t)def.rate_milli<<16);
+        r[13]=(125U<<8) | (65U<<16); /* curve_enable=0, yaw_enable=0, 12.5/m, 6.5 rad/s */
+        r[14]=record_crc(r); r[15]=0x434F4D54U;
+        memset(f.mem[0],0xff,sizeof f.mem[0]);
+        for(i=0;i<16;i++) f.mem[0][i]=r[i];
+        assert(CarParams_Load(&io,&got)==1);
+        assert(got.curve_enable==0U && got.yaw_enable==0U);
+        assert(got.curve.curve_limit_milli==12500U && got.curve.omega_limit_milli==6500U);
+        assert(fabsf(got.yaw_kp-TRACK_YAW_KP)<0.001f && fabsf(got.yaw_ki-TRACK_YAW_KI)<0.001f);
+        assert(memcmp(&got.nav,&def_nav,sizeof def_nav)==0);
+    }
 
     /* v2 记录（count=9）仍可加载：曲率参数生效，开关和限幅回退默认。 */
     {

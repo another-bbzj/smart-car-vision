@@ -314,24 +314,52 @@ namespace bird {
         return center;
     }
 
-    // 阶段 5：从调用方给出的车辆参考点定位最近采样点；参考点可在画布外，不覆盖它。
+    // 计算折线弧长（鸟瞰像素）。
+    inline float polylineLength(const std::vector<cv::Point2f>& points) {
+        float total = 0.f;
+        for (std::size_t i = 1; i < points.size(); ++i)
+            total += static_cast<float>(cv::norm(points[i] - points[i - 1]));
+        return total;
+    }
+
+    // 阶段 5：从调用方给出的车辆参考点定位近端最近采样点；
+    // 180° 发卡弯回程段可能折返靠近车身，只在前 2/5 近端前缀搜索最近点，
+    // 并在沿着中心线累计弧长前瞻时保持在车辆前方（forward > 2 px），避免 Pure Pursuit 失效。
     inline bool findPreviewPoint(const std::vector<cv::Point2f>& center, const cv::Point2f& vehiclePoint,
                                  cv::Point2f& previewPoint, float lookahead) {
         if (center.size() < 2 || !std::isfinite(lookahead) || lookahead <= 0.f ||
             !std::isfinite(vehiclePoint.x) || !std::isfinite(vehiclePoint.y)) return false;
+        const std::size_t searchEnd = std::max<std::size_t>(2, (center.size() * 2) / 5);
         std::size_t nearest = 0;
         float nearestDistance = std::numeric_limits<float>::max();
-        for (std::size_t i = 0; i < center.size(); ++i) {
+        for (std::size_t i = 0; i < searchEnd; ++i) {
             const cv::Point2f delta = center[i] - vehiclePoint;
             const float distance = delta.dot(delta);
             if (distance < nearestDistance) { nearestDistance = distance; nearest = i; }
         }
+        const float minForwardY = vehiclePoint.y - 2.f;
+        bool hasForward = false;
+        cv::Point2f lastForward = center.back();
+        if (center[nearest].y < minForwardY) {
+            hasForward = true;
+            lastForward = center[nearest];
+        }
         float accumulated = 0.f;
         for (std::size_t i = nearest + 1; i < center.size(); ++i) {
             accumulated += static_cast<float>(cv::norm(center[i] - center[i - 1]));
-            if (accumulated >= lookahead) { previewPoint = center[i]; return true; }
+            if (center[i].y < minForwardY) {
+                hasForward = true;
+                lastForward = center[i];
+                if (accumulated >= lookahead) { previewPoint = center[i]; return true; }
+            } else if (hasForward) {
+                previewPoint = lastForward;
+                return true;
+            } else if (accumulated >= lookahead) {
+                previewPoint = center[i];
+                return true;
+            }
         }
-        previewPoint = center.back();
+        previewPoint = hasForward ? lastForward : center.back();
         return true;
     }
 
@@ -440,16 +468,37 @@ namespace bird {
         return std::acos(cosine) * 180.f / static_cast<float>(CV_PI);
     }
 
-    // 在边线近端搜索符合角度区间的最大转折点。
+    // SJTU-AuTop 二阶差分角点置信度：|theta(i)| - 0.5*(|theta(i-w)| + |theta(i+w)|)。
+    // 180° 光滑圆弧弯顶连续转角相抵为 ~0°，真十字 L 角点两侧近似直线因而保留完整 ~90°。
+    inline float cornerConfidenceDegrees(const std::vector<cv::Point2f>& points, std::size_t index, int window) {
+        const float center = turnAngleDegrees(points, index, window);
+        if (center <= 0.f || window <= 0) return 0.f;
+        const std::size_t w = static_cast<std::size_t>(window);
+        const bool hasBefore = index >= 2 * w;
+        const bool hasAfter = index + 2 * w < points.size();
+        float before = hasBefore ? turnAngleDegrees(points, index - w, window) : 0.f;
+        float after = hasAfter ? turnAngleDegrees(points, index + w, window) : 0.f;
+        if (!hasBefore && hasAfter) before = after;
+        if (!hasAfter && hasBefore) after = before;
+        return std::max(0.f, center - 0.5f * (before + after));
+    }
+
+    // 在边线近端搜索符合置信度角度区间的局部峰值转折点。
     inline bool findCorner(const std::vector<cv::Point2f>& points, cv::Point2f& corner, float& bestAngle,
                            int window = 4, float minAngle = 55.f, float maxAngle = 135.f) {
         if (points.size() < 2 * static_cast<std::size_t>(window) + 1) return false;
         bestAngle = 0.f;
         std::size_t bestIndex = 0;
-        const std::size_t searchEnd = std::min(points.size() - static_cast<std::size_t>(window) - 1, static_cast<std::size_t>(100));
-        for (std::size_t i = static_cast<std::size_t>(window); i <= searchEnd; ++i) {
-            const float angle = turnAngleDegrees(points, i, window);
-            if (angle >= minAngle && angle <= maxAngle && angle > bestAngle) { bestAngle = angle; bestIndex = i; }
+        const std::size_t w = static_cast<std::size_t>(window);
+        const std::size_t searchEnd = std::min(points.size() - w - 1, static_cast<std::size_t>(100));
+        for (std::size_t i = w; i <= searchEnd; ++i) {
+            const float angle = cornerConfidenceDegrees(points, i, window);
+            if (angle < minAngle || angle > maxAngle || angle <= bestAngle) continue;
+            const float prev = (i > w) ? cornerConfidenceDegrees(points, i - 1, window) : 0.f;
+            const float next = (i < searchEnd) ? cornerConfidenceDegrees(points, i + 1, window) : 0.f;
+            if (angle < prev || angle < next) continue;
+            bestAngle = angle;
+            bestIndex = i;
         }
         if (bestAngle <= 0.f) return false;
         corner = points[bestIndex];

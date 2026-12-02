@@ -56,7 +56,7 @@ inline std::vector<cv::Point> mazeWalk(const cv::Mat& img, int startX, int start
     pts.reserve(maxPts);
 
     int x = startX, y = startY, dir = startDir, turn = 0;
-    int bestY = y, sinceProgress = 0;
+    int bestY = y, minX = x, maxX = x, sinceProgress = 0;
 
     while((int)pts.size() < maxPts && turn < 4 &&
            x > half && x < W - half - 1 &&
@@ -83,6 +83,7 @@ inline std::vector<cv::Point> mazeWalk(const cv::Mat& img, int startX, int start
         const int front = img.at<uchar>(y + fy, x + fx);
         const int diag  = img.at<uchar>(y + dy2, x + dx2);
 
+        bool moved = false;
         if (front < localThres) {
             // 正前方是墙：原地转向，不移动。
             dir = (dir + blockTurn) % 4;
@@ -92,17 +93,39 @@ inline std::vector<cv::Point> mazeWalk(const cv::Mat& img, int startX, int start
             x += fx;  y += fy;
             pts.emplace_back(x, y);
             turn = 0;
+            moved = true;
         } else {
             // 斜前方也通：斜走一步，并调整方向。
             x += dx2; y += dy2;
             dir = (dir + diagTurn) % 4;
             pts.emplace_back(x, y);
             turn = 0;
+            moved = true;
         }
 
-        // 停滞保护：防止在丢线处反复摆动耗尽搜索步数。
-        if (y < bestY) { bestY = y; sinceProgress = 0; }
-        else           { ++sinceProgress; }
+        // 闭环噪点防打转（参考 RunACCM2025）：若刚走出小闭环，提前结束避免空耗步数。
+        if (moved && pts.size() >= 6) {
+            const std::size_t n = pts.size();
+            const std::size_t lookback = std::min<std::size_t>(n - 4, 16);
+            bool looped = false;
+            for (std::size_t k = 4; k <= lookback; ++k) {
+                if (pts[n - 1 - k].x == x && pts[n - 1 - k].y == y) {
+                    looped = true;
+                    break;
+                }
+            }
+            if (looped) break;
+        }
+
+        // 包络推进保护：180° 发卡弯在弯顶会横向延伸并向下折返，仅看 y < bestY 会拦腰斩断。
+        if (y < bestY || x < minX || x > maxX) {
+            if (y < bestY) bestY = y;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            sinceProgress = 0;
+        } else {
+            ++sinceProgress;
+        }
     }
     return pts;
 }
@@ -423,10 +446,12 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         sampleL, sampleR, leftCorner, rightCorner);
 
     // 十字口另一侧角点常因车身偏斜暂时看不到，只看得到单侧直角。
-    // 这种情况先按十字处理，避免它落进"单侧角点 + 对侧长直"的环岛入口判据。
+    // 要求角点外侧确实向外张开，防止 180° 发卡弯内折角误进十字逻辑。
     cv::Point2f leftCrossOnly(0.f, 0.f), rightCrossOnly(0.f, 0.f);
-    const bool leftCrossOnlyFound = !crossFound && bird::hasRightAngleCorner(sampleL, leftCrossOnly);
-    const bool rightCrossOnlyFound = !crossFound && bird::hasRightAngleCorner(sampleR, rightCrossOnly);
+    const bool leftCrossOnlyFound = !crossFound && bird::hasRightAngleCorner(sampleL, leftCrossOnly) &&
+        bird::edgeOpensOutward(sampleL, leftCrossOnly, true);
+    const bool rightCrossOnlyFound = !crossFound && bird::hasRightAngleCorner(sampleR, rightCrossOnly) &&
+        bird::edgeOpensOutward(sampleR, rightCrossOnly, false);
     const bool singleSideCrossCorner = leftCrossOnlyFound != rightCrossOnlyFound;
     // 十字信号：双侧角点，或仅一侧直角角点。
     const bool crossSignal = crossFound || singleSideCrossCorner;
@@ -477,10 +502,10 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         !leftRingBegin && !rightRingBegin &&
         (crossSignal || ringLeftCornerFound != ringRightCornerFound)) {
         bool allowL = false, allowR = false;
-        if (crossSignal) {
-            allowL = ringLeftCornerFound;
-            allowR = ringRightCornerFound;
-        } else if (ringLeftCornerFound != ringRightCornerFound) {
+        if (crossFound) {
+            allowL = ringLeftCornerFound && bird::edgeOpensOutward(sampleL, ringLeftCorner, true);
+            allowR = ringRightCornerFound && bird::edgeOpensOutward(sampleR, ringRightCorner, false);
+        } else if (singleSideCrossCorner || ringLeftCornerFound != ringRightCornerFound) {
             allowL = ringLeftCornerFound && bird::isLongStraight(sampleR) &&
                      bird::edgeOpensOutward(sampleL, ringLeftCorner, true);
             allowR = ringRightCornerFound && bird::isLongStraight(sampleL) &&
@@ -509,7 +534,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         // Cross/Ring/Gap/Obstacle 场景标志清空；只保留几何长度与点数下限。
         const bool visibleLeft = leftX >= 0;
         const auto& edge0 = visibleLeft ? sampleL : sampleR;
-        const bool longEnough = edge0.size() >= 12 && edge0.front().y - edge0.back().y >= 40.f;
+        const bool longEnough = edge0.size() >= 12 && bird::polylineLength(edge0) >= 40.f;
         const std::vector<cv::Point2f>* edgeUse = &edge0;
         if (!longEnough && options.singleEdgeArcExtend && edge0.size() >= 6) {
             // 按"边线自身近端"往前延长一个预瞄距离，再留 10 px 保证预瞄点有落点。
@@ -520,7 +545,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
             edgeUse = &extEdgeBuffer;
         }
         extCenterBuffer = bird::offsetToCenter(*edgeUse, roadHalfWidth, visibleLeft ? +1 : -1);
-        if (edgeUse->size() >= 12 && edgeUse->front().y - edgeUse->back().y >= 40.f &&
+        if (edgeUse->size() >= 12 && bird::polylineLength(*edgeUse) >= 40.f &&
             extCenterBuffer.size() >= 2)
             selected = {&extCenterBuffer, visibleLeft ? "SINGLE_LEFT_EST" : "SINGLE_RIGHT_EST"};
     } else if (singleFillCenter.line) {

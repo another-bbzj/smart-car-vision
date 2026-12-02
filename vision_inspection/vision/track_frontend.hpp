@@ -78,13 +78,24 @@ struct Observation {
 
 // 阶段 3：修补赛道区域里的小型封闭缺口（如彩色薄片造成的洞）。
 // 连通到图像边缘的背景和含蓝色像素的区域都不填，防止把蓝底断口补成赛道。
-// 性能：只在"通过尺寸/边界筛选"的候选外接框内做蓝底检查和填充，
-// 不再对整幅图扫两遍（原来每像素还要访问位压缩的 vector<bool>，很慢）。
 inline void fillSmallNonBlueHoles(cv::Mat& mask, const cv::Mat& blue, int maxArea) {
     if (maxArea == 0) return;
-    cv::Mat inverse, labels, stats, centroids;
-    cv::bitwise_not(mask, inverse);
-    const int count = cv::connectedComponentsWithStats(inverse, labels, stats, centroids, 8, CV_32S);
+    // 封闭的小洞一定在白色路面的外接框以内；框边上的背景直通画面边缘。
+    const cv::Rect roadBounds = cv::boundingRect(mask);
+    if (roadBounds.empty()) return;
+    cv::Mat inverse, candidates;
+    cv::bitwise_not(mask(roadBounds), inverse);
+    cv::subtract(inverse, blue(roadBounds), candidates);
+    const cv::Rect bounds = cv::boundingRect(candidates);
+    if (bounds.empty()) return;
+    // 保留候选周围一圈，才能识别与蓝底斜向相连的八邻域。
+    const cv::Rect padded(bounds.x - 1, bounds.y - 1, bounds.width + 2, bounds.height + 2);
+    const cv::Rect local = padded & cv::Rect(0, 0, roadBounds.width, roadBounds.height);
+    const cv::Rect region = local + roadBounds.tl();
+    cv::Mat roadRegion = mask(region);
+    const cv::Mat blueRegion = blue(region);
+    cv::Mat labels, stats, centroids;
+    const int count = cv::connectedComponentsWithStats(inverse(local), labels, stats, centroids, 8, CV_32S);
     for (int id = 1; id < count; ++id) {
         const int x = stats.at<int>(id, cv::CC_STAT_LEFT);
         const int y = stats.at<int>(id, cv::CC_STAT_TOP);
@@ -92,27 +103,33 @@ inline void fillSmallNonBlueHoles(cv::Mat& mask, const cv::Mat& blue, int maxAre
         const int h = stats.at<int>(id, cv::CC_STAT_HEIGHT);
         const int area = stats.at<int>(id, cv::CC_STAT_AREA);
         // 太大（背景/断口）或贴边的连通域一律不填。
-        if (area > maxArea || x <= 0 || y <= 0 || x + w >= mask.cols || y + h >= mask.rows) continue;
+        if (area > maxArea || x <= 0 || y <= 0 || x + w >= region.width || y + h >= region.height) continue;
         const cv::Rect roi(x, y, w, h);
         cv::Mat component;
         cv::compare(labels(roi), id, component, cv::CMP_EQ);
         // 含蓝底像素（蓝底断口）不填。
         cv::Mat blueInRoi;
-        cv::bitwise_and(component, blue(roi), blueInRoi);
+        cv::bitwise_and(component, blueRegion(roi), blueInRoi);
         if (cv::countNonZero(blueInRoi) != 0) continue;
-        mask(roi).setTo(255, component);
+        roadRegion(roi).setTo(255, component);
     }
 }
 
 // 阶段 4：从近端向前找赛道起点。候选区域须有足够宽度、未被画面边缘
 // 截断，且左右邻域都能看到蓝底，减少误把白色物体当赛道的机会。
 // 双边种子失败后才查找裁切的白色路面。只返回确实可见、外侧有蓝底的边。
+// 对 120° 窄视野镜头进入 180° 发卡弯时底部全白占满画框的情况，确认近端确实为满屏白路后，
+// 再向上或沿左右画框边界向上寻找“白路 -> 蓝背景”跳变点作为单边起爬点。
 inline void findClippedSeed(Observation& out, const FrontendConfig& c) {
     const int width = out.roadMask.cols, height = out.roadMask.rows;
     const int margin = std::max(c.seedMargin, c.blueProbe);
     const int minWidth = std::max(3, static_cast<int>(width * c.minRunRatio));
+    const int yBottom = height - 1 - c.seedMargin;
+    const int yNearTop = static_cast<int>(height * c.seedTopRatio);
+    const int yHairpinTop = std::max(margin, static_cast<int>(height * 0.25));
     if (width <= 2 * margin || height <= 2 * c.seedMargin) return;
-    for (int y = height - 1 - c.seedMargin; y >= static_cast<int>(height * c.seedTopRatio); --y) {
+
+    auto tryRowSingleClipped = [&](int y) -> bool {
         const auto* road = out.roadMask.ptr<uchar>(y);
         const auto* blue = out.blueMask.ptr<uchar>(y);
         for (int x = 0; x < width;) {
@@ -137,9 +154,67 @@ inline void findClippedSeed(Observation& out, const FrontendConfig& c) {
             out.leftX = leftClipped ? -1 : left;
             out.rightX = rightClipped ? -1 : right;
             out.blueSupport = support;
-            return;
+            return true;
+        }
+        return false;
+    };
+
+    bool bottomFullWhite = false;
+    for (int y = yBottom; y >= yNearTop; --y) {
+        if (tryRowSingleClipped(y)) return;
+        const auto* road = out.roadMask.ptr<uchar>(y);
+        for (int x = 0; x < width;) {
+            if (!road[x]) { ++x; continue; }
+            const int left = x;
+            while (x < width && road[x]) ++x;
+            const int right = x - 1;
+            if (left < margin && right >= width - margin) {
+                bottomFullWhite = true;
+                break;
+            }
         }
     }
+
+    if (!bottomFullWhite) return;
+
+    // 底部确认为满屏白路（120° 窄视野压进大角度发卡弯），继续向上搜单边裁切起点。
+    for (int y = yNearTop - 1; y >= yHairpinTop; --y) {
+        if (tryRowSingleClipped(y)) return;
+    }
+
+    // 整段发卡弯横切占满画框时，沿左右画框内侧竖直向上找第一处“白路 -> 蓝背景”跳变点。
+    auto climbBorder = [&](int xBorder) -> int {
+        bool sawNearRoad = false;
+        for (int y = yBottom; y >= yHairpinTop; --y) {
+            if (out.roadMask.at<uchar>(y, xBorder)) {
+                if (y >= yNearTop) sawNearRoad = true;
+            } else if (sawNearRoad) {
+                int blueCnt = 0;
+                for (int k = 0; k < c.blueProbe && y - k >= 0; ++k)
+                    blueCnt += (out.blueMask.at<uchar>(y - k, xBorder) != 0);
+                if (static_cast<double>(blueCnt) / c.blueProbe >= c.minBlueRatio)
+                    return y + 1;
+                sawNearRoad = false;
+            }
+        }
+        return -1;
+    };
+
+    const int yL = climbBorder(margin);
+    const int yR = climbBorder(width - 1 - margin);
+    if (yL < 0 && yR < 0) return;
+    if (yL >= yR) {
+        out.seedFound = true;
+        out.seedY = yL;
+        out.leftX = margin - 1;
+        out.rightX = -1;
+    } else {
+        out.seedFound = true;
+        out.seedY = yR;
+        out.leftX = -1;
+        out.rightX = width - margin;
+    }
+    out.blueSupport = c.minBlueRatio;
 }
 
 inline void findSeed(Observation& out, const FrontendConfig& c) {

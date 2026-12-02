@@ -359,9 +359,147 @@ int main(void)
     press(&menu,&car,KEY_OK,START_READY);
     assert(fabsf(car.yaw_ki - (TRACK_YAW_KI + 0.01f)) < 0.0001f);
 
-    /* 子页 BACK 链：偏航 -> 闭环 -> 顶层。 */
+    /* 角速度环第 4 项：微分阻尼 Kd（默认 10.00 -> 1000），BACK 丢弃，OK 应用到 menu.nav。 */
+    {
+        const unsigned kd_def = (unsigned)(TRACK_GYRO_KD_PWM * 100.0f + 0.5f);
+        const unsigned k_psi_def = (unsigned)(TRACK_STANLEY_K_PSI * 100.0f + 0.5f);
+        press(&menu,&car,KEY_BACK,START_READY);
+        press(&menu,&car,KEY_DOWN,START_READY);
+        assert(menu.item[MENU_YAW] == YAW_ITEM_KD);
+        press(&menu,&car,KEY_OK,START_READY);
+        assert(menu.depth == 2 && menu.candidate == kd_def);
+        press(&menu,&car,KEY_UP,START_READY);
+        assert(menu.candidate == kd_def + 100U);
+        press(&menu,&car,KEY_BACK,START_READY);
+        assert(menu.nav.gyro_kd_x100 == kd_def);
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_UP,START_READY);
+        press(&menu,&car,KEY_OK,START_READY);
+        assert(menu.nav.gyro_kd_x100 == kd_def + 100U);
+
+        /* 角速度环保存项：YAW_ITEM_SAVE 共用 MENU_SAVE_PARAMS。 */
+        press(&menu,&car,KEY_BACK,START_READY);
+        press(&menu,&car,KEY_DOWN,START_READY);
+        assert(menu.item[MENU_YAW] == YAW_ITEM_SAVE);
+        assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 2);
+        car.state = CAR_RUN;
+        assert(press(&menu,&car,KEY_OK,START_STOP_FIRST) == MENU_IDLE &&
+               menu.params_status == PARAMS_STOP_FIRST);
+        car.state = CAR_STOP;
+        assert(press(&menu,&car,KEY_OK,START_READY) == MENU_SAVE_PARAMS &&
+               menu.params_status == PARAMS_BUSY);
+        menu.params_status = PARAMS_SAVED;
+
+        /* 子页 BACK 链：偏航 -> 闭环 -> 航向与横向环。 */
+        press(&menu,&car,KEY_BACK,START_READY);
+        assert(menu.depth == 1 && menu.group == MENU_YAW);
+        press(&menu,&car,KEY_BACK,START_READY);
+        assert(menu.depth == 1 && menu.group == MENU_LOOP && menu.item[MENU_LOOP] == 2);
+        press(&menu,&car,KEY_DOWN,START_READY);
+        assert(menu.item[MENU_LOOP] == 3);
+        press(&menu,&car,KEY_OK,START_READY);
+        assert(menu.group == MENU_NAV && menu.depth == 1 && menu.parent == MENU_LOOP);
+        assert(menu.item[MENU_NAV] == NAV_ITEM_ENABLE);
+        press(&menu,&car,KEY_OK,START_READY);
+        assert(menu.depth == 2 && menu.candidate == 1U);
+        press(&menu,&car,KEY_DOWN,START_READY);
+        assert(menu.candidate == 0U);
+        press(&menu,&car,KEY_OK,START_READY);
+        assert(menu.nav.stanley_enable == 0U);
+        press(&menu,&car,KEY_BACK,START_READY);
+        press(&menu,&car,KEY_DOWN,START_READY);
+        assert(menu.item[MENU_NAV] == NAV_ITEM_K_PSI);
+        press(&menu,&car,KEY_OK,START_READY);
+        assert(menu.candidate == k_psi_def);
+        press(&menu,&car,KEY_UP,START_READY);
+        assert(menu.candidate == k_psi_def + 10U);
+        car.state = CAR_RUN;
+        press(&menu,&car,KEY_OK,START_STOP_FIRST);
+        assert(menu.nav.k_psi_x100 == k_psi_def); /* 运行中不应用 */
+        car.state = CAR_STOP;
+        press(&menu,&car,KEY_OK,START_READY);
+        assert(menu.nav.k_psi_x100 == k_psi_def + 10U);
+    }
     press(&menu,&car,KEY_BACK,START_READY);
-    assert(menu.depth == 1 && menu.group == MENU_YAW);
+    /* 验证 15 项滚动与急弯降速控制（降速倍率、弯道最低速、急弯降速开关、保存页）。 */
+    press(&menu,&car,KEY_UP,START_READY);
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.item[MENU_NAV] == NAV_ITEM_SAVE);
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 2);
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_SAVE_PARAMS &&
+           menu.params_status == PARAMS_BUSY);
+    menu.params_status = PARAMS_SAVED;
+    press(&menu,&car,KEY_BACK,START_READY);
+
+    /* 降速惩罚倍率: 索引 3 (100%) -> 向下两格为索引 1 (30%)。 */
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.item[MENU_NAV] == NAV_ITEM_ERR_SLOW);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.candidate == 3U);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.nav.err_slow_pct == 30U);
+    press(&menu,&car,KEY_BACK,START_READY);
+
+    /* 弯道最低速: 默认 20 (0.20 m/s) -> UP 一次 25 (0.25 m/s)。 */
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.item[MENU_NAV] == NAV_ITEM_MIN_V);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.candidate == 20U);
+    press(&menu,&car,KEY_UP,START_READY);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.nav.curve_min_v_x100 == 25U);
+    press(&menu,&car,KEY_BACK,START_READY);
+
+    /* 急弯降速开关: 默认 1 -> 切到 0 (恒速过弯)。 */
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.item[MENU_NAV] == NAV_ITEM_CURVE_SLOW);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.candidate == 1U);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.nav.curve_slow_enable == 0U);
+    press(&menu,&car,KEY_BACK,START_READY);
+
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.item[MENU_NAV] == NAV_ITEM_ACCEL);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.candidate == 200U);
+    press(&menu,&car,KEY_BACK,START_READY);
+    press(&menu,&car,KEY_BACK,START_READY);
+    assert(menu.depth == 1 && menu.group == MENU_LOOP && menu.item[MENU_LOOP] == 3);
+
+    /* 闭环 -> 排错速查：UP/DOWN 翻 7 类卡片，OK 一键直达对应参数编辑页。 */
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.item[MENU_LOOP] == 4);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.group == MENU_GUIDE && menu.depth == 1 && menu.parent == MENU_LOOP);
+    assert(menu.item[MENU_GUIDE] == GUIDE_ITEM_HF_SHAKE);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.depth == 2 && menu.group == MENU_GUIDE && menu.item[MENU_GUIDE] == GUIDE_ITEM_HF_SHAKE);
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.item[MENU_GUIDE] == GUIDE_ITEM_SINGLE_EDGE);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.item[MENU_GUIDE] == GUIDE_ITEM_HF_SHAKE);
+    /* 卡片 0 按 OK 直达角速度环 Kp 编辑页。 */
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.depth == 2 && menu.group == MENU_YAW && menu.item[MENU_YAW] == YAW_ITEM_KP);
+    assert(menu.candidate == (unsigned)(car.yaw_kp * 100.0f + 0.5f));
+    press(&menu,&car,KEY_BACK,START_READY);
+    press(&menu,&car,KEY_BACK,START_READY);
+    assert(menu.depth == 1 && menu.group == MENU_LOOP);
+    /* 卡片 1 按 OK 直达航向与横向环 Ky 编辑页。 */
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.group == MENU_GUIDE);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.item[MENU_GUIDE] == GUIDE_ITEM_WEAVE);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.depth == 2 && menu.item[MENU_GUIDE] == GUIDE_ITEM_WEAVE);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.depth == 2 && menu.group == MENU_NAV && menu.item[MENU_NAV] == NAV_ITEM_K_Y);
+    assert(menu.candidate == menu.nav.k_y_x100);
+    press(&menu,&car,KEY_BACK,START_READY);
     press(&menu,&car,KEY_BACK,START_READY);
     assert(menu.depth == 1 && menu.group == MENU_LOOP);
     press(&menu,&car,KEY_BACK,START_READY);
@@ -465,10 +603,18 @@ int main(void)
     view.gyro_dps = -12.34f;
     view.gyro_angle_deg = 45.25f;
     Track_CurveDefaults(&view.menu.curve);
+    Track_NavDefaults(&view.menu.nav);
     for (group=0; group<MENU_GROUPS; ++group) {
+        unsigned item_limit = (group == MENU_NAV) ? NAV_ITEM_COUNT
+                            : (group == MENU_YAW ? YAW_ITEM_COUNT
+                            : (group == MENU_GUIDE ? GUIDE_ITEM_COUNT
+                            : (group == MENU_LOOP ? 5U : CURVE_ITEM_COUNT)));
         view.menu.group = (uint8_t)group;
-        for (item=0; item<CURVE_ITEM_COUNT; ++item) {
+        for (item=0; item<item_limit; ++item) {
             view.menu.item[group] = (uint8_t)item;
+            view.menu.depth = 1;
+            for (row=0; row<LCD_ROWS; ++row) Menu_DrawRow(&view,row,board,2);
+            view.menu.depth = 2;
             for (row=0; row<LCD_ROWS; ++row) Menu_DrawRow(&view,row,board,2);
         }
     }

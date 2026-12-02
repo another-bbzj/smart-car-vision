@@ -580,17 +580,20 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
                 if (abs_turn > pwm_base)
                 {
                     float rev = abs_turn - pwm_base;
-                    if (rev < TASK_INNER_REV_DEADBAND_PWM)
+                    if (rev <= TASK_INNER_REV_DEADBAND_PWM)
                     {
                         /* 轻度越零死区：内轮钳 0，防方向脚频繁翻转带来 5 ms 换向死区抖动。 */
                         turn = (turn >= 0.0f) ? pwm_base : -pwm_base;
                     }
                     else
                     {
-                        /* 急弯强差速：允许内轮主动反刹掰头，最大反向幅值受 TASK_INNER_REV_MAX_PWM 约束。 */
-                        float max_turn = pwm_base + TASK_INNER_REV_MAX_PWM;
-                        if (max_turn > TASK_TURN_PWM_LIMIT) max_turn = TASK_TURN_PWM_LIMIT;
-                        turn = clamp(turn, max_turn);
+                        /* 扣除死区后从 0 连续起步，消除 0 ↔ -300 PWM 阶跃抽搐。 */
+                        float eff_rev = rev - TASK_INNER_REV_DEADBAND_PWM;
+                        float eff_turn;
+                        if (eff_rev > TASK_INNER_REV_MAX_PWM) eff_rev = TASK_INNER_REV_MAX_PWM;
+                        eff_turn = pwm_base + eff_rev;
+                        if (eff_turn > TASK_TURN_PWM_LIMIT) eff_turn = TASK_TURN_PWM_LIMIT;
+                        turn = (turn >= 0.0f) ? eff_turn : -eff_turn;
                     }
                 }
             }

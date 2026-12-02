@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <vector>
@@ -83,9 +84,24 @@ inline CenterLineSelection selectCenterLine(
             result.side = "RIGHT";
         }
     }
-     else {
-        // CROSS_NONE / CROSS_BEGIN：优先使用左侧推算的中线。
-        if (leftValid) {
+    else {
+        // CROSS_NONE / CROSS_BEGIN：采用 SJTU-AuTop 切外向圆策略。
+        // 急弯内边截短（即使仍有 4~19 点未低至 3 点，也会因 <13 点丢 bit5）时，
+        // 自动切换至更完整的外侧中线，避免预瞄塌缩或失去赛道曲率前馈。
+        if (leftValid && rightValid) {
+            if ((leftCount < rightCount / 2 && leftCount < 60) ||
+                (leftCount < 20 && rightCount > leftCount)) {
+                result.line = &rightCenter;
+                result.side = "RIGHT_OUTER";
+            } else if ((rightCount < leftCount / 2 && rightCount < 60) ||
+                       (rightCount < 20 && leftCount > rightCount)) {
+                result.line = &leftCenter;
+                result.side = "LEFT";
+            } else {
+                result.line = &leftCenter;
+                result.side = "LEFT";
+            }
+        } else if (leftValid) {
             result.line = &leftCenter;
             result.side = "LEFT";
         } else if (rightValid) {

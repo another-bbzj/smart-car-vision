@@ -18,10 +18,12 @@
  *   菜单结构（与实车一致）
  *     Race        ：Start race / Race status / Sudoku result / Race RPM
  *     Sensors     ：Wheel speeds / IMU / Vision / Fault log
- *     闭环        ：左轮速度环 / 右轮速度环 / 角速度环（子页入口）
+ *     闭环        ：左轮速度环 / 右轮速度环 / 角速度环 / 航向与横向环 / 排错速查
  *       左轮速度环：Kp / Ki / Kd / Save parameters
  *       右轮速度环：同上
- *       角速度环  ：闭环开关 / 比例 Kp / 积分 Ki
+ *       角速度环  ：闭环开关 / 比例 Kp / 积分 Ki / 微分阻尼 Kd / 保存参数到Flash
+ *       航向与横向环：复合开关 / Kpsi / Ky / 前馈 / 融合 / 延迟 / V0 / ay / 航向锁 / 加减速率 / 保存参数到Flash
+ *       排错速查  ：7 类实车现象卡片（OK 一键直达对应参数）
  *     转向限幅    ：曲率限幅 / 角速度限幅 / Save
  *
  *   导航结构
@@ -68,6 +70,8 @@ typedef enum {
     MENU_RIGHT_PID,   /* 闭环子页：右轮速度环 */
     MENU_YAW,         /* 闭环子页：角速度环 */
     MENU_CURVE,       /* 转向限幅 */
+    MENU_NAV,         /* 闭环子页：航向与横向环 */
+    MENU_GUIDE,       /* 闭环子页：排错速查 (OK直达对应参数) */
     MENU_GROUPS
 } MenuGroup;
 
@@ -76,7 +80,41 @@ enum {
     YAW_ITEM_ENABLE = 0,
     YAW_ITEM_KP,
     YAW_ITEM_KI,
+    YAW_ITEM_KD,
+    YAW_ITEM_SAVE,
     YAW_ITEM_COUNT
+};
+
+/* 航向与横向环子页的项号，顺序参与菜单显示与测试。 */
+enum {
+    NAV_ITEM_ENABLE = 0,      /* 复合导航开关 (0/1) */
+    NAV_ITEM_K_PSI,           /* 航向增益 Kpsi (0.00..20.00 /s) */
+    NAV_ITEM_K_Y,             /* 横向增益 Ky (0.00..15.00 /s) */
+    NAV_ITEM_FF_GAIN,         /* 曲率前馈系数 (0.00..2.00) */
+    NAV_ITEM_VIS_ALPHA,       /* 视觉融合权重 (0.05..1.00) */
+    NAV_ITEM_LAG_MS,          /* 视觉延迟补偿 (0..80 ms) */
+    NAV_ITEM_V0,              /* 低速软化 V0 (0.05..1.00 m/s) */
+    NAV_ITEM_AY_MAX,          /* 向心加速度 ay (0.50..6.00 m/s2) */
+    NAV_ITEM_HEADING_KP,      /* 回退航向锁 Kp (0.00..20.00 /s) */
+    NAV_ITEM_DECEL,           /* 入弯减速率 (0.50..10.00 m/s2) */
+    NAV_ITEM_ACCEL,           /* 出弯加速率 (0.50..10.00 m/s2) */
+    NAV_ITEM_CURVE_SLOW,      /* 急弯降速开关 (0=恒速, 1=降速) */
+    NAV_ITEM_MIN_V,           /* 弯道最低速 (0.20..0.95 m/s) */
+    NAV_ITEM_ERR_SLOW,        /* 降速惩罚倍率 (0%/30%/60%/100%) */
+    NAV_ITEM_SAVE,            /* 保存参数到Flash */
+    NAV_ITEM_COUNT
+};
+
+/* 排错速查页的项号：7 类高频实车现象，按 OK 直达对应调节项。 */
+enum {
+    GUIDE_ITEM_HF_SHAKE = 0,  /* 1. 高频细颤/电机响 -> 角速度 Kp / Kd */
+    GUIDE_ITEM_WEAVE,         /* 2. 直道1-3Hz画龙   -> 横向增益 Ky / Kpsi */
+    GUIDE_ITEM_OFFSET,        /* 3. 沿中线一侧偏跑   -> 横向增益 Ky / kVehicleX */
+    GUIDE_ITEM_UNDERSTEER,    /* 4. 入弯迟钝往外冲   -> ay_max / 角速度 Kp */
+    GUIDE_ITEM_OVERSTEER,     /* 5. 进弯猛扎弯心     -> 曲率前馈 / 延迟补偿 */
+    GUIDE_ITEM_EXIT_SURGE,    /* 6. 出弯瞬间往前窜   -> 出弯加速率 / 速度 Ki */
+    GUIDE_ITEM_SINGLE_EDGE,   /* 7. 切单边瞬间抖动   -> 回退航向锁 Kp */
+    GUIDE_ITEM_COUNT
 };
 
 /* 转向限幅页的项号：曲率限幅 + 角速度限幅 + 保存页（曲率滤波已删除）。 */
@@ -133,7 +171,8 @@ typedef struct {
     uint8_t fault_page;                                /* 故障记录页：0=0..5，1=6..8 */
     unsigned candidate;                                /* 正在编辑的增益(×100)/转速/曲率参数 */
     uint16_t race_rpm;                                 /* 菜单设定的比赛转速，rpm */
-    TrackCurveParams curve;                            /* 曲率滤波参数，发车时拷进 TrackState */
+    TrackCurveParams curve;                            /* 转向限幅参数，发车时拷进 TrackState */
+    TrackNavParams nav;                                /* 角速度Kd与航向/横向参数，运行时拷进 TrackState */
     uint8_t curve_enable;                              /* 曲率滤波开关，发车时拷进 TrackState */
     CarParamsStatus params_status;                     /* 最近一次保存结果 */
 } MenuState;

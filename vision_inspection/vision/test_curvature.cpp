@@ -153,6 +153,21 @@ int main() {
                   poseFrameLost.wireObservation.headingMrad == 0 &&
                   poseFrameLost.wireObservation.trackCurvatureMilli == 0,
                   "lost track clears bit0|bit1|bit5 pose and track curvature fields");
+
+            // 180° 右发卡弯中心线（回程段折返靠近车身下方）：findPreviewPoint 仍锁定近端入口并给出前向大曲率。
+            std::vector<cv::Point2f> uCenter;
+            for (int i = 0; i < 6; ++i) uCenter.emplace_back(320.f, 480.f - i * 5.f);
+            for (int deg = 175; deg >= 0; deg -= 3) {
+                const float rad = static_cast<float>(deg) * static_cast<float>(CV_PI) / 180.f;
+                uCenter.emplace_back(420.f + 100.f * std::cos(rad), 455.f - 100.f * std::sin(rad));
+            }
+            for (int i = 1; i <= 20; ++i) uCenter.emplace_back(520.f, 455.f + i * 5.f);
+            cv::Point2f hpPreview;
+            check(bird::findPreviewPoint(uCenter, veh, hpPreview, 120.f) && hpPreview.y < veh.y,
+                  "180-deg hairpin preview stays ahead of vehicle without jumping to return leg");
+            const auto hpPp = control::calculatePurePursuit(veh, hpPreview, config::kMetersPerPixel, config::kWheelBaseMeters);
+            check(hpPp.valid && hpPp.curvature > 1.5f,
+                  "180-deg right hairpin produces valid high right-turn Pure Pursuit curvature");
         }
         std::cout << "All curvature tests passed; real camera calibration and F407 integration remain unverified.\n";
         return 0;

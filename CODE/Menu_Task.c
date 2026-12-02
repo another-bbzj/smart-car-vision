@@ -63,57 +63,89 @@ typedef struct {
 #define MENU_LIST_ROWS 7U
 
 enum {
-    NODE_RACE_BASE    = MENU_GROUPS,             /* 7：Race 第一项 */
-    NODE_SENSORS_BASE = NODE_RACE_BASE + 4,      /* 11：Sensors 第一项 */
-    NODE_LOOP_BASE    = NODE_SENSORS_BASE + 4,   /* 15：闭环子页入口第一项 */
-    NODE_LEFT_BASE    = NODE_LOOP_BASE + 3,      /* 18：左轮速度环第一项 */
-    NODE_RIGHT_BASE   = NODE_LEFT_BASE + 4,      /* 22：右轮速度环第一项 */
-    NODE_YAW_BASE     = NODE_RIGHT_BASE + 4,     /* 26：角速度环第一项 */
-    NODE_CURVE_BASE   = NODE_YAW_BASE + 3,       /* 29：转向限幅第一项 */
-    MENU_NODE_COUNT   = NODE_CURVE_BASE + 3      /* 32：节点总数 */
+    NODE_RACE_BASE    = MENU_GROUPS,             /* 9：Race 第一项 */
+    NODE_SENSORS_BASE = NODE_RACE_BASE + 4,      /* 13：Sensors 第一项 */
+    NODE_LOOP_BASE    = NODE_SENSORS_BASE + 4,   /* 17：闭环子页入口第一项 */
+    NODE_LEFT_BASE    = NODE_LOOP_BASE + 5,      /* 22：左轮速度环第一项 */
+    NODE_RIGHT_BASE   = NODE_LEFT_BASE + 4,      /* 26：右轮速度环第一项 */
+    NODE_YAW_BASE     = NODE_RIGHT_BASE + 4,     /* 30：角速度环第一项 */
+    NODE_CURVE_BASE   = NODE_YAW_BASE + YAW_ITEM_COUNT, /* 35：转向限幅第一项 */
+    NODE_NAV_BASE     = NODE_CURVE_BASE + 3,     /* 38：航向与横向环第一项 */
+    NODE_GUIDE_BASE   = NODE_NAV_BASE + NAV_ITEM_COUNT, /* 50：排错速查第一项 */
+    MENU_NODE_COUNT   = NODE_GUIDE_BASE + GUIDE_ITEM_COUNT /* 57：节点总数 */
 };
 
 static MenuNode s_nodes[MENU_NODE_COUNT] = {
-    /* 组节点（0..6），first/count 指向该组第一项和项数 */
+    /* 组节点（0..8），first/count 指向该组第一项和项数 */
     {"比赛控制",       MENU_RACE,      0, NODE_RACE_BASE,    4, 0, 0},
     {"传感器监控",     MENU_SENSORS,   0, NODE_SENSORS_BASE, 4, 0, 0},
-    {"闭环",           MENU_LOOP,      0, NODE_LOOP_BASE,    3, 0, 0},
+    {"闭环",           MENU_LOOP,      0, NODE_LOOP_BASE,    5, 0, 0},
     {"左轮速度环",     MENU_LEFT_PID,  0, NODE_LEFT_BASE,    4, 0, 0},
     {"右轮速度环",     MENU_RIGHT_PID, 0, NODE_RIGHT_BASE,   4, 0, 0},
-    {"角速度环",       MENU_YAW,       0, NODE_YAW_BASE,     3, 0, 0},
+    {"角速度环",       MENU_YAW,       0, NODE_YAW_BASE,     YAW_ITEM_COUNT, 0, 0},
     {"转向限幅",       MENU_CURVE,     0, NODE_CURVE_BASE,   3, 0, 0},
-    /* Race 项（7..10） */
+    {"航向与横向环",   MENU_NAV,       0, NODE_NAV_BASE,     NAV_ITEM_COUNT, 0, 0},
+    {"排错速查",       MENU_GUIDE,     0, NODE_GUIDE_BASE,   GUIDE_ITEM_COUNT, 0, 0},
+    /* Race 项 */
     {"发车启动",       MENU_RACE, 0, 0, 0, 0, 0},
     {"比赛状态",       MENU_RACE, 1, 0, 0, 0, 0},
     {"数独结果",       MENU_RACE, 2, 0, 0, 0, 0},
     {"比赛转速设置",   MENU_RACE, 3, 0, 0, 0, 0},
-    /* Sensors 项（11..14） */
+    /* Sensors 项 */
     {"左右轮转速",     MENU_SENSORS, 0, 0, 0, 0, 0},
     {"陀螺仪 MPU6050", MENU_SENSORS, 1, 0, 0, 0, 0},
     {"视觉数据",       MENU_SENSORS, 2, 0, 0, 0, 0},
     {"故障记录",       MENU_SENSORS, 3, 0, 0, 0, 0},
-    /* 闭环子页入口（15..17） */
+    /* 闭环子页入口 */
     {"左轮速度环",     MENU_LOOP, 0, 0, 0, 0, 0},
     {"右轮速度环",     MENU_LOOP, 1, 0, 0, 0, 0},
     {"角速度环",       MENU_LOOP, 2, 0, 0, 0, 0},
-    /* 左轮速度环项（18..21） */
+    {"航向与横向环",   MENU_LOOP, 3, 0, 0, 0, 0},
+    {"排错速查 (OK直达)", MENU_LOOP, 4, 0, 0, 0, 0},
+    /* 左轮速度环项 */
     {"比例 Kp",           MENU_LEFT_PID, 0, 0, 0, 0, 0},
     {"积分 Ki",           MENU_LEFT_PID, 1, 0, 0, 0, 0},
     {"微分 Kd",           MENU_LEFT_PID, 2, 0, 0, 0, 0},
     {"保存参数到Flash",   MENU_LEFT_PID, 3, 0, 0, 0, 0},
-    /* 右轮速度环项（22..25） */
+    /* 右轮速度环项 */
     {"比例 Kp",           MENU_RIGHT_PID, 0, 0, 0, 0, 0},
     {"积分 Ki",           MENU_RIGHT_PID, 1, 0, 0, 0, 0},
     {"微分 Kd",           MENU_RIGHT_PID, 2, 0, 0, 0, 0},
     {"保存参数到Flash",   MENU_RIGHT_PID, 3, 0, 0, 0, 0},
-    /* 角速度环项（26..28） */
+    /* 角速度环项 */
     {"闭环开关",          MENU_YAW, YAW_ITEM_ENABLE, 0, 0, 0, 0},
     {"比例 Kp",           MENU_YAW, YAW_ITEM_KP,     0, 0, 0, 0},
     {"积分 Ki",           MENU_YAW, YAW_ITEM_KI,     0, 0, 0, 0},
-    /* 转向限幅项（29..31） */
+    {"微分阻尼 Kd",       MENU_YAW, YAW_ITEM_KD,     0, 0, 0, 0},
+    {"保存参数到Flash",   MENU_YAW, YAW_ITEM_SAVE,   0, 0, 0, 0},
+    /* 转向限幅项 */
     {"曲率限幅",          MENU_CURVE, CURVE_ITEM_LIMIT_KAPPA,  0, 0, 0, 0},
     {"角速度限幅",        MENU_CURVE, CURVE_ITEM_LIMIT_OMEGA,  0, 0, 0, 0},
     {"保存参数到Flash",   MENU_CURVE, CURVE_ITEM_SAVE,         0, 0, 0, 0},
+    /* 航向与横向环项 */
+    {"复合导航开关",      MENU_NAV, NAV_ITEM_ENABLE,     0, 0, 0, 0},
+    {"航向增益 Kpsi",     MENU_NAV, NAV_ITEM_K_PSI,      0, 0, 0, 0},
+    {"横向增益 Ky",       MENU_NAV, NAV_ITEM_K_Y,        0, 0, 0, 0},
+    {"曲率前馈系数",      MENU_NAV, NAV_ITEM_FF_GAIN,    0, 0, 0, 0},
+    {"视觉融合权重",      MENU_NAV, NAV_ITEM_VIS_ALPHA,  0, 0, 0, 0},
+    {"视觉延迟补偿",      MENU_NAV, NAV_ITEM_LAG_MS,     0, 0, 0, 0},
+    {"低速软化 V0",       MENU_NAV, NAV_ITEM_V0,         0, 0, 0, 0},
+    {"向心加速度 ay",     MENU_NAV, NAV_ITEM_AY_MAX,     0, 0, 0, 0},
+    {"回退航向锁 Kp",     MENU_NAV, NAV_ITEM_HEADING_KP, 0, 0, 0, 0},
+    {"入弯减速率",        MENU_NAV, NAV_ITEM_DECEL,      0, 0, 0, 0},
+    {"出弯加速率",        MENU_NAV, NAV_ITEM_ACCEL,      0, 0, 0, 0},
+    {"急弯降速开关",      MENU_NAV, NAV_ITEM_CURVE_SLOW, 0, 0, 0, 0},
+    {"弯道最低速",        MENU_NAV, NAV_ITEM_MIN_V,      0, 0, 0, 0},
+    {"降速惩罚倍率",      MENU_NAV, NAV_ITEM_ERR_SLOW,   0, 0, 0, 0},
+    {"保存参数到Flash",   MENU_NAV, NAV_ITEM_SAVE,       0, 0, 0, 0},
+    /* 排错速查项 (7 类高频现象，OK 直达对应调节项) */
+    {"1.高频细颤/电机响", MENU_GUIDE, GUIDE_ITEM_HF_SHAKE,    0, 0, 0, 0},
+    {"2.直道1-3Hz画龙",   MENU_GUIDE, GUIDE_ITEM_WEAVE,       0, 0, 0, 0},
+    {"3.沿中线一侧偏跑",  MENU_GUIDE, GUIDE_ITEM_OFFSET,      0, 0, 0, 0},
+    {"4.入弯迟钝往外冲",  MENU_GUIDE, GUIDE_ITEM_UNDERSTEER,  0, 0, 0, 0},
+    {"5.进弯猛扎弯心",    MENU_GUIDE, GUIDE_ITEM_OVERSTEER,   0, 0, 0, 0},
+    {"6.出弯瞬间往前窜",  MENU_GUIDE, GUIDE_ITEM_EXIT_SURGE,  0, 0, 0, 0},
+    {"7.切单边瞬间抖动",  MENU_GUIDE, GUIDE_ITEM_SINGLE_EDGE, 0, 0, 0, 0},
 };
 
 /* 非节点表数据：发车原因、赛段、保存状态只用于显示，不参与导航。
@@ -155,15 +187,18 @@ static int is_top_group(unsigned g)
 
 static int is_subpage_group(unsigned g)
 {
-    return g == MENU_LEFT_PID || g == MENU_RIGHT_PID || g == MENU_YAW;
+    return g == MENU_LEFT_PID || g == MENU_RIGHT_PID ||
+           g == MENU_YAW || g == MENU_NAV || g == MENU_GUIDE;
 }
 
-/* 闭环页第 0/1/2 项分别对应左轮、右轮、偏航率子页。 */
+/* 闭环页第 0..4 项分别对应左轮、右轮、角速度、航向与横向、排错速查子页。 */
 static uint8_t sub_group_for_item(unsigned item)
 {
     if (item == 0U) return MENU_LEFT_PID;
     if (item == 1U) return MENU_RIGHT_PID;
-    return MENU_YAW;
+    if (item == 2U) return MENU_YAW;
+    if (item == 3U) return MENU_NAV;
+    return MENU_GUIDE;
 }
 
 //-------------------------------------------------------------------------------------------------------------------
@@ -258,6 +293,9 @@ static void menu_sanitize(MenuState *m)
             m->item[g] = 0U;
         }
     }
+    if (m->nav.ay_max_x100 == 0U) {
+        Track_NavDefaults(&m->nav);
+    }
     m->node = (m->depth == 0U) ? m->group
                                : (uint8_t)(s_nodes[m->group].first + m->item[m->group]);
     if (m->node >= MENU_NODE_COUNT) {
@@ -301,6 +339,7 @@ void Menu_Init(MenuState *m)
     m->race_rpm = TRACK_DEFAULT_RPM;
     m->params_status = PARAMS_DEFAULTS;
     Track_CurveDefaults(&m->curve);
+    Track_NavDefaults(&m->nav);
     m->curve_enable = 0U;                              /* 曲率滤波已删除，固定直通 */
 }
 
@@ -362,9 +401,27 @@ static void yaw_current(const Car_Core *c, float *kp, float *ki, uint8_t *enable
     }
 }
 
-/* 菜单候选值统一放大 100 倍存成整数，和蓝牙命令 9 的编码一致。 */
-static unsigned yaw_value(unsigned item, float kp, float ki, uint8_t enable)
+static TrackNavParams nav_effective(const MenuState *m)
 {
+    TrackNavParams n;
+
+    if (m != NULL && m->nav.ay_max_x100 != 0U) {
+        return m->nav;
+    }
+    Track_NavDefaults(&n);
+    return n;
+}
+
+/* 菜单候选值统一放大 100 倍存成整数，和蓝牙命令 9 的编码一致。 */
+static unsigned yaw_value(const MenuState *m, const Car_Core *car, unsigned item)
+{
+    float kp, ki;
+    uint8_t enable;
+
+    if (item == YAW_ITEM_KD) {
+        return nav_effective(m).gyro_kd_x100;
+    }
+    yaw_current(car, &kp, &ki, &enable);
     if (item == YAW_ITEM_ENABLE) return enable ? 1U : 0U;
     if (item == YAW_ITEM_KP) return (unsigned)(kp * 100.0f + 0.5f);
     return (unsigned)(ki * 100.0f + 0.5f);
@@ -372,7 +429,8 @@ static unsigned yaw_value(unsigned item, float kp, float ki, uint8_t enable)
 
 /*
  * 偏航率参数步进与闭环页一致：Kp 单按 0.10、连发 0.50（上限 20.00）；
- * Ki 单按 0.01、连发 0.10（上限 500.00）；开关项只接受 0/1。
+ * Ki 单按 0.01、连发 0.10（上限 500.00）；Kd 单按 1.00、连发 5.00（上限 100.00）；
+ * 开关项只接受 0/1。
  */
 static unsigned yaw_step(unsigned item, unsigned current, uint8_t key_id, uint8_t key_type)
 {
@@ -381,23 +439,40 @@ static unsigned yaw_step(unsigned item, unsigned current, uint8_t key_id, uint8_
     if (item == YAW_ITEM_ENABLE) {
         return key_id == KEY_UP ? 1U : 0U;
     }
-    max = item == YAW_ITEM_KP ? 2000U : 50000U;
-    step = item == YAW_ITEM_KP ? (key_type == KEY_EVENT_REPEAT ? 50U : 10U)
-                               : (key_type == KEY_EVENT_REPEAT ? 10U : 1U);
+    if (item == YAW_ITEM_KP) {
+        max = 2000U;
+        step = key_type == KEY_EVENT_REPEAT ? 50U : 10U;
+    } else if (item == YAW_ITEM_KI) {
+        max = 50000U;
+        step = key_type == KEY_EVENT_REPEAT ? 10U : 1U;
+    } else {
+        max = 10000U;
+        step = key_type == KEY_EVENT_REPEAT ? 500U : 100U;
+    }
     if (key_id == KEY_UP) {
         return current > max - step ? max : current + step;
     }
     return current < step ? 0U : current - step;
 }
 
-/* 把候选值写进 Car_Core；返回菜单反馈码。只在 STOP 状态接受。 */
-static uint8_t yaw_apply(Car_Core *car, unsigned item, unsigned candidate)
+/* 把候选值写进 Car_Core 或 m->nav；返回菜单反馈码。只在 STOP 状态接受。 */
+static uint8_t yaw_apply(MenuState *m, Car_Core *car, unsigned item, unsigned candidate)
 {
     float kp, ki;
     uint8_t enable, result;
 
     if (car->state != CAR_STOP) {
         return FB_STOP;
+    }
+    if (item == YAW_ITEM_KD) {
+        if (candidate > 10000U) {
+            return FB_INVALID;
+        }
+        if (m->nav.ay_max_x100 == 0U) {
+            Track_NavDefaults(&m->nav);
+        }
+        m->nav.gyro_kd_x100 = (uint16_t)candidate;
+        return FB_APPLIED;
     }
     yaw_current(car, &kp, &ki, &enable);
     if (item == YAW_ITEM_ENABLE) {
@@ -411,6 +486,157 @@ static uint8_t yaw_apply(Car_Core *car, unsigned item, unsigned candidate)
     }
     result = Car_SetYaw(car, enable, kp, ki);
     return result == 0U ? FB_APPLIED : (result == 1U ? FB_STOP : FB_INVALID);
+}
+
+static const char *const s_yaw_desc[YAW_ITEM_SAVE] = {
+    "旁路仅靠前馈,用于查内环",  /* YAW_ITEM_ENABLE */
+    "高频颤降1 | 入弯肉增Kp",    /* YAW_ITEM_KP */
+    "消直道跑偏 | 过大S弯拖尾",  /* YAW_ITEM_KI */
+    "抑甩尾过冲 | 啸叫降4",      /* YAW_ITEM_KD */
+};
+
+typedef struct {
+    uint16_t lo;
+    uint16_t hi;
+    uint16_t step_fine;
+    uint16_t step_coarse;
+    const char *range_hint;
+    const char *desc;
+} NavItemSpec;
+
+static const NavItemSpec s_nav_specs[NAV_ITEM_SAVE] = {
+    {  0U,    1U,  1U,  1U, "关闭后仅跑曲率+航向锁", "关=仅曲率+航向锁,便调内环" }, /* NAV_ITEM_ENABLE */
+    {  0U, 2000U, 10U, 50U, "范围 0.00..20.00",       "环3航向纠偏 | 画龙大减小" }, /* NAV_ITEM_K_PSI */
+    {  0U, 1500U, 10U, 50U, "范围 0.00..15.00",       "环4回中 | 偏跑增/画龙减半" }, /* NAV_ITEM_K_Y */
+    {  0U,  200U,  5U, 20U, "范围 0.00..2.00",        "曲率前馈 | 猛扎弯心降0.1" }, /* NAV_ITEM_FF_GAIN */
+    {  5U,  100U,  5U, 10U, "范围 0.05..1.00",        "视觉融合权重 | 抖动调小" }, /* NAV_ITEM_VIS_ALPHA */
+    {  0U,   80U,  1U,  5U, "范围 0..80 ms",          "延迟补偿 | 过转向内切降5" }, /* NAV_ITEM_LAG_MS */
+    {  5U,  100U,  5U, 10U, "范围 0.05..1.00",        "低速软化偏置 | 防低速猛摆" }, /* NAV_ITEM_V0 */
+    { 50U,  600U, 10U, 50U, "范围 0.50..6.00",        "弯道抓地极限 | 冲外线调小" }, /* NAV_ITEM_AY_MAX */
+    {  0U, 2000U, 10U, 50U, "范围 0.00..20.00",       "单边航向锁 | 切单边抖调小" }, /* NAV_ITEM_HEADING_KP */
+    { 50U, 1000U, 10U, 50U, "范围 0.50..10.00",         "入弯刹车率 | 冲外线增大" }, /* NAV_ITEM_DECEL */
+    { 50U, 1000U, 10U, 50U, "范围 0.50..10.00",         "出弯加速率 | 出弯猛窜调小" }, /* NAV_ITEM_ACCEL */
+    {  0U,    1U,  1U,  1U, "关则单环/四环均不弯道减速", "关=恒速过弯,防U弯降速卡死" }, /* NAV_ITEM_CURVE_SLOW */
+    { 20U,   95U,  5U, 10U, "范围 0.20..0.95 m/s",       "急弯保底速,卡弯调至0.45+" }, /* NAV_ITEM_MIN_V */
+    {  0U,    3U,  1U,  1U, "档位 0% / 30% / 60% / 100%", "误差/急弯降速力度,0%关闭" }, /* NAV_ITEM_ERR_SLOW */
+};
+
+static const uint8_t s_err_slow_levels[4] = { 0U, 30U, 60U, 100U };
+
+static unsigned err_slow_to_idx(uint8_t pct)
+{
+    unsigned i;
+    for (i = 0U; i < 4U; i++) {
+        if (s_err_slow_levels[i] == pct) return i;
+    }
+    return 3U;
+}
+
+typedef struct {
+    const char *loop;
+    const char *act1;
+    const char *act2;
+    const char *note;
+    const char *cta;
+    uint8_t jump_group;
+    uint8_t jump_item;
+} GuideCard;
+
+static const GuideCard s_guide_cards[GUIDE_ITEM_COUNT] = {
+    {"环2 | 角速度内环",       "降角速度 Kp (-1.0)",         "电机啸叫降 Kd (-4.0)",         "特征: >5Hz细颤/电机滋滋响", "OK直达 -> 角速度环 Kp",   MENU_YAW, YAW_ITEM_KP},
+    {"环3(航向) 或 环4(横向)", "先把横向 Ky 减半测试",       "还晃则降 Kpsi 或视觉权重",    "特征: 直道1~3Hz明显摆头",   "OK直达 -> 横向增益 Ky",   MENU_NAV, NAV_ITEM_K_Y},
+    {"环4(横向角) 或 中心标定","增大横向增益 Ky (+0.5)",     "恒偏固定几cm查 kVehicleX",    "特征: 平行偏移回不到中线",  "OK直达 -> 横向增益 Ky",   MENU_NAV, NAV_ITEM_K_Y},
+    {"环3 / 速度规划 / 环2",   "看0xA8: 陀螺慢增角速度Kp",   "饱和/打滑降 ay、增入弯减速",  "特征: 入弯发肉直冲外线",    "OK直达 -> 向心加速度 ay", MENU_NAV, NAV_ITEM_AY_MAX},
+    {"环3 | 前馈与延迟补偿",   "降曲率前馈 (1.0 -> 0.90)",   "或降视觉延迟补偿 (-5 ms)",    "特征: 一进弯过转向内切",    "OK直达 -> 曲率前馈系数",  MENU_NAV, NAV_ITEM_FF_GAIN},
+    {"环1(速度环) + 出弯加速率","降出弯加速率 (2.0 -> 1.5)",  "并降速度环 Ki (0.8 -> 0.5)",  "特征: 急弯出弯往前猛窜",    "OK直达 -> 出弯加速率",    MENU_NAV, NAV_ITEM_ACCEL},
+    {"单边回退 | 航向锁 Kp",   "降回退航向锁Kp (5.5->4.0)",  "或微调上位机 --lookahead",    "特征: 切到单边瞬间突抖",    "OK直达 -> 回退航向锁 Kp", MENU_NAV, NAV_ITEM_HEADING_KP},
+};
+
+static int is_save_item(unsigned group, unsigned item)
+{
+    return (is_pid_group(group) && item == 3U) ||
+           (group == MENU_CURVE && item == CURVE_ITEM_SAVE) ||
+           (group == MENU_YAW && item == YAW_ITEM_SAVE) ||
+           (group == MENU_NAV && item == NAV_ITEM_SAVE);
+}
+
+static unsigned nav_value(const TrackNavParams *n, unsigned item)
+{
+    switch (item) {
+    case NAV_ITEM_ENABLE:     return n->stanley_enable ? 1U : 0U;
+    case NAV_ITEM_K_PSI:      return n->k_psi_x100;
+    case NAV_ITEM_K_Y:        return n->k_y_x100;
+    case NAV_ITEM_FF_GAIN:    return n->ff_gain_x100;
+    case NAV_ITEM_VIS_ALPHA:  return n->vis_alpha_x100;
+    case NAV_ITEM_LAG_MS:     return n->vision_lag_ms;
+    case NAV_ITEM_V0:         return n->v0_x100;
+    case NAV_ITEM_AY_MAX:     return n->ay_max_x100;
+    case NAV_ITEM_HEADING_KP: return n->heading_kp_x100;
+    case NAV_ITEM_DECEL:      return n->decel_x100;
+    case NAV_ITEM_ACCEL:      return n->accel_x100;
+    case NAV_ITEM_CURVE_SLOW: return n->curve_slow_enable ? 1U : 0U;
+    case NAV_ITEM_MIN_V:      return n->curve_min_v_x100 ? n->curve_min_v_x100 : 20U;
+    case NAV_ITEM_ERR_SLOW:   return err_slow_to_idx(n->err_slow_pct);
+    default:                  return 0U;
+    }
+}
+
+static unsigned nav_step(unsigned item, unsigned current, uint8_t key_id, uint8_t key_type)
+{
+    const NavItemSpec *sp;
+    unsigned step;
+
+    if (item >= NAV_ITEM_SAVE) {
+        return 0U;
+    }
+    if (item == NAV_ITEM_ENABLE || item == NAV_ITEM_CURVE_SLOW) {
+        return key_id == KEY_UP ? 1U : 0U;
+    }
+    sp = &s_nav_specs[item];
+    step = key_type == KEY_EVENT_REPEAT ? sp->step_coarse : sp->step_fine;
+    if (current < sp->lo) current = sp->lo;
+    if (current > sp->hi) current = sp->hi;
+    if (key_id == KEY_UP) {
+        return current + step > sp->hi ? sp->hi : current + step;
+    }
+    return current < (unsigned)sp->lo + step ? sp->lo : current - step;
+}
+
+static uint8_t nav_apply(MenuState *m, Car_Core *car, unsigned item, unsigned candidate)
+{
+    const NavItemSpec *sp;
+
+    if (car->state != CAR_STOP) {
+        return FB_STOP;
+    }
+    if (item >= NAV_ITEM_SAVE) {
+        return FB_INVALID;
+    }
+    sp = &s_nav_specs[item];
+    if (candidate < sp->lo || candidate > sp->hi) {
+        return FB_INVALID;
+    }
+    if (m->nav.ay_max_x100 == 0U) {
+        Track_NavDefaults(&m->nav);
+    }
+    switch (item) {
+    case NAV_ITEM_ENABLE:     m->nav.stanley_enable  = candidate ? 1U : 0U; break;
+    case NAV_ITEM_K_PSI:      m->nav.k_psi_x100      = (uint16_t)candidate; break;
+    case NAV_ITEM_K_Y:        m->nav.k_y_x100        = (uint16_t)candidate; break;
+    case NAV_ITEM_FF_GAIN:    m->nav.ff_gain_x100    = (uint16_t)candidate; break;
+    case NAV_ITEM_VIS_ALPHA:  m->nav.vis_alpha_x100  = (uint16_t)candidate; break;
+    case NAV_ITEM_LAG_MS:     m->nav.vision_lag_ms   = (uint8_t)candidate;  break;
+    case NAV_ITEM_V0:         m->nav.v0_x100         = (uint16_t)candidate; break;
+    case NAV_ITEM_AY_MAX:     m->nav.ay_max_x100     = (uint16_t)candidate; break;
+    case NAV_ITEM_HEADING_KP: m->nav.heading_kp_x100 = (uint16_t)candidate; break;
+    case NAV_ITEM_DECEL:      m->nav.decel_x100      = (uint16_t)candidate; break;
+    case NAV_ITEM_ACCEL:      m->nav.accel_x100      = (uint16_t)candidate; break;
+    case NAV_ITEM_CURVE_SLOW: m->nav.curve_slow_enable = candidate ? 1U : 0U; break;
+    case NAV_ITEM_MIN_V:      m->nav.curve_min_v_x100  = (uint16_t)candidate; break;
+    case NAV_ITEM_ERR_SLOW:   m->nav.err_slow_pct      = s_err_slow_levels[candidate]; break;
+    default:                  return FB_INVALID;
+    }
+    return FB_APPLIED;
 }
 
 /* 转向限幅项当前值：单位 0.001（曲率 /m，角速度 rad/s）。 */
@@ -663,9 +889,30 @@ MenuAction Menu_PollArmed(MenuState *m, StartCondition start)
  *           本函数不写 Flash、不启动电机，只返回“要做什么”，副作用集中在平台层。
  *           入口先把状态夹回合法范围，坏索引不会把 prev/next 带到表外。
  */
+static void load_edit_candidate(MenuState *m, const Car_Core *car)
+{
+    uint8_t group = m->group;
+    uint8_t item = m->item[group];
+
+    if (group == MENU_RACE && item == 3U) {
+        m->candidate = Menu_GetRaceRpm(m);
+    } else if (group == MENU_CURVE && item < CURVE_ITEM_SAVE) {
+        m->candidate = curve_value(&m->curve, item);
+    } else if (is_pid_group(group) && item < 3U) {
+        const Car_PidInc_Struct *p = &car->pid_speed[group - MENU_LEFT_PID];
+        float gains[] = {p->kp, p->ki, p->kd};
+        m->candidate = (unsigned)(gains[item] * 100.0f + 0.5f);
+    } else if (group == MENU_YAW && item < YAW_ITEM_SAVE) {
+        m->candidate = yaw_value(m, car, item);
+    } else if (group == MENU_NAV && item < NAV_ITEM_SAVE) {
+        TrackNavParams n = nav_effective(m);
+        m->candidate = nav_value(&n, item);
+    }
+}
+
 MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCondition start)
 {
-    uint8_t item, pid, yaw, next;
+    uint8_t item, pid, yaw, nav_page, guide_page, next;
     int start_page, rpm_page, curve_page;
 
     if (m == NULL || car == NULL || key.id >= KEY_NUM) {
@@ -681,6 +928,8 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
     item = m->item[m->group];
     pid = (uint8_t)is_pid_group(m->group);
     yaw = (uint8_t)(m->group == MENU_YAW);
+    nav_page = (uint8_t)(m->group == MENU_NAV);
+    guide_page = (uint8_t)(m->group == MENU_GUIDE);
     start_page = (m->group == MENU_RACE && item == 0U);
     rpm_page = (m->group == MENU_RACE && item == 3U);
     curve_page = (m->group == MENU_CURVE);
@@ -750,8 +999,16 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
                 m->candidate = m->candidate > 65535U-step ? 65535U : m->candidate+step;
             else
                 m->candidate = m->candidate < step ? 0U : m->candidate-step;
-        } else if (yaw) {
+        } else if (guide_page && item < GUIDE_ITEM_COUNT) {
+            /* 排错速查详情页：UP/DOWN 直接切换 7 类现象卡片。 */
+            item = (uint8_t)(key.id == KEY_UP ? (item + GUIDE_ITEM_COUNT - 1U) % GUIDE_ITEM_COUNT
+                                              : (item + 1U) % GUIDE_ITEM_COUNT);
+            m->item[MENU_GUIDE] = item;
+            m->node = (uint8_t)(s_nodes[MENU_GUIDE].first + item);
+        } else if (yaw && item < YAW_ITEM_SAVE) {
             m->candidate = yaw_step(item, m->candidate, key.id, key.type);
+        } else if (nav_page && item < NAV_ITEM_SAVE) {
+            m->candidate = nav_step(item, m->candidate, key.id, key.type);
         }
     } else if (key.id == KEY_OK && key.type == KEY_EVENT_PRESS) {
         if (m->depth == 0U) {
@@ -767,22 +1024,18 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
                 m->node = (uint8_t)(s_nodes[sub].first + m->item[sub]);
             } else {
                 m->depth = 2U;
-                if (rpm_page) {
-                    m->candidate = Menu_GetRaceRpm(m);
-                } else if (curve_page && item < CURVE_ITEM_SAVE) {
-                    m->candidate = curve_value(&m->curve, item);
-                } else if (pid && item < 3U) {
-                    Car_PidInc_Struct *p = &car->pid_speed[m->group - MENU_LEFT_PID];
-                    float gains[] = {p->kp, p->ki, p->kd};
-                    m->candidate = (unsigned)(gains[item]*100.0f+0.5f);
-                } else if (yaw) {
-                    float kp, ki;
-                    uint8_t enable;
-                    yaw_current(car, &kp, &ki, &enable);
-                    m->candidate = yaw_value(item, kp, ki, enable);
-                }
+                load_edit_candidate(m, car);
             }
-        } else if ((pid && item == 3U) || (curve_page && item == CURVE_ITEM_SAVE)) {
+        } else if (guide_page && item < GUIDE_ITEM_COUNT) {
+            /* 排错速查页按 OK：一键直达对应参数编辑页（BACK 仍可退回闭环总页）。 */
+            const GuideCard *card = &s_guide_cards[item];
+            m->group = card->jump_group;
+            m->parent = MENU_LOOP;
+            m->item[m->group] = card->jump_item;
+            m->depth = 2U;
+            m->node = (uint8_t)(s_nodes[m->group].first + card->jump_item);
+            load_edit_candidate(m, car);
+        } else if (is_save_item(m->group, item)) {
             if (car->state != CAR_STOP || !(fabsf(car->speed[0]) < 2 && fabsf(car->speed[1]) < 2)
                 || start == START_RESULT) {
                 m->params_status = PARAMS_STOP_FIRST;
@@ -801,9 +1054,12 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
             /* 先组装完整增益再一次性提交；失败只影响本次，不破坏已生效参数。 */
             result = Car_SetPid(car,wheel,gains[0],gains[1],gains[2]);
             m->feedback = result == 0 ? FB_APPLIED : (result == 1 ? FB_STOP : FB_INVALID);
-        } else if (yaw) {
-            /* 偏航率子页：停车时应用开关/Kp/Ki，写入 Car_Core 后立即生效。 */
-            m->feedback = yaw_apply(car, item, m->candidate);
+        } else if (yaw && item < YAW_ITEM_SAVE) {
+            /* 偏航率子页：停车时应用开关/Kp/Ki/Kd，立即生效。 */
+            m->feedback = yaw_apply(m, car, item, m->candidate);
+        } else if (nav_page && item < NAV_ITEM_SAVE) {
+            /* 航向与横向环子页：停车时按 OK 应用到内存，BACK 丢弃。 */
+            m->feedback = nav_apply(m, car, item, m->candidate);
         } else if (curve_page) {
             /* 第 2 级第 0..5 项：停车时按 OK 写回菜单参数；BACK 丢弃。
              * 与 PID 页一致，运行中只允许改候选值、不允许生效。 */
@@ -949,13 +1205,15 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             snprintf(s,sizeof s,"OK清空 上下翻页  返回");
         } else if (group == MENU_RACE && item == 0U) {
             snprintf(s,sizeof s,"上下调RPM  OK发车  返回");
+        } else if (group == MENU_GUIDE) {
+            snprintf(s,sizeof s,"上下翻条  OK直达调参  返回");
         } else if ((group == MENU_RACE && item == 3U) ||
                    (is_pid_group(group) && item < 3U) ||
-                   (group == MENU_YAW) ||
+                   (group == MENU_YAW && item < YAW_ITEM_SAVE) ||
+                   (group == MENU_NAV && item < NAV_ITEM_SAVE) ||
                    (group == MENU_CURVE && item < CURVE_ITEM_SAVE)) {
             snprintf(s,sizeof s,"上下调节  OK应用  返回放弃");
-        } else if ((is_pid_group(group) && item == 3U) ||
-                   (group == MENU_CURVE && item == CURVE_ITEM_SAVE)) {
+        } else if (is_save_item(group, item)) {
             snprintf(s,sizeof s,"OK写入Flash  PE9返回");
         } else {
             snprintf(s,sizeof s,"PE9: 返回");
@@ -999,12 +1257,12 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             unsigned selected = depth ? item : group;
             if ((depth ? index : entry) == selected) style = UI_STYLE_SELECT;
             snprintf(s,sizeof s,"%s %s",style == UI_STYLE_SELECT ? ">" : " ",name);
-        } else if (depth == 1U && group == MENU_LOOP && row == 5U) {
-            style = UI_STYLE_HINT;
-            snprintf(s,sizeof s,"OK进入子页");
-        } else if (depth == 1U && group == MENU_LOOP && row == 6U) {
-            style = UI_STYLE_HINT;
-            snprintf(s,sizeof s,"角速度: 开关 Kp Ki");
+        } else if (depth == 1U && group == MENU_LOOP && row == 7U) {
+            style = (v->params_saved && v->params_dirty) ? UI_STYLE_WARN
+                  : ((v->params_saved && !v->params_dirty) ? UI_STYLE_GOOD : UI_STYLE_HINT);
+            snprintf(s,sizeof s,"%s", (v->params_saved && v->params_dirty)
+                                      ? "*有未保存修改,请写Flash"
+                                      : "全部参数支持Flash掉电保存");
         } else if (depth == 0U && row == 5U) {
             /* 首页第 5 行：开机/复位后直接显示 MPU6050 2 秒校零进度与 Z 轴角度/角速度。 */
             if (!v->imu_present) {
@@ -1213,8 +1471,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             const uint8_t *b = board+6*(row-2);
             snprintf(s,sizeof s,"  %u  %u  %u | %u  %u  %u", b[0],b[1],b[2],b[3],b[4],b[5]);
         }
-    } else if ((is_pid_group(group) && item == 3U) ||
-               (group == MENU_CURVE && item == CURVE_ITEM_SAVE)) {
+    } else if (is_save_item(group, item)) {
         static const char *const messages[] = {
             "当前使用默认参数", "已从Flash加载参数", "已保存,重启自动恢复", "参数无变化,无需重写",
             "读写失败,请重试", "参数无效", "保存中...请勿断电", "请先停车并完成结果求解"
@@ -1223,7 +1480,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         if (status >= (unsigned)(sizeof messages / sizeof messages[0])) {
             status = (unsigned)PARAMS_ERROR;
         }
-        if (row == 2) snprintf(s,sizeof s,"保存增益/限幅/开关");
+        if (row == 2) snprintf(s,sizeof s,"保存全部闭环与导航参数");
         if (row == 3) {
             style = (status == (unsigned)PARAMS_ERROR || status == (unsigned)PARAMS_INVALID)
                     ? UI_STYLE_WARN : UI_STYLE_NORMAL;
@@ -1267,34 +1524,97 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                                (m->feedback == FB_STOP || v->state != CAR_STOP) ? "请先停车再应用" :
                                (m->feedback == FB_INVALID ? "参数非法" : "按返回键放弃修改"));
         if (row == 7) snprintf(s,sizeof s,"调好后请进保存页写Flash");
-    } else if (group == MENU_YAW) {
+    } else if (group == MENU_YAW && item < YAW_ITEM_SAVE) {
+        const char *desc4 = s_yaw_desc[item];
+        const char *flash_row7 = !v->params_saved ? "调好后进保存页写Flash"
+                               : (v->params_dirty ? "*有未存修改,进保存页写Flash" : "已与Flash保存一致");
+        UI_Style_Enum flash_style = (!v->params_saved) ? UI_STYLE_HINT
+                                  : (v->params_dirty ? UI_STYLE_WARN : UI_STYLE_GOOD);
+
         if (item == YAW_ITEM_ENABLE) {
             if (row == 2) snprintf(s,sizeof s,"当前 %s", v->yaw_enable ? "启用" : "旁路");
             if (row == 3) {
                 style = UI_STYLE_EDIT;
                 snprintf(s,sizeof s,"编辑 %s", m->candidate ? "启用" : "旁路");
             }
-            if (row == 4) snprintf(s,sizeof s,"上下选择  OK应用");
-            if (row == 6) snprintf(s,sizeof s,"%s",m->feedback == FB_APPLIED ? "已生效" :
-                                   (v->state != CAR_STOP || m->feedback == FB_STOP ? "请先停车再应用" :
-                                   (m->feedback == FB_INVALID ? "参数无效" : "按返回键放弃修改")));
-            if (row == 7) snprintf(s,sizeof s,"随速度环/曲率保存页写Flash");
+            if (row == 4) { style = UI_STYLE_HINT; snprintf(s,sizeof s,"%s",desc4); }
         } else {
             unsigned cur = item == YAW_ITEM_KP ? (unsigned)(v->yaw_kp * 100.0f + 0.5f)
-                                               : (unsigned)(v->yaw_ki * 100.0f + 0.5f);
+                         : (item == YAW_ITEM_KI ? (unsigned)(v->yaw_ki * 100.0f + 0.5f)
+                                                : nav_effective(m).gyro_kd_x100);
+            const char *range_txt = item == YAW_ITEM_KP ? "0.00..20.00"
+                                  : (item == YAW_ITEM_KI ? "0.00..500.00" : "0.00..100.00");
             if (row == 2) snprintf(s,sizeof s,"当前 %.2f",cur / 100.0);
             if (row == 3) {
                 style = UI_STYLE_EDIT;
                 snprintf(s,sizeof s,"编辑 %.2f",m->candidate / 100.0);
             }
-            if (row == 4) snprintf(s,sizeof s,"上下+-  OK应用到内存");
-            if (row == 5) snprintf(s,sizeof s,"范围 %s",
-                                   item == YAW_ITEM_KP ? "0.00..20.00" : "0.00..500.00");
-            if (row == 6) snprintf(s,sizeof s,"%s",m->feedback == FB_APPLIED ? "已生效" :
-                                   (v->state != CAR_STOP || m->feedback == FB_STOP ? "请先停车再应用" :
-                                   (m->feedback == FB_INVALID ? "参数无效" : "按返回键放弃修改")));
-            if (row == 7) snprintf(s,sizeof s,"仅本次上电有效,重启回默认");
+            if (row == 4) { style = UI_STYLE_HINT; snprintf(s,sizeof s,"%s",desc4); }
+            if (row == 5) snprintf(s,sizeof s,"范围 %s",range_txt);
         }
+        if (row == 6) snprintf(s,sizeof s,"%s",m->feedback == FB_APPLIED ? "已生效" :
+                               (v->state != CAR_STOP || m->feedback == FB_STOP ? "请先停车再应用" :
+                               (m->feedback == FB_INVALID ? "参数无效" : "按返回键放弃修改")));
+        if (row == 7) { style = flash_style; snprintf(s,sizeof s,"%s",flash_row7); }
+    } else if (group == MENU_NAV && item < NAV_ITEM_SAVE) {
+        TrackNavParams nav_eff = nav_effective(m);
+        unsigned cur = nav_value(&nav_eff, item);
+        const char *desc4 = s_nav_specs[item].desc;
+        const char *hint5 = s_nav_specs[item].range_hint;
+        const char *flash_row7 = !v->params_saved ? "调好后进保存页写Flash"
+                               : (v->params_dirty ? "*有未存修改,进保存页写Flash" : "已与Flash保存一致");
+        UI_Style_Enum flash_style = (!v->params_saved) ? UI_STYLE_HINT
+                                  : (v->params_dirty ? UI_STYLE_WARN : UI_STYLE_GOOD);
+
+        if (item == NAV_ITEM_ENABLE || item == NAV_ITEM_CURVE_SLOW) {
+            if (row == 2) snprintf(s,sizeof s,"当前 %s", cur ? "启用" : "关闭");
+            if (row == 3) {
+                style = UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"编辑 %s", m->candidate ? "启用" : "关闭");
+            }
+        } else if (item == NAV_ITEM_LAG_MS) {
+            if (row == 2) snprintf(s,sizeof s,"当前 %u ms", cur);
+            if (row == 3) {
+                style = UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"编辑 %u ms", m->candidate);
+            }
+        } else if (item == NAV_ITEM_MIN_V) {
+            unsigned cand_v = m->candidate < 20U ? 20U : (m->candidate > 95U ? 95U : m->candidate);
+            unsigned cur_rpm = (unsigned)(TRACK_MPS_TO_RPM((float)cur * 0.01f) + 0.5f);
+            unsigned cand_rpm = (unsigned)(TRACK_MPS_TO_RPM((float)cand_v * 0.01f) + 0.5f);
+            if (row == 2) snprintf(s,sizeof s,"当前 %.2f m/s (%urpm)", cur / 100.0, cur_rpm);
+            if (row == 3) {
+                style = UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"编辑 %.2f m/s (%urpm)", cand_v / 100.0, cand_rpm);
+            }
+        } else if (item == NAV_ITEM_ERR_SLOW) {
+            unsigned cur_pct = s_err_slow_levels[cur < 4U ? cur : 3U];
+            unsigned cand_pct = s_err_slow_levels[m->candidate < 4U ? m->candidate : 3U];
+            if (row == 2) snprintf(s,sizeof s,"当前 %u%%", cur_pct);
+            if (row == 3) {
+                style = UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"编辑 %u%%", cand_pct);
+            }
+        } else {
+            if (row == 2) snprintf(s,sizeof s,"当前 %.2f", cur / 100.0);
+            if (row == 3) {
+                style = UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"编辑 %.2f", m->candidate / 100.0);
+            }
+        }
+        if (row == 4) { style = UI_STYLE_HINT; snprintf(s,sizeof s,"%s",desc4); }
+        if (row == 5) snprintf(s,sizeof s,"%s",hint5);
+        if (row == 6) snprintf(s,sizeof s,"%s",m->feedback == FB_APPLIED ? "已生效" :
+                               (v->state != CAR_STOP || m->feedback == FB_STOP ? "请先停车再应用" :
+                               (m->feedback == FB_INVALID ? "参数无效" : "按返回键放弃修改")));
+        if (row == 7) { style = flash_style; snprintf(s,sizeof s,"%s",flash_row7); }
+    } else if (group == MENU_GUIDE && item < GUIDE_ITEM_COUNT) {
+        const GuideCard *card = &s_guide_cards[item];
+        if (row == 2) { style = UI_STYLE_WARN;   snprintf(s,sizeof s,"%s",card->loop); }
+        if (row == 3) { style = UI_STYLE_GOOD;   snprintf(s,sizeof s,"%s",card->act1); }
+        if (row == 4) { style = UI_STYLE_NORMAL; snprintf(s,sizeof s,"%s",card->act2); }
+        if (row == 5) { style = UI_STYLE_HINT;   snprintf(s,sizeof s,"%s",card->note); }
+        if (row == 7) { style = UI_STYLE_EDIT;   snprintf(s,sizeof s,"%s",card->cta); }
     } else if (is_pid_group(group)) {
         if (row == 2) snprintf(s,sizeof s,"当前 %.2f",v->gains[item]);
         if (row == 3) { style = UI_STYLE_EDIT; snprintf(s,sizeof s,"编辑 %.2f",m->candidate/100.0); }

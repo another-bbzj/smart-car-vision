@@ -249,14 +249,35 @@ static void test_decoupled_avg_speed_and_turn_pwm(void)
     assert(fabsf((c.output[1] - c.output[0]) - 6000.0f) < 1.0f);
     assert(c.output[0] >= 0.0f);
 
-    /* 低速轻度越零死区（< 300 PWM）：内轮钳到 0，防止方向脚高频翻转抖动。 */
+    /* 低速轻度越零死区（<= 300 PWM）：内轮钳到 0，防止方向脚高频翻转抖动。 */
     Car_Init(&c);
     assert(Car_StartRace(&c));
     Car_RaceDirect(&c, 50.0f, 1250.0f, ref_rpm);
     Car_Tick(&c, 2, 2);
     assert(fabsf(c.output[0]) < 1e-4f && c.output[1] > 1500.0f);
 
+    /* 死区边界连续性：越过 pwm_base + TASK_INNER_REV_DEADBAND_PWM 时内轮从 0 连续起步，无 300 PWM 阶跃。 */
+    {
+        float base_est = 0.5f * (c.output[0] + c.output[1]);
+        float below_out, above_out;
+        Car_Init(&c);
+        assert(Car_StartRace(&c));
+        Car_RaceDirect(&c, 50.0f, base_est + TASK_INNER_REV_DEADBAND_PWM - 5.0f, ref_rpm);
+        Car_Tick(&c, 2, 2);
+        below_out = c.output[0];
+
+        Car_Init(&c);
+        assert(Car_StartRace(&c));
+        Car_RaceDirect(&c, 50.0f, base_est + TASK_INNER_REV_DEADBAND_PWM + 5.0f, ref_rpm);
+        Car_Tick(&c, 2, 2);
+        above_out = c.output[0];
+        assert(fabsf(below_out) < 1e-4f);
+        assert(above_out <= 0.0f && fabsf(above_out - below_out) < 10.0f);
+    }
+
     /* 低速急弯大差速：越零超过死区后允许内轮主动反刹（受 TASK_INNER_REV_MAX_PWM 约束）。 */
+    Car_Init(&c);
+    assert(Car_StartRace(&c));
     Car_RaceDirect(&c, 50.0f, 4000.0f, ref_rpm);
     Car_Tick(&c, 2, 2);
     assert(c.output[0] < -500.0f && c.output[0] >= -TASK_INNER_REV_MAX_PWM - 1.0f && c.output[1] > 3000.0f);

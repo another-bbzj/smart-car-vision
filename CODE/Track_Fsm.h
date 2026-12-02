@@ -85,26 +85,26 @@
  * ------------------------------------------------------------------------- */
 #define TRACK_GYRO_FF_PWM           (0.5f * TRACK_WIDTH_M * TRACK_MPS_TO_RPM(1.0f) * PID_FF_GAIN_AVG)
 #define TRACK_GYRO_PWM_SCALE        100.0f   /* 菜单/命令 9 增益 -> PWM/(rad/s) 换算系数 */
-#define TRACK_YAW_KP                8.0f     /* 默认角速度环比例增益（= 800 PWM/(rad/s)） */
+#define TRACK_YAW_KP                6.0f     /* 默认角速度环比例增益（= 600 PWM/(rad/s)） */
 #define TRACK_YAW_KI                2.5f     /* 默认角速度环积分增益（= 250 PWM/(rad/s·s)） */
-#define TRACK_GYRO_KD_PWM           18.0f    /* 陀螺实测微分阻尼，PWM/(rad/s²)，抑制万向轮甩尾 */
-#define TRACK_GYRO_D_TAU_S          0.015f   /* 陀螺微分一阶低通时间常数，秒（15 ms） */
+#define TRACK_GYRO_KD_PWM           10.0f    /* 陀螺实测微分阻尼，PWM/(rad/s²)，抑制甩尾同时减少噪声放大 */
+#define TRACK_GYRO_D_TAU_S          0.025f   /* 陀螺微分一阶低通时间常数，秒（25 ms） */
 #define TRACK_GYRO_I_LIMIT_PWM      2000.0f  /* 角速度环积分限幅，PWM（±20% 占空比） */
 #define TRACK_GYRO_PWM_LIMIT        6000.0f  /* 差速 PWM 输出上限，PWM（±60% 占空比） */
 #define TRACK_YAW_MIN_SPEED_MPS     0.12f    /* 低于该速度仅用运动学前馈，避免静止放大零漂 */
 
 /* ---------------------------------------------------------------------------
- * 急弯自适应降速 + 角速度保持（收紧急弯转弯半径，防冲出外线丢失视觉）
+ * 急弯自适应降速（保持几何曲率一致，不额外放大角速度，避免过弯内切）
  * 说明：
  *   - 直道与缓弯（|κ| <= 2.2 /m）保持 100% 巡航线速度；
- *   - 急弯（|κ| > 2.2 /m）按曲率平滑降速至最低 0.20 m/s（~59 rpm），同时角速度
- *     目标按 55% 巡航线速度权重保留（omega_v = 0.55*lap_v + 0.45*speed），主动
- *     收紧等效曲率、配合内轮反刹快速折向并让相机有充裕时间看见出弯路线。
+ *   - 急弯（|κ| > 2.2 /m）按曲率平滑降速至最低 0.20 m/s（~59 rpm），角速度默认按
+ *     降速后实际线速度计算（omega_v = speed，TRACK_CURVE_OMEGA_KEEP_RATIO = 0.0f），
+ *     避免线速度降了但角速度没降导致等效曲率翻倍内切。
  * ------------------------------------------------------------------------- */
 #define TRACK_CURVE_SLOW_START_INV_M 2.2f    /* |κ| 超过该值进入急弯自动降速，1/m */
 #define TRACK_CURVE_SLOW_GAIN        0.45f   /* 急弯降速斜率：v = v_cruise / (1 + gain*(|κ|-start)) */
 #define TRACK_CURVE_MIN_SPEED_MPS    0.20f   /* 急弯最低线速度（约 59 rpm，高于 0.12 m/s 保陀螺闭环在线） */
-#define TRACK_CURVE_OMEGA_KEEP_RATIO 0.55f   /* 急弯降速时保留的巡航角速度权重，收紧等效转弯半径 */
+#define TRACK_CURVE_OMEGA_KEEP_RATIO 0.0f    /* 0=按实际降速后线速度算角速度，不放大等效曲率防内切 */
 
 /* ---------------------------------------------------------------------------
  * 延迟对齐航向锁外环（角度外环 -> 陀螺角速度内环，200 Hz 串级）
@@ -127,13 +127,13 @@
  * 赛道曲率前馈 + 偏航角/横向角与惯导融合 + 四维协同速度规划（默认启用）
  * ------------------------------------------------------------------------- */
 #define TRACK_STANLEY_NAV_ENABLE    1U       /* 1=启用复合导航（有 bit0|bit1 时自动生效） */
-#define TRACK_STANLEY_K_PSI         4.5f     /* 偏航角 + 横向角合成误差增益，(rad/s)/rad */
-#define TRACK_STANLEY_K_Y           2.5f     /* 横向偏差转横向角斜率，(m/s)/m */
+#define TRACK_STANLEY_K_PSI         3.2f     /* 偏航角 + 横向角合成误差增益，(rad/s)/rad */
+#define TRACK_STANLEY_K_Y           2.8f     /* 横向偏差转横向角斜率，(m/s)/m */
 #define TRACK_STANLEY_V0_MPS        0.25f    /* 低速软化偏置，m/s */
 #define TRACK_STANLEY_LAT_ANG_MAX   0.65f    /* 横向角硬限幅（±37°），rad */
 #define TRACK_STANLEY_VIS_ALPHA     0.45f    /* 新视觉帧互补融合权重 */
 #define TRACK_STANLEY_FF_GAIN       1.0f     /* 赛道本体曲率前馈系数 */
-#define TRACK_MAX_LAT_ACCEL_MPS2    2.2f     /* 轮胎抓地向心加速度上限 ay_max，m/s² */
+#define TRACK_MAX_LAT_ACCEL_MPS2    1.8f     /* 轮胎抓地向心加速度上限 ay_max，m/s² */
 #define TRACK_OMEGA_MARGIN_RATIO    0.85f    /* 速度规划给角速度环预留 15% 纠偏裕度 */
 #define TRACK_ERR_SLOW_PSI_GAIN     1.5f     /* 航向误差主动降速系数 */
 #define TRACK_ERR_SLOW_LAT_GAIN     3.0f     /* 横向误差主动降速系数 */
@@ -168,6 +168,25 @@ typedef struct {
     uint16_t curve_limit_milli; /* 曲率硬限幅，0.001/m */
     uint16_t omega_limit_milli; /* 总角速度限幅，0.001 rad/s */
 } TrackCurveParams;
+
+/* 角速度阻尼与复合导航参数（菜单“角速度环 -> Kd”及“闭环 -> 航向与横向环”可调）。 */
+typedef struct {
+    uint8_t  stanley_enable;  /* 1=启用复合导航，0=回退纯跟踪+航向锁 */
+    uint8_t  vision_lag_ms;   /* 视觉固定延迟补偿，ms (0..80) */
+    uint16_t gyro_kd_x100;    /* 陀螺微分阻尼 Kd ×100 (0..10000 -> 0..100.00) */
+    uint16_t k_psi_x100;      /* 航向合成误差增益 K_psi ×100 (0..2000 -> 0..20.00) */
+    uint16_t k_y_x100;        /* 横向角斜率 K_y ×100 (0..1500 -> 0..15.00) */
+    uint16_t ff_gain_x100;    /* 赛道曲率前馈系数 ×100 (0..200 -> 0..2.00) */
+    uint16_t vis_alpha_x100;  /* 视觉互补融合权重 ×100 (5..100 -> 0.05..1.00) */
+    uint16_t v0_x100;         /* 低速软化偏置 v0 ×100 (5..100 -> 0.05..1.00) */
+    uint16_t ay_max_x100;     /* 轮胎最大向心加速度 ay_max ×100 (50..600 -> 0.50..6.00) */
+    uint16_t heading_kp_x100; /* 回退航向锁 Kp ×100 (0..2000 -> 0..20.00) */
+    uint16_t decel_x100;      /* 入弯减速度上限 ×100 (50..1000 -> 0.50..10.00) */
+    uint16_t accel_x100;      /* 出弯加速度上限 ×100 (50..1000 -> 0.50..10.00) */
+    uint8_t  curve_slow_enable; /* 1=启用急弯降速，0=关闭(单环/四环均恒速过弯) */
+    uint8_t  err_slow_pct;    /* 误差与急弯降速惩罚倍率: 0 / 30 / 60 / 100 (%) */
+    uint16_t curve_min_v_x100;/* 急弯保底最低线速度 ×100 (20..95 -> 0.20..0.95 m/s) */
+} TrackNavParams;
 
 /* 赛段枚举，顺序参与菜单显示与遥测，不可随意改。 */
 typedef enum {
@@ -210,6 +229,7 @@ typedef struct {
 
     /* 转向限幅与陀螺角速度直出差速 PWM 状态 */
     TrackCurveParams curve;     /* 仅使用 curve_limit_milli / omega_limit_milli */
+    TrackNavParams nav;         /* 陀螺阻尼 Kd + 航向与横向环运行时可调参数 */
     float curve_pp;             /* 视觉纯跟踪曲率原值，1/m（遥测） */
     float curve_target;         /* 硬限幅后的直通曲率，1/m */
     float curve_cmd;            /* 与 curve_target 一致（无滤波延迟） */
@@ -271,6 +291,28 @@ static inline void Track_CurveDefaults(TrackCurveParams *p)
 }
 
 void Track_SetCurveParams(TrackState *r, const TrackCurveParams *p);
+
+static inline void Track_NavDefaults(TrackNavParams *p)
+{
+    if (!p) return;
+    p->stanley_enable = (uint8_t)(TRACK_STANLEY_NAV_ENABLE ? 1U : 0U);
+    p->vision_lag_ms = (uint8_t)TRACK_VISION_FIXED_LAG_MS;
+    p->gyro_kd_x100 = (uint16_t)(TRACK_GYRO_KD_PWM * 100.0f + 0.5f);
+    p->k_psi_x100 = (uint16_t)(TRACK_STANLEY_K_PSI * 100.0f + 0.5f);
+    p->k_y_x100 = (uint16_t)(TRACK_STANLEY_K_Y * 100.0f + 0.5f);
+    p->ff_gain_x100 = (uint16_t)(TRACK_STANLEY_FF_GAIN * 100.0f + 0.5f);
+    p->vis_alpha_x100 = (uint16_t)(TRACK_STANLEY_VIS_ALPHA * 100.0f + 0.5f);
+    p->v0_x100 = (uint16_t)(TRACK_STANLEY_V0_MPS * 100.0f + 0.5f);
+    p->ay_max_x100 = (uint16_t)(TRACK_MAX_LAT_ACCEL_MPS2 * 100.0f + 0.5f);
+    p->heading_kp_x100 = (uint16_t)(TRACK_HEADING_KP * 100.0f + 0.5f);
+    p->decel_x100 = (uint16_t)(TRACK_DECEL_DOWN_MPS2 * 100.0f + 0.5f);
+    p->accel_x100 = (uint16_t)(TRACK_ACCEL_UP_MPS2 * 100.0f + 0.5f);
+    p->curve_slow_enable = 1U;
+    p->err_slow_pct = 100U;
+    p->curve_min_v_x100 = (uint16_t)(TRACK_CURVE_MIN_SPEED_MPS * 100.0f + 0.5f);
+}
+
+void Track_SetNavParams(TrackState *r, const TrackNavParams *p);
 float Track_ClampRpm(float target_rpm);
 
 TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o, float left_m, float right_m, float dt, float gyro, uint8_t gyro_ok, uint8_t stationary, uint32_t now_ms);

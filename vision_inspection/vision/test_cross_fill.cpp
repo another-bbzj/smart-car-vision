@@ -212,6 +212,21 @@ int main() {
                   "a left corner that bends inward is not filled");
         }
 
+        // 光滑 180° 发卡弯（R48-R50，约 110 px 半径）经二阶差分角点置信度过滤，绝不误判成十字角点。
+        {
+            std::vector<cv::Point2f> hairpinArc;
+            for (int deg = 180; deg >= 0; deg -= 3) {
+                const float rad = static_cast<float>(deg) * static_cast<float>(CV_PI) / 180.f;
+                hairpinArc.emplace_back(310.f + 110.f * std::cos(rad), 420.f - 110.f * std::sin(rad));
+            }
+            const auto sampledHairpin = bird::resamplePoints(hairpinArc, 5.f);
+            cv::Point2f fakeCorner;
+            float fakeAngle = 0.f;
+            check(!bird::findCorner(sampledHairpin, fakeCorner, fakeAngle) &&
+                  !bird::hasRightAngleCorner(sampledHairpin, fakeCorner),
+                  "smooth 180-degree hairpin arc is never misclassified as a crossroad corner");
+        }
+
         // 直道接近判据：平行且宽度接近标定值才成立。
         {
             std::vector<cv::Point2f> leftLine2, rightLine2;

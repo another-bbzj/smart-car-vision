@@ -12,15 +12,11 @@
  *
  *   第二层  记录编解码   valid / crc / decode / scan / Load / Save
  *           一条记录 64 字节 = 16 个 32 位字：
- *             [0] magic 0x50494431        [1] 版本 = 3
+ *             [0] magic 0x50494431        [1] 版本 = 4（向后兼容 v1/v2/v3）
  *             [2] 序号（越大越新）         [3] 数据字数 = 10
  *             [4..9] 左右轮 Kp/Ki/Kd
- *             [10] tau0 | tau1<<16        [11] tau2 | kappa1<<16
- *             [12] kappa2 | rate<<16
- *             [13] flags | curveLimit<<8 | omegaLimit<<16（限幅单位为 0.1）
+ *             [10..13] v4 打包角速度 Kp/Ki/Kd、转向限幅、开关与全部 TrackNavParams
  *             [14] CRC32（覆盖前 14 字）  [15] commit 0x434F4D54
- *           v2（count=9）的 [13] 为 0xFFFFFFFF，v1（count=6）没有曲率字段；
- *           两者仍可加载，缺失的开关和限幅回退默认值。
  *           写入顺序固定：先写数据，最后写 commit。掉电时只要 commit 没写进去，
  *           这条记录就作废，上一份有效记录仍在另一个扇区。
  *
@@ -89,73 +85,90 @@ static int valid_curve(const TrackCurveParams *c) {
            c->omega_limit_milli <= TRACK_OMEGA_LIMIT_MAX_MILLI;
 }
 
+static uint16_t u16_round100(float v) {
+    return (uint16_t)(v * 100.0f + 0.5f);
+}
+
+static uint16_t quantize_step(uint16_t v, uint16_t step) {
+    return (uint16_t)(((uint32_t)v + (step / 2U)) / step);
+}
+
+static uint32_t err_slow_encode(uint8_t pct) {
+    if (pct == 0U) return 1U;
+    if (pct == 30U) return 2U;
+    if (pct == 60U) return 3U;
+    return 0U;
+}
+
+static uint8_t err_slow_decode(uint32_t code) {
+    switch (code & 3U) {
+    case 1U: return 0U;
+    case 2U: return 30U;
+    case 3U: return 60U;
+    default: return 100U;
+    }
+}
+
+static int valid_nav(const TrackNavParams *n) {
+    return n->stanley_enable <= 1U &&
+           n->vision_lag_ms <= 80U &&
+           n->gyro_kd_x100 <= 10000U &&
+           n->k_psi_x100 <= 2000U &&
+           n->k_y_x100 <= 1500U &&
+           n->ff_gain_x100 <= 200U &&
+           n->vis_alpha_x100 >= 5U && n->vis_alpha_x100 <= 100U &&
+           n->v0_x100 >= 5U && n->v0_x100 <= 100U &&
+           n->ay_max_x100 >= 50U && n->ay_max_x100 <= 600U &&
+           n->heading_kp_x100 <= 2000U &&
+           n->decel_x100 >= 50U && n->decel_x100 <= 1000U &&
+           n->accel_x100 >= 50U && n->accel_x100 <= 1000U &&
+           n->curve_slow_enable <= 1U &&
+           (n->err_slow_pct == 0U || n->err_slow_pct == 30U ||
+            n->err_slow_pct == 60U || n->err_slow_pct == 100U) &&
+           n->curve_min_v_x100 >= 20U && n->curve_min_v_x100 <= 95U;
+}
+
 static int valid(const CarParams *p) {
     unsigned w,k;
     for(w=0;w<2;w++) for(k=0;k<3;k++)
         if(!isfinite(p->gain[w][k]) || p->gain[w][k]<0 || p->gain[w][k]>655.35f) return 0;
-    return p->curve_enable <= 1U && p->yaw_enable <= 1U && valid_curve(&p->curve);
+    if(!isfinite(p->yaw_kp) || p->yaw_kp<0.0f || p->yaw_kp>20.0f) return 0;
+    if(!isfinite(p->yaw_ki) || p->yaw_ki<0.0f || p->yaw_ki>500.0f) return 0;
+    return p->curve_enable <= 1U && p->yaw_enable <= 1U &&
+           valid_curve(&p->curve) && valid_nav(&p->nav);
 }
 
-/*
- * 函数名称：CarParams_Capture
- * 函数功能：从控制对象抓取左右轮内环增益和偏航率外环开关。
- * 参数说明：c —— 控制对象；p —— 抓取结果。
- * 返回参数：无。
- * 备注信息：增益来自 pid_speed[]（速度环增量式），偏航率开关来自
- *           yaw_configured/yaw_enable；曲率参数和滤波开关不在 Car_Core 里，
- *           平台层随后用 MenuState 覆盖。
- */
 void CarParams_Capture(const Car_Core *c, CarParams *p) {
     unsigned w;
     for(w=0;w<2;w++) { p->gain[w][0]=c->pid_speed[w].kp; p->gain[w][1]=c->pid_speed[w].ki; p->gain[w][2]=c->pid_speed[w].kd; }
-    /* 曲率参数与滤波开关不在 Car_Core 里：平台层随后用 menu 覆盖。 */
+    /* 曲率限幅与导航参数由平台层从 MenuState 覆盖；这里填编译默认值。 */
     Track_CurveDefaults(&p->curve);
     p->curve_enable = 1U;
-    /* 偏航率开关在 Car_Core 里；从未写过命令 9/菜单时按编译默认启用。 */
+    /* 偏航率增益与开关在 Car_Core 里；从未写过命令 9/菜单时按编译默认值。 */
     p->yaw_enable = (!c->yaw_configured || c->yaw_enable) ? 1U : 0U;
+    p->yaw_kp = c->yaw_configured ? c->yaw_kp : TRACK_YAW_KP;
+    p->yaw_ki = c->yaw_configured ? c->yaw_ki : TRACK_YAW_KI;
+    Track_NavDefaults(&p->nav);
 }
 
-/*
- * 函数名称：CarParams_Apply
- * 函数功能：把参数写回控制对象（上电恢复时调用）。
- * 参数说明：c —— 控制对象；p —— 待应用参数。
- * 返回参数：1 全部应用成功；0 状态不对或参数非法。
- * 备注信息：参数传递上做了“整体成功或整体不变”：
- *           1) 先要求 STOP：运行中改增益会让电流突变；
- *           2) 先把 c 复制到临时对象 next，6 个增益全部经 Car_SetPid 校验并写入 next；
- *           3) 只有 6 个都成功才一次性赋回 *c。
- *           这样即使某个增益非法，控制对象也不会出现“两个轮参数不一致”的中间态。
- */
 int CarParams_Apply(Car_Core *c,const CarParams *p) {
     Car_Core next;
     unsigned w;
     if(c->state!=CAR_STOP || !valid(p)) return 0;
     next=*c;
     for(w=0;w<2;w++) if(Car_SetPid(&next,w,p->gain[w][0],p->gain[w][1],p->gain[w][2])) return 0;
-    /* 偏航率增益不落 Flash：上电用编译默认值，只恢复开关。
-     * 若本次上电已在线整定过增益，则保留 RAM 值。 */
-    if(!next.yaw_configured) {
-        next.yaw_kp = TRACK_YAW_KP;
-        next.yaw_ki = TRACK_YAW_KI;
-    }
-    next.yaw_enable = p->yaw_enable ? 1U : 0U;
-    next.yaw_configured = 1U;
+    if(Car_SetYaw(&next, p->yaw_enable ? 1U : 0U, p->yaw_kp, p->yaw_ki)) return 0;
     *c=next; return 1;
 }
 
-/*
- * 函数名称：CarParams_Equal
- * 函数功能：逐项比较两组参数是否完全相同。
- * 参数说明：a/b —— 待比较参数。
- * 返回参数：1 完全相同；0 有差异。
- * 备注信息：用精确相等而不是容差比较：这里比较的是“要不要写 Flash”，
- *           只要有一个 bit 不同就值得重写；用容差反而会漏掉微小改动。
- */
 int CarParams_Equal(const CarParams *a,const CarParams *b) {
     unsigned w,k;
     for(w=0;w<2;w++) for(k=0;k<3;k++) if(a->gain[w][k]!=b->gain[w][k]) return 0;
     return a->curve_enable==b->curve_enable && a->yaw_enable==b->yaw_enable &&
-           memcmp(&a->curve,&b->curve,sizeof a->curve)==0;
+           u16_round100(a->yaw_kp)==u16_round100(b->yaw_kp) &&
+           u16_round100(a->yaw_ki)==u16_round100(b->yaw_ki) &&
+           memcmp(&a->curve,&b->curve,sizeof a->curve)==0 &&
+           memcmp(&a->nav,&b->nav,sizeof a->nav)==0;
 }
 
 /*
@@ -191,12 +204,13 @@ static int decode(const uint32_t *r,CarParams *p) {
     if(r[0]!=PID_PARAM_MAGIC || r[15]!=PID_PARAM_COMMIT || r[14]!=crc(r)) return 0;
     memcpy(p->gain,r+4,sizeof p->gain);
     if(r[1]==1U && r[3]==6U) {
-        /* v1：只有 6 个增益，曲率参数、限幅和开关取默认。 */
+        /* v1：只有 6 个增益，曲率/角速度/导航参数取默认。 */
         Track_CurveDefaults(&p->curve);
         p->curve_enable=1U; p->yaw_enable=1U;
+        p->yaw_kp=TRACK_YAW_KP; p->yaw_ki=TRACK_YAW_KI;
+        Track_NavDefaults(&p->nav);
     } else if(r[1]==2U && r[3]==9U && r[13]==0xffffffffU) {
-        /* v2：w[10..12] 打包 6 个 uint16，w[13] 保留 0xFFFFFFFF。
-         * 没有开关和限幅字段，回退默认。 */
+        /* v2：w[10..12] 打包 6 个 uint16，w[13] 保留 0xFFFFFFFF。 */
         Track_CurveDefaults(&p->curve);
         p->curve.tau_straight_ms=(uint16_t)(r[10]&0xffffU);
         p->curve.tau_medium_ms=(uint16_t)(r[10]>>16);
@@ -205,11 +219,10 @@ static int decode(const uint32_t *r,CarParams *p) {
         p->curve.kappa2_milli=(uint16_t)(r[12]&0xffffU);
         p->curve.rate_milli=(uint16_t)(r[12]>>16);
         p->curve_enable=1U; p->yaw_enable=1U;
+        p->yaw_kp=TRACK_YAW_KP; p->yaw_ki=TRACK_YAW_KI;
+        Track_NavDefaults(&p->nav);
     } else if(r[1]==3U && r[3]==10U) {
-        /* v3：在 v2 基础上用 w[13] 保存开关和两个限幅。
-         *   bit0=滤波开关、bit1=偏航率开关，bit2..7 保留 0；
-         *   byte1=曲率限幅（0.1 /m）、byte2=角速度限幅（0.1 rad/s）；
-         *   byte3 保留 0。 */
+        /* v3：w[13] 保存开关和两个限幅，角速度Kp/Ki与导航参数回退默认。 */
         Track_CurveDefaults(&p->curve);
         p->curve.tau_straight_ms=(uint16_t)(r[10]&0xffffU);
         p->curve.tau_medium_ms=(uint16_t)(r[10]>>16);
@@ -223,6 +236,36 @@ static int decode(const uint32_t *r,CarParams *p) {
         p->yaw_enable=(uint8_t)((w>>1)&1U);
         p->curve.curve_limit_milli=(uint16_t)(((w>>8)&0xFFU)*100U);
         p->curve.omega_limit_milli=(uint16_t)(((w>>16)&0xFFU)*100U);
+        p->yaw_kp=TRACK_YAW_KP; p->yaw_ki=TRACK_YAW_KI;
+        Track_NavDefaults(&p->nav);
+    } else if(r[1]==4U && r[3]==10U) {
+        /* v4：r[10..13] 紧凑打包角速度Kp/Ki/Kd、转向限幅、开关与全部 TrackNavParams。 */
+        if((r[12]>>31)!=0U) return 0;
+        Track_CurveDefaults(&p->curve);
+        p->yaw_kp=(float)(r[10]&0x7FFU)/100.0f;
+        p->yaw_ki=(float)((r[10]>>11)&0xFFFFU)/100.0f;
+        p->nav.vis_alpha_x100=(uint16_t)(((r[10]>>27)&0x1FU)*5U);
+
+        p->nav.gyro_kd_x100=(uint16_t)((r[11]&0x7FU)*100U);
+        p->nav.k_psi_x100=(uint16_t)(((r[11]>>7)&0xFFU)*10U);
+        p->nav.k_y_x100=(uint16_t)(((r[11]>>15)&0xFFU)*10U);
+        p->nav.ff_gain_x100=(uint16_t)(((r[11]>>23)&0x3FU)*5U);
+        p->curve_enable=(uint8_t)((r[11]>>29)&1U);
+        p->yaw_enable=(uint8_t)((r[11]>>30)&1U);
+        p->nav.stanley_enable=(uint8_t)((r[11]>>31)&1U);
+
+        p->nav.vision_lag_ms=(uint8_t)(r[12]&0x7FU);
+        p->nav.v0_x100=(uint16_t)(((r[12]>>7)&0x1FU)*5U);
+        p->nav.ay_max_x100=(uint16_t)(((r[12]>>12)&0x3FU)*10U);
+        p->nav.heading_kp_x100=(uint16_t)(((r[12]>>18)&0xFFU)*10U);
+        p->nav.curve_slow_enable=((r[12]>>26)&1U) ? 0U : 1U;
+        p->nav.curve_min_v_x100=(uint16_t)(20U + (((r[12]>>27)&0x0FU)*5U));
+
+        p->curve.curve_limit_milli=(uint16_t)((r[13]&0xFFU)*100U);
+        p->curve.omega_limit_milli=(uint16_t)(((r[13]>>8)&0xFFU)*100U);
+        p->nav.decel_x100=(uint16_t)(((r[13]>>16)&0x7FU)*10U);
+        p->nav.accel_x100=(uint16_t)(((r[13]>>23)&0x7FU)*10U);
+        p->nav.err_slow_pct=err_slow_decode((r[13]>>30)&3U);
     } else {
         return 0;
     }
@@ -299,15 +342,29 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
         if(s.used[bank] && !io->erase(io->ctx,bank)) return PARAMS_ERROR;
     }
     memset(r,0xff,sizeof r);
-    r[0]=PID_PARAM_MAGIC; r[1]=3; r[2]=s.found?s.sequence+1U:1U; r[3]=10;
+    r[0]=PID_PARAM_MAGIC; r[1]=4; r[2]=s.found?s.sequence+1U:1U; r[3]=10;
     memcpy(r+4,p->gain,sizeof p->gain);
-    r[10]=(uint32_t)p->curve.tau_straight_ms | ((uint32_t)p->curve.tau_medium_ms<<16);
-    r[11]=(uint32_t)p->curve.tau_sharp_ms | ((uint32_t)p->curve.kappa1_milli<<16);
-    r[12]=(uint32_t)p->curve.kappa2_milli | ((uint32_t)p->curve.rate_milli<<16);
-    /* [13]：开关 + 两个限幅，限幅按 0.1 单位存一个字节（valid 已保证在 1.0..25.0）。 */
-    r[13]=(uint32_t)(p->curve_enable?1U:0U) | (uint32_t)(p->yaw_enable?2U:0U) |
-          ((uint32_t)((p->curve.curve_limit_milli+50U)/100U)<<8) |
-          ((uint32_t)((p->curve.omega_limit_milli+50U)/100U)<<16);
+    r[10]=((uint32_t)u16_round100(p->yaw_kp) & 0x7FFU) |
+          (((uint32_t)u16_round100(p->yaw_ki) & 0xFFFFU) << 11) |
+          (((uint32_t)quantize_step(p->nav.vis_alpha_x100, 5U) & 0x1FU) << 27);
+    r[11]=((uint32_t)quantize_step(p->nav.gyro_kd_x100, 100U) & 0x7FU) |
+          (((uint32_t)quantize_step(p->nav.k_psi_x100, 10U) & 0xFFU) << 7) |
+          (((uint32_t)quantize_step(p->nav.k_y_x100, 10U) & 0xFFU) << 15) |
+          (((uint32_t)quantize_step(p->nav.ff_gain_x100, 5U) & 0x3FU) << 23) |
+          ((uint32_t)(p->curve_enable?1U:0U) << 29) |
+          ((uint32_t)(p->yaw_enable?1U:0U) << 30) |
+          ((uint32_t)(p->nav.stanley_enable?1U:0U) << 31);
+    r[12]=((uint32_t)p->nav.vision_lag_ms & 0x7FU) |
+          (((uint32_t)quantize_step(p->nav.v0_x100, 5U) & 0x1FU) << 7) |
+          (((uint32_t)quantize_step(p->nav.ay_max_x100, 10U) & 0x3FU) << 12) |
+          (((uint32_t)quantize_step(p->nav.heading_kp_x100, 10U) & 0xFFU) << 18) |
+          ((uint32_t)(p->nav.curve_slow_enable ? 0U : 1U) << 26) |
+          (((uint32_t)quantize_step((uint16_t)(p->nav.curve_min_v_x100 - 20U), 5U) & 0x0FU) << 27);
+    r[13]=((uint32_t)quantize_step(p->curve.curve_limit_milli, 100U) & 0xFFU) |
+          (((uint32_t)quantize_step(p->curve.omega_limit_milli, 100U) & 0xFFU) << 8) |
+          (((uint32_t)quantize_step(p->nav.decel_x100, 10U) & 0x7FU) << 16) |
+          (((uint32_t)quantize_step(p->nav.accel_x100, 10U) & 0x7FU) << 23) |
+          ((uint32_t)(err_slow_encode(p->nav.err_slow_pct) & 3U) << 30);
     r[14]=crc(r); r[15]=PID_PARAM_COMMIT;
     /* 提交字最后写：先写数据再写 commit，半途掉电时这条记录不算数。 */
     for(i=0;i<16;i++) if(r[i]!=0xffffffffU && !io->program(io->ctx,bank,off+i*4,r[i])) return PARAMS_ERROR;

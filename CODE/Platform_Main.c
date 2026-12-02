@@ -441,8 +441,9 @@ static void poll_menu(void)
         {
             CarParams current;
             CarParams_Capture(&car, &current);
-            current.curve = menu.curve;   /* 与保存时一致：曲率参数来自菜单 */
+            current.curve = menu.curve;   /* 与保存时一致：曲率/导航参数来自菜单 */
             current.curve_enable = menu.curve_enable;
+            current.nav = menu.nav;
             view.params_saved = params_saved;
             view.params_dirty = !params_saved || !CarParams_Equal(&current, &saved_params);
         }
@@ -632,6 +633,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
     {
         Track_StartWithRpm(&track, (float)Menu_GetRaceRpm(&menu));
         Track_SetCurveParams(&track, &menu.curve);   /* 发车时把菜单转向限幅拷进巡线状态 */
+        Track_SetNavParams(&track, &menu.nav);       /* 发车时把菜单角速度Kd与航向/横向参数拷进巡线状态 */
         display_session = o.session;
         race_session = o.session;
         result_status = SUDOKU_COLLECTING;
@@ -648,8 +650,10 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         {
             Track_Start(&track);
             Track_SetCurveParams(&track, &menu.curve);
+            Track_SetNavParams(&track, &menu.nav);
             bench_was_on = 1U;
         }
+        Track_SetNavParams(&track, &menu.nav);
         if (car.yaw_configured)           /* 命令 9 可在台架中在线改增益 */
         {
             track.yaw_kp = car.yaw_kp;
@@ -670,7 +674,8 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
     if (car.motion == CAR_MOTION_RACE)
     {
         float metres = 6.2831853f * TRACK_RADIUS_M / ENCODER_CPR;
-        /* 命令 9 可在比赛期间在线改角速度环增益；每拍同步进巡线状态。 */
+        /* 命令 9 与菜单可在比赛/暂停期间修改参数；每拍同步进巡线状态。 */
+        Track_SetNavParams(&track, &menu.nav);
         if (car.yaw_configured)
         {
             track.yaw_kp = car.yaw_kp;
@@ -734,8 +739,9 @@ static void poll_params(void)
         return;
     }
     CarParams_Capture(&car, &current);
-    current.curve = menu.curve;   /* 曲率参数不在 Car_Core 里，从菜单取当前值 */
+    current.curve = menu.curve;   /* 曲率与导航参数不在 Car_Core 里，从菜单取当前值 */
     current.curve_enable = menu.curve_enable;
+    current.nav = menu.nav;
     Motor_Apply(0, 0);
     Motor_Apply(1, 0);
     __set_PRIMASK(mask);
@@ -1287,11 +1293,12 @@ void Car_Main(void)
     Menu_Init(&menu);                                /* 链表式菜单复位到组页 */
     loaded = CarParams_Load(&CarParams_FlashIO, &saved_params);
     params_saved = (uint8_t)(loaded == 1 && CarParams_Apply(&car, &saved_params));
-    /* v1/v2 记录加载时 saved_params.curve 与开关已被解码器填成默认值。 */
+    /* v1/v2/v3 记录加载时 saved_params.curve/nav 与开关已被解码器填成默认值。 */
     if (params_saved)
     {
         menu.curve = saved_params.curve;
         menu.curve_enable = saved_params.curve_enable;
+        menu.nav = saved_params.nav;
     }
     menu.params_status = params_saved ? PARAMS_LOADED :
                          (loaded == 0 ? PARAMS_DEFAULTS : PARAMS_ERROR);

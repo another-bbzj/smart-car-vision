@@ -109,10 +109,10 @@ inline bool findPeakCorner(const std::vector<cv::Point2f>& line, float minDeg, f
     float best = 0.f;
     std::size_t bestIndex = 0;
     for (std::size_t i = static_cast<std::size_t>(window) + 1; i + 1 <= end; ++i) {
-        const float a = turnAngleDegrees(line, i, window);
+        const float a = cornerConfidenceDegrees(line, i, window);
         if (!(a >= minDeg && a <= maxDeg) || a <= best) continue;
-        const float prev = turnAngleDegrees(line, i - 1, window);
-        const float next = turnAngleDegrees(line, i + 1, window);
+        const float prev = cornerConfidenceDegrees(line, i - 1, window);
+        const float next = cornerConfidenceDegrees(line, i + 1, window);
         if (a < prev || a < next) continue;  // 不是局部峰值 → 只是拐点的过渡采样
         best = a;
         bestIndex = i;

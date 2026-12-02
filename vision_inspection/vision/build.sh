@@ -21,8 +21,9 @@ case "$TARGET" in
     test_cross_fill) SRC=test_cross_fill.cpp ;;
     test_ring_state) SRC=test_ring_state.cpp ;;
     test_performance) SRC=test_performance.cpp ;;
+    test_live_camera) SRC=test_live_camera.cpp ;;
     test_run) SRC=test_run.cpp ;;
-    *) echo 'Usage: bash build.sh [vision|main|test_frontend|test_gap|test_obstacles|test_obstacle_task|test_vision_link|test_handshake|test_sudoku|test_curvature|test_edge_filter|test_cross_fill|test_ring_state|test_performance|test_run]' >&2; exit 1 ;;
+    *) echo 'Usage: bash build.sh [vision|main|test_frontend|test_gap|test_obstacles|test_obstacle_task|test_vision_link|test_handshake|test_sudoku|test_curvature|test_edge_filter|test_cross_fill|test_ring_state|test_performance|test_live_camera|test_run]' >&2; exit 1 ;;
 esac
 read -r -a OPENCV_FLAGS <<< "$(pkg-config --cflags --libs opencv4)"
 g++ -std=c++17 -O2 -Wall -Wextra "$SRC" -o "$TARGET" "${OPENCV_FLAGS[@]}" -pthread ${EXTRA:-}

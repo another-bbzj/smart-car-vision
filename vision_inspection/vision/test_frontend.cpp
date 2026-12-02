@@ -36,6 +36,30 @@ int main(int argc, char** argv) {
         }
         auto blueHole = road(); cv::circle(blueHole, {320,400}, 14, cv::Scalar(180,50,20), cv::FILLED);
         check(track::segment(blueHole, c).roadMask.at<uchar>(400,320) == 0, "blue hole never filled");
+        {
+            cv::Mat mask(24, 32, CV_8U, cv::Scalar(255));
+            cv::Mat blueMask = cv::Mat::zeros(mask.size(), CV_8U);
+            mask(cv::Rect(10, 10, 2, 2)).setTo(0); // Exactly at the area limit.
+            mask(cv::Rect(15, 10, 3, 2)).setTo(0);
+            mask.at<uchar>(15, 18) = 0;
+            mask.at<uchar>(16, 19) = 0; // Diagonal blue neighbour just outside candidate bounds.
+            blueMask.at<uchar>(16, 19) = 255;
+            auto expected = mask.clone();
+            expected(cv::Rect(10, 10, 2, 2)).setTo(255);
+            track::fillSmallNonBlueHoles(mask, blueMask, 4);
+            check(cv::norm(mask, expected, cv::NORM_INF) == 0,
+                  "cropped hole filling preserves area limits and diagonal blue connections");
+            mask.setTo(0);
+            mask(cv::Rect(4, 4, 16, 12)).setTo(255);
+            mask.at<uchar>(4, 10) = 0;  // Open to the background above the road.
+            mask.at<uchar>(5, 15) = 0;  // Enclosed one row inside the road.
+            blueMask.setTo(0);
+            expected = mask.clone();
+            expected.at<uchar>(5, 15) = 255;
+            track::fillSmallNonBlueHoles(mask, blueMask, 4);
+            check(cv::norm(mask, expected, cv::NORM_INF) == 0,
+                  "road bounding box preserves open gaps and fills enclosed holes near its edge");
+        }
         auto gap = road();
         cv::rectangle(gap, cv::Rect(0,260,640,220), cv::Scalar(180,50,20), cv::FILLED);
         check(!track::segment(gap, c).seedFound, "distant white road beyond gap is not acquired as near road");
@@ -70,6 +94,18 @@ int main(int argc, char** argv) {
               std::abs(custom.pursuit.curvature - original.pursuit.curvature) > 0.01f,
               "an off-canvas vehicle reference changes the tracking curvature in the main pipeline");
         const auto line = bird::resamplePoints({{300.f, 480.f}, {300.f, 220.f}}, 5.f);
+        bird::CenterLineSelector selector;
+        for (std::size_t count : {2u, 3u}) {
+            const std::vector<cv::Point2f> stub(line.begin(), line.begin() + count);
+            const auto pick = [&](const auto& left, const auto& right) {
+                return selector.update(bird::CrossState::None, left, right, options.vehiclePoint,
+                                       left.size(), right.size()).line;
+            };
+            check(pick(stub, line) == &line, "ordinary bend uses long right edge when left is a stub");
+            check(pick(line, stub) == &line, "ordinary bend uses long left edge when right is a stub");
+            const std::vector<cv::Point2f> otherStub = stub;
+            check(pick(stub, otherStub) == &stub, "two short edges retain the ordinary fallback");
+        }
         cv::Point2f defaultTarget, shiftedTarget;
         check(bird::findPreviewPoint(line, {300.f, 460.f}, defaultTarget, 80.f) &&
               bird::findPreviewPoint(line, {300.f, 513.f}, shiftedTarget, 80.f) &&
@@ -163,6 +199,47 @@ int main(int argc, char** argv) {
         bool badSize = false;
         try { (void)img_handle(cv::Mat(240,320,CV_8UC3), false, options); } catch (const cv::Exception&) { badSize = true; }
         check(badSize, "wrong calibration resolution rejected");
+
+        // 120° 窄视野发卡弯：近端全宽贴边（leftClipped && rightClipped）且远端向左急拐，
+        // findClippedSeed 通过边框向上抓起单边起爬点，主链路给出有效左转预瞄与曲率。
+        {
+            cv::Mat hairpin120(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+            cv::rectangle(hairpin120, cv::Rect(0, 260, 640, 220), cv::Scalar(220, 220, 220), cv::FILLED);
+            const std::vector<cv::Point> upperBend{{0, 260}, {500, 260}, {240, 120}, {0, 120}};
+            cv::fillConvexPoly(hairpin120, upperBend, cv::Scalar(220, 220, 220));
+            const auto fullBottomObs = track::segment(hairpin120, c);
+            check(!fullBottomObs.seedFound, "full-width bottom road rejects normal two-sided seed");
+            track::Observation borderProbe;
+            borderProbe.roadMask = fullBottomObs.roadMask;
+            borderProbe.blueMask = fullBottomObs.blueMask;
+            track::findClippedSeed(borderProbe, c);
+            check(borderProbe.seedFound && borderProbe.leftX == -1 && borderProbe.rightX > 0,
+                  "border climb recovers single-edge seed on bottom-clipped 120-deg hairpin");
+            ProcessOptions hairpinOpts; hairpinOpts.mode = TrackMode::Hsv;
+            hairpinOpts.curvature.enabled = true;
+            hairpinOpts.curvature.publishSingleEdge = true;
+            hairpinOpts.singleEdgeTrusted = true;
+            resetVisionState();
+            const auto hp = img_handle(hairpin120, false, hairpinOpts);
+            check(hp.seedFound && hp.previewFound && hp.pursuit.valid && hp.pursuit.curvature < 0.f,
+                  "120-deg bottom-clipped left hairpin yields valid left-turning preview and curvature");
+        }
+
+        // 180° U 型发卡弯二值掩膜：迷宫爬线横穿弯顶超过 80 px 而不被 y 停滞 50 步截断。
+        {
+            cv::Mat uMask = cv::Mat::zeros(480, 640, CV_8UC1);
+            cv::ellipse(uMask, cv::Point(320, 260), cv::Size(160, 140), 0.0, 180.0, 360.0, cv::Scalar(255), 70);
+            cv::rectangle(uMask, cv::Rect(125, 260, 70, 160), cv::Scalar(255), cv::FILLED);
+            cv::rectangle(uMask, cv::Rect(445, 260, 70, 160), cv::Scalar(255), cv::FILLED);
+            const auto uOuter = mazeWalk(uMask, 126, 400, +1, true);
+            const auto uInner = mazeWalk(uMask, 193, 400, -1, true);
+            int minOuter = 640, maxOuter = 0, minInner = 640, maxInner = 0;
+            for (const auto& p : uOuter) { minOuter = std::min(minOuter, p.x); maxOuter = std::max(maxOuter, p.x); }
+            for (const auto& p : uInner) { minInner = std::min(minInner, p.x); maxInner = std::max(maxInner, p.x); }
+            check(maxOuter - minOuter > 200 && maxInner - minInner > 180,
+                  "mazeWalk traverses across 180-deg U-turn apex without 50-step y stall");
+        }
+
         if (argc == 2) {
             const std::filesystem::path dir(argv[1]);
             if (!std::filesystem::create_directory(dir)) throw std::runtime_error("Fixture directory already exists");
