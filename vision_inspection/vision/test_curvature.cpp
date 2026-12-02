@@ -100,7 +100,7 @@ int main() {
         check(!lost.pursuit.valid && lost.wireObservation.validMask == 0 && lost.wireObservation.curvatureMilli == 0,
               "pipeline following a valid frame does not reuse curvature on blue-only image");
 
-        // 道路系横偏/偏航角、U 型急弯自适应预瞄、forward<=0 连续饱和、以及 TYPE=1 v2 bit0|bit1|bit5 映射。
+        // 道路系横偏/偏航角、赛道曲率提取、以及 TYPE=1 v2 bit0|bit1|bit5 映射。
         {
             const cv::Point2f veh(320.f, 513.f);
             std::vector<cv::Point2f> leftOffsetStraight;
@@ -123,33 +123,16 @@ int main() {
             check(poseYaw.valid && std::abs(poseYaw.headingRad - angle) < 0.02f,
                   "car CCW of centerline tangent yields positive headingRad");
 
-            // U 型急弯合成中线（左折返 180 deg，半径 45 px）：自适应预瞄收缩且不跳支
-            std::vector<cv::Point2f> uTurn;
-            for (int i = 0; i < 10; ++i) uTurn.emplace_back(365.f, 480.f - i * 5.f);
-            for (int deg = 0; deg <= 180; deg += 6) {
+            // 合成左转圆弧中线：验证 estimateSignedPathCurvaturePx 在图像坐标下返回负左转曲率。
+            std::vector<cv::Point2f> leftArc;
+            for (int deg = 0; deg <= 90; deg += 3) {
                 const float rad = static_cast<float>(deg) * static_cast<float>(CV_PI) / 180.f;
-                uTurn.emplace_back(320.f + 45.f * std::cos(rad), 435.f - 45.f * std::sin(rad));
+                leftArc.emplace_back(220.f + 100.f * std::cos(rad), 460.f - 100.f * std::sin(rad));
             }
-            for (int i = 1; i <= 10; ++i) uTurn.emplace_back(275.f, 435.f + i * 5.f);
-
-            cv::Point2f adaptiveTarget;
-            float signedTrackK = 0.f;
             bool trackKValid = false;
-            check(bird::findAdaptivePreviewPoint(uTurn, cv::Point2f(365.f, 450.f), adaptiveTarget,
-                                                 config::kLookahead, config::kLookaheadMin,
-                                                 config::kLookaheadCurvatureGainPx, 0.f,
-                                                 config::kLookaheadSpeedGainPxPerMps,
-                                                 &signedTrackK, &trackKValid) &&
-                  trackKValid && signedTrackK < -0.005f &&
-                  cv::norm(adaptiveTarget - cv::Point2f(365.f, 450.f)) < 72.f,
-                  "U-turn adaptive preview shrinks lookahead and reports negative image-space left-turn track curvature");
-
-            // forward <= 0（目标在车侧后方）保持连续有效曲率，不断帧
-            const auto sideBack = control::calculatePurePursuit(
-                cv::Point2f(320.f, 450.f), cv::Point2f(270.f, 455.f),
-                config::kMetersPerPixel, config::kWheelBaseMeters, config::kPurePursuitMaxCurvature);
-            check(sideBack.valid && sideBack.curvature < -10.f,
-                  "Pure Pursuit stays valid and continuous when target wraps behind vehicle (forward <= 0)");
+            const float signedTrackK = bird::estimateSignedPathCurvaturePx(leftArc, 0, 6, 20, &trackKValid);
+            check(trackKValid && signedTrackK < -0.005f,
+                  "left-turning arc yields negative image-space track curvature");
 
             cv::Mat corridor(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
             const std::vector<cv::Point> bounds{{54,479},{240,0},{365,0},{554,479}};

@@ -32,7 +32,6 @@ struct Arguments {
     bool tcp = false, show = false, sendHello = false, status = false;
     bool publishCurvature = false; // 显式开启曲率观测，默认关闭。
     bool publishPose = true; // 开启曲率上报时，默认同时发道路横偏 (bit0)、航向 (bit1) 与赛道曲率 (bit5)。
-    bool adaptiveLookahead = true; // 急弯自适应收缩预瞄弦长，可用 --fixed-lookahead 关闭。
     bool singleEdgePreview = false; // 显式允许普通赛道单边内推，仅作本地预瞄。
     // 单边推算曲率按“实测”发布（不带 bit4）。控制端将不再对它做 200 ms 衰减兜底，
     // 属于安全语义变更，默认关闭，需与 F407 侧一起确认后再开。
@@ -86,7 +85,6 @@ void usage() {
         "  --publish-elements   publish curvature during ring/cross elements (default ON)\n"
         "  --no-publish-elements  block curvature in ring/cross elements (bench only)\n"
         "  --no-pose            disable TYPE=1 lateral/heading/v2-track-curvature fields\n"
-        "  --fixed-lookahead    use fixed arc-length preview instead of adaptive preview\n"
         "No actuator commands are transmitted. Inputs must be 640x480.\n";
 }
 
@@ -170,7 +168,6 @@ Arguments parse(int argc, char** argv) {
         else if (key == "--publish-elements") { a.publishElements = true; a.publishCurvature = true; }
         else if (key == "--no-publish-elements") a.publishElements = false;
         else if (key == "--no-pose") a.publishPose = false;
-        else if (key == "--fixed-lookahead") a.adaptiveLookahead = false;
         else throw std::invalid_argument("Unknown argument: " + key);
     }
     if (a.source.empty()) throw std::invalid_argument("An input source is required; use --help");
@@ -247,7 +244,6 @@ int main(int argc, char** argv) {
         options.curvature.publishSingleEdge = args.singleEdgeSend;
         options.curvature.publishElements = args.publishElements;
         options.curvature.publishPose = args.publishPose;
-        options.adaptiveLookahead = args.adaptiveLookahead;
         if (args.singleEdgeSend)
             std::cerr << "Single-edge estimates will be published as TYPE=1 bit4 with confidence 450; "
                          "F407 treats them as degraded (0.18 m/s, no restart, no gap recovery).\n";
@@ -430,11 +426,6 @@ int main(int argc, char** argv) {
             // 低延迟模式：只保留必要的数值处理，跳过调试图和数独识别。
             const bool lowLatency = handshake && handshake->lowLatency();
             options.renderDiagnostics = (args.show || !args.output.empty()) && !lowLatency;
-            if (handshake && handshake->status() && handshake->status()->hasSpeed) {
-                options.vehicleSpeedMps = static_cast<float>(handshake->status()->speedMmps) * 0.001f;
-            } else {
-                options.vehicleSpeedMps = 0.f;
-            }
 
             cv::Mat current;
             double sourceMs = 0;

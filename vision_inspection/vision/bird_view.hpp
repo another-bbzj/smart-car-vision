@@ -419,56 +419,6 @@ namespace bird {
         return 0.5f * (sumKappa / static_cast<float>(count)) + 0.5f * signedPeak;
     }
 
-    // 急弯自适应预瞄：近端防跳支 + 弯度收缩 + 真实欧氏弦长选点。
-    inline bool findAdaptivePreviewPoint(const std::vector<cv::Point2f>& center,
-                                         const cv::Point2f& vehiclePoint,
-                                         cv::Point2f& previewPoint,
-                                         float baseLookahead,
-                                         float minLookahead,
-                                         float curvatureGainPx,
-                                         float speedMps,
-                                         float speedGainPxPerMps,
-                                         float* outSignedTrackKappaPx = nullptr,
-                                         bool* outTrackKappaValid = nullptr) {
-        if (outSignedTrackKappaPx) *outSignedTrackKappaPx = 0.f;
-        if (outTrackKappaValid) *outTrackKappaValid = false;
-        if (center.size() < 2 || !std::isfinite(baseLookahead) || baseLookahead <= 0.f ||
-            !std::isfinite(minLookahead) || minLookahead <= 0.f ||
-            !std::isfinite(vehiclePoint.x) || !std::isfinite(vehiclePoint.y)) return false;
-
-        const std::size_t searchEnd = std::max<std::size_t>(2, center.size() / 2);
-        std::size_t nearest = 0;
-        float nearestDistSq = std::numeric_limits<float>::max();
-        for (std::size_t i = 0; i < searchEnd; ++i) {
-            const cv::Point2f d = center[i] - vehiclePoint;
-            const float d2 = d.dot(d);
-            if (d2 < nearestDistSq) { nearestDistSq = d2; nearest = i; }
-        }
-
-        bool kappaOk = false;
-        const float signedKappaPx = estimateSignedPathCurvaturePx(center, nearest, 6, 20, &kappaOk);
-        if (outSignedTrackKappaPx) *outSignedTrackKappaPx = signedKappaPx;
-        if (outTrackKappaValid) *outTrackKappaValid = kappaOk;
-
-        const float speedBonus = (std::isfinite(speedMps) && speedMps > 0.f)
-                               ? std::min(30.f, speedMps * speedGainPxPerMps) : 0.f;
-        const float desiredLookahead = std::max(
-            minLookahead,
-            (baseLookahead + speedBonus) / (1.f + curvatureGainPx * std::abs(signedKappaPx)));
-
-        float arcAcc = 0.f;
-        for (std::size_t i = nearest + 1; i < center.size(); ++i) {
-            arcAcc += static_cast<float>(cv::norm(center[i] - center[i - 1]));
-            const float chord = static_cast<float>(cv::norm(center[i] - vehiclePoint));
-            if (chord >= desiredLookahead && arcAcc >= minLookahead * 0.45f) {
-                previewPoint = center[i];
-                return true;
-            }
-        }
-        previewPoint = center.back();
-        return true;
-    }
-
     // 车辆朝鸟瞰图上方行驶；返回预瞄点相对车辆的方向角，右偏为正，单位度。
     inline float calculatePreviewAngle(const cv::Point2f& vehiclePoint, const cv::Point2f& previewPoint) {
         const float dx = previewPoint.x - vehiclePoint.x;
