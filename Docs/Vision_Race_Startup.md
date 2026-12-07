@@ -108,6 +108,36 @@ F407 自己的黄障绕障默认已关闭：`CODE/Track_Fsm.h` 里
 程序现在**没传 `--camera-exposure` 时不再改驱动曝光**，所以这个手动设置会保留。
 画面偏暗/偏亮就调 `exposure_time_absolute` 或 `gain`。
 
+### 当前实车选择：自动曝光 + 第一圈不数独
+
+```bash
+v4l2-ctl -d /dev/video0 -c auto_exposure=3
+
+sudo nice -n -10 ./vision \
+  --camera 0 --camera-mjpg --camera-fps 60 \
+  --mode hsv --single-edge-trusted --single-edge-arc-extend \
+  --publish-curvature --obstacle --yellow-bezier-steer \
+  --sudoku --sudoku-every 2 \
+  --vision-uart /dev/ttyS3 --status
+```
+
+对应行为：
+
+- 不传 `--camera-exposure`：程序不改驱动曝光，保留 `auto_exposure=3`（自动曝光）。
+- F407 发 STATUS v3 且 `lap=1` 时：Pi **不跑数独**；过第二圈起点、`lap=2` 后才开始
+  ArUco/数字识别和 `element=8`。
+- 若 F407 还没发 STATUS（没连/没上电）：Pi 也不跑数独。台架单独测数独时去掉
+  `--vision-uart`，或让 F407 用 `TRACK_START_LAP=2`。
+- 若 F407 还是旧 v2 固件（没有 `lap` 字段）：Pi 的兼容分支会允许第一圈数独；
+  第一圈门控要求刷本次的 v3 控制固件。
+
+注意这条命令没有带 `--vehicle-point` / `--lookahead`，会回到默认 `320 513` / `120`。
+你之前调的是 `285 510` / `130`；如果要用那组，加回去：
+
+```bash
+--vehicle-point 285 510 --lookahead 130
+```
+
 ### 数独限速的触发条件
 
 当前行为（`--sudoku` 开启时）：
