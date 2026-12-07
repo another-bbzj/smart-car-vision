@@ -589,6 +589,7 @@ static void poll_menu(void)
         view.degraded = (car.motion == CAR_MOTION_RACE) ? track.degraded : 0;
         view.zebra_active = (car.motion == CAR_MOTION_RACE) ? track.zebra_active : 0;
         view.sudoku_zone_active = (car.motion == CAR_MOTION_RACE) ? track.sudoku_zone_active : 0;
+        view.ring_active = (car.motion == CAR_MOTION_RACE) ? track.ring_active : 0;
         view.obs_approach = (car.motion == CAR_MOTION_RACE) ? track.obs_approach : 0;
         view.bypass_stage = (car.motion == CAR_MOTION_RACE) ? track.bypass_stage : 0;
         view.lap = track.lap;
@@ -778,6 +779,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
                          (float)Menu_GetRaceRpmLap2(&menu));
         Track_SetCurveParams(&track, &menu.curve);   /* 发车时把菜单转向限幅拷进巡线状态 */
         Track_SetNavParams(&track, &menu.nav);       /* 发车时把菜单角速度Kd与航向/横向参数拷进巡线状态 */
+        Track_SetRingParams(&track, &menu.ring);     /* 发车时把菜单环岛专用 PID 与转速拷进巡线状态 */
         display_session = o.session;
         race_session = o.session;
         result_status = SUDOKU_COLLECTING;
@@ -822,6 +824,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         float metres = 6.2831853f * TRACK_RADIUS_M / ENCODER_CPR;
         /* 命令 9 与菜单可在比赛/暂停期间修改参数；每拍同步进巡线状态。 */
         Track_SetNavParams(&track, &menu.nav);
+        Track_SetRingParams(&track, &menu.ring);
         if (car.yaw_configured)
         {
             track.yaw_kp = car.yaw_kp;

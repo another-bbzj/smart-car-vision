@@ -71,6 +71,7 @@ typedef enum {
     MENU_YAW,         /* 闭环子页：角速度环 */
     MENU_CURVE,       /* 转向限幅 */
     MENU_NAV,         /* 闭环子页：航向与横向环 */
+    MENU_RING,        /* 闭环子页：环岛PID与转速 */
     MENU_GUIDE,       /* 闭环子页：排错速查 (OK直达对应参数) */
     MENU_GROUPS
 } MenuGroup;
@@ -104,6 +105,17 @@ enum {
     NAV_ITEM_PURE_STANLEY,    /* 纯斯坦利开关 (1=屏蔽曲率,仅用横偏+航向角) */
     NAV_ITEM_SAVE,            /* 保存参数到Flash */
     NAV_ITEM_COUNT
+};
+
+/* 环岛专用 PID 与目标转速子页（RUNNING 开始到出环 OUT 期间自动生效）。 */
+enum {
+    RING_ITEM_RPM = 0,        /* 环岛目标转速 (20..900 rpm) */
+    RING_ITEM_YAW_KP,         /* 环岛角速度 Kp (0.00..20.00) */
+    RING_ITEM_YAW_KI,         /* 环岛角速度 Ki (0.00..500.00) */
+    RING_ITEM_YAW_KD,         /* 环岛陀螺阻尼 Kd (0.00..100.00) */
+    RING_ITEM_K_PSI,          /* 环岛航向增益 Kpsi (0.00..20.00) */
+    RING_ITEM_K_Y,            /* 环岛横向增益 Ky (0.00..15.00) */
+    RING_ITEM_COUNT
 };
 
 /* 排错速查页的项号：7 类高频实车现象，按 OK 直达对应调节项。 */
@@ -175,6 +187,7 @@ typedef struct {
     uint16_t race_rpm_lap2;                            /* 菜单设定的第二圈比赛转速，rpm */
     TrackCurveParams curve;                            /* 转向限幅参数，发车时拷进 TrackState */
     TrackNavParams nav;                                /* 角速度Kd与航向/横向参数，运行时拷进 TrackState */
+    TrackRingParams ring;                              /* 环岛 RUNNING->OUT 专用 PID 与目标转速 */
     uint8_t curve_enable;                              /* 曲率滤波开关，发车时拷进 TrackState */
     CarParamsStatus params_status;                     /* 最近一次保存结果 */
 } MenuState;
@@ -185,7 +198,7 @@ typedef struct {
     StartCondition start;
     uint8_t state, fault, motion, lap, phase, fresh, degraded; /* 整车/赛段/视觉状态 */
     uint8_t zebra_cross_count;                                 /* 斑马线完全过线计数 */
-    uint8_t zebra_active, sudoku_zone_active, obs_approach, bypass_stage; /* 斑马线/数独区限速/路障预减速/绕障子阶段 */
+    uint8_t zebra_active, sudoku_zone_active, ring_active, obs_approach, bypass_stage; /* 斑马线/数独区限速/环岛中/路障预减速/绕障子阶段 */
     uint8_t fault_derate;                                      /* 1=当前处于故障降额（参考轮速 90%） */
     uint8_t imu_present, gyro_ok;                              /* 陀螺在位/数据新鲜 */
     uint16_t samples;                                          /* 零偏标定已采样本数 */

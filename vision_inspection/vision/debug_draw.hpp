@@ -352,6 +352,19 @@ inline cv::Mat composeSimDashboard(const cv::Mat& povFrame,
         cv::rectangle(leftRoi, pill, cv::Scalar(80, 240, 255), 2);
         cv::putText(leftRoi, capTxt, cv::Point(pill.x + 8, pill.y + 18),
                     cv::FONT_HERSHEY_SIMPLEX, 0.45, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+    } else if (t.wire.element == vision_link::Element::Ring) {
+        const cv::Rect pill(kLeftW - 220, 8, 212, 26);
+        cv::rectangle(leftRoi, pill, cv::Scalar(160, 80, 15), cv::FILLED);
+        cv::rectangle(leftRoi, pill, cv::Scalar(255, 215, 70), 2);
+        cv::putText(leftRoi, cv::format("RING PID/RPM | %s", bird::ringStateName(t.ring)),
+                    cv::Point(pill.x + 8, pill.y + 18),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.44, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+    } else if (t.pathName.find("YELLOW_BEZIER_VEDGE") != std::string::npos) {
+        const cv::Rect pill(kLeftW - 216, 8, 208, 26);
+        cv::rectangle(leftRoi, pill, cv::Scalar(18, 125, 165), cv::FILLED);
+        cv::rectangle(leftRoi, pill, cv::Scalar(60, 230, 255), 2);
+        cv::putText(leftRoi, "MEM-YEL COORD ACTIVE", cv::Point(pill.x + 8, pill.y + 18),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.44, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
     }
 
     // ---- 3. 右上 360x252 鸟瞰 IPM + 虚拟车道（放大聚焦车前关键区）----

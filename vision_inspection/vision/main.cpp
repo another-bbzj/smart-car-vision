@@ -29,6 +29,7 @@ struct Arguments {
     TrackMode mode = TrackMode::Hsv;
     cv::Point2f vehiclePoint{config::kVehicleX, config::kVehicleY};
     float lookaheadPx = config::kLookahead; // --lookahead 覆盖；单位鸟瞰像素。
+    float ringLookaheadPx = 95.f; // --ring-lookahead 覆盖；环岛进/跑/出专用近预瞄，防弦割内切。
     int obstacleEvery = 1; // --obstacle-every：路障检测帧间隔，>1 时按跳帧省算力。
     bool enableObstacle = false; // 路障检测默认关闭；--obstacle 打开。
     bool yellowBezierSteer = false; // --yellow-bezier-steer：视觉直接用三阶贝塞尔绕障中线输出曲率。
@@ -72,6 +73,7 @@ void usage() {
         "  --config FILE         HSV thresholds (otherwise built-in defaults)\n"
         "  --vehicle-point X Y   vehicle reference in bird-view pixels (default 320 513)\n"
         "  --lookahead PX        preview distance in bird-view pixels (default 120)\n"
+        "  --ring-lookahead PX   closer preview distance inside roundabouts (default 95, clamped <= --lookahead)\n"
         "  --obstacle-every N    run colour obstacle detection every Nth frame (default off)\n"
         "  --obstacle           enable colour obstacle detection (default OFF)\n"
         "  --no-obstacle        keep colour obstacle detection off\n"
@@ -153,6 +155,12 @@ Arguments parse(int argc, char** argv) {
             if (!(px > 10.f && px < 460.f))
                 throw std::invalid_argument("--lookahead must be within (10, 460) bird-view pixels");
             a.lookaheadPx = px;
+        }
+        else if (key == "--ring-lookahead") {
+            const float px = vehicleCoordinate(value());
+            if (!(px > 10.f && px < 460.f))
+                throw std::invalid_argument("--ring-lookahead must be within (10, 460) bird-view pixels");
+            a.ringLookaheadPx = px;
         }
         else if (key == "--obstacle-every") { a.enableObstacle = true; a.obstacleEvery = integer(value(), "--obstacle-every", 1); }
         else if (key == "--obstacle") a.enableObstacle = true;
@@ -256,6 +264,7 @@ int main(int argc, char** argv) {
         options.mode = args.mode;
         options.vehiclePoint = args.vehiclePoint;
         options.lookaheadPx = args.lookaheadPx;
+        options.ringLookaheadPx = args.ringLookaheadPx;
         options.obstacleEvery = args.obstacleEvery;
         options.enableObstacle = args.enableObstacle;
         options.yellowBezierSteer = args.yellowBezierSteer;
@@ -265,7 +274,8 @@ int main(int argc, char** argv) {
                       << " yellow_bezier_steer=" << (args.yellowBezierSteer ? "on" : "off") << '\n';
         if (args.status)
             std::cout << "[vision] vehicle_point_px=" << args.vehiclePoint.x << ',' << args.vehiclePoint.y
-                      << " lookahead_px=" << args.lookaheadPx << '\n';
+                      << " lookahead_px=" << args.lookaheadPx
+                      << " ring_lookahead_px=" << args.ringLookaheadPx << '\n';
         // 没有窗口订阅、--show 或输出图目录时跳过诊断绘图，保留数值处理结果。
         options.renderDiagnostics = args.show || !args.output.empty();
         options.curvature.enabled = args.publishCurvature;

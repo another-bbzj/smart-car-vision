@@ -387,17 +387,50 @@ static void gap_requires_full_distance_and_consecutive_road_frames(void)
 {
     TrackState r;
     CarVisionObservation o = {0};
+    TrackDrive cmd;
     uint32_t now = 0U;
-    Track_Start(&r);
+
+    /* 1. 转弯没转过去（大曲率 / 大角速度）即使连续收到 5 帧 GAP 也绝不误判成断路！ */
+    Track_StartWithRpm(&r, 300.0f);
     o.confidence = 0.9f;
     o.valid_mask = VISION_CURVATURE_VALID;
-    Track_Step(&r, &o, 0.11f, 0.11f, 0.005f, 0, 0, 0, now += 5U);
-
-    ++o.sequence;
+    o.curvature_inv_m = 1.8f;
+    o.sequence = 1U;
+    (void)Track_Step(&r, &o, 0.30f, 0.30f, 0.005f, 1.5f, 1, 0, now += 5U);
+    assert(r.straight_m == 0.0f);
     o.element = VISION_ELEMENT_GAP;
     o.valid_mask = 0U;
-    Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 0, now += 5U);
+    for (unsigned i = 0; i < 5U; ++i)
+    {
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 1.5f, 1, 0, now += 20U);
+        assert(r.phase == TRACK_SEGMENT_TRACK);
+    }
+
+    /* 2. 正常直道跑满 TRACK_GAP_MIN_STRAIGHT_M (0.25 m) 后，需连续 3 帧 GAP 才进入断路，且不减速。 */
+    now = 0U;
+    Track_StartWithRpm(&r, 300.0f);
+    o = (CarVisionObservation){0};
+    o.confidence = 0.9f;
+    o.valid_mask = VISION_CURVATURE_VALID;
+    o.curvature_inv_m = 0.0f;
+    o.sequence = 1U;
+    (void)Track_Step(&r, &o, 0.30f, 0.30f, 0.005f, 0.0f, 1, 0, now += 5U);
+    assert(r.straight_m >= TRACK_GAP_MIN_STRAIGHT_M);
+
+    o.element = VISION_ELEMENT_GAP;
+    o.valid_mask = 0U;
+    ++o.sequence;
+    (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 1, 0, now += 20U);
+    assert(r.phase == TRACK_SEGMENT_TRACK && r.gap_frames == 1U);
+    ++o.sequence;
+    (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 1, 0, now += 20U);
+    assert(r.phase == TRACK_SEGMENT_TRACK && r.gap_frames == 2U);
+    ++o.sequence;
+    cmd = Track_Step(&r, &o, 0, 0, 0.005f, 0, 1, 0, now += 20U);
     assert(r.phase == TRACK_SEGMENT_GAP);
+    /* 断路不主动降到 0.22 m/s，保持当前圈巡航转速 300 rpm。 */
+    assert(fabsf(cmd.target_rpm - 300.0f) < 1.5f);
     assert(Track_Step(&r, &o, 0.4f, 0.42f, 0.005f, 0, 0, 0, now += 5U).turn_pwm < 0.0f);
 
     o.element = VISION_ELEMENT_NONE;
@@ -427,6 +460,75 @@ static void gap_requires_full_distance_and_consecutive_road_frames(void)
         Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 0, now += 5U);
         assert(r.phase == (i < 2U ? TRACK_SEGMENT_GAP : TRACK_SEGMENT_TRACK));
     }
+}
+
+/* 环岛 RUNNING -> OUT 专用 PID 与目标转速：进入环岛后自动切入设定转速与增益，出环超时自动恢复巡航。 */
+static void ring_pid_and_rpm_active_during_running_to_out(void)
+{
+    TrackState r;
+    TrackRingParams rp;
+    CarVisionObservation o = {0};
+    TrackDrive cmd_norm, cmd_ring;
+    unsigned i;
+
+    Track_StartWithRpm(&r, 320.0f);
+    Track_RingDefaults(&rp);
+    rp.rpm = 180U;
+    rp.yaw_kp_x100 = 1200U; /* 12.00 vs normal 6.00 */
+    rp.k_psi_x100 = 600U;   /* 6.00 vs normal 3.20 */
+    rp.k_y_x100 = 500U;     /* 5.00 vs normal 2.80 */
+    Track_SetRingParams(&r, &rp);
+
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
+                   VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID;
+    o.confidence = 0.95f;
+    o.element = VISION_ELEMENT_NONE;
+    o.curvature_inv_m = 0.0f;
+    o.track_curvature_inv_m = 0.0f;
+    o.lateral_m = 0.0f;
+    o.heading_rad = 0.0f;
+    o.sequence = 1U;
+    for (i = 0U; i < 20U; ++i)
+    {
+        ++o.sequence;
+        cmd_norm = Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, i * 5U);
+    }
+    assert(r.ring_active == 0U && fabsf(cmd_norm.target_rpm - 320.0f) < 2.0f);
+
+    /* 比较相同误差下普通 PID 与环岛 PID 输出：环岛专用增益输出更强纠偏差速 PWM，转速切到 180 rpm。 */
+    o.lateral_m = 0.05f;
+    o.heading_rad = 0.15f;
+    ++o.sequence;
+    cmd_norm = Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 120U);
+
+    o.element = VISION_ELEMENT_RING;
+    ++o.sequence;
+    cmd_ring = Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 125U);
+    assert(r.ring_active == 1U);
+    assert(fabsf(cmd_ring.turn_pwm) > fabsf(cmd_norm.turn_pwm) + 200.0f);
+
+    o.lateral_m = 0.0f;
+    o.heading_rad = 0.0f;
+    for (i = 0U; i < 120U; ++i)
+    {
+        ++o.sequence;
+        cmd_ring = Track_Step(&r, &o, 0.003f, 0.003f, 0.005f, 0.0f, 1, 0, 130U + i * 5U);
+    }
+    assert(r.ring_active == 1U && fabsf(cmd_ring.target_rpm - 180.0f) < 2.0f);
+
+    /* 短暂丢环岛标志 100 ms (< TRACK_RING_HOLD_MS=220 ms) 保持环岛模式不抖动。 */
+    o.element = VISION_ELEMENT_NONE;
+    ++o.sequence;
+    (void)Track_Step(&r, &o, 0.003f, 0.003f, 0.005f, 0.0f, 1, 0, 825U);
+    assert(r.ring_active == 1U);
+
+    /* 出环超过 TRACK_RING_HOLD_MS (220 ms) 自动退出环岛模式并加速恢复 320 rpm。 */
+    for (i = 0U; i < 120U; ++i)
+    {
+        ++o.sequence;
+        cmd_norm = Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 1000U + i * 5U);
+    }
+    assert(r.ring_active == 0U && cmd_norm.target_rpm > 280.0f);
 }
 
 static void estimated_curvature_hold(void)
@@ -1266,6 +1368,7 @@ int main(void)
     zebra_signal_deceleration_and_lap_count();
     precise_yellow_and_red_obstacles();
     gap_requires_full_distance_and_consecutive_road_frames();
+    ring_pid_and_rpm_active_during_running_to_out();
     pure_stanley_without_curvature();
     yellow_confirmation();
     fault_reason_period();

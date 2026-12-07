@@ -483,9 +483,40 @@ int main(void)
     press(&menu,&car,KEY_BACK,START_READY);
     assert(menu.depth == 1 && menu.group == MENU_LOOP && menu.item[MENU_LOOP] == 2);
 
-    /* 闭环 -> 排错速查：UP/DOWN 翻 7 类卡片，OK 一键直达对应参数编辑页。 */
+    /* 闭环 -> 环岛PID与转速（第 3 项）：可在线调节环岛目标转速、角速度 Kp/Ki/Kd 与航向/横向 Kpsi/Ky。 */
     press(&menu,&car,KEY_DOWN,START_READY);
     assert(menu.item[MENU_LOOP] == 3);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.group == MENU_RING && menu.depth == 1 && menu.parent == MENU_LOOP);
+    assert(menu.item[MENU_RING] == RING_ITEM_RPM);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.depth == 2 && menu.candidate == TRACK_RING_DEFAULT_RPM);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.candidate == TRACK_RING_DEFAULT_RPM - TRACK_RPM_STEP_FINE);
+    press(&menu,&car,KEY_BACK,START_READY);
+    assert(menu.ring.rpm == TRACK_RING_DEFAULT_RPM); /* BACK 丢弃 */
+    press(&menu,&car,KEY_OK,START_READY);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    car.state = CAR_RUN;
+    press(&menu,&car,KEY_OK,START_STOP_FIRST);
+    assert(menu.ring.rpm == TRACK_RING_DEFAULT_RPM); /* 运行中不允许应用 */
+    car.state = CAR_STOP;
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.ring.rpm == TRACK_RING_DEFAULT_RPM - TRACK_RPM_STEP_FINE);
+    press(&menu,&car,KEY_BACK,START_READY);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.item[MENU_RING] == RING_ITEM_YAW_KP);
+    press(&menu,&car,KEY_OK,START_READY);
+    press(&menu,&car,KEY_UP,START_READY);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.ring.yaw_kp_x100 == (unsigned)(TRACK_YAW_KP * 100.0f + 0.5f) + 10U);
+    press(&menu,&car,KEY_BACK,START_READY);
+    press(&menu,&car,KEY_BACK,START_READY);
+    assert(menu.depth == 1 && menu.group == MENU_LOOP && menu.item[MENU_LOOP] == 3);
+
+    /* 闭环 -> 排错速查（第 4 项）：UP/DOWN 翻 7 类卡片，OK 一键直达对应参数编辑页。 */
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.item[MENU_LOOP] == 4);
     press(&menu,&car,KEY_OK,START_READY);
     assert(menu.group == MENU_GUIDE && menu.depth == 1 && menu.parent == MENU_LOOP);
     assert(menu.item[MENU_GUIDE] == GUIDE_ITEM_HF_SHAKE);

@@ -236,6 +236,65 @@ int main() {
                 check(refSet && !anySpasmSide && maxDriftK < 0.02f,
                       "standalone bench stationary yellow bypass (no speed telemetry) also has zero spasm/reset");
             }
+
+            // 7. 记住黄色障碍坐标抗丢失测试（复现实车：看到黄障 5 帧后突然看不到黄障，画面变成干净双边线，
+            //    持续 >1.5 s 期间紫线必须始终坚持绕过记住的黄障坐标，绝不直接回退到双边中线，直到物理越障清尾！）：
+            {
+                const auto cleanDualRoad = makeTrackFrame({0, 0}, 0, cv::Scalar(240, 240, 240));
+                ProcessOptions memOpt;
+                memOpt.mode = TrackMode::Hsv;
+                memOpt.enableObstacle = true;
+                memOpt.yellowBezierSteer = true;
+                memOpt.renderDiagnostics = false;
+                memOpt.curvature.enabled = true;
+                memOpt.vehiclePoint = {285.f, 510.f};
+                memOpt.lookaheadPx = 135.f;
+                memOpt.ringSpeedKnown = true;
+                memOpt.ringSpeedMps = 0.25f;
+                memOpt.frameDtSec = 0.030f;
+                resetVisionState();
+                FrameResult mr;
+                for (int f = 0; f < 5; ++f) mr = img_handle(yellowFrame, false, memOpt);
+                check(mr.selectedSide == std::string("YELLOW_BEZIER_LEFT") && mr.yellowBypass.valid,
+                      "yellow obstacle commits and remembers road coordinate");
+
+                // 突然完全丢失黄障（变成双边白线），以 0.25 m/s 持续推进 50 帧（1.5 秒，走 0.375 m < sEndM）：
+                // 每一帧都必须维持绕障紫线（YELLOW_BEZIER_VEDGE_L），绝不允许回退成双边中线！
+                bool droppedPrematurely = false;
+                for (int f = 0; f < 50; ++f) {
+                    mr = img_handle(cleanDualRoad, false, memOpt);
+                    if (mr.selectedSide != std::string("YELLOW_BEZIER_VEDGE_L") || !mr.yellowBypass.valid) {
+                        droppedPrematurely = true;
+                        break;
+                    }
+                }
+                check(!droppedPrematurely,
+                      "remembered yellow obstacle keeps purple bypass curve alive >1.5s even when dual white edges reappear");
+
+                // 加速走完整个清尾 + 回切距离（sEndM ~ 1.1 m）后，自然退出绕障并恢复普通双边循迹。
+                memOpt.ringSpeedMps = 0.90f;
+                for (int f = 0; f < 60; ++f) mr = img_handle(cleanDualRoad, false, memOpt);
+                check(mr.selectedSide != std::string("YELLOW_BEZIER_VEDGE_L") &&
+                      mr.selectedSide != std::string("YELLOW_BEZIER_LEFT") && mr.seedFound,
+                      "remembered yellow bypass cleanly hands back to dual-edge centerline once physically cleared");
+
+                // 同样验证无 F407 速度遥测（ringSpeedKnown=false）时，丢失黄障 >1.2 s 也不会提前消失！
+                memOpt.ringSpeedKnown = false;
+                memOpt.ringSpeedMps = 0.f;
+                memOpt.frameDtSec = 0.030f;
+                resetVisionState();
+                for (int f = 0; f < 5; ++f) mr = img_handle(yellowFrame, false, memOpt);
+                bool droppedNoSpeed = false;
+                for (int f = 0; f < 42; ++f) {
+                    mr = img_handle(cleanDualRoad, false, memOpt);
+                    if (mr.selectedSide != std::string("YELLOW_BEZIER_VEDGE_L") || !mr.yellowBypass.valid) {
+                        droppedNoSpeed = true;
+                        break;
+                    }
+                }
+                check(!droppedNoSpeed,
+                      "standalone yellow obstacle memory (no speed telemetry) persists >1.26s after yellow drops out");
+            }
         }
         std::cout << "All obstacle tests passed. Color thresholds need venue calibration.\n";
         return 0;

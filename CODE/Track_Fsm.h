@@ -30,6 +30,15 @@
 #define TRACK_LAP_M                     55.061f  /* 单圈赛道长度，米 */
 #define TRACK_GAP_ENTRY_M               0.0f     /* 断路入口里程；0=完全由视觉判定 */
 #define TRACK_GAP_LENGTH_M              1.60f    /* 自断路入口起允许接回白路的最小里程 */
+#define TRACK_GAP_CONFIRM_FRAMES        3U       /* 断路连续确认帧数，防单帧/转弯丢线误触发 */
+#define TRACK_GAP_CONFIRM_TIMEOUT_MS    250U     /* 断路确认窗口超时，毫秒 */
+#define TRACK_GAP_MIN_STRAIGHT_M        0.25f    /* 视觉断路入口前必须先稳走直道长度，米 */
+#define TRACK_GAP_STRAIGHT_CURVE_MAX    0.85f    /* 判定为直道的最大实测曲率，1/m（弯道不累加直道里程） */
+#define TRACK_GAP_MAX_ENTRY_CURVE       0.90f    /* 触发断路时允许的最大当前曲率，1/m */
+#define TRACK_GAP_MAX_ENTRY_GYRO        0.85f    /* 触发断路时允许的最大陀螺角速度，rad/s */
+#define TRACK_GAP_SPEED_MPS             0.0f     /* 断路限速上限，m/s；0=不减速，按当前圈巡航转速直行 */
+#define TRACK_RING_DEFAULT_RPM          220U     /* 环岛 RUNNING->OUT 默认目标转速，rpm */
+#define TRACK_RING_HOLD_MS              220U     /* 环岛标志短时丢帧保持时间，毫秒 */
 #define TRACK_FINISH_M                  (2.0f * TRACK_LAP_M) /* 终点里程：两圈 */
 #define TRACK_START_LAP                 1U       /* 默认起步圈数：1=正常两圈；2=直接调试第二圈 */
 
@@ -288,6 +297,16 @@ typedef struct {
     uint8_t  reserved;        /* 对齐保留字节，固定为 0，防 memcmp 比较未初始化填充字节 */
 } TrackNavParams;
 
+/* 环岛专用 PID 与目标转速参数（视觉进入 RUNNING 到出环 OUT 期间自动生效，菜单可在线调节）。 */
+typedef struct {
+    uint16_t rpm;          /* 环岛目标转速，rpm (TRACK_MIN_RPM..TRACK_MAX_RPM) */
+    uint16_t yaw_kp_x100;  /* 环岛角速度环比例 Kp ×100 (0..2000 -> 0..20.00) */
+    uint16_t yaw_ki_x100;  /* 环岛角速度环积分 Ki ×100 (0..50000 -> 0..500.00) */
+    uint16_t gyro_kd_x100; /* 环岛陀螺微分阻尼 Kd ×100 (0..10000 -> 0..100.00) */
+    uint16_t k_psi_x100;   /* 环岛航向增益 Kpsi ×100 (0..2000 -> 0..20.00) */
+    uint16_t k_y_x100;     /* 环岛横向增益 Ky ×100 (0..1500 -> 0..15.00) */
+} TrackRingParams;
+
 /* 赛段枚举，顺序参与菜单显示与遥测，不可随意改。 */
 typedef enum {
     TRACK_SEGMENT_TRACK,     /* 0：正常巡线 */
@@ -340,11 +359,13 @@ typedef struct {
     uint32_t entered_ms, still_ms, last_road_ms, last_curve_ms;
     uint32_t last_yellow_ms, last_red_ms;
     uint32_t last_zebra_ms, zebra_last_active_ms;
+    uint32_t last_ring_ms, last_gap_ms;
     uint16_t last_sequence;
     uint8_t lap, clear_frames, held_element, have_sequence, timing_stop;
     uint8_t yellow_frames, yellow_approach_frames;
     uint8_t red_frames, red_approach_frames;
     uint8_t zebra_frames, zebra_active, zebra_latched;
+    uint8_t ring_active, gap_frames;
     uint8_t bypass_stage, obs_approach;
     uint8_t degraded, have_curve, have_step_time;
     float yellow_dist_m;        /* 滤波后的黄障距离估计，m */
@@ -365,6 +386,7 @@ typedef struct {
     /* 转向限幅与陀螺角速度直出差速 PWM 状态 */
     TrackCurveParams curve;     /* 仅使用 curve_limit_milli / omega_limit_milli */
     TrackNavParams nav;         /* 陀螺阻尼 Kd + 航向与横向环运行时可调参数 */
+    TrackRingParams ring;       /* 环岛 RUNNING->OUT 专用 PID 与目标转速参数 */
     float curve_pp;             /* 视觉纯跟踪曲率原值，1/m（遥测） */
     float curve_target;         /* 硬限幅后的直通曲率，1/m */
     float curve_cmd;            /* 与 curve_target 一致（无滤波延迟） */
@@ -452,6 +474,19 @@ static inline void Track_NavDefaults(TrackNavParams *p)
 }
 
 void Track_SetNavParams(TrackState *r, const TrackNavParams *p);
+
+static inline void Track_RingDefaults(TrackRingParams *p)
+{
+    if (!p) return;
+    p->rpm = TRACK_RING_DEFAULT_RPM;
+    p->yaw_kp_x100 = (uint16_t)(TRACK_YAW_KP * 100.0f + 0.5f);
+    p->yaw_ki_x100 = (uint16_t)(TRACK_YAW_KI * 100.0f + 0.5f);
+    p->gyro_kd_x100 = (uint16_t)(TRACK_GYRO_KD_PWM * 100.0f + 0.5f);
+    p->k_psi_x100 = (uint16_t)(TRACK_STANLEY_K_PSI * 100.0f + 0.5f);
+    p->k_y_x100 = (uint16_t)(TRACK_STANLEY_K_Y * 100.0f + 0.5f);
+}
+
+void Track_SetRingParams(TrackState *r, const TrackRingParams *p);
 float Track_ClampRpm(float target_rpm);
 
 TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o, float left_m, float right_m, float dt, float gyro, uint8_t gyro_ok, uint8_t stationary, uint32_t now_ms);

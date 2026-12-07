@@ -62,6 +62,22 @@ static void ensure_nav_init(TrackState *r)
     }
 }
 
+static void ensure_ring_init(TrackState *r)
+{
+    if (r->ring.rpm == 0U)
+    {
+        Track_RingDefaults(&r->ring);
+    }
+}
+
+static float active_lap_speed_mps(const TrackState *r)
+{
+    float active_rpm = (r->lap >= 2U && isfinite(r->target_rpm_lap2) && r->target_rpm_lap2 > 0.0f)
+                     ? r->target_rpm_lap2 : r->target_rpm;
+    return (isfinite(active_rpm) && active_rpm > 0.0f)
+         ? TRACK_RPM_TO_MPS(Track_ClampRpm(active_rpm)) : 0.55f;
+}
+
 static float curve_limit_inv_m(const TrackState *r)
 {
     const uint16_t milli = r->curve.curve_limit_milli;
@@ -149,6 +165,7 @@ void Track_Start(TrackState *r)
     r->zebra_last_dist = -100.0f;
     Track_CurveDefaults(&r->curve);
     Track_NavDefaults(&r->nav);
+    Track_RingDefaults(&r->ring);
     r->yaw_kp = TRACK_YAW_KP;
     r->yaw_ki = TRACK_YAW_KI;
     r->yaw_enable = 1U;
@@ -181,6 +198,24 @@ void Track_SetNavParams(TrackState *r, const TrackNavParams *p)
     else r->nav.err_slow_pct = 100U;
     r->nav.curve_min_v_x100  = clamp_u16(p->curve_min_v_x100 ? p->curve_min_v_x100 : 20U, 20U, 95U);
     r->nav.pure_stanley_enable = p->pure_stanley_enable ? 1U : 0U;
+}
+
+void Track_SetRingParams(TrackState *r, const TrackRingParams *p)
+{
+    uint16_t rpm_hi;
+    if (!r || !p) return;
+    if (p->rpm == 0U)
+    {
+        Track_RingDefaults(&r->ring);
+        return;
+    }
+    rpm_hi = (uint16_t)fminf((float)TRACK_MAX_RPM, BOARD_RPM_LIMIT);
+    r->ring.rpm          = clamp_u16(p->rpm, (uint16_t)TRACK_MIN_RPM, rpm_hi);
+    r->ring.yaw_kp_x100  = clamp_u16(p->yaw_kp_x100, 0U, 2000U);
+    r->ring.yaw_ki_x100  = clamp_u16(p->yaw_ki_x100, 0U, 50000U);
+    r->ring.gyro_kd_x100 = clamp_u16(p->gyro_kd_x100, 0U, 10000U);
+    r->ring.k_psi_x100   = clamp_u16(p->k_psi_x100, 0U, 2000U);
+    r->ring.k_y_x100     = clamp_u16(p->k_y_x100, 0U, 1500U);
 }
 
 void Track_SetCurveParams(TrackState *r, const TrackCurveParams *p)
@@ -240,6 +275,7 @@ static void enter(TrackState *r, TrackPhase phase, uint32_t now)
     r->last_road_ms = now;
     r->last_curve_ms = now;
     r->clear_frames = 0U;
+    r->gap_frames = 0U;
     r->bypass_stage = TRACK_BYPASS_NONE;
     r->obs_approach = TRACK_APPROACH_NONE;
     r->anchor_valid = 0U;
@@ -296,10 +332,20 @@ static float gyro_turn_pwm(TrackState *r, float ref_raw, float gyro,
     r->gyro_deriv += d_alpha * (raw_d - r->gyro_deriv);
 
     ensure_nav_init(r);
-    kp_pwm = r->yaw_kp * TRACK_GYRO_PWM_SCALE;
-    ki_pwm = r->yaw_ki * TRACK_GYRO_PWM_SCALE;
+    ensure_ring_init(r);
+    if (r->ring_active)
+    {
+        kp_pwm = ((float)r->ring.yaw_kp_x100 * 0.01f) * TRACK_GYRO_PWM_SCALE;
+        ki_pwm = ((float)r->ring.yaw_ki_x100 * 0.01f) * TRACK_GYRO_PWM_SCALE;
+        d_term = -((float)r->ring.gyro_kd_x100 * 0.01f) * r->gyro_deriv;
+    }
+    else
+    {
+        kp_pwm = r->yaw_kp * TRACK_GYRO_PWM_SCALE;
+        ki_pwm = r->yaw_ki * TRACK_GYRO_PWM_SCALE;
+        d_term = -((float)r->nav.gyro_kd_x100 * 0.01f) * r->gyro_deriv;
+    }
     p_term = kp_pwm * e;
-    d_term = -((float)r->nav.gyro_kd_x100 * 0.01f) * r->gyro_deriv;
     integ = limit(r->yaw_integral + ki_pwm * e * dt, TRACK_GYRO_I_LIMIT_PWM);
 
     raw_pwm = pwm_ff + p_term + integ + d_term;
@@ -385,6 +431,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         return stop;
     }
     ensure_nav_init(r);
+    ensure_ring_init(r);
     pure_stanley = r->nav.pure_stanley_enable ? 1 : 0;
 
     /* 航向融合：陀螺短时更可信（85%），轮速差在丢陀螺时兜底（15%）。 */
@@ -479,6 +526,8 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         r->last_yellow_ms = now;
         r->last_red_ms = now;
         r->last_zebra_ms = now;
+        r->last_ring_ms = now;
+        r->last_gap_ms = now;
     }
     new_frame = 0;
     road = 0;
@@ -613,6 +662,11 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                 r->last_road_ms = now;
             }
         }
+        if (new_frame && o->element == VISION_ELEMENT_RING)
+        {
+            r->ring_active = 1U;
+            r->last_ring_ms = now;
+        }
         if (new_frame && r->held_element != 0U && o->element != r->held_element)
         {
             float rearm_m = (r->held_element == VISION_ELEMENT_RED)
@@ -625,6 +679,10 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     }
 
     r->degraded = 0U;
+    if (r->ring_active && (uint32_t)(now - r->last_ring_ms) > TRACK_RING_HOLD_MS)
+    {
+        r->ring_active = 0U;
+    }
 
     /* ---- 斑马线信号确认、视觉过线计圈与低速窗口保持 ---- */
     if (r->phase == TRACK_SEGMENT_TRACK && o && new_frame)
@@ -804,10 +862,35 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             }
         }
 
-        if (new_frame && !road && !r->zebra_active &&
-            o && o->element == VISION_ELEMENT_GAP && in_window &&
+        if (r->gap_frames > 0U &&
+            (uint32_t)(now - r->last_gap_ms) > TRACK_GAP_CONFIRM_TIMEOUT_MS)
+        {
+            r->gap_frames = 0U;
+        }
+        if (o && new_frame)
+        {
+            int gap_straight_ok = (!r->have_curve || fabsf(r->last_curve) < TRACK_GAP_MAX_ENTRY_CURVE) &&
+                                  (!gyro_ok || !isfinite(gyro) || fabsf(gyro) < TRACK_GAP_MAX_ENTRY_GYRO);
+            int gap_seen = !road && !r->zebra_active && !r->ring_active &&
+                           o->element == VISION_ELEMENT_GAP && gap_straight_ok;
+            if (gap_seen)
+            {
+                if ((uint32_t)(now - r->last_gap_ms) > TRACK_GAP_CONFIRM_TIMEOUT_MS)
+                {
+                    r->gap_frames = 0U;
+                }
+                r->last_gap_ms = now;
+                if (r->gap_frames < 0xFFU) r->gap_frames++;
+            }
+            else
+            {
+                r->gap_frames = 0U;
+            }
+        }
+
+        if (r->gap_frames >= TRACK_GAP_CONFIRM_FRAMES && in_window &&
             r->distance - r->last_gap > TRACK_LAP_M * 0.75f &&
-            (TRACK_GAP_ENTRY_M > 0.0f || r->straight_m >= 0.10f))
+            (TRACK_GAP_ENTRY_M > 0.0f || r->straight_m >= TRACK_GAP_MIN_STRAIGHT_M))
         {
             enter(r, TRACK_SEGMENT_GAP, now);
             r->last_gap = r->distance;
@@ -894,10 +977,10 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
 
     heading = r->yaw - r->entry_yaw;
 
-    /* ---- GAP 段：盲走航向保持，复用同一套陀螺角速度直出差速 PWM ---- */
+    /* ---- GAP 段：盲走航向保持，复用同一套陀螺角速度直出差速 PWM（默认保持巡航不减速） ---- */
     if (r->phase == TRACK_SEGMENT_GAP)
     {
-        if (s > 1.95f || now - r->entered_ms > 12500U)
+        if (s > 2.20f || now - r->entered_ms > 12500U)
         {
             r->fault_reason = TRACK_FAULT_GAP;
             r->phase = TRACK_SEGMENT_FAULT;
@@ -915,7 +998,12 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         }
         if (r->clear_frames < 3U)
         {
-            return make_drive(r, 0.22f, limit(-3.0f * heading, 1.2f), gyro, gyro_ok, dt);
+            float gap_v = active_lap_speed_mps(r);
+            if (TRACK_GAP_SPEED_MPS > 0.0f && TRACK_GAP_SPEED_MPS < gap_v)
+            {
+                gap_v = TRACK_GAP_SPEED_MPS;
+            }
+            return make_drive(r, gap_v, limit(-3.5f * heading, 1.8f), gyro, gyro_ok, dt);
         }
         r->phase = TRACK_SEGMENT_TRACK;
         r->straight_m = 0.0f;
@@ -1064,19 +1152,21 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
 #endif
     if (pure_stanley)
     {
-        r->straight_m = (r->est_pose_valid && fabsf(r->est_heading_rad) < 0.30f)
+        r->straight_m = (r->est_pose_valid && fabsf(r->est_heading_rad) < 0.22f &&
+                         (!gyro_ok || !isfinite(gyro) || fabsf(gyro) < TRACK_GAP_MAX_ENTRY_GYRO))
                       ? (r->straight_m + fmaxf(0.0f, ds)) : 0.0f;
     }
     else
     {
-        r->straight_m = fabsf(r->last_measured_curve) < 1.75f ? r->straight_m + fmaxf(0.0f, ds) : 0.0f;
+        r->straight_m = (fabsf(r->last_measured_curve) < TRACK_GAP_STRAIGHT_CURVE_MAX &&
+                         (!gyro_ok || !isfinite(gyro) || fabsf(gyro) < TRACK_GAP_MAX_ENTRY_GYRO))
+                      ? (r->straight_m + fmaxf(0.0f, ds)) : 0.0f;
     }
 
+    v_target = active_lap_speed_mps(r);
+    if (r->ring_active && r->ring.rpm > 0U)
     {
-        float active_rpm = (r->lap >= 2U && isfinite(r->target_rpm_lap2) && r->target_rpm_lap2 > 0.0f)
-                         ? r->target_rpm_lap2 : r->target_rpm;
-        v_target = (isfinite(active_rpm) && active_rpm > 0.0f)
-                 ? TRACK_RPM_TO_MPS(Track_ClampRpm(active_rpm)) : 0.55f;
+        v_target = TRACK_RPM_TO_MPS(Track_ClampRpm((float)r->ring.rpm));
     }
     base_v = v_target;
 
@@ -1145,9 +1235,9 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         float accel_up = (float)r->nav.accel_x100 * 0.01f;
         float decel_down = (float)r->nav.decel_x100 * 0.01f;
         float err_scale = (float)r->nav.err_slow_pct * 0.01f;
-        float k_y = (float)r->nav.k_y_x100 * 0.01f;
+        float k_y = (float)(r->ring_active ? r->ring.k_y_x100 : r->nav.k_y_x100) * 0.01f;
         float v0 = (float)r->nav.v0_x100 * 0.01f;
-        float k_psi = (float)r->nav.k_psi_x100 * 0.01f;
+        float k_psi = (float)(r->ring_active ? r->ring.k_psi_x100 : r->nav.k_psi_x100) * 0.01f;
         float v_for_ctrl, v_scale, theta_lat, delta, omega_target = 0.0f;
 
 #if TRACK_ZEBRA_SLOW_ENABLE
@@ -1229,10 +1319,10 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         float accel_up = (float)r->nav.accel_x100 * 0.01f;
         float decel_down = (float)r->nav.decel_x100 * 0.01f;
         float err_scale = (float)r->nav.err_slow_pct * 0.01f;
-        float k_y = (float)r->nav.k_y_x100 * 0.01f;
+        float k_y = (float)(r->ring_active ? r->ring.k_y_x100 : r->nav.k_y_x100) * 0.01f;
         float v0 = (float)r->nav.v0_x100 * 0.01f;
         float ff_gain = (float)r->nav.ff_gain_x100 * 0.01f;
-        float k_psi = (float)r->nav.k_psi_x100 * 0.01f;
+        float k_psi = (float)(r->ring_active ? r->ring.k_psi_x100 : r->nav.k_psi_x100) * 0.01f;
         float v_for_ctrl, theta_lat, angle_err, omega_target;
 
 #if TRACK_ZEBRA_SLOW_ENABLE
