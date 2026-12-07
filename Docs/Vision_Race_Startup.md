@@ -54,6 +54,47 @@ F407 的 STATUS v3 会带回当前圈数。图像端只在 `lap >= 2` 时识别/
 第一圈可省下 ArUco + 36 格识别的 CPU。台架单独测数独时，不要加 `--vision-uart`
 （没有 STATUS 就不门控），或让 F407 用 `TRACK_START_LAP=2` 直接按第二圈起步。
 
+### 60 fps 实跑（你当前调好的参数）
+
+```bash
+v4l2-ctl -d /dev/video0 -c auto_exposure=1 -c exposure_dynamic_framerate=0 \
+  -c exposure_time_absolute=100 -c gain=6
+echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor > /dev/null
+
+sudo nice -n -10 ./vision \
+  --camera 0 --camera-mjpg --camera-fps 60 \
+  --vision-uart /dev/ttyS5 \
+  --publish-curvature \
+  --single-edge-trusted --single-edge-arc-extend \
+  --vehicle-point 285 510 --lookahead 108 \
+  --obstacle-every 2 \
+  --sudoku --sudoku-every 2 --status
+```
+
+**注意：你原来的 60 fps 命令没有 `--sudoku`**，所以数独识别、`element=8`、
+数独区限速都不会启动。加 `--sudoku` 后，异步数独 worker 才会工作（主线程仍跑 60 fps）。
+如果加 `--sudoku` 后帧率掉，先把 `--sudoku-every` 改 3 或 4。
+
+`v4l2-ctl` 的 `auto_exposure=1 + exposure_time_absolute=100` 是**手动 10 ms**，
+不是自动曝光；不要再加 `--camera-exposure`，避免和 v4l2 设置打架。
+画面偏暗/偏亮就调 `exposure_time_absolute` 或 `gain`。
+
+### 数独限速的触发条件
+
+当前行为（`--sudoku` 开启时）：
+
+- 图像端 `lap >= 2` 且 Tag 可见 → 发 `element=8 + 距离`；
+- F407 在 Tag 距离 ≤ `TRACK_SUDOKU_TRIGGER_DIST_M`（2.2 m）时进入数独区，
+  限速 `TRACK_SUDOKU_SPEED_MPS`（0.35 m/s）；
+- **Tag 还在视野里就不断刷新保持窗口**；Tag 消失后再保持
+  `TRACK_SUDOKU_HOLD_DIST_M`（1 m）或 `HOLD_MS`（6 s），保证整个板子通过期间都在低速；
+- 与 GAP/BYPASS/RED 冲突时，赛段限速优先（取更低速度）。
+
+如果想**第一圈也限速**：把 `CODE/Track_Fsm.h` 的 `TRACK_SUDOKU_LAP_MIN` 改成 1，
+并把 `vision_inspection/vision/main.cpp` 里的 `sudokuLapOk` 门控去掉（否则 Pi 第一圈
+根本不识别 Tag，也就不会发 element=8）。代价是第一圈会跑完整数独识别，CPU 占用增加；
+异步 worker 仍在后台，主循迹帧率通常不受影响。
+
 ### 曝光
 
 上面**没有** `--camera-exposure`，即保持相机自动曝光（正常曝光）。
@@ -78,6 +119,26 @@ fps=30 capture_ms=... processing_ms=... sudoku_ms=...
 
 `BOUND` 之前不要发车；F407 发车页应显示“视觉: 已开启”。
 
+## 横向误差 / 航向误差
+
+图像端**现在会输出**：
+
+- `--publish-curvature` 打开曲率观测；
+- `publishPose` 默认 `true`（没加 `--no-pose`），会同时发 TYPE=1：
+  - bit0 `lateralMm`：车体参考点相对选中中线的横向误差，左正；
+  - bit1 `headingMrad`：选中中线在车体处的切向航向误差；
+  - bit5 `trackCurvatureMilli`：赛道局部曲率（TYPE=1 v2）。
+- 姿态来自 `bird::calculateRoadPoseError(selectedCenter, vehiclePoint, metersPerPixel)`，
+  是**车体处的横偏/切向角**，不是 Pure Pursuit 预瞄点的 `lateralError`，两者不能混用。
+- 只有主曲率门禁通过且不是单边估计时才发 pose。`--single-edge-trusted` 把单边帧
+  按实测语义发送（不带 bit4），所以单边帧也会发 pose；`--single-edge-send`（bit4）
+  会抑制 pose。
+- 用 `--status` 看终端里的 `wire_lat_mm` / `wire_hdg_mrad`；没有这两行说明
+  `LateralValid/HeadingValid` 没置位，先查曲率门禁/中线是否有效。
+
+上车前一定用左右各 5 cm 的物理偏移验证 bit0 的符号和 F407 的 `est_lateral_m`
+方向一致，再开纯 Stanley；符号反了会越偏越打。
+
 ## 需要按实车改的编译期常量（CODE/Track_Fsm.h）
 
 | 常量 | 默认 | 用途 |
@@ -87,7 +148,7 @@ fps=30 capture_ms=... processing_ms=... sudoku_ms=...
 | `TRACK_ZEBRA_CROSS_MARGIN_M` | 0.05 | 完全过线余量，米 |
 | `TRACK_ZEBRA_LAP2_RATIO` | 0.90 | 第二/第三次过线的最小圈长比例 |
 | `TRACK_ZEBRA_SLOW_ENABLE` | 0 | 默认 0：斑马线只计圈，不减速 |
-| `TRACK_SUDOKU_TRIGGER_DIST_M` | 1.60 | Tag 距离小于该值进入数独区，米 |
+| `TRACK_SUDOKU_TRIGGER_DIST_M` | 2.20 | Tag 距离小于该值进入数独区，米 |
 | `TRACK_SUDOKU_SPEED_MPS` | 0.35 | 数独区限速，m/s |
 | `TRACK_SUDOKU_HOLD_DIST_M` | 1.00 | 数独区保持低速的里程，米 |
 

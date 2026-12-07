@@ -663,8 +663,10 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         }
 
 #if TRACK_SUDOKU_ZONE_ENABLE
-        /* 第二圈数独区：Tag 可见且进入触发距离时进入低速区；由里程/时间退出。 */
-        if (r->lap >= TRACK_SUDOKU_LAP_MIN && !r->sudoku_zone_active &&
+        /* 数独区：只要 Tag 还在视野里，就不断刷新低速保持窗口；
+         * Tag 消失后再按 TRACK_SUDOKU_HOLD_DIST_M / HOLD_MS 保持一段，
+         * 保证整个数独板通过期间都在限速，而不是进入后固定 1 m 就提前恢复。 */
+        if (r->lap >= TRACK_SUDOKU_LAP_MIN &&
             o->element == VISION_ELEMENT_TAG &&
             (o->valid_mask & VISION_DISTANCE_VALID) &&
             o->distance_m <= TRACK_SUDOKU_TRIGGER_DIST_M)

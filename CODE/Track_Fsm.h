@@ -111,7 +111,7 @@
  * ------------------------------------------------------------------------- */
 #define TRACK_SUDOKU_ZONE_ENABLE        1U       /* 1=启用数独区降速 */
 #define TRACK_SUDOKU_LAP_MIN            2U       /* 只在第二圈及以后生效 */
-#define TRACK_SUDOKU_TRIGGER_DIST_M     1.60f    /* Tag 距离小于该值时进入数独区，米 */
+#define TRACK_SUDOKU_TRIGGER_DIST_M     2.20f    /* Tag 距离小于该值时进入数独区，米（可见即尽早开始降速） */
 #define TRACK_SUDOKU_SPEED_MPS          0.35f    /* 数独区限速，m/s */
 #define TRACK_SUDOKU_HOLD_DIST_M        1.00f    /* 从进入点起保持低速的里程，米 */
 #define TRACK_SUDOKU_HOLD_MS            6000U    /* 数独区低速保持时间上限，毫秒 */
