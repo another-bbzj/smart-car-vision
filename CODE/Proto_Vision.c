@@ -184,6 +184,19 @@ void CarVision_CloseRaceSession(CarVision *v)
 }
 
 /*
+ * 函数名称：CarVision_ClearTiles
+ * 函数功能：只清空四个数独块，保留会话、序号和道路观测。
+ * 参数说明：v —— 视觉解析器对象。
+ * 返回参数：无。
+ * 备注信息：每轮发车时调用，防止上一轮的锁存块带进新比赛。
+ */
+void CarVision_ClearTiles(CarVision *v)
+{
+    if (v == NULL) return;
+    memset(v->tiles, 0, sizeof v->tiles);
+}
+
+/*
  * 函数名称：CarVision_GetCameraStatus
  * 函数功能：取最近的摄像头状态，超过 1 s 没收到状态帧就按未知处理。
  * 参数说明：v      —— 视觉解析器对象；

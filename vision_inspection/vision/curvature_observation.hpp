@@ -15,6 +15,8 @@ struct CurvatureOptions {
     // 允许环岛/十字等元素阶段继续上报曲率。默认关闭（保守策略）；
     // 现场测元素时用 --publish-elements 手动打开。
     bool publishElements = false;
+    // 允许同时发布道路系横向偏差 (bit0)、航向误差 (bit1) 与赛道局部曲率 (bit5, TYPE=1 v2)。
+    bool publishPose = false;
 };
 
 // 将 Pure Pursuit 的右转正曲率转换成 TYPE=1 的左转正、千分之一每米整数。
@@ -49,6 +51,42 @@ inline bool mapCurvature(const control::PurePursuitResult& pp, bool seedFound,
     // 有路障时保留检测分数，避免覆盖颜色可信程度。
     if (observation.element == Element::None) observation.confidence = 1000;
     return true;
+}
+
+// 写入道路 Frenet 位姿误差（左正/逆时针正）与赛道本体曲率（右正转左正，TYPE=1 v2 bit5）。
+// 每次先清除旧 bit0/bit1/bit5，仅在主曲率门禁通过且非单边估计时发布。
+inline void mapRoadPose(bool poseValid, float lateralMeters, float headingRad,
+                        float trackCurvatureInvM, bool trackCurvatureValid,
+                        bool publishedCurvature, bool estimated,
+                        const CurvatureOptions& options, TrackObservation& observation) {
+    observation.validMask &= static_cast<std::uint16_t>(
+        ~(LateralValid | HeadingValid | TrackCurvatureValid));
+    observation.lateralMm = 0;
+    observation.headingMrad = 0;
+    observation.trackCurvatureMilli = 0;
+
+    if (!options.enabled || !options.publishPose || !publishedCurvature || estimated) return;
+
+    if (poseValid && std::isfinite(lateralMeters) && std::isfinite(headingRad)) {
+        const long latMm = std::lround(static_cast<double>(lateralMeters) * 1000.0);
+        const long hdgMrad = std::lround(static_cast<double>(headingRad) * 1000.0);
+        if (latMm >= -1000 && latMm <= 1000) {
+            observation.lateralMm = static_cast<std::int16_t>(latMm);
+            observation.validMask |= LateralValid;
+        }
+        if (hdgMrad >= -3142 && hdgMrad <= 3142) {
+            observation.headingMrad = static_cast<std::int16_t>(hdgMrad);
+            observation.validMask |= HeadingValid;
+        }
+    }
+
+    if (trackCurvatureValid && std::isfinite(trackCurvatureInvM)) {
+        const long tkMilli = std::lround(-static_cast<double>(trackCurvatureInvM) * 1000.0);
+        if (tkMilli >= -20000 && tkMilli <= 20000) {
+            observation.trackCurvatureMilli = static_cast<std::int16_t>(tkMilli);
+            observation.validMask |= TrackCurvatureValid;
+        }
+    }
 }
 
 } // namespace vision_link

@@ -44,4 +44,17 @@ inline PurePursuitResult calculatePurePursuit(const cv::Point2f& vehicle,
     return result;
 }
 
+// 前馈曲率与 Pure Pursuit 曲率混合，含方向冲突保护：
+// PP 已明确转向（|κ| >= 0.15 /m）且前方路径曲率符号相反时，仅采用 PP 避免反打。
+inline float blendCurvature(float ppCurvature, float pathCurvature, float weight) {
+    if (!std::isfinite(ppCurvature)) return 0.f;
+    if (!std::isfinite(pathCurvature)) return ppCurvature;
+    const float w = weight < 0.f ? 0.f : (weight > 1.f ? 1.f : weight);
+    constexpr float kConflictThreshold = 0.15f;
+    if (ppCurvature * pathCurvature < 0.f && std::abs(ppCurvature) >= kConflictThreshold) {
+        return ppCurvature;
+    }
+    return w * pathCurvature + (1.f - w) * ppCurvature;
+}
+
 } // namespace control

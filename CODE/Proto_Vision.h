@@ -213,6 +213,13 @@ void CarVision_Invalidate(CarVision *v);
 void CarVision_CloseRaceSession(CarVision *v);
 
 /**
+ * @brief 只清空四个数独块，保留会话、序号和道路观测。
+ * @param v 解析器对象。
+ * @note 每轮发车时调用：上一轮的已锁存块不能带进新比赛。
+ */
+void CarVision_ClearTiles(CarVision *v);
+
+/**
  * @brief 取摄像头状态；超过 VIS_STATUS_TIMEOUT_MS 没收到状态帧则返回 UNKNOWN。
  * @param v      解析器对象。
  * @param now_ms 当前毫秒时间。

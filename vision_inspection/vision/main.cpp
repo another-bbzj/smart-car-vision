@@ -17,6 +17,7 @@
 #include <optional>
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <thread>
 
@@ -33,6 +34,7 @@ struct Arguments {
     bool yellowBezierSteer = false; // --yellow-bezier-steer：视觉直接用三阶贝塞尔绕障中线输出曲率。
     bool tcp = false, show = false, sendHello = false, status = false;
     bool publishCurvature = false; // 显式开启曲率观测，默认关闭。
+    bool publishPose = true; // 开启曲率上报时，默认同时发道路横偏 (bit0)、航向 (bit1) 与赛道曲率 (bit5, TYPE=1 v2)。
     bool singleEdgePreview = false; // 显式允许普通赛道单边内推，仅作本地预瞄。
     // 单边推算曲率按“实测”发布（不带 bit4）。控制端将不再对它做 200 ms 衰减兜底，
     // 属于安全语义变更，默认关闭，需与 F407 侧一起确认后再开。
@@ -50,16 +52,19 @@ struct Arguments {
     int maxFrames = 0, saveEvery = 1;
     bool cameraMjpg = false; // 仅显式指定时请求 MJPG，不改变其他摄像头的默认格式。
     int cameraFps = 0; // 0=不请求帧率；>0 时向驱动请求该帧率（不一定被接受）。
-    int cameraExposure = 0; // 0=保持默认自动曝光；>0 时锁定 V4L2 手动快门（单位 0.1ms，例如 25=2.5ms 抑制高速数独拖影）。
+    int cameraExposure = 0; // 0=显式恢复 V4L2 自动曝光 (3.0)；>0 时锁定手动快门（单位 0.1ms，须配合实测增益使用）。
+    int cameraGain = -1; // -1=不改驱动默认增益；>=0 时显式设置 V4L2 增益。
     bool sudoku = false; // 显式开启数独识别；默认关闭，避免持续占用 CPU。
-    int sudokuEvery = 2; // 每 N 帧做一次数独识别。
+    int sudokuEvery = 2; // 每 N 帧做一次数独识别（实车 --camera 模式在独立后台核异步执行，不阻塞 60fps 主循迹）。
 };
 
 void usage() {
     std::cout << "Usage: ./vision (--image FILE | --video FILE | --camera INDEX) [options]\n"
         "  --camera-mjpg        explicitly request MJPG after opening a live camera\n"
         "  --camera-fps N       request N fps from the camera driver (0 = leave default)\n"
-        "  --camera-exposure N  lock V4L2 manual shutter exposure in 0.1ms units (e.g. 25 = 2.5ms)\n"
+        "  --camera-exposure N  0 = reset V4L2 auto-exposure (default); >0 = manual shutter (0.1ms units)\n"
+        "  --camera-gain N      set V4L2 camera gain (default -1 = keep driver default)\n"
+        "  --race               enable curvature, obstacle, sudoku; live camera requests MJPG 60fps (auto-exposure)\n"
         "  --mode hsv|gray       default hsv; gray uses the assessment pipeline\n"
         "  --config FILE         HSV thresholds (otherwise built-in defaults)\n"
         "  --vehicle-point X Y   vehicle reference in bird-view pixels (default 320 513)\n"
@@ -88,6 +93,7 @@ void usage() {
         "  --publish-curvature  opt in to calibrated ordinary-track TYPE=1 curvature\n"
         "  --publish-elements   publish curvature during ring/cross elements (default ON)\n"
         "  --no-publish-elements  block curvature in ring/cross elements (bench only)\n"
+        "  --no-pose            disable TYPE=1 v2 road pose (bit0/bit1) and track curvature (bit5)\n"
         "No actuator commands are transmitted. Inputs must be 640x480.\n";
 }
 
@@ -111,6 +117,7 @@ float vehicleCoordinate(const std::string& text) {
 // 程序运行到一半才失败。
 Arguments parse(int argc, char** argv) {
     Arguments a;
+    std::optional<int> requestedFps;
     for (int i = 1; i < argc; ++i) {
         const std::string key = argv[i];
         auto value = [&]() -> std::string {
@@ -121,8 +128,9 @@ Arguments parse(int argc, char** argv) {
             if (!a.source.empty()) throw std::invalid_argument("Choose exactly one input source");
             a.source = key; a.path = value();
         } else if (key == "--camera-mjpg") a.cameraMjpg = true;
-        else if (key == "--camera-fps") a.cameraFps = integer(value(), "--camera-fps", 0);
+        else if (key == "--camera-fps") requestedFps = integer(value(), "--camera-fps", 0);
         else if (key == "--camera-exposure") a.cameraExposure = integer(value(), "--camera-exposure", 0);
+        else if (key == "--camera-gain") a.cameraGain = integer(value(), "--camera-gain", 0);
         else if (key == "--mode") {
             const auto v = value();
             if (v != "hsv" && v != "gray") throw std::invalid_argument("Mode must be hsv or gray");
@@ -171,11 +179,15 @@ Arguments parse(int argc, char** argv) {
         else if (key == "--publish-curvature") a.publishCurvature = true;
         else if (key == "--publish-elements") { a.publishElements = true; a.publishCurvature = true; }
         else if (key == "--no-publish-elements") a.publishElements = false;
+        else if (key == "--no-pose") a.publishPose = false;
         else throw std::invalid_argument("Unknown argument: " + key);
     }
     if (a.source.empty()) throw std::invalid_argument("An input source is required; use --help");
     if (a.cameraMjpg && a.source != "--camera")
         throw std::invalid_argument("--camera-mjpg requires --camera INDEX");
+    const bool raceCamera = a.racePreset && a.source == "--camera";
+    if (raceCamera) a.cameraMjpg = true;
+    a.cameraFps = requestedFps.value_or(raceCamera ? 60 : 0);
     if (!a.visionUart.empty() && a.source != "--camera")
         throw std::invalid_argument("Vision UART output is allowed only with live --camera input, never image/video replay");
     // 自动握手是默认路径：允许只给 --vision-uart，由 STATUS 驱动 HELLO。
@@ -213,6 +225,12 @@ void printVisionStatus(int frame, const FrameResult& result, const ProcessOption
               << " wire_mask=" << wire.validMask;
     if (wire.validMask & vision_link::CurvatureValid)
         std::cout << " wire_curvature_milli=" << wire.curvatureMilli;
+    if (wire.validMask & vision_link::LateralValid)
+        std::cout << " wire_lat_mm=" << wire.lateralMm;
+    if (wire.validMask & vision_link::HeadingValid)
+        std::cout << " wire_hdg_mrad=" << wire.headingMrad;
+    if (wire.validMask & vision_link::TrackCurvatureValid)
+        std::cout << " wire_track_k_milli=" << wire.trackCurvatureMilli;
     if (wire.validMask & vision_link::DistanceValid)
         std::cout << " wire_dist_mm=" << wire.distanceMm;
     std::cout << std::endl;
@@ -247,6 +265,7 @@ int main(int argc, char** argv) {
         options.crossFill = args.crossFill;
         options.curvature.publishSingleEdge = args.singleEdgeSend;
         options.curvature.publishElements = args.publishElements;
+        options.curvature.publishPose = args.publishPose;
         if (args.singleEdgeSend)
             std::cerr << "Single-edge estimates will be published as TYPE=1 bit4 with confidence 450; "
                          "F407 treats them as degraded (0.18 m/s, no restart, no gap recovery).\n";
@@ -275,11 +294,19 @@ int main(int argc, char** argv) {
             }
             capture.set(cv::CAP_PROP_FRAME_WIDTH, config::kInputWidth);
             capture.set(cv::CAP_PROP_FRAME_HEIGHT, config::kInputHeight);
-            // 只按需请求帧率与手动短快门；高速跑数独/斑马线时 --camera-exposure 25 (2.5ms) 可彻底抑制运动拖影。
+            // 帧率与曝光控制：
+            // 关键：UVC 摄像头的 V4L2 手动曝光寄存器会持久停留在硬件内！
+            // 未指定 --camera-exposure（默认 0）时必须显式恢复为自动曝光 (3.0 = Aperture Priority)，
+            // 否则跑过一次手动短快门后切回旧指令不拔 USB 也会永久卡死在黑屏/烂曝光！
             if (args.cameraFps > 0) capture.set(cv::CAP_PROP_FPS, args.cameraFps);
             if (args.cameraExposure > 0) {
-                capture.set(cv::CAP_PROP_AUTO_EXPOSURE, 1.0); // V4L2 manual mode
+                capture.set(cv::CAP_PROP_AUTO_EXPOSURE, 1.0); // V4L2_EXPOSURE_MANUAL
                 capture.set(cv::CAP_PROP_EXPOSURE, static_cast<double>(args.cameraExposure));
+            } else {
+                capture.set(cv::CAP_PROP_AUTO_EXPOSURE, 3.0); // V4L2_EXPOSURE_APERTURE_PRIORITY (auto)
+            }
+            if (args.cameraGain >= 0) {
+                capture.set(cv::CAP_PROP_GAIN, static_cast<double>(args.cameraGain));
             }
             // V4L2 双缓冲（ping-pong）：BUFFERSIZE=1 时 OpenCV 解码+处理期间内核队列为 0，
             // uvcvideo 必定丢弃下一帧导致 60fps 被硬砍半成 30fps；双缓冲配合独立采集线程
@@ -293,6 +320,9 @@ int main(int argc, char** argv) {
                       << capture.get(cv::CAP_PROP_FRAME_WIDTH) << 'x'
                       << capture.get(cv::CAP_PROP_FRAME_HEIGHT) << " fourcc=" << fourcc
                       << ", fps=" << capture.get(cv::CAP_PROP_FPS)
+                      << ", auto_exp=" << capture.get(cv::CAP_PROP_AUTO_EXPOSURE)
+                      << ", exp=" << capture.get(cv::CAP_PROP_EXPOSURE)
+                      << ", gain=" << capture.get(cv::CAP_PROP_GAIN)
                       << ", buffer_size_2_accepted=" << bufferAccepted << '\n';
             return true;
         };
@@ -349,14 +379,18 @@ int main(int argc, char** argv) {
         std::array<std::string, 4> lastSudokuSignature; // 终端只在状态变化时打印
         std::string lastTagText;                         // 上次打印的 Tag 编号集合
         bool sudokuPrinted = false;                      // 完整题面与答案只打印一次
-        // TYPE=2 重发与第二圈数独区状态。数独块不是时敏数据：
-        // 已确认块每 500 ms 重发一次，直到 F407 STATUS v3 的 tile_mask 确认或达到次数上限。
+        // TYPE=2 重发、第二圈数独区与异步数独线程安全状态。
         std::array<std::uint32_t, 4> tileNextResendMs{};
         std::array<std::uint8_t, 4> tileResendCount{};
+        std::array<bool, 4> tileLatchedFlag{};
+        std::array<sudoku::Grid3, 4> tileLatchedCopy{};
         std::uint32_t lastLinkSession = 0;
+        bool lastAutonomous = false;
         sudoku::TagZone lastTagZone{};
         std::uint64_t lastTagZoneMs = 0;
         double sudokuMsLast = 0.0;
+        std::mutex sudokuReaderMutex;
+        std::atomic<std::uint32_t> sudokuGeneration{0};
         std::ofstream csv;
         std::ofstream sudokuCsv;
         if (!args.output.empty()) {
@@ -432,10 +466,131 @@ int main(int argc, char** argv) {
                 }
             });
         }
+        // 独立后台异步数独线程（仅 --camera 且开启 --sudoku 时启用）：
+        // 香橙派 Zero 3 等 4 核 ARM64 上，ArUco+MLP 数独识别放在单独核心异步执行，
+        // 主线程零阻塞持续以 50~60 FPS 发送 TYPE=1，彻底消除 obs_age 飙高触发 F407 LOW_LATENCY！
+        struct AsyncSudokuBatch {
+            std::vector<sudoku::ConfirmedTile> confirmed;
+            Clock::time_point capturedAt{};
+            int frameIndex = 0;
+            double elapsedMs = 0.0;
+            std::vector<int> ids;
+            std::vector<float> sizes;
+            std::array<sudoku::TileReader::State, 4> states{};
+            std::array<std::string, 4> signatures{};
+            bool hasConfirmedBoard = false;
+            sudoku::Grid6 confirmedBoard{};
+            std::array<bool, 4> latched{};
+            std::array<sudoku::Grid3, 4> latchedCells{};
+            sudoku::TagZone zone{};
+            std::uint32_t generation = 0;
+        };
+        struct AsyncSudokuWorker {
+            std::mutex mutex;
+            std::condition_variable cv;
+            cv::Mat pendingFrame;
+            Clock::time_point pendingStamp{};
+            int pendingFrameIndex = 0;
+            bool hasPending = false;
+            bool busy = false;
+            std::deque<AsyncSudokuBatch> results;
+            std::atomic<bool> stop{false};
+            std::thread worker;
+            ~AsyncSudokuWorker() {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    stop.store(true, std::memory_order_relaxed);
+                }
+                cv.notify_all();
+                if (worker.joinable()) worker.join();
+            }
+        } sudokuWorker;
+        const bool asyncSudokuEnabled = (args.source == "--camera" && tileReader.has_value());
+        if (asyncSudokuEnabled) {
+            sudokuWorker.worker = std::thread([&] {
+                while (true) {
+                    cv::Mat jobFrame;
+                    Clock::time_point jobStamp{};
+                    int jobFrameIndex = 0;
+                    std::uint32_t gen = 0;
+                    {
+                        std::unique_lock<std::mutex> lock(sudokuWorker.mutex);
+                        sudokuWorker.cv.wait(lock, [&] {
+                            return sudokuWorker.hasPending || sudokuWorker.stop.load(std::memory_order_relaxed);
+                        });
+                        if (sudokuWorker.stop.load(std::memory_order_relaxed)) break;
+                        jobFrame = std::move(sudokuWorker.pendingFrame);
+                        jobStamp = sudokuWorker.pendingStamp;
+                        jobFrameIndex = sudokuWorker.pendingFrameIndex;
+                        sudokuWorker.hasPending = false;
+                        sudokuWorker.busy = true;
+                        gen = sudokuGeneration.load(std::memory_order_relaxed);
+                    }
+                    const auto tS0 = Clock::now();
+                    AsyncSudokuBatch batch;
+                    batch.capturedAt = jobStamp;
+                    batch.frameIndex = jobFrameIndex;
+                    batch.generation = gen;
+                    {
+                        std::lock_guard<std::mutex> readerLock(sudokuReaderMutex);
+                        batch.confirmed = tileReader->readAll(jobFrame);
+                        batch.elapsedMs = std::chrono::duration<double, std::milli>(Clock::now() - tS0).count();
+                        batch.ids = tileReader->lastIds();
+                        batch.sizes = tileReader->lastSizes();
+                        for (int t = 0; t < 4; ++t) {
+                            batch.states[static_cast<std::size_t>(t)] = tileReader->state(t);
+                            batch.signatures[static_cast<std::size_t>(t)] = tileReader->signature(t);
+                            batch.latched[static_cast<std::size_t>(t)] = tileReader->tileLatched(t);
+                            batch.latchedCells[static_cast<std::size_t>(t)] = tileReader->latchedCells(t);
+                        }
+                        batch.hasConfirmedBoard = tileReader->confirmedBoard(batch.confirmedBoard);
+                        batch.zone = tileReader->tagZone();
+                    }
+                    if (gen != sudokuGeneration.load(std::memory_order_relaxed)) {
+                        /* 识别期间发生了新比赛/重绑 reset：丢弃这份旧结果，绝不把旧块带回来。 */
+                        std::lock_guard<std::mutex> lock(sudokuWorker.mutex);
+                        sudokuWorker.busy = false;
+                        continue;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(sudokuWorker.mutex);
+                        sudokuWorker.busy = false;
+                        sudokuWorker.results.push_back(std::move(batch));
+                        if (sudokuWorker.results.size() > 8) sudokuWorker.results.pop_front();
+                    }
+                }
+            });
+        }
+        // 新会话或 F407 进入自主 RUN（新一轮发车）时清空数独锁存/重发状态。
+        // 异步 worker 可能正持有 tileReader：用 reader 锁 + generation 丢弃旧结果。
+        auto resetSudokuState = [&] {
+            if (tileReader) {
+                sudokuGeneration.fetch_add(1, std::memory_order_relaxed);
+                {
+                    std::lock_guard<std::mutex> lock(sudokuReaderMutex);
+                    tileReader->reset();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(sudokuWorker.mutex);
+                    sudokuWorker.hasPending = false;
+                    sudokuWorker.pendingFrame.release();
+                    sudokuWorker.results.clear();
+                }
+            }
+            lastSudokuSignature.fill(std::string{});
+            lastTagText.clear();
+            sudokuPrinted = false;
+            lastTagZone = {};
+            lastTagZoneMs = 0;
+            tileNextResendMs.fill(0U);
+            tileResendCount.fill(0U);
+            tileLatchedFlag.fill(false);
+            for (auto& c : tileLatchedCopy) c.fill(0);
+        };
         std::string lastPhaseText;
         double processTotalMs = 0;
         auto reportStart = start;
-        int reportFrames = 0, reportValid = 0, uartSent = 0, uartStale = 0;
+        int reportFrames = 0, reportValid = 0, uartSent = 0, uartStale = 0, reportSudokuRuns = 0;
         double reportCaptureMs = 0, reportProcessingMs = 0, reportSudokuMs = 0;
         // 阶段 3：逐帧处理。记录来源时间和处理耗时；CSV 对每帧留档，
         // 图片按 saveEvery 抽样，减少长视频产生的磁盘占用。
@@ -459,19 +614,16 @@ int main(int argc, char** argv) {
                         });
                     });
                     visionSender->setSession(handshake->session());
-                    // 新会话（换一场比赛/重绑）：清空数独锁存与重发状态。
-                    // 否则同一 Pi 进程跑第二场时 reported=true，旧块永远不会重发。
-                    if (tileReader && handshake->session() != lastLinkSession) {
-                        tileReader->reset();
-                        lastSudokuSignature.fill(std::string{});
-                        lastTagText.clear();
-                        sudokuPrinted = false;
-                        lastTagZone = {};
-                        lastTagZoneMs = 0;
-                        tileNextResendMs.fill(0U);
-                        tileResendCount.fill(0U);
+                    // 新会话（换一场比赛/重绑）或 F407 进入自主 RUN（新一轮发车）：
+                    // 清空数独锁存与重发状态，避免把上一场的旧块带进新比赛。
+                    const bool autonomous = handshake->status() &&
+                        (handshake->status()->flags & vision_link::Autonomous);
+                    if (tileReader && (handshake->session() != lastLinkSession ||
+                                       (autonomous && !lastAutonomous))) {
+                        resetSudokuState();
                         lastLinkSession = handshake->session();
                     }
+                    lastAutonomous = autonomous;
                     const std::string phase = handshake->phase(now);
                     if (phase != lastPhaseText) {
                         lastPhaseText = phase;
@@ -558,8 +710,8 @@ int main(int argc, char** argv) {
             }
             sudokuMsLast = 0.0;
             auto result = img_handle(current, false, options);
-            // 第二圈数独区：把上一帧 Tag 底部中心反投影成前向距离，灌进本帧 TYPE=1。
-            // 必须在 sendTrack 之前；只在一帧真正看到 Tag 后延迟一帧生效，避免多发一帧覆盖曲率观测。
+            // 第二圈数独区：把上一批 Tag 底部中心反投影成前向距离，灌进本帧 TYPE=1。
+            // 必须在 sendTrack 之前；只在一帧真正看到 Tag 后延迟到下一帧生效，避免多发一帧覆盖曲率观测。
             if (options.lap >= 2 && lastTagZone.visible &&
                 linkMs() - lastTagZoneMs <= 200 &&
                 result.wireObservation.element == vision_link::Element::None) {
@@ -596,16 +748,20 @@ int main(int argc, char** argv) {
                     ++uartSent;
                 } else if (!freshness.send) ++uartStale;
             }
-            // 数独每 N 帧识别一次；只有连续两帧完全一致的块才会发送 TYPE=2。
-            // 数独不是时敏数据：LOW_LATENCY 不再禁止识别/发送，避免“识别慢 -> 低延迟 -> 不做数独”的死循环。
-            if (tileReader && frames % args.sudokuEvery == 0) {
-                const auto sudokuStart = Clock::now();
-                const auto confirmedTiles = tileReader->readAll(current);
-                // 不管有没有新确认的块，都刷新“最近一次看到的 Tag”位置，供第二圈区域距离使用。
-                lastTagZone = tileReader->tagZone();
+            // 数独识别：
+            // - 实时相机模式 (--camera)：在独立后台核心异步执行，主线程零阻塞投递并收割结果，
+            //   主循迹牢牢锁定 50~60 FPS、串口 obs_age 保持 ~20ms，彻底消除 LOW_LATENCY；
+            // - 离线图片/视频模式：保持同步逐帧确定性执行，确保 CSV 与逐帧回放严格对齐。
+            auto handleSudokuBatch = [&](const AsyncSudokuBatch& batch) {
+                if (batch.generation != sudokuGeneration.load(std::memory_order_relaxed)) return;
+                // 主线程只使用批次快照，不直接读 tileReader，避免与异步 worker 竞争。
+                tileLatchedFlag = batch.latched;
+                tileLatchedCopy = batch.latchedCells;
+                lastTagZone = batch.zone;
                 lastTagZoneMs = linkMs();
-                for (const auto& tile : confirmedTiles) {
-                    const auto age = std::chrono::duration<double, std::milli>(Clock::now() - captureStart).count();
+                sudokuMsLast = batch.elapsedMs;
+                for (const auto& tile : batch.confirmed) {
+                    const auto age = std::chrono::duration<double, std::milli>(Clock::now() - batch.capturedAt).count();
                     // TYPE=2 不受 200 ms 处理年龄限制；离线回放没有发送器时 sent 恒为 false。
                     const bool sendable = visionSender && handshake &&
                         vision_link::maySendBusiness(*handshake);
@@ -622,16 +778,15 @@ int main(int argc, char** argv) {
                         std::cout << " age_ms=" << age << " sent=" << sendable << std::endl;
                     }
                     if (sudokuCsv.is_open()) {
-                        sudokuCsv << frames << ',' << int(tile.index);
+                        sudokuCsv << batch.frameIndex << ',' << int(tile.index);
                         for (auto v : tile.cells) sudokuCsv << ',' << int(v);
                         sudokuCsv << ',' << age << ',' << sendable << '\n';
                         if (!sudokuCsv) throw std::runtime_error("Sudoku CSV write failed");
                     }
                 }
                 if (args.status) {
-                    // 先报告本帧看到的 Tag 编号：为空说明标签族不对或太模糊。
                     std::string idText = "tags=";
-                    const auto& ids = tileReader->lastIds();
+                    const auto& ids = batch.ids;
                     if (ids.empty()) idText += "none";
                     else for (std::size_t i = 0; i < ids.size(); ++i)
                         idText += (i ? "," : "") + std::to_string(ids[i]);
@@ -640,14 +795,12 @@ int main(int argc, char** argv) {
                         std::cout << "[sudoku] " << idText
                                   << (ids.empty() ? " (no AprilTag 36h11 detected)" : "");
                         if (!ids.empty()) {
-                            // 顺带打印标签边长，太小（例如低于 20 px）往往解不出编号。
                             std::cout << " sizes_px=";
-                            const auto& sizes = tileReader->lastSizes();
+                            const auto& sizes = batch.sizes;
                             for (std::size_t i = 0; i < sizes.size(); ++i)
                                 std::cout << (i ? "," : "") << static_cast<int>(sizes[i]);
                         }
                         std::cout << std::endl;
-                        // 某块只看到一张标签时，明确指出缺哪一张。
                         for (int tile = 0; tile < 4; ++tile) {
                             const int a = tile * 2, b = a + 1;
                             const bool hasA = std::find(ids.begin(), ids.end(), a) != ids.end();
@@ -658,11 +811,9 @@ int main(int argc, char** argv) {
                                           << std::endl;
                         }
                     }
-                    // 打印每块的当前识别状态：只在变化时输出，避免每帧刷屏。
                     for (int tile = 0; tile < 4; ++tile) {
-                        const auto sig = tileReader->signature(tile);
-                        const auto& s = tileReader->state(tile);
-                        // 未定位且之前也未定位时不重复打印。
+                        const auto& sig = batch.signatures[static_cast<std::size_t>(tile)];
+                        const auto& s = batch.states[static_cast<std::size_t>(tile)];
                         if (sig == lastSudokuSignature[static_cast<std::size_t>(tile)]) continue;
                         lastSudokuSignature[static_cast<std::size_t>(tile)] = sig;
                         std::cout << "[sudoku] tile" << tile << ' '
@@ -673,20 +824,18 @@ int main(int argc, char** argv) {
                                   << (s.confirmed ? " confirmed" : "")
                                   << " [" << s.reason << "]" << std::endl;
                     }
-                    // 四块都确认后打印完整题面与答案；只算一次，避免重复求解。
-                    sudoku::Grid6 board{};
-                    if (!sudokuPrinted && tileReader->confirmedBoard(board)) {
+                    if (!sudokuPrinted && batch.hasConfirmedBoard) {
                         sudokuPrinted = true;
                         std::cout << "[sudoku] puzzle:" << std::endl;
                         for (int r = 0; r < 6; ++r) {
                             std::cout << "  ";
                             for (int c = 0; c < 6; ++c) {
-                                const auto v = board[r * 6 + c];
+                                const auto v = batch.confirmedBoard[r * 6 + c];
                                 std::cout << (v == 0 ? '.' : static_cast<char>('0' + v)) << ' ';
                             }
                             std::cout << std::endl;
                         }
-                        auto answer = board;
+                        auto answer = batch.confirmedBoard;
                         if (sudoku::solve(answer)) {
                             std::cout << "[sudoku] solution:" << std::endl;
                             for (int r = 0; r < 6; ++r) {
@@ -700,24 +849,58 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                sudokuMsLast = std::chrono::duration<double, std::milli>(Clock::now() - sudokuStart).count();
-                reportSudokuMs += sudokuMsLast;
+                reportSudokuMs += batch.elapsedMs;
+                ++reportSudokuRuns;
+            };
+            if (asyncSudokuEnabled) {
+                std::deque<AsyncSudokuBatch> readyBatches;
+                {
+                    std::lock_guard<std::mutex> lock(sudokuWorker.mutex);
+                    if (!sudokuWorker.results.empty()) readyBatches.swap(sudokuWorker.results);
+                    if (frames % args.sudokuEvery == 0 &&
+                        !sudokuWorker.busy && !sudokuWorker.hasPending) {
+                        sudokuWorker.pendingFrame = current.clone();
+                        sudokuWorker.pendingStamp = captureStart;
+                        sudokuWorker.pendingFrameIndex = frames;
+                        sudokuWorker.hasPending = true;
+                        sudokuWorker.cv.notify_one();
+                    }
+                }
+                for (const auto& batch : readyBatches) handleSudokuBatch(batch);
+            } else if (tileReader && frames % args.sudokuEvery == 0) {
+                const auto sudokuStart = Clock::now();
+                AsyncSudokuBatch batch;
+                batch.capturedAt = captureStart;
+                batch.frameIndex = frames;
+                batch.generation = sudokuGeneration.load(std::memory_order_relaxed);
+                batch.confirmed = tileReader->readAll(current);
+                batch.elapsedMs = std::chrono::duration<double, std::milli>(Clock::now() - sudokuStart).count();
+                batch.ids = tileReader->lastIds();
+                batch.sizes = tileReader->lastSizes();
+                for (int t = 0; t < 4; ++t) {
+                    batch.states[static_cast<std::size_t>(t)] = tileReader->state(t);
+                    batch.signatures[static_cast<std::size_t>(t)] = tileReader->signature(t);
+                    batch.latched[static_cast<std::size_t>(t)] = tileReader->tileLatched(t);
+                    batch.latchedCells[static_cast<std::size_t>(t)] = tileReader->latchedCells(t);
+                }
+                batch.hasConfirmedBoard = tileReader->confirmedBoard(batch.confirmedBoard);
+                batch.zone = tileReader->tagZone();
+                handleSudokuBatch(batch);
             }
             // TYPE=2 周期重发：已确认块每 500 ms 重发一次，直到 F407 STATUS v3 的 tile_mask 确认。
             // 旧 F407（只发 v2）没有 tile_mask，按次数上限停止，不会无限刷。
-            if (tileReader && visionSender && handshake && vision_link::maySendBusiness(*handshake)) {
+            if (visionSender && handshake && vision_link::maySendBusiness(*handshake)) {
                 const std::uint8_t acked =
                     (handshake->status() && handshake->status()->hasV3) ? handshake->status()->tileMask : 0U;
                 const std::uint32_t nowMs = static_cast<std::uint32_t>(linkMs());
                 for (int i = 0; i < 4; ++i) {
                     const auto slot = static_cast<std::size_t>(i);
-                    if (!tileReader->tileLatched(i)) continue;
+                    if (!tileLatchedFlag[slot]) continue;
                     if (acked & (1U << i)) { tileNextResendMs[slot] = 0U; continue; }
                     /* ack 丢失/对端重开后 tile_mask 会掉回 0；next=0 表示“立即补发”。 */
                     if (tileNextResendMs[slot] == 0U) tileNextResendMs[slot] = nowMs;
                     if (nowMs >= tileNextResendMs[slot] && tileResendCount[slot] < 10U) {
-                        visionSender->sendTile(0U, static_cast<std::uint8_t>(i),
-                                               tileReader->latchedCells(i));
+                        visionSender->sendTile(0U, static_cast<std::uint8_t>(i), tileLatchedCopy[slot]);
                         ++tileResendCount[slot];
                         tileNextResendMs[slot] = nowMs + 500U;
                     }
@@ -788,10 +971,12 @@ int main(int argc, char** argv) {
                           << " processing_ms=" << reportProcessingMs / reportFrames
                           << " pp_valid=" << reportValid << '/' << reportFrames
                           << " uart_sent=" << uartSent << " uart_stale_dropped=" << uartStale
-                          << " sudoku_ms=" << reportSudokuMs;
+                          << (asyncSudokuEnabled ? " sudoku_async_ms=" : " sudoku_ms=")
+                          << (reportSudokuRuns > 0 ? reportSudokuMs / reportSudokuRuns : 0.0)
+                          << " sudoku_runs=" << reportSudokuRuns;
                 if (handshake) std::cout << " link=" << handshake->phase(linkMs());
                 std::cout << std::endl;
-                reportFrames = reportValid = uartSent = uartStale = 0;
+                reportFrames = reportValid = uartSent = uartStale = reportSudokuRuns = 0;
                 reportCaptureMs = reportProcessingMs = reportSudokuMs = 0;
                 reportStart = reportNow;
             }

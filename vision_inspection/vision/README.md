@@ -58,16 +58,20 @@ bash build.sh test_curvature
 ./vision --video test_fixtures/sequence.avi --publish-curvature --output /tmp/vision-curvature --save-every 5
 ```
 
-## 相机模式：必须加 `--camera-mjpg`
+## 比赛相机采集帧率
+
+`./vision --camera 1 --race --status` 默认请求 640×480 MJPG、60 fps。相机编号按 `v4l2-ctl --list-devices` 的结果选择。启动日志显示驱动协商出的格式与帧率，每秒的 `fps=` 表示实际处理循环帧率。`--camera-fps N` 可覆盖比赛默认值，设为 0 则交由驱动决定。不使用比赛预设时，可用 `--camera-mjpg --camera-fps 60` 指定同样的采集参数。
 
 实测（DECXIN UVC，640×480）：
 
 | 模式 | 循环帧率 | capture_ms | processing_ms |
 |---|---|---|---|
-| YUYV（默认） | **15 fps** | 50 | 15 |
+| YUYV（原驱动默认） | **15 fps** | 50 | 15 |
 | MJPG | **30 fps** | 20 | 13.5 |
 
-YUYV 只有 30 fps 的传输规格、实际掉到 20 fps；MJPG 同样 640×480 却能稳定 30 fps，且解码开销可忽略。`--camera-fps 60` 与 `v4l2-ctl --set-parm=60` 都试过，实际仍锁在 30 fps，**30 是这颗相机的上限**。
+上述数据为此前视觉程序的循环帧率。香橙派上用 `v4l2-ctl` 对 `/dev/video1` 单独采集 300 帧，640×480 MJPG 请求 60 fps 后，末次报告为 59.45 fps。纯采集将压缩帧直接丢弃；比较完整程序的吞吐时还需计入 MJPG 解码和视觉处理。
+
+实时相机由独立线程持续取帧、解码，主循环每次领取最新一帧巡线。`fps` 统计实际处理帧率，`frame_wait_ms` 是主循环每帧等图的平均时间，`camera_skipped` 是本周期被更新帧替换的已采集帧数。`capture_ms` 在采集线程中计时，与巡线时间可能重叠；`sudoku_ms` 是报告周期内的累计耗时。图像和视频文件回放仍逐帧处理。
 
 `--vehicle-point X Y` 覆盖鸟瞰图中的车辆参考点，当前调试默认值为 `320 513`，不代表已测得真实后轴位置。可用 `--vehicle-point 300 460` 对比旧参考点。允许点在画布外（此时 `bird` 不会绘出车点本身）。参考点同时影响选线、预瞄、曲率和元素距离判定，未核实前不要用新坐标上车。预瞄距离默认 120 px，用 `--lookahead` 调整。
 

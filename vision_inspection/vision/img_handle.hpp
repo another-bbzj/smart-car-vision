@@ -1141,6 +1141,7 @@ static obstacle::Stabilizer obstacleStabilizer;
 // 路障隔帧检测的跨帧缓存：只在检测帧推进稳定器，跳帧帧复用上一帧结果。
 static obstacle::Observation lastObstacleObservation;
 static int obstacleFrameCounter = 0;
+static int framesSinceMeasuredTrack = 1000;
 static obstacle_task::Machine obstacleTaskMachine;
 static zebra::Stabilizer zebraStabilizer;
 // 图像处理入口可选择原灰度算法或新增 HSV 前端，便于同一数据集对比。
@@ -1192,6 +1193,9 @@ struct FrameResult {
     bird::RingState ring = bird::RingState::None;
     std::string selectedSide = "NONE";
     control::PurePursuitResult pursuit;
+    bird::RoadPoseError roadPose;    // 道路 Frenet 位姿误差（供 TYPE=1 v2 bit0/bit1 Stanley 前馈）
+    float trackCurvatureInvM = 0.f;  // 赛道本体局部曲率（右转为正，供 TYPE=1 v2 bit5）
+    bool trackCurvatureValid = false;
     float farCurvature = 0.f;        // 远端 0.65~0.95m 预瞄曲率峰值（1/m），供高速入弯前提前减速
     float recommendedSpeedMps = 0.f; // 基于侧向附着与远端元素（斑马线/环岛/黄障/急弯）的建议车速（m/s）
     task::GapOutput gap;
@@ -1228,6 +1232,7 @@ inline void resetVisionState() {
     zebraStabilizer.reset();
     lastObstacleObservation = obstacle::Observation{};
     obstacleFrameCounter = 0;
+    framesSinceMeasuredTrack = 1000;
 }
 // 单帧主处理链：图像检查与预处理 -> 选择前端并跟踪左右边线 -> 鸟瞰映射/
 // 平滑/重采样 -> 识别十字和环岛并选中线 -> 预瞄及 Pure Pursuit -> 调试输出。
@@ -2449,9 +2454,15 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         pp.steeringDegrees = std::atan(config::kWheelBaseMeters * pp.curvature) * 180.f /
                              static_cast<float>(CV_PI);
     }
+    // 追踪近期是否刚在真实赛道上正常巡线：用于区分“冷启动桌面对空/曝光坏”与“高速过弯甩尾漂出”。
+    if (result.seedFound && (sampleL.size() >= 10 || sampleR.size() >= 10)) {
+        framesSinceMeasuredTrack = 0;
+    } else if (framesSinceMeasuredTrack < 10000) {
+        ++framesSinceMeasuredTrack;
+    }
     // 漂移出界极限视觉救车（眼睛带飞回正）：
     // 当高速甩尾或舵机延迟导致车体半出界（seedFound=false 或单/双边短暂脱靶 !pp.valid），
-    // 但镜头内仍清晰可见大块偏向左/右一侧的白色赛道（非前方居中的 160 cm 断路！）时，
+    // 但镜头内仍清晰可见大块真实蓝底 + 偏向左/右一侧的白色赛道（非桌面/黑屏/爆白/居中 160 cm 断路！）时，
     // 直接把可见白路质心逆透视回鸟瞰系，算出一阶纯跟踪回正曲率把车硬拽回赛道，绝不盲飞出界！
     bool driftRecoveryActive = false;
     if (!pp.valid && options.mode == TrackMode::Hsv &&
@@ -2459,6 +2470,11 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         ringState == bird::RingState::None &&
         (state == bird::CrossState::None || state == bird::CrossState::In) && gapFree &&
         !result.mask.empty() && !result.blueMask.empty()) {
+        const double totalFrameArea = static_cast<double>(result.mask.rows * result.mask.cols);
+        const double blueFrameRatio = static_cast<double>(cv::countNonZero(result.blueMask)) / totalFrameArea;
+        const double whiteFrameRatio = static_cast<double>(cv::countNonZero(result.mask)) / totalFrameArea;
+        // 硬门禁：必须存在 >= 8% 真实蓝底赛道外底且白区 <= 65%（杜绝桌面/黑屏/过曝全白误触发 DRIFT_RECOVER_L！）
+        if (blueFrameRatio >= 0.08 && whiteFrameRatio <= 0.65) {
         const cv::Rect nearRoad(result.blueMask.cols * 15 / 100, result.blueMask.rows / 2,
                                 result.blueMask.cols * 70 / 100, result.blueMask.rows * 45 / 100);
         const double nearArea = static_cast<double>(nearRoad.area());
@@ -2511,6 +2527,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
                 }
             }
         }
+        }
     }
     // 阶段 4b：路障逆透视地平面距离标定 + 三阶贝塞尔黄障绕行规划 + TYPE=1 距离/有效位填充。
     // 赛题规则：红/黄/绿路障均为半径 5 cm 圆形薄件平贴路面，通过 UndistInverseMapW/H 直接换算物理前向距离 (mm)。
@@ -2536,7 +2553,8 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         }
     }
     if (options.enableObstacle && result.obstacles.hasPrimary &&
-        result.obstacles.primary.stable && result.obstacles.primary.onTrack) {
+        result.obstacles.primary.stable && result.obstacles.primary.onTrack &&
+        (options.mode != TrackMode::Hsv || result.seedFound || selectedCenter != nullptr)) {
         const auto& target = result.obstacles.primary;
         const auto color = target.color == obstacle::Color::Green ? vision_link::Element::GreenObstacle :
             target.color == obstacle::Color::Yellow ? vision_link::Element::YellowObstacle :
@@ -2862,10 +2880,31 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     // 单边帧默认按估计值(bit4)发送；--single-edge-trusted 时改按实测语义发送。
     // 重要：当 yellowBypassActive==true 时，即便车体深入赛道外蓝区导致双白边短暂出画（seedFound=false），
     // 仍以鸟瞰系摄像头外虚拟轨道的实测曲率继续发车，并屏蔽断路 Gap 误报！
-    const bool estimated = ringEstimated || (result.singleEdge && !options.singleEdgeTrusted && !yellowBypassActive);
-    vision_link::mapCurvature(pp, result.seedFound || ringEstimated || crossFarBridged || yellowBypassActive || driftRecoveryActive,
-                              hasPreview || ringEstimated || yellowBypassActive || driftRecoveryActive, publishRoute,
-                              options.curvature, result.wireObservation, estimated);
+    // 冷启动（近期从未正常循线）下触发的 DRIFT_RECOVER 强制带 bit4 估计位，绝不骗过 F407 发车 READY 安全检查；
+    // 跑起来后 1.5s 内甩尾漂出则保持全速实测回正救车。
+    const bool estimated = ringEstimated ||
+        (result.singleEdge && !options.singleEdgeTrusted && !yellowBypassActive) ||
+        (driftRecoveryActive && framesSinceMeasuredTrack > 45);
+    const bool publishedCurvature = vision_link::mapCurvature(
+        pp, result.seedFound || ringEstimated || crossFarBridged || yellowBypassActive || driftRecoveryActive,
+        hasPreview || ringEstimated || yellowBypassActive || driftRecoveryActive, publishRoute,
+        options.curvature, result.wireObservation, estimated);
+    if (selectedCenter != nullptr && selectedCenter->size() >= 4) {
+        result.roadPose = bird::calculateRoadPoseError(*selectedCenter, vehiclePoint, config::kMetersPerPixel);
+        bool trackKappaOk = false;
+        const float signedTrackKappaPx = bird::estimateSignedPathCurvaturePx(*selectedCenter, 0, 6, 20, &trackKappaOk);
+        if (trackKappaOk && config::kMetersPerPixel > 0.f) {
+            const float invM = signedTrackKappaPx / config::kMetersPerPixel;
+            if (std::isfinite(invM)) {
+                result.trackCurvatureInvM = invM;
+                result.trackCurvatureValid = true;
+            }
+        }
+    }
+    vision_link::mapRoadPose(
+        result.roadPose.valid, result.roadPose.lateralMeters, result.roadPose.headingRad,
+        result.trackCurvatureInvM, result.trackCurvatureValid,
+        publishedCurvature, estimated, options.curvature, result.wireObservation);
     if (ordinaryTrack && !yellowBypassActive && !driftRecoveryActive && !result.seedFound && !result.blueMask.empty()) {
         // 车前中央区域大面积露出蓝底时报告断路，远端白路留给控制端接回。
         const cv::Rect nearRoad(result.blueMask.cols * 15 / 100, result.blueMask.rows / 2,

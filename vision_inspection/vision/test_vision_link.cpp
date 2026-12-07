@@ -136,6 +136,40 @@ int main() {
               vision_link::obstacleElement(2) == vision_link::Element::YellowObstacle &&
               vision_link::obstacleElement(3) == vision_link::Element::RedObstacle,
               "detector color ids map to F407 elements 4/5/6");
+
+        // TYPE=1 v2: bit5 (TrackCurvatureValid) emits version=2 with trackCurvatureMilli at offset 28..29.
+        {
+            TrackObservation v2obs;
+            v2obs.validMask = LateralValid | HeadingValid | CurvatureValid | TrackCurvatureValid;
+            v2obs.confidence = 1000;
+            v2obs.lateralMm = 125;
+            v2obs.headingMrad = -350;
+            v2obs.curvatureMilli = 2400;
+            v2obs.trackCurvatureMilli = -3100;
+            const auto v2frame = encodeTrack(9, 0x11223344u, 20, v2obs);
+            check(v2frame.size() == kTrackFrameSize && v2frame[2] == kVersionV2 && v2frame[3] == kTypeTrack &&
+                  readU16(v2frame.data() + 14) == (LateralValid | HeadingValid | CurvatureValid | TrackCurvatureValid) &&
+                  static_cast<std::int16_t>(readU16(v2frame.data() + 18)) == 125 &&
+                  static_cast<std::int16_t>(readU16(v2frame.data() + 20)) == -350 &&
+                  static_cast<std::int16_t>(readU16(v2frame.data() + 28)) == -3100 &&
+                  crc16(v2frame.data() + 2, 28) == readU16(v2frame.data() + 30),
+                  "TYPE=1 v2 encodes bit5 trackCurvatureMilli at offset 28..29 with version=2 and CRC");
+
+            bool badBit6 = false;
+            try { auto bad = v2obs; bad.validMask |= (1u << 6); (void)encodeTrack(10, 1, 0, bad); }
+            catch (const std::invalid_argument&) { badBit6 = true; }
+            check(badBit6, "undefined valid_mask bit6 rejected");
+
+            bool badTrackK = false;
+            try { auto bad = v2obs; bad.trackCurvatureMilli = 20001; (void)encodeTrack(10, 1, 0, bad); }
+            catch (const std::invalid_argument&) { badTrackK = true; }
+            check(badTrackK, "out-of-range v2 trackCurvatureMilli rejected");
+
+            bool v1WithTrackK = false;
+            try { auto bad = o; bad.trackCurvatureMilli = 100; (void)encodeTrack(10, 1, 0, bad); }
+            catch (const std::invalid_argument&) { v1WithTrackK = true; }
+            check(v1WithTrackK, "v1 frame without bit5 rejects nonzero trackCurvatureMilli");
+        }
         std::cout << "All vision link tests passed. UART hardware remains untested.\n";
         return 0;
     } catch (const std::exception& e) { std::cerr << "FAIL: " << e.what() << '\n'; return 1; }

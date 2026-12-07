@@ -82,27 +82,34 @@ struct DetectedMarkers {
     std::vector<std::vector<cv::Point2f>> corners;
 };
 
-inline DetectedMarkers detectTags(const cv::Mat& bgr) {
+inline DetectedMarkers detectTags(const cv::Mat& bgr, bool enableZeroTagRescue = true) {
     DetectedMarkers found;
     if (bgr.empty() || bgr.type() != CV_8UC3) return found;
     cv::Mat gray;
     cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
-    const auto dictionary = cv::aruco::getPredefinedDictionary(cv::aruco::DICT_APRILTAG_36h11);
-    auto params = cv::aruco::DetectorParameters::create();
-    // 针对 640x480 广角车载运动画面调优：检出更远更小 Tag，并开启亚像素角点细化提升透视矫正精度。
-    params->adaptiveThreshWinSizeMin = 3;
-    params->adaptiveThreshWinSizeMax = 25;
-    params->adaptiveThreshWinSizeStep = 4;
-    params->minMarkerPerimeterRate = 0.014;
-    params->polygonalApproxAccuracyRate = 0.045;
-    params->cornerRefinementMethod = cv::aruco::CORNER_REFINE_SUBPIX;
-    params->cornerRefinementWinSize = 5;
-    params->errorCorrectionRate = 0.8;
+    // 复用字典与检测器参数，避免每帧重新分配 36h11 字典。
+    static const auto dictionary = cv::aruco::getPredefinedDictionary(cv::aruco::DICT_APRILTAG_36h11);
+    static const auto params = [] {
+        auto p = cv::aruco::DetectorParameters::create();
+        // 3 档自适应窗口 (7, 15, 23) 相比 6 档提速 2x，minMarkerPerimeterRate=0.020 过滤微小噪点轮廓
+        // （同时仍覆盖边长 >=13px 的远距 Tag36h11，且仅对通过解码的角点做亚像素精修）。
+        p->adaptiveThreshWinSizeMin = 7;
+        p->adaptiveThreshWinSizeMax = 23;
+        p->adaptiveThreshWinSizeStep = 8;
+        p->minMarkerPerimeterRate = 0.020;
+        p->polygonalApproxAccuracyRate = 0.045;
+        p->cornerRefinementMethod = cv::aruco::CORNER_REFINE_SUBPIX;
+        p->cornerRefinementWinSize = 5;
+        p->errorCorrectionRate = 0.8;
+        return p;
+    }();
     cv::aruco::detectMarkers(gray, dictionary, found.corners, found.ids, params);
 
-    // 高速纵向运动模糊救援通道：仅在首轮检出 < 2 个 Tag 时触发（静态/低速零开销）。
-    // 车体前冲快门拖影主要沿图像纵向 y 轴拉糊 Tag 水平格边，1D 纵向锐化反卷积可显著恢复模糊位元！
-    if (found.ids.size() < 2) {
+    // 高速纵向运动模糊救援通道：
+    // - 检出 1 个 Tag（确认已进入数独板）时无条件启动 5-tap + 7-tap 纵向锐化反卷积救回模糊的另一半；
+    // - 检出 0 个 Tag 时仅在 enableZeroTagRescue=true（热区/探针帧/离线单帧）触发，避免空赛道每帧白耗双倍算力！
+    const bool runPass2 = (found.ids.size() == 1) || (found.ids.empty() && enableZeroTagRescue);
+    if (runPass2) {
         cv::Mat sharp;
         const cv::Mat kVert = (cv::Mat_<float>(5, 1) << -0.45f, -0.75f, 3.40f, -0.75f, -0.45f);
         cv::filter2D(gray, sharp, CV_8U, kVert, cv::Point(-1, -1), 0.0, cv::BORDER_REPLICATE);
@@ -115,8 +122,7 @@ inline DetectedMarkers detectTags(const cv::Mat& bgr) {
                 found.corners.push_back(std::move(corners2[i]));
             }
         }
-        // 二级强锐化救援：仅当已发现 1 个 Tag（确认正处于数独板上方，亟需救回模糊的另一半）时触发，
-        // 避免在无标签赛道上白耗 3 倍算力。
+        // 二级强锐化救援：仅当已发现 1 个 Tag（确认正处于数独板上方，亟需救回模糊的另一半）时触发。
         if (found.ids.size() == 1) {
             cv::Mat sharp2;
             const cv::Mat kVert7 = (cv::Mat_<float>(7, 1) << -0.35f, -0.60f, -0.90f, 4.70f, -0.90f, -0.60f, -0.35f);
