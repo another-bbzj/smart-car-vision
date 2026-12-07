@@ -284,8 +284,8 @@ inline Observation segment(const cv::Mat& bgr, const FrontendConfig& c) {
             const int chroma = (s * v) >> 8;
             wRow[x] = (s <= wMaxS && v >= wMinV) ? 255 : 0;
             // 实物冷色顶灯下黑色斑马线胶带/数独黑墨呈 H≈110, S≈115, V≈36（彩度 chroma 仅 14~24），
-            // 而真实蓝底 PVC 彩度高达 55~160；增加 chroma>=36 门禁彻底杜绝黑胶带被误判为蓝底！
-            bRow[x] = (h >= bMinH && h <= bMaxH && s >= bMinS && v >= bMinV && chroma >= 36) ? 255 : 0;
+            // 而真实蓝底 PVC 彩度在暗光/短快门下也在 28~160；使用 chroma>=26 既杜绝黑胶带误判蓝底，又兼容低曝深蓝底！
+            bRow[x] = (h >= bMinH && h <= bMaxH && s >= bMinS && v >= bMinV && chroma >= 26) ? 255 : 0;
         }
     }
     // 形态学直接写到 roadMask，省掉 whiteMask 的整帧 clone。

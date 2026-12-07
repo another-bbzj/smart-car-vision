@@ -81,7 +81,12 @@ public:
     std::vector<ConfirmedTile> readAll(const cv::Mat& bgr, const Config& c = {}) {
         std::vector<ConfirmedTile> confirmed;
         if (bgr.empty() || bgr.type() != CV_8UC3) { reset(); return confirmed; }
-        const auto markers = detectTags(bgr); // 一帧只做一次 ArUco 检测
+        // 热区自适应去模糊调度：看到任意 Tag 后保持 25 帧全火力运动模糊救援（覆盖整段 4 块数独直道），
+        // 远离数独区的空赛道仅每 4 次扫描做 1 次锐化探针，ARM64 空赛道单帧耗时直降 4x！
+        const bool runZeroRescue = (motionRescueHotFrames_ > 0) || ((zeroTagProbeCounter_++ % 4) == 0);
+        const auto markers = detectTags(bgr, runZeroRescue); // 一帧只做一次 ArUco 检测
+        if (!markers.ids.empty()) motionRescueHotFrames_ = 25;
+        else if (motionRescueHotFrames_ > 0) --motionRescueHotFrames_;
         lastIds_ = markers.ids;               // 供终端打印：判断标签族是否印对
         lastSizes_.clear();
         for (const auto& quad : markers.corners) {
@@ -235,6 +240,8 @@ public:
         tileMissedFrames_.fill(0);
         for (auto& t : cellVotes_) for (auto& cell : t) cell.fill(0.0);
         for (auto& t : cellHits_) for (auto& cell : t) cell.fill(0);
+        motionRescueHotFrames_ = 0;
+        zeroTagProbeCounter_ = 0;
     }
 
     // 任意数独专用 Tag36h11 (0..7) 进入视野即返回 true，供控制端在高速进入数独区时提前平稳降速扫描。
@@ -366,6 +373,8 @@ private:
     std::vector<float> lastSizes_;
     std::string dumpDir_;
     std::array<bool, 4> dumped_{};
+    int motionRescueHotFrames_ = 0;
+    int zeroTagProbeCounter_ = 0;
 };
 
 } // namespace sudoku
