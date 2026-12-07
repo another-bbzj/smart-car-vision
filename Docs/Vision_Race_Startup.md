@@ -20,7 +20,6 @@
   --race \
   --publish-curvature \
   --publish-elements \
-  --cross-fill \
   --obstacle-every 1 \
   --sudoku-every 2 \
   --single-edge-trusted \
@@ -41,7 +40,7 @@
 | `--race` | 开 | 等价于曲率 + 数独 + 路障检测全开 |
 | `--publish-curvature` | 开 | 控制端发车要求曲率有效位，不能关 |
 | `--publish-elements` | 开 | 环岛/十字等元素段继续发曲率（默认开） |
-| `--cross-fill` | 开 | 十字补线（默认开） |
+| `--no-cross-fill` | 不传 | 十字补线默认开启；仅排查时传 `--no-cross-fill` 关闭（无 `--cross-fill` 开关） |
 | `--obstacle-every 1` | 1 | 每帧做三色路障；想省 CPU 可改 2 |
 | `--yellow-bezier-steer` | 按需 | 视觉直接把贝塞尔绕障中线作为选中中线并输出曲率；不写则只显示补线、由 F407 绕障 |
 | `--sudoku-every 2` | 2 | 每 2 帧做一次数独识别；识别吃力可改 3 |
@@ -285,7 +284,7 @@ fps=30 capture_ms=... processing_ms=... sudoku_ms=...
 | `TRACK_START_LINE_OFFSET_M` | 0.0 | 起步点到起跑斑马线的距离 d0，米；终点里程兜底用 |
 | `TRACK_ZEBRA_REAR_M` | 0.20 | 参考点到车尾最外沿，米；卷尺量 |
 | `TRACK_ZEBRA_CROSS_MARGIN_M` | 0.05 | 完全过线余量，米 |
-| `TRACK_ZEBRA_LAP2_RATIO` | 0.90 | 第二/第三次过线的最小圈长比例 |
+| `TRACK_ZEBRA_LAP2_RATIO` | 0.75 | 第二/第三次过线的最小圈长比例（约 41.3 m） |
 | `TRACK_ZEBRA_SLOW_ENABLE` | 0 | 默认 0：斑马线只计圈，不减速 |
 | `TRACK_SUDOKU_TRIGGER_DIST_M` | 2.20 | Tag 距离小于该值进入数独区，米 |
 | `TRACK_SUDOKU_SPEED_MPS` | 0.35 | 数独区限速，m/s |

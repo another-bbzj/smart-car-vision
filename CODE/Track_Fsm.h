@@ -105,7 +105,7 @@
 #define TRACK_ZEBRA_REAR_M              0.20f    /* 参考点到车尾最外沿，米（现场标定） */
 #define TRACK_ZEBRA_CROSS_MARGIN_M      0.05f    /* 完全过线余量，米 */
 #define TRACK_ZEBRA_CROSS_COOLDOWN_M    5.0f     /* 两次过线最小里程间隔，米，防同一斑马线重复触发 */
-#define TRACK_ZEBRA_LAP2_RATIO          0.90f    /* 第二/第三圈事件的最小圈长比例 */
+#define TRACK_ZEBRA_LAP2_RATIO          0.75f    /* 第二/第三圈事件的最小圈长比例（41.3 m，兼顾弯道内切与里程误差且防误触） */
 #define TRACK_LAP_EVENT_ENABLE          1U       /* 1=启用完全过线事件；0=只记录不改变圈数/终点（dry-run） */
 /* 起步点到起跑斑马线的距离，米。车停在斑马线后方 d0 米时填 d0；现场用卷尺量。 */
 #define TRACK_START_LINE_OFFSET_M       0.0f

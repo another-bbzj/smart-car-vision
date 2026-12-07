@@ -127,7 +127,7 @@ inline std::uint32_t readU32(const std::uint8_t* p) {
 }
 
 // 必须先验证整帧，再发布新状态；失败不修改调用方的上一份快照。
-// 同时接受 v1（36 B）和 v2（38 B）；公共字段偏移相同，v2 只多 speed_mmps。
+// 同时接受 v1（36 B）、v2（38 B）和 v3（44 B）；公共字段偏移相同。
 inline bool decodeStatus(const std::uint8_t* data, std::size_t size, F407Status& out) {
     if (!data || size < 6 || data[0] != kStatusSync0 || data[1] != kStatusSync1 ||
         data[3] != kTypeStatus) return false;
@@ -139,15 +139,20 @@ inline bool decodeStatus(const std::uint8_t* data, std::size_t size, F407Status&
     if (size != frameSize || readU16(data + 4) != payloadSize ||
         crc16(data + 2, crcAt - 2) != readU16(data + crcAt) || data[8] > 2 || data[11] > 8 ||
         (data[10] & 0x80u) || (!(data[10] & SessionValid) && readU32(data + 12) != 0)) return false;
-    const bool v2 = (data[2] == kStatusVersionV2 || data[2] == kStatusVersionV3);
-    const bool v3 = (data[2] == kStatusVersionV3);
+    const bool v2 = (size >= kStatusV2FrameSize && (data[2] == kStatusVersionV2 || data[2] == kStatusVersionV3));
+    const bool v3 = (size >= kStatusV3FrameSize && data[2] == kStatusVersionV3);
     out = {readU16(data + 6), static_cast<F407State>(data[8]), data[9], data[10],
            static_cast<Reject>(data[11]), readU32(data + 12), readU32(data + 16),
            readU32(data + 20), readU32(data + 24), readU16(data + 28), readU32(data + 30),
-           v2 ? static_cast<std::int16_t>(readU16(data + 34)) : std::int16_t{0}, v2,
-           v3 ? data[36] : std::uint8_t{0},
-           v3 ? data[37] : std::uint8_t{0},
-           v3 ? static_cast<std::int32_t>(readU32(data + 38)) : std::int32_t{0}, v3};
+           0, v2, 0, 0, 0, v3};
+    if (v2) {
+        out.speedMmps = static_cast<std::int16_t>(readU16(data + 34));
+    }
+    if (v3) {
+        out.lap = data[36];
+        out.tileMask = data[37];
+        out.odomMm = static_cast<std::int32_t>(readU32(data + 38));
+    }
     return true;
 }
 
