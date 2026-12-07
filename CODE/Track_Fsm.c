@@ -804,6 +804,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             enter(r, TRACK_SEGMENT_GAP, now);
             r->last_gap = r->distance;
         }
+#if TRACK_YELLOW_BYPASS_ENABLE
         else if (r->yellow_frames >= TRACK_YELLOW_CONFIRM_FRAMES)
         {
             float obs_d = fmaxf(0.08f, r->yellow_dist_m);
@@ -816,6 +817,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             r->held_element = VISION_ELEMENT_YELLOW;
             r->last_action = r->distance;
         }
+#endif
         else if (r->lap >= 2U && r->red_frames >= TRACK_RED_CONFIRM_FRAMES &&
                  r->red_dist_m <= TRACK_RED_STOP_DIST_M)
         {
@@ -1081,6 +1083,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         r->obs_approach = TRACK_APPROACH_RED;
         if (TRACK_RED_APPROACH_SPEED_MPS < base_v) base_v = TRACK_RED_APPROACH_SPEED_MPS;
     }
+#if TRACK_YELLOW_BYPASS_ENABLE
     else if (r->yellow_approach_frames >= TRACK_OBS_APPROACH_FRAMES)
     {
         r->obs_approach = TRACK_APPROACH_YELLOW;
@@ -1089,6 +1092,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             base_v = TRACK_YELLOW_APPROACH_SPEED_MPS;
         }
     }
+#endif
     else
     {
         r->obs_approach = TRACK_APPROACH_NONE;

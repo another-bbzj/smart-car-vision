@@ -49,6 +49,14 @@
 #define TRACK_BYPASS_CLEAR_M            0.14f    /* 平行段越过路障中心后的清尾距离，米 */
 #define TRACK_BYPASS_SPEED_MPS          0.0f     /* 绕障限速上限，m/s；0=不限速，按当前设定巡航转速全速绕障 */
 #define TRACK_BYPASS_TIMEOUT_MS         12000U   /* 绕障超时故障门限，毫秒 */
+/* 控制端黄障绕障总开关：
+ *   1 = F407 自己按三段式三阶贝塞尔绕障（旧行为）；
+ *   0 = 关闭 F407 自己的绕障与黄障预减速，改用图像端 --yellow-bezier-steer
+ *       输出的绕障中线和曲率。默认 0：图像端负责黄障补线/绕障。
+ * 可用编译期 -DTRACK_YELLOW_BYPASS_ENABLE=1 覆盖。 */
+#ifndef TRACK_YELLOW_BYPASS_ENABLE
+#define TRACK_YELLOW_BYPASS_ENABLE      0U
+#endif
 #define TRACK_YELLOW_CONFIRM_FRAMES     3U       /* 黄障连续确认帧数，防单帧误检 */
 #define TRACK_YELLOW_APPROACH_DIST_M    1.25f    /* 黄障提前跟踪距离上限，米（用于里程递推，不限速） */
 #define TRACK_YELLOW_TRIGGER_DIST_M     0.80f    /* 黄障触发绕障距离上限，米 */

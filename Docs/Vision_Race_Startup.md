@@ -87,10 +87,18 @@ sudo nice -n -10 ./vision \
 - 不加这个开关时，图像端只计算 `yellowBypass` 用于显示，实际转向仍由 F407 的
   `TRACK_SEGMENT_BYPASS` 接管。
 
-注意：F407 现在仍会在 `element=5` 稳定后进入自己的三段式绕障（约 0.8 m 触发）。
-所以 `--yellow-bezier-steer` 主要负责**入障前的补线和早期绕障曲率**；如果想让图像端
-的绕障线成为唯一权威、彻底关掉 F407 自己的绕障，需要在 `Track_Fsm.c` 加一个
-`TRACK_YELLOW_BYPASS_ENABLE=0` 开关（我可以再加）。
+F407 自己的黄障绕障默认已关闭：`CODE/Track_Fsm.h` 里
+`TRACK_YELLOW_BYPASS_ENABLE=0`，黄障预减速和 `TRACK_SEGMENT_BYPASS` 都不再触发，
+车直接跟随 `--yellow-bezier-steer` 输出的绕障中线/曲率。
+
+要恢复 F407 自己绕障，编译时加：
+
+```bash
+-DTRACK_YELLOW_BYPASS_ENABLE=1
+```
+
+或把 `Track_Fsm.h` 的默认值改成 1。注意：恢复后 F407 会在 `element=5` 稳定后
+（约 0.8 m）接管，图像端绕障线只覆盖入障前。
 
 `v4l2-ctl` 的 `auto_exposure=1 + exposure_time_absolute=100` 是**手动 10 ms**，
 不是自动曝光；不要再加 `--camera-exposure`，避免和 v4l2 设置打架。
