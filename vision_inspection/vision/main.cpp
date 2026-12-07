@@ -708,6 +708,10 @@ int main(int argc, char** argv) {
                     options.ringSpeedMps = static_cast<float>(st.speedMmps) * 0.001f;
                 if (st.hasV3) options.lap = st.lap;
             }
+            /* 第一圈不跑数独：有 STATUS v3 时只在 lap>=2 识别/发送。
+             * 旧 F407（v2）拿不到圈数，或离线回放没有握手时保持可用。 */
+            const bool sudokuLapOk = !handshake || !handshake->status() ||
+                !handshake->status()->hasV3 || options.lap >= 2;
             sudokuMsLast = 0.0;
             auto result = img_handle(current, false, options);
             // 第二圈数独区：把上一批 Tag 底部中心反投影成前向距离，灌进本帧 TYPE=1。
@@ -857,7 +861,7 @@ int main(int argc, char** argv) {
                 {
                     std::lock_guard<std::mutex> lock(sudokuWorker.mutex);
                     if (!sudokuWorker.results.empty()) readyBatches.swap(sudokuWorker.results);
-                    if (frames % args.sudokuEvery == 0 &&
+                    if (sudokuLapOk && frames % args.sudokuEvery == 0 &&
                         !sudokuWorker.busy && !sudokuWorker.hasPending) {
                         sudokuWorker.pendingFrame = current.clone();
                         sudokuWorker.pendingStamp = captureStart;
@@ -867,7 +871,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 for (const auto& batch : readyBatches) handleSudokuBatch(batch);
-            } else if (tileReader && frames % args.sudokuEvery == 0) {
+            } else if (sudokuLapOk && tileReader && frames % args.sudokuEvery == 0) {
                 const auto sudokuStart = Clock::now();
                 AsyncSudokuBatch batch;
                 batch.capturedAt = captureStart;
