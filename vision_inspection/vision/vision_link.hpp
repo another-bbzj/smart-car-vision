@@ -22,9 +22,11 @@ constexpr std::size_t kHelloFrameSize = 16, kTileFrameSize = 26;
 constexpr std::size_t kCameraPayloadSize = 1, kCameraFrameSize = 17;
 constexpr std::size_t kStatusPayloadSize = 26, kStatusFrameSize = 36;
 // STATUS v2：载荷追加 speed_mmps（偏移 34），整帧 38 字节，CRC 覆盖 2..35。
-// F407 当前实机发出的是 v2，v1 常量保留供台架对照。
-constexpr std::uint8_t kStatusVersionV1 = 1, kStatusVersionV2 = 2;
+// STATUS v3：再追加 lap(36) / tile_mask(37) / odom_mm(38..41)，整帧 44 字节。
+// F407 当前实机发出的是 v3；v1/v2 常量保留供台架对照。
+constexpr std::uint8_t kStatusVersionV1 = 1, kStatusVersionV2 = 2, kStatusVersionV3 = 3;
 constexpr std::size_t kStatusV2PayloadSize = 28, kStatusV2FrameSize = 38;
+constexpr std::size_t kStatusV3PayloadSize = 34, kStatusV3FrameSize = 44;
 constexpr unsigned kStatusPeriodMs = 100, kStatusChangeMinMs = 20;
 constexpr unsigned kHelloRetryMs = 300, kCameraStatusPeriodMs = 250;
 constexpr unsigned kLinkTimeoutMs = 1500, kStatusOfflineMs = 1000, kMaxObservationAgeMs = 200;
@@ -48,7 +50,12 @@ struct F407Status {
     std::uint16_t obsAgeMs = kNoObservation;
     std::uint32_t uptimeMs = 0;
     std::int16_t speedMmps = 0; // v2 才有；前进为正，mm/s
-    bool hasSpeed = false;      // 该帧是否带 speed_mmps（v2）
+    bool hasSpeed = false;      // 该帧是否带 speed_mmps（v2/v3）
+    // v3 才有：圈数、已收到数独块位图、编码器累计前进里程。
+    std::uint8_t lap = 0;
+    std::uint8_t tileMask = 0;
+    std::int32_t odomMm = 0;
+    bool hasV3 = false;
 };
 constexpr std::size_t kTrackPayloadSize = 16;
 constexpr std::size_t kTilePayloadSize = 10;
@@ -127,15 +134,20 @@ inline bool decodeStatus(const std::uint8_t* data, std::size_t size, F407Status&
     std::size_t frameSize = 0, payloadSize = 0, crcAt = 0;
     if (data[2] == kStatusVersionV1) { frameSize = kStatusFrameSize; payloadSize = kStatusPayloadSize; crcAt = 34; }
     else if (data[2] == kStatusVersionV2) { frameSize = kStatusV2FrameSize; payloadSize = kStatusV2PayloadSize; crcAt = 36; }
+    else if (data[2] == kStatusVersionV3) { frameSize = kStatusV3FrameSize; payloadSize = kStatusV3PayloadSize; crcAt = 42; }
     else return false;
     if (size != frameSize || readU16(data + 4) != payloadSize ||
         crc16(data + 2, crcAt - 2) != readU16(data + crcAt) || data[8] > 2 || data[11] > 8 ||
         (data[10] & 0x80u) || (!(data[10] & SessionValid) && readU32(data + 12) != 0)) return false;
+    const bool v2 = (data[2] == kStatusVersionV2 || data[2] == kStatusVersionV3);
+    const bool v3 = (data[2] == kStatusVersionV3);
     out = {readU16(data + 6), static_cast<F407State>(data[8]), data[9], data[10],
            static_cast<Reject>(data[11]), readU32(data + 12), readU32(data + 16),
            readU32(data + 20), readU32(data + 24), readU16(data + 28), readU32(data + 30),
-           data[2] == kStatusVersionV2 ? static_cast<std::int16_t>(readU16(data + 34)) : std::int16_t{0},
-           data[2] == kStatusVersionV2};
+           v2 ? static_cast<std::int16_t>(readU16(data + 34)) : std::int16_t{0}, v2,
+           v3 ? data[36] : std::uint8_t{0},
+           v3 ? data[37] : std::uint8_t{0},
+           v3 ? static_cast<std::int32_t>(readU32(data + 38)) : std::int32_t{0}, v3};
     return true;
 }
 
@@ -219,8 +231,10 @@ inline std::vector<std::uint8_t> encodeHello(std::uint32_t session) {
 inline std::vector<std::uint8_t> encodeTile(std::uint16_t sequence, std::uint32_t session,
                                              std::uint16_t processingAgeMs, std::uint8_t tileIndex,
                                              const std::array<std::uint8_t, 9>& cells) {
-    if (session == 0 || processingAgeMs > 200 || tileIndex > 3)
-        throw std::invalid_argument("Invalid TYPE=2 session, age or tile index");
+    // 数独块不是时敏数据：TYPE=2 不再受 200 ms 处理年龄限制。
+    // processingAgeMs 仍写入线上 AGE 字段供诊断，但 F407 不会因此拒收。
+    if (session == 0 || tileIndex > 3)
+        throw std::invalid_argument("Invalid TYPE=2 session or tile index");
     for (const auto cell : cells) if (cell > 6) throw std::invalid_argument("TYPE=2 cell outside 0..6");
     std::vector<std::uint8_t> out;
     out.reserve(26);

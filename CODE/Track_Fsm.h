@@ -49,6 +49,14 @@
 #define TRACK_BYPASS_CLEAR_M            0.14f    /* 平行段越过路障中心后的清尾距离，米 */
 #define TRACK_BYPASS_SPEED_MPS          0.0f     /* 绕障限速上限，m/s；0=不限速，按当前设定巡航转速全速绕障 */
 #define TRACK_BYPASS_TIMEOUT_MS         12000U   /* 绕障超时故障门限，毫秒 */
+/* 控制端黄障绕障总开关：
+ *   1 = F407 自己按三段式三阶贝塞尔绕障（旧行为）；
+ *   0 = 关闭 F407 自己的绕障与黄障预减速，改用图像端 --yellow-bezier-steer
+ *       输出的绕障中线和曲率。默认 0：图像端负责黄障补线/绕障。
+ * 可用编译期 -DTRACK_YELLOW_BYPASS_ENABLE=1 覆盖。 */
+#ifndef TRACK_YELLOW_BYPASS_ENABLE
+#define TRACK_YELLOW_BYPASS_ENABLE      0U
+#endif
 #define TRACK_YELLOW_CONFIRM_FRAMES     3U       /* 黄障连续确认帧数，防单帧误检 */
 #define TRACK_YELLOW_APPROACH_DIST_M    1.25f    /* 黄障提前跟踪距离上限，米（用于里程递推，不限速） */
 #define TRACK_YELLOW_TRIGGER_DIST_M     0.80f    /* 黄障触发绕障距离上限，米 */
@@ -77,15 +85,45 @@
 #define TRACK_ZEBRA_CONFIRM_FRAMES      2U       /* 斑马线确认帧数（漏桶计数） */
 #define TRACK_ZEBRA_CONFIRM_TIMEOUT_MS  400U     /* 斑马线确认窗口超时，毫秒 */
 #define TRACK_ZEBRA_MIN_CONF            0.40f    /* 斑马线最低置信度 */
-#define TRACK_ZEBRA_TRIGGER_DIST_M      1.50f    /* 有距离位时触发减速的最大距离，米 */
-#define TRACK_ZEBRA_SPEED_RATIO         0.50f    /* 斑马线减速倍率（占当前巡航基准速） */
-#define TRACK_ZEBRA_MIN_SPEED_MPS       0.28f    /* 斑马线减速保底线速度，m/s */
-#define TRACK_ZEBRA_MAX_SPEED_MPS       0.45f    /* 斑马线减速上限线速度，m/s */
-#define TRACK_ZEBRA_DECEL_MPS2          5.0f     /* 斑马线平滑刹车减速度下限，m/s² */
-#define TRACK_ZEBRA_HOLD_DIST_M         1.20f    /* 斑马线消失后继续保持低速的里程，米 */
-#define TRACK_ZEBRA_HOLD_MS             3500U    /* 斑马线消失后低速保持时间上限，毫秒 */
-#define TRACK_ZEBRA_LAP_MIN_M           (0.65f * TRACK_LAP_M) /* 第一圈视觉斑马线计圈最小里程 */
-#define TRACK_ZEBRA_LATCH_LAP2          0U       /* 1=第一圈过斑马线进第二圈后全程锁低速；0=过区恢复 */
+#define TRACK_ZEBRA_TRIGGER_DIST_M      1.80f    /* 有距离位时的最大接受距离，米（视觉发远边，比近边远一个带宽） */
+#define TRACK_ZEBRA_SPEED_RATIO         0.50f    /* 旧斑马线减速倍率；仅 TRACK_ZEBRA_SLOW_ENABLE=1 时使用 */
+#define TRACK_ZEBRA_MIN_SPEED_MPS       0.28f    /* 旧斑马线减速保底线速度，m/s */
+#define TRACK_ZEBRA_MAX_SPEED_MPS       0.45f    /* 旧斑马线减速上限线速度，m/s */
+#define TRACK_ZEBRA_DECEL_MPS2          5.0f     /* 旧斑马线平滑刹车减速度下限，m/s² */
+#define TRACK_ZEBRA_HOLD_DIST_M         1.20f    /* 旧斑马线低速保持里程，米 */
+#define TRACK_ZEBRA_HOLD_MS             3500U    /* 旧斑马线低速保持时间上限，毫秒 */
+#define TRACK_ZEBRA_LAP_MIN_M           (0.65f * TRACK_LAP_M) /* 旧视觉计圈最小里程，保留兼容 */
+#define TRACK_ZEBRA_LATCH_LAP2          0U       /* 旧宏，保留兼容 */
+#define TRACK_ZEBRA_SLOW_ENABLE         0U       /* 1=保留旧的斑马线减速；0=斑马线只计圈，不改变速度 */
+
+/* ---------------------------------------------------------------------------
+ * 车体完全越过斑马线：F407 用 5 ms 编码器里程判定，视觉只提供远边距离。
+ *   最后一次可靠看到远边时记下 (seen_odom, seen_far)；
+ *   当 distance - seen_odom >= seen_far + 车尾 + 余量 时算车尾越过远边。
+ * 第 2 次过线进第二圈，第 3 次过线进入终点候选；里程兜底包含起步点偏移。
+ * ------------------------------------------------------------------------- */
+#define TRACK_ZEBRA_REAR_M              0.20f    /* 参考点到车尾最外沿，米（现场标定） */
+#define TRACK_ZEBRA_CROSS_MARGIN_M      0.05f    /* 完全过线余量，米 */
+#define TRACK_ZEBRA_CROSS_COOLDOWN_M    5.0f     /* 两次过线最小里程间隔，米，防同一斑马线重复触发 */
+#define TRACK_ZEBRA_LAP2_RATIO          0.90f    /* 第二/第三圈事件的最小圈长比例 */
+#define TRACK_LAP_EVENT_ENABLE          1U       /* 1=启用完全过线事件；0=只记录不改变圈数/终点（dry-run） */
+/* 起步点到起跑斑马线的距离，米。车停在斑马线后方 d0 米时填 d0；现场用卷尺量。 */
+#define TRACK_START_LINE_OFFSET_M       0.0f
+/* 里程兜底：事件丢失时，第二圈在 L+d0+1m 切换；终点在第二圈基准 + L 停止。
+ * 比事件晚约 1 m，保证不会因为兜底先触发而提前停车。 */
+#define TRACK_LAP2_FALLBACK_M          (TRACK_LAP_M + TRACK_START_LINE_OFFSET_M + 1.0f)
+
+/* ---------------------------------------------------------------------------
+ * 第二圈数独区预降速：视觉在 Tag 可见时发 element=8 + 距离。
+ * 车已停稳前不会用于发车；与 GAP/BYPASS/RED 冲突时取更低的限速。
+ * ------------------------------------------------------------------------- */
+#define TRACK_SUDOKU_ZONE_ENABLE        1U       /* 1=启用数独区降速 */
+#define TRACK_SUDOKU_LAP_MIN            2U       /* 只在第二圈及以后生效 */
+#define TRACK_SUDOKU_TRIGGER_DIST_M     2.20f    /* Tag 距离小于该值时进入数独区，米（可见即尽早开始降速） */
+#define TRACK_SUDOKU_SPEED_MPS          0.35f    /* 数独区限速，m/s */
+#define TRACK_SUDOKU_HOLD_DIST_M        1.00f    /* 从进入点起保持低速的里程，米 */
+#define TRACK_SUDOKU_HOLD_MS            6000U    /* 数独区低速保持时间上限，毫秒 */
+#define TRACK_SUDOKU_DECEL_MPS2         4.0f     /* 数独区刹车减速度下限，m/s² */
 
 /* ---------------------------------------------------------------------------
  * 比赛巡航转速（单位换算与菜单步进）
@@ -309,6 +347,17 @@ typedef struct {
     float yellow_dist_m;        /* 滤波后的黄障距离估计，m */
     float red_dist_m;           /* 滤波后的红障距离估计，m */
     float zebra_last_dist;      /* 最近一次确认斑马线时的里程，m */
+    /* 完全过线判定：最后一次可靠远边距离 + 当时的里程，以及过线计数。 */
+    float zebra_seen_odom;      /* 最后一次可靠远边观测对应的里程，m */
+    float zebra_seen_far_m;     /* 最后一次可靠远边距离，m */
+    float zebra_cross_odom;     /* 最近一次完全过线的里程，m */
+    uint8_t zebra_seen_valid;   /* 1=有待判定的远边观测 */
+    uint8_t zebra_cross_count;  /* 完全过线计数（调试/遥测） */
+    /* 第二圈数独区降速状态。 */
+    uint8_t sudoku_zone_active; /* 1=数独区降速中 */
+    float sudoku_zone_entry_odom; /* 进入数独区时的里程，m */
+    float sudoku_zone_until_odom; /* 保持低速到该里程，m */
+    uint32_t sudoku_zone_entry_ms; /* 进入数独区的时间，ms */
 
     /* 转向限幅与陀螺角速度直出差速 PWM 状态 */
     TrackCurveParams curve;     /* 仅使用 curve_limit_milli / omega_limit_milli */

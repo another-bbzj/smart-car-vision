@@ -1,0 +1,5 @@
+%YAML:1.0
+---
+# For the 640x480 camera view with the car body entering near row 410.
+# Start the near-track seed search at row 398, above the car body.
+seed_bottom_ratio: 0.83

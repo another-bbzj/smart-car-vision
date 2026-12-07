@@ -76,7 +76,9 @@ try {
     & (Join-Path $carOutput 'test_car_sudoku.exe')
     if ($LASTEXITCODE -ne 0) { throw 'Sudoku tests failed' }
 
-    clang -std=c99 -Wall -Wextra -Werror $inc Tests/test_car_race.c CODE/Track_Fsm.c CODE/Sudoku.c CODE/Task_Fsm.c CODE/Pid.c CODE/Proto_Bluetooth.c -o build/test_car_race.exe
+    # 黄障绕障测试仍覆盖 F407 自己的三段式绕障；固件默认已关闭
+    # (TRACK_YELLOW_BYPASS_ENABLE=0)，这里显式打开以验证旧路径。
+    clang -std=c99 -Wall -Wextra -Werror -DTRACK_YELLOW_BYPASS_ENABLE=1 $inc Tests/test_car_race.c CODE/Track_Fsm.c CODE/Sudoku.c CODE/Task_Fsm.c CODE/Pid.c CODE/Proto_Bluetooth.c -o build/test_car_race.exe
     if ($LASTEXITCODE -ne 0) { throw 'Race test compilation failed' }
     & (Join-Path $carOutput 'test_car_race.exe')
     if ($LASTEXITCODE -ne 0) { throw 'Race tests failed' }

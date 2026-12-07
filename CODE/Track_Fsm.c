@@ -76,6 +76,17 @@ static float omega_limit_rad_s(const TrackState *r)
          ? (float)milli * 0.001f : TRACK_YAW_COMMAND_LIMIT;
 }
 
+/* 数独区刹车减速度下限；未在数独区时返回 0，交给各分支原有 decel。 */
+static float sudoku_decel_floor(const TrackState *r)
+{
+#if TRACK_SUDOKU_ZONE_ENABLE
+    return r->sudoku_zone_active ? TRACK_SUDOKU_DECEL_MPS2 : 0.0f;
+#else
+    (void)r;
+    return 0.0f;
+#endif
+}
+
 static void reset_gyro_loop(TrackState *r)
 {
     r->yaw_integral = 0.0f;
@@ -372,6 +383,51 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     if (gyro_ok && isfinite(gyro)) dyaw = 0.85f * gyro * dt + 0.15f * dyaw;
     r->yaw += dyaw;
     r->distance += ds;
+
+    /* ---- 车体完全越过斑马线：5 ms 编码器里程判定 ----
+     * 视觉只给“最后一次可靠远边距离”；这里用当天线/参考点走过的里程
+     * 判断车尾是否越过远边。判定放 F407 的原因：里程每 5 ms 更新，
+     * 而 STATUS 每 100 ms 才回一次，Pi 侧最多滞后 25 cm。 */
+    if (r->zebra_seen_valid)
+    {
+        const float need = r->zebra_seen_far_m + TRACK_ZEBRA_REAR_M + TRACK_ZEBRA_CROSS_MARGIN_M;
+        if ((r->distance - r->zebra_seen_odom) >= need &&
+            (r->zebra_cross_count == 0U ||
+             (r->distance - r->zebra_cross_odom) >= TRACK_ZEBRA_CROSS_COOLDOWN_M))
+        {
+            r->zebra_seen_valid = 0U;
+            if (r->zebra_cross_count < 0xFFU) r->zebra_cross_count++;
+            r->zebra_cross_odom = r->distance;
+#if TRACK_LAP_EVENT_ENABLE
+            if (r->lap < 2U && r->distance >= TRACK_ZEBRA_LAP2_RATIO * TRACK_LAP_M)
+            {
+                r->lap = 2U;
+                r->lap2_start_m = r->distance;
+            }
+            else if (r->lap >= 2U &&
+                     (r->distance - r->lap2_start_m) >= TRACK_ZEBRA_LAP2_RATIO * TRACK_LAP_M)
+            {
+                /* 第 3 次完全过线且距第二圈起点足够：终点候选成立，立即停车。 */
+                r->phase = TRACK_SEGMENT_FINISHED;
+                r->bypass_stage = TRACK_BYPASS_NONE;
+                r->obs_approach = TRACK_APPROACH_NONE;
+                reset_gyro_loop(r);
+                return stop;
+            }
+#endif
+        }
+    }
+
+    /* 数独区低速保持到期：按里程或时间任一满足即退出。 */
+#if TRACK_SUDOKU_ZONE_ENABLE
+    if (r->sudoku_zone_active &&
+        (r->distance >= r->sudoku_zone_until_odom ||
+         (uint32_t)(now - r->sudoku_zone_entry_ms) >= TRACK_SUDOKU_HOLD_MS))
+    {
+        r->sudoku_zone_active = 0U;
+    }
+#endif
+
     history_push(r);
 
     {
@@ -389,8 +445,10 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         r->est_lateral_m = limit(r->est_lateral_m + ds * sinf(0.5f * (prev_hdg + r->est_heading_rad)), 1.0f);
     }
 
-    /* 圈次兜底与完赛判定：里程只用于计圈与终点保护，不再触发任何第二圈减速。 */
-    if (r->lap < 2U && r->distance >= TRACK_LAP_M)
+    /* 圈次里程兜底：斑马线事件丢失时仍能进第二圈/完赛。
+     * TRACK_LAP2_FALLBACK_M 已包含起步点到斑马线的偏移 d0，并比事件晚约 1 m，
+     * 避免兜底先于事件触发而提前停车。 */
+    if (r->lap < 2U && r->distance >= TRACK_LAP2_FALLBACK_M)
     {
         r->lap = 2U;
         r->lap2_start_m = r->distance;
@@ -582,13 +640,19 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                 r->zebra_active = 1U;
                 r->zebra_last_dist = r->distance;
                 r->zebra_last_active_ms = now;
-                if (r->lap < 2U && r->distance >= TRACK_ZEBRA_LAP_MIN_M)
+                /* 记录最后一次可靠远边距离；完全过线由函数开头的 5 ms 里程判定。
+                 * 旧版在这里直接改 lap 的逻辑已删除：圈数只由物理过线事件或里程兜底决定。 */
+                if (o->valid_mask & VISION_DISTANCE_VALID)
                 {
-                    r->lap = 2U;
-                    r->lap2_start_m = r->distance;
-#if TRACK_ZEBRA_LATCH_LAP2
-                    r->zebra_latched = 1U;
-#endif
+                    /* 距离是拍照时刻测的：把里程回退到同一时刻，避免把处理/传输
+                     * 延迟算成“车已经多走了几厘米”，否则过线事件会系统性偏晚。 */
+                    const float lag_s = ((float)o->processing_age_ms +
+                                         (float)(uint32_t)(now - o->received_ms) +
+                                         (float)r->nav.vision_lag_ms) * 0.001f;
+                    const float lag_m = fmaxf(0.0f, r->v_meas_mps) * lag_s;
+                    r->zebra_seen_odom = r->distance - lag_m;
+                    r->zebra_seen_far_m = o->distance_m;
+                    r->zebra_seen_valid = 1U;
                 }
             }
         }
@@ -597,6 +661,22 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             /* 漏桶递减：抗斑马线横条反光造成的单帧闪烁，连续非斑马线帧再退零。 */
             r->zebra_frames--;
         }
+
+#if TRACK_SUDOKU_ZONE_ENABLE
+        /* 数独区：只要 Tag 还在视野里，就不断刷新低速保持窗口；
+         * Tag 消失后再按 TRACK_SUDOKU_HOLD_DIST_M / HOLD_MS 保持一段，
+         * 保证整个数独板通过期间都在限速，而不是进入后固定 1 m 就提前恢复。 */
+        if (r->lap >= TRACK_SUDOKU_LAP_MIN &&
+            o->element == VISION_ELEMENT_TAG &&
+            (o->valid_mask & VISION_DISTANCE_VALID) &&
+            o->distance_m <= TRACK_SUDOKU_TRIGGER_DIST_M)
+        {
+            r->sudoku_zone_active = 1U;
+            r->sudoku_zone_entry_odom = r->distance;
+            r->sudoku_zone_until_odom = r->distance + TRACK_SUDOKU_HOLD_DIST_M;
+            r->sudoku_zone_entry_ms = now;
+        }
+#endif
     }
     if (r->zebra_frames > 0U &&
         (uint32_t)(now - r->last_zebra_ms) > TRACK_ZEBRA_CONFIRM_TIMEOUT_MS)
@@ -724,6 +804,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             enter(r, TRACK_SEGMENT_GAP, now);
             r->last_gap = r->distance;
         }
+#if TRACK_YELLOW_BYPASS_ENABLE
         else if (r->yellow_frames >= TRACK_YELLOW_CONFIRM_FRAMES)
         {
             float obs_d = fmaxf(0.08f, r->yellow_dist_m);
@@ -736,6 +817,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             r->held_element = VISION_ELEMENT_YELLOW;
             r->last_action = r->distance;
         }
+#endif
         else if (r->lap >= 2U && r->red_frames >= TRACK_RED_CONFIRM_FRAMES &&
                  r->red_dist_m <= TRACK_RED_STOP_DIST_M)
         {
@@ -984,6 +1066,8 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
              ? TRACK_RPM_TO_MPS(Track_ClampRpm(r->target_rpm)) : 0.55f;
     base_v = v_target;
 
+#if TRACK_ZEBRA_SLOW_ENABLE
+    /* 旧行为：斑马线可见即减速。默认关闭，斑马线只参与计圈。 */
     if (r->zebra_active)
     {
         float v_zebra = fminf(base_v,
@@ -992,12 +1076,14 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                                           base_v * TRACK_ZEBRA_SPEED_RATIO)));
         if (v_zebra < base_v) base_v = v_zebra;
     }
+#endif
 
     if (r->lap >= 2U && r->red_approach_frames >= TRACK_OBS_APPROACH_FRAMES)
     {
         r->obs_approach = TRACK_APPROACH_RED;
         if (TRACK_RED_APPROACH_SPEED_MPS < base_v) base_v = TRACK_RED_APPROACH_SPEED_MPS;
     }
+#if TRACK_YELLOW_BYPASS_ENABLE
     else if (r->yellow_approach_frames >= TRACK_OBS_APPROACH_FRAMES)
     {
         r->obs_approach = TRACK_APPROACH_YELLOW;
@@ -1006,10 +1092,20 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             base_v = TRACK_YELLOW_APPROACH_SPEED_MPS;
         }
     }
+#endif
     else
     {
         r->obs_approach = TRACK_APPROACH_NONE;
     }
+
+#if TRACK_SUDOKU_ZONE_ENABLE
+    /* 第二圈数独区：在红/黄预减速之后取更低的限速。
+     * GAP/BYPASS/RED 赛段在到达本段之前已经返回，赛段优先。 */
+    if (r->sudoku_zone_active && base_v > TRACK_SUDOKU_SPEED_MPS)
+    {
+        base_v = TRACK_SUDOKU_SPEED_MPS;
+    }
+#endif
 
     speed = curve_lost ? (base_v * TRACK_CURVE_LOST_SPEED_FACTOR) : base_v;
 
@@ -1040,10 +1136,17 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         float k_psi = (float)r->nav.k_psi_x100 * 0.01f;
         float v_for_ctrl, v_scale, theta_lat, delta, omega_target = 0.0f;
 
-        if (r->zebra_active || r->obs_approach == TRACK_APPROACH_RED)
+#if TRACK_ZEBRA_SLOW_ENABLE
+        if (r->zebra_active)
         {
             decel_down = fmaxf(decel_down, TRACK_ZEBRA_DECEL_MPS2);
         }
+#endif
+        if (r->obs_approach == TRACK_APPROACH_RED)
+        {
+            decel_down = fmaxf(decel_down, TRACK_ZEBRA_DECEL_MPS2);
+        }
+        decel_down = fmaxf(decel_down, sudoku_decel_floor(r));
 
         if (r->nav.curve_slow_enable && err_scale > 0.0f && r->est_pose_valid)
         {
@@ -1118,10 +1221,17 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         float k_psi = (float)r->nav.k_psi_x100 * 0.01f;
         float v_for_ctrl, theta_lat, angle_err, omega_target;
 
-        if (r->zebra_active || r->obs_approach == TRACK_APPROACH_RED)
+#if TRACK_ZEBRA_SLOW_ENABLE
+        if (r->zebra_active)
         {
             decel_down = fmaxf(decel_down, TRACK_ZEBRA_DECEL_MPS2);
         }
+#endif
+        if (r->obs_approach == TRACK_APPROACH_RED)
+        {
+            decel_down = fmaxf(decel_down, TRACK_ZEBRA_DECEL_MPS2);
+        }
+        decel_down = fmaxf(decel_down, sudoku_decel_floor(r));
 
         if (r->nav.curve_slow_enable)
         {
@@ -1177,10 +1287,17 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         float omega_v;
         float omega_target;
 
-        if (r->zebra_active || r->obs_approach == TRACK_APPROACH_RED)
+#if TRACK_ZEBRA_SLOW_ENABLE
+        if (r->zebra_active)
         {
             decel_down = fmaxf(decel_down, TRACK_ZEBRA_DECEL_MPS2);
         }
+#endif
+        if (r->obs_approach == TRACK_APPROACH_RED)
+        {
+            decel_down = fmaxf(decel_down, TRACK_ZEBRA_DECEL_MPS2);
+        }
+        decel_down = fmaxf(decel_down, sudoku_decel_floor(r));
 
         if (r->nav.curve_slow_enable && err_scale > 0.0f && abs_k > TRACK_CURVE_SLOW_START_INV_M)
         {

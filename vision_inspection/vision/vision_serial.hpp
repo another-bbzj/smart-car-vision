@@ -139,6 +139,7 @@ public:
             std::size_t frameSize = 0, payloadSize = 0;
             if (p[2] == kStatusVersionV1) { frameSize = kStatusFrameSize; payloadSize = kStatusPayloadSize; }
             else if (p[2] == kStatusVersionV2) { frameSize = kStatusV2FrameSize; payloadSize = kStatusV2PayloadSize; }
+            else if (p[2] == kStatusVersionV3) { frameSize = kStatusV3FrameSize; payloadSize = kStatusV3PayloadSize; }
             else { ++pos; continue; }
             if (p[3] != kTypeStatus || readU16(p + 4) != payloadSize) { ++pos; continue; }
             if (rx_.size() - pos < frameSize) break;

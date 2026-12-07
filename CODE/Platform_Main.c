@@ -233,7 +233,7 @@ static void finish_tick(uint32_t now)
     }
 
     finish_tile_mask = copy_tiles(NULL, now);
-    if (finish_tile_mask != 15U && now - finish_started_ms < 1000U)
+    if (finish_tile_mask != 15U && now - finish_started_ms < VIS_FINISH_TILE_WAIT_MS)
     {
         return;
     }
@@ -344,6 +344,17 @@ static void vision_status_tick(uint32_t now)
     }
     s.uptime_ms = now;
     s.speed_mmps = chassis_speed_mmps();   /* STATUS v2：车体实测速度 */
+    /* STATUS v3：圈数、已收到的数独块、编码器累计里程。
+     * copy_tiles 只读缓存（4 次索引访问），在 5 ms 节拍里开销可忽略。 */
+    s.lap = track.lap;
+    s.tile_mask = copy_tiles(NULL, now);
+    {
+        float odom = track.distance * 1000.0f;
+        if (!isfinite(odom)) odom = 0.0f;
+        if (odom > 2147483000.0f) odom = 2147483000.0f;
+        if (odom < -2147483000.0f) odom = -2147483000.0f;
+        s.odom_mm = (int32_t)(odom >= 0.0f ? (odom + 0.5f) : (odom - 0.5f));
+    }
 
     if (VisionStatus_Encode(&s, frame) == VISION_STATUS_FRAME_SIZE &&
         Uart_SendVisionStatus(frame, VISION_STATUS_FRAME_SIZE))
@@ -642,6 +653,8 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
 
     if (launch && Car_StartRace(&car))
     {
+        /* 新比赛从空数独缓存开始；Pi 会在 STATUS 进入自主 RUN 时同步 reset。 */
+        CarVision_ClearTiles(&vision);
         Track_StartWithRpm(&track, (float)Menu_GetRaceRpm(&menu));
         Track_SetCurveParams(&track, &menu.curve);   /* 发车时把菜单转向限幅拷进巡线状态 */
         Track_SetNavParams(&track, &menu.nav);       /* 发车时把菜单角速度Kd与航向/横向参数拷进巡线状态 */
@@ -1098,7 +1111,7 @@ static void poll_bt_text(void)
     static uint32_t last_ms;
     uint32_t now = HAL_GetTick();
     uint32_t mask;
-    uint8_t telem_mode, events, state, motion, fault, phase, lap, have_curve;
+    uint8_t telem_mode, events, state, motion, fault, phase, lap, have_curve, zcross;
     uint8_t fresh, link_alive, vis_fault, el, k_code, k_has_val, changed;
     int16_t rpm_l, rpm_r;
     float curve_cmd;
@@ -1120,6 +1133,7 @@ static void poll_bt_text(void)
     phase = (uint8_t)track.phase;
     lap = track.lap;
     have_curve = track.have_curve;
+    zcross = track.zebra_cross_count;
     curve_cmd = track.curve_cmd;
     fresh = CarVision_GetObservation(&vision, now, &obs);
     link_alive = CarVision_LinkAlive(&vision, now);
@@ -1222,7 +1236,8 @@ static void poll_bt_text(void)
     }
     else if (motion == CAR_MOTION_RACE)
     {
-        (void)snprintf(hdr, sizeof(hdr), "[RACE:%s L%u]", bt_phase_name(phase), (unsigned)lap);
+        (void)snprintf(hdr, sizeof(hdr), "[RACE:%s L%u C%u]", bt_phase_name(phase),
+                       (unsigned)lap, (unsigned)zcross);
     }
     else
     {

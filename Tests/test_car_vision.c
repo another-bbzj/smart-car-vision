@@ -116,22 +116,46 @@ static void test_hello_golden(void)
     assert(memcmp(f, golden, sizeof golden) == 0);
 }
 
+static void test_tile_age_exempt(void)
+{
+    /* TYPE=2 不受 200 ms 年龄限制；TYPE=1 仍然受限制。 */
+    const uint32_t session = 123;
+    const uint8_t cells[10] = {0,1,2,3,4,5,6,1,2,3};
+    const uint8_t data[16] = {0};
+    uint8_t hello[VIS_MAX_FRAME], tile[VIS_MAX_FRAME], track[VIS_MAX_FRAME];
+    CarVision v;
+    CarVisionTile saved;
+    CarVisionObservation obs;
+    unsigned n;
+
+    CarVision_Init(&v);
+    n = make_frame(hello,0,0,session,0,NULL,0); feed(&v,hello,n,10,1);
+    n = make_frame(tile,2,1,session,500,cells,sizeof cells); feed(&v,tile,n,20,1);
+    assert(CarVision_GetTile(&v,0,20,&saved));
+    assert(saved.cells[0] == 1 && saved.cells[8] == 3);
+    n = make_frame(track,1,2,session,500,data,sizeof data); feed(&v,track,n,30,1);
+    assert(v.last_reject == VISION_REJECT_AGE);
+    assert(!CarVision_GetObservation(&v,30,&obs));
+}
+
 static void test_status_golden(void)
 {
-    /* STATUS v2 黄金向量：38 B，speed_mmps 在偏移 34，CRC 覆盖 2..35。 */
+    /* STATUS v3 黄金向量：44 B，lap/tile_mask/odom_mm 在偏移 36..41，CRC 覆盖 2..41。 */
     static const uint8_t golden1[VISION_STATUS_FRAME_SIZE] = {
-        0x5A,0xA5,0x02,0x01,0x00,0x1C,0x12,0x34,
+        0x5A,0xA5,0x03,0x01,0x00,0x22,0x12,0x34,
         0x00,0x00,0x03,0x00,0x11,0x22,0x33,0x44,
         0x00,0x00,0x00,0x64,0x00,0x00,0x00,0x05,
         0x00,0x00,0x00,0x02,0x00,0x20,0x00,0x00,
-        0xAB,0xCD,0x05,0xDC,0x88,0x44
+        0xAB,0xCD,0x05,0xDC,0x00,0x00,0x00,0x00,
+        0x00,0x00,0xAB,0x2F
     };
     static const uint8_t golden2[VISION_STATUS_FRAME_SIZE] = {
-        0x5A,0xA5,0x02,0x01,0x00,0x1C,0x00,0x01,
+        0x5A,0xA5,0x03,0x01,0x00,0x22,0x00,0x01,
         0x01,0x00,0x20,0x03,0x00,0x00,0x00,0x00,
         0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x07,
         0x00,0x00,0x00,0x00,0xFF,0xFF,0x00,0x00,
-        0x00,0x10,0xFF,0x06,0x49,0xCB
+        0x00,0x10,0xFF,0x06,0x00,0x00,0x00,0x00,
+        0x00,0x00,0x17,0x96
     };
     VisionStatus s;
     uint8_t out[VISION_STATUS_FRAME_SIZE];
@@ -300,6 +324,7 @@ int main(void)
     test_link_alive();
     test_hello_golden();
     test_status_golden();
+    test_tile_age_exempt();
     test_track_curvature_v2();
     test_last_reject();
     uint8_t f[64],data[16]={0,15,3,132,0,50,0,100,0,20,6,255,0,80,0,0};

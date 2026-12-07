@@ -2702,10 +2702,16 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         if (result.zebra.confirmed && result.wireObservation.element == vision_link::Element::None) {
             result.wireObservation.element = vision_link::Element::FinishCandidate;
             result.wireObservation.confidence = vision_link::confidencePermille(result.zebra.confidence);
-            result.wireObservation.tagId = static_cast<std::uint8_t>(std::min(7, result.zebra.lapCount));
-            if (result.zebra.distanceValid) {
+            /* tag_id 与圈数无关：斑马线事件不使用 tag_id，保持 255。 */
+            result.wireObservation.tagId = 255;
+            /* 控制端用“远边距离 + 车尾 + 余量”判定车体完全越过。
+             * 远边不可测时回退到“近边 + 标定斑马线带宽”。 */
+            if (result.zebra.farDistanceValid || result.zebra.distanceValid) {
+                const float farMm = result.zebra.farDistanceValid
+                    ? result.zebra.farDistanceMm
+                    : result.zebra.forwardDistanceMm + zebra::Config{}.bandDepthMm;
                 result.wireObservation.distanceMm = static_cast<std::uint16_t>(
-                    std::clamp(std::lround(result.zebra.forwardDistanceMm), 0l, 65535l));
+                    std::clamp(std::lround(farMm), 0l, 65535l));
                 result.wireObservation.validMask |= vision_link::DistanceValid;
             }
         }

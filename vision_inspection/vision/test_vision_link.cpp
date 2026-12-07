@@ -88,6 +88,17 @@ int main() {
         auto v1Again = status1;
         check(decodeStatus(v1Again.data(), v1Again.size(), s) && !s.hasSpeed,
               "v1 STATUS still decodes for bench comparison");
+        // STATUS v3：44 字节、version=3、载荷 34；lap/tile_mask/odom_mm 在偏移 36..41。
+        const std::array<std::uint8_t, 44> statusV3 = {
+            0x5a,0xa5,0x03,0x01,0x00,0x22,0x01,0x02,0x01,0x00,0x22,0x00,
+            0x55,0x66,0x77,0x88,0x00,0x00,0x00,0x0a,0x00,0x00,0x00,0x02,
+            0x00,0x00,0x00,0x01,0x00,0x14,0x12,0x34,0x56,0x78,0x04,0xd2,
+            0x02,0x05,0x00,0x00,0xd4,0x31,0xd1,0x7d
+        };
+        check(decodeStatus(statusV3.data(), statusV3.size(), s) && s.hasV3 && s.hasSpeed &&
+              s.lap == 2 && s.tileMask == 5 && s.odomMm == 54321 && s.speedMmps == 1234,
+              "STATUS v3 (44 bytes) carries lap/tile_mask/odom");
+        check(decodeStatus(statusV3.data(), 43, s) == false, "v3 frame truncated to 43 bytes is rejected");
         for (bool streaming : {false, true}) {
             const auto camera = encodeCameraStatus(0x11223344, streaming);
             check(camera.size() == 17 && camera[0] == 0xa5 && camera[1] == 0x5a && camera[2] == 1 &&
@@ -109,6 +120,14 @@ int main() {
         try { (void)vision_link::encodeTrack(1, 1, 201, o); }
         catch (const std::invalid_argument&) { rejected = true; }
         check(rejected, "processing age above 200 ms rejected");
+        // 数独块不受 200 ms 年龄限制：慢识别时仍然必须能发出去。
+        const std::array<std::uint8_t, 9> cells = {1,2,3,4,5,6,1,2,3};
+        bool tileAgeOk = true;
+        try {
+            const auto tile = vision_link::encodeTile(3, 1, 500, 1, cells);
+            tileAgeOk = (tile.size() == vision_link::kTileFrameSize);
+        } catch (const std::invalid_argument&) { tileAgeOk = false; }
+        check(tileAgeOk, "TYPE=2 tile is not rejected by processing age");
         rejected = false;
         try { (void)vision_link::encodeHello(0); }
         catch (const std::invalid_argument&) { rejected = true; }

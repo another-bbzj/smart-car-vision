@@ -184,6 +184,19 @@ void CarVision_CloseRaceSession(CarVision *v)
 }
 
 /*
+ * 函数名称：CarVision_ClearTiles
+ * 函数功能：只清空四个数独块，保留会话、序号和道路观测。
+ * 参数说明：v —— 视觉解析器对象。
+ * 返回参数：无。
+ * 备注信息：每轮发车时调用，防止上一轮的锁存块带进新比赛。
+ */
+void CarVision_ClearTiles(CarVision *v)
+{
+    if (v == NULL) return;
+    memset(v->tiles, 0, sizeof v->tiles);
+}
+
+/*
  * 函数名称：CarVision_GetCameraStatus
  * 函数功能：取最近的摄像头状态，超过 1 s 没收到状态帧就按未知处理。
  * 参数说明：v      —— 视觉解析器对象；
@@ -342,14 +355,15 @@ static void accept(CarVision *v, uint32_t now, uint8_t allow_hello)
         return;
     }
 
-    /* 非 HELLO 帧必须属于当前会话，且发送端处理年龄不能超限。 */
+    /* 非 HELLO 帧必须属于当前会话。道路观测有时效；数独块不是时敏数据，
+     * 不受 200 ms 年龄限制（否则数独识别越慢越一块都发不进来）。 */
     if (!v->session_valid || session != v->session)
     {
         v->last_reject = VISION_REJECT_SESSION;
         v->rejected_frames++;
         return;
     }
-    if (age > VIS_MAX_AGE_MS)
+    if (type == 1U && age > VIS_MAX_AGE_MS)
     {
         v->last_reject = VISION_REJECT_AGE;
         v->rejected_frames++;
