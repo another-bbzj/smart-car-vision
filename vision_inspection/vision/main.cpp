@@ -52,7 +52,8 @@ struct Arguments {
     int maxFrames = 0, saveEvery = 1;
     bool cameraMjpg = false; // 仅显式指定时请求 MJPG，不改变其他摄像头的默认格式。
     int cameraFps = 0; // 0=不请求帧率；>0 时向驱动请求该帧率（不一定被接受）。
-    int cameraExposure = 0; // 0=显式恢复 V4L2 自动曝光 (3.0)；>0 时锁定手动快门（单位 0.1ms，须配合实测增益使用）。
+    int cameraExposure = 0; // 未指定时不动驱动曝光；指定 0=恢复自动曝光，>0=手动快门（0.1ms）。
+    bool cameraExposureSpecified = false; // 是否显式传了 --camera-exposure；未传时保留 v4l2-ctl 设置。
     int cameraGain = -1; // -1=不改驱动默认增益；>=0 时显式设置 V4L2 增益。
     bool sudoku = false; // 显式开启数独识别；默认关闭，避免持续占用 CPU。
     int sudokuEvery = 2; // 每 N 帧做一次数独识别（实车 --camera 模式在独立后台核异步执行，不阻塞 60fps 主循迹）。
@@ -62,7 +63,7 @@ void usage() {
     std::cout << "Usage: ./vision (--image FILE | --video FILE | --camera INDEX) [options]\n"
         "  --camera-mjpg        explicitly request MJPG after opening a live camera\n"
         "  --camera-fps N       request N fps from the camera driver (0 = leave default)\n"
-        "  --camera-exposure N  0 = reset V4L2 auto-exposure (default); >0 = manual shutter (0.1ms units)\n"
+        "  --camera-exposure N  omitted = keep v4l2 setting; 0 = reset auto; >0 = manual shutter (0.1ms)\n"
         "  --camera-gain N      set V4L2 camera gain (default -1 = keep driver default)\n"
         "  --race               enable curvature, obstacle, sudoku; live camera requests MJPG 60fps (auto-exposure)\n"
         "  --mode hsv|gray       default hsv; gray uses the assessment pipeline\n"
@@ -129,7 +130,10 @@ Arguments parse(int argc, char** argv) {
             a.source = key; a.path = value();
         } else if (key == "--camera-mjpg") a.cameraMjpg = true;
         else if (key == "--camera-fps") requestedFps = integer(value(), "--camera-fps", 0);
-        else if (key == "--camera-exposure") a.cameraExposure = integer(value(), "--camera-exposure", 0);
+        else if (key == "--camera-exposure") {
+            a.cameraExposure = integer(value(), "--camera-exposure", 0);
+            a.cameraExposureSpecified = true;
+        }
         else if (key == "--camera-gain") a.cameraGain = integer(value(), "--camera-gain", 0);
         else if (key == "--mode") {
             const auto v = value();
@@ -295,15 +299,16 @@ int main(int argc, char** argv) {
             capture.set(cv::CAP_PROP_FRAME_WIDTH, config::kInputWidth);
             capture.set(cv::CAP_PROP_FRAME_HEIGHT, config::kInputHeight);
             // 帧率与曝光控制：
-            // 关键：UVC 摄像头的 V4L2 手动曝光寄存器会持久停留在硬件内！
-            // 未指定 --camera-exposure（默认 0）时必须显式恢复为自动曝光 (3.0 = Aperture Priority)，
-            // 否则跑过一次手动短快门后切回旧指令不拔 USB 也会永久卡死在黑屏/烂曝光！
+            // 未传 --camera-exposure 时不再改驱动曝光，保留 v4l2-ctl 设置（例如手动 10 ms + gain）。
+            // 显式传 --camera-exposure 0 才恢复自动曝光；>0 锁定手动快门（单位 0.1ms）。
             if (args.cameraFps > 0) capture.set(cv::CAP_PROP_FPS, args.cameraFps);
-            if (args.cameraExposure > 0) {
-                capture.set(cv::CAP_PROP_AUTO_EXPOSURE, 1.0); // V4L2_EXPOSURE_MANUAL
-                capture.set(cv::CAP_PROP_EXPOSURE, static_cast<double>(args.cameraExposure));
-            } else {
-                capture.set(cv::CAP_PROP_AUTO_EXPOSURE, 3.0); // V4L2_EXPOSURE_APERTURE_PRIORITY (auto)
+            if (args.cameraExposureSpecified) {
+                if (args.cameraExposure > 0) {
+                    capture.set(cv::CAP_PROP_AUTO_EXPOSURE, 1.0); // V4L2_EXPOSURE_MANUAL
+                    capture.set(cv::CAP_PROP_EXPOSURE, static_cast<double>(args.cameraExposure));
+                } else {
+                    capture.set(cv::CAP_PROP_AUTO_EXPOSURE, 3.0); // V4L2_EXPOSURE_APERTURE_PRIORITY (auto)
+                }
             }
             if (args.cameraGain >= 0) {
                 capture.set(cv::CAP_PROP_GAIN, static_cast<double>(args.cameraGain));
@@ -708,10 +713,14 @@ int main(int argc, char** argv) {
                     options.ringSpeedMps = static_cast<float>(st.speedMmps) * 0.001f;
                 if (st.hasV3) options.lap = st.lap;
             }
-            /* 第一圈不跑数独：有 STATUS v3 时只在 lap>=2 识别/发送。
-             * 旧 F407（v2）拿不到圈数，或离线回放没有握手时保持可用。 */
-            const bool sudokuLapOk = !handshake || !handshake->status() ||
-                !handshake->status()->hasV3 || options.lap >= 2;
+            /* 数独门控：
+             * - 没有 --vision-uart（离线回放）：允许，便于台架测试；
+             * - 接了 UART 但 F407 还没发 STATUS：不跑。Zero 3 上 ArUco+MLP 很吃 CPU，
+             *   台架/启动阶段不应把主循迹拖到 10 fps；
+             * - STATUS v3：只在 lap>=2 跑；旧 v2 F407 拿不到圈数，保持兼容。 */
+            const bool sudokuLapOk = !handshake ||
+                (handshake->status() &&
+                 (!handshake->status()->hasV3 || options.lap >= 2));
             sudokuMsLast = 0.0;
             auto result = img_handle(current, false, options);
             // 第二圈数独区：把上一批 Tag 底部中心反投影成前向距离，灌进本帧 TYPE=1。

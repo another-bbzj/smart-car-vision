@@ -52,8 +52,12 @@
 ### 第一圈不跑数独
 
 F407 的 STATUS v3 会带回当前圈数。图像端只在 `lap >= 2` 时识别/发送数独，
-第一圈可省下 ArUco + 36 格识别的 CPU。台架单独测数独时，不要加 `--vision-uart`
-（没有 STATUS 就不门控），或让 F407 用 `TRACK_START_LAP=2` 直接按第二圈起步。
+第一圈可省下 ArUco + 36 格识别的 CPU。
+
+- 台架单独测数独：**不要加 `--vision-uart`**（离线回放不门控），或让 F407 用
+  `TRACK_START_LAP=2` 直接按第二圈起步。
+- 接了 UART 但 F407 还没发 STATUS 时，Pi 现在**不跑数独**。Zero 3 上
+  ArUco + MLP 很吃 CPU，启动/台架阶段不应把主循迹拖到 10 几帧。
 
 ### 60 fps 实跑（你当前调好的参数）
 
@@ -100,8 +104,8 @@ F407 自己的黄障绕障默认已关闭：`CODE/Track_Fsm.h` 里
 或把 `Track_Fsm.h` 的默认值改成 1。注意：恢复后 F407 会在 `element=5` 稳定后
 （约 0.8 m）接管，图像端绕障线只覆盖入障前。
 
-`v4l2-ctl` 的 `auto_exposure=1 + exposure_time_absolute=100` 是**手动 10 ms**，
-不是自动曝光；不要再加 `--camera-exposure`，避免和 v4l2 设置打架。
+`v4l2-ctl` 的 `auto_exposure=1 + exposure_time_absolute=100` 是**手动 10 ms**。
+程序现在**没传 `--camera-exposure` 时不再改驱动曝光**，所以这个手动设置会保留。
 画面偏暗/偏亮就调 `exposure_time_absolute` 或 `gain`。
 
 ### 数独限速的触发条件
@@ -122,15 +126,31 @@ F407 自己的黄障绕障默认已关闭：`CODE/Track_Fsm.h` 里
 
 ### 曝光
 
-上面**没有** `--camera-exposure`，即保持相机自动曝光（正常曝光）。
+- **不传 `--camera-exposure`**：程序不改驱动曝光，保留 `v4l2-ctl` 的设置
+  （你当前是手动 10 ms + gain 6）。
+- **传 `--camera-exposure 0`**：显式恢复自动曝光。
+- **传 `--camera-exposure N`（N>0）**：程序内锁定手动快门，单位 0.1 ms；
+  例如 `--camera-exposure 25 --camera-gain 6`。
 
-只有在高速数独数字/标签明显拖影、识别率上不去时，才临时试：
+### 帧率只有 10 几
 
-```bash
---camera-exposure 25   # 25 × 0.1 ms = 2.5 ms 手动快门
+先看 `--status` 每秒输出的这一行：
+
+```text
+fps=... capture_ms=... processing_ms=... sudoku_ms=...
 ```
 
-加之前先确认画面亮度足够；锁定快门后自动增益可能把噪声放大。
+按瓶颈分：
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `capture_ms` 高、`processing_ms` 低 | 相机/USB/格式没到 60 | 看启动行 `Camera requested ... reported ... fourcc=... fps=...`；`v4l2-ctl -d /dev/video0 --list-formats-ext` 确认 MJPG 640x480 是否支持 60；不支持就用 30 |
+| 启动行 `fourcc=YUYV` | MJPG 没生效 | 相机拒绝 MJPG 或模式不支持；换 YUYV 30/15 或换相机 |
+| `processing_ms` 高 | 主循环 CPU 不够 | `--obstacle-every` 改 2/3；去掉 `--single-edge-arc-extend`；`--sudoku-every` 改 3/4 |
+| `sudoku_ms` 高、且 F407 没发 STATUS | 数独 worker 抢 CPU | 现在没 STATUS 不跑；台架测试不要加 `--vision-uart` |
+| 两个 `vision` 同时跑 | 相机/UART 被占用 | `sudo pkill -9 -x vision`，只留一个 |
+
+另外，`--yellow-bezier-steer` 只在黄障出现时才额外计算；没有黄障时它不会持续拖慢主循环。
 
 ### 启动后应看到
 
