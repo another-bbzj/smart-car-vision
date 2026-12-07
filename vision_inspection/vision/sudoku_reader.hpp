@@ -97,6 +97,7 @@ public:
         if (!markers.ids.empty()) motionRescueHotFrames_ = 25;
         else if (motionRescueHotFrames_ > 0) --motionRescueHotFrames_;
         lastIds_ = markers.ids;               // 供终端打印：判断标签族是否印对
+        lastCorners_ = markers.corners;       // 供实时仿真图传在原图上绘制 AprilTag 四边形框
         lastSizes_.clear();
         tagZone_ = TagZone{};
         for (std::size_t i = 0; i < markers.corners.size(); ++i) {
@@ -263,6 +264,9 @@ public:
         for (auto& t : cellVotes_) for (auto& cell : t) cell.fill(0.0);
         for (auto& t : cellHits_) for (auto& cell : t) cell.fill(0);
         tagZone_ = TagZone{};
+        lastIds_.clear();
+        lastCorners_.clear();
+        lastSizes_.clear();
         motionRescueHotFrames_ = 0;
         zeroTagProbeCounter_ = 0;
     }
@@ -289,6 +293,8 @@ public:
 
     // 最近一帧检测到的 Tag 编号；空表示这一帧没看到任何 36h11 标签。
     const std::vector<int>& lastIds() const { return lastIds_; }
+    // 与 lastIds() 对应的 Tag 四角像素坐标（供实时图传高亮绘制）。
+    const std::vector<std::vector<cv::Point2f>>& lastCorners() const { return lastCorners_; }
     // 与 lastIds() 对应的标签平均边长（像素），用于判断是否太小。
     const std::vector<float>& lastSizes() const { return lastSizes_; }
     // 最近一帧最大的数独 Tag（0..7）及其底部中心；没有 Tag 时 visible=false。
@@ -395,6 +401,7 @@ private:
     std::array<std::array<std::array<int, 7>, 9>, 4> cellHits_{};
     std::array<std::vector<cv::Mat>, 7> templates_;
     std::vector<int> lastIds_;
+    std::vector<std::vector<cv::Point2f>> lastCorners_;
     std::vector<float> lastSizes_;
     TagZone tagZone_;
     std::string dumpDir_;

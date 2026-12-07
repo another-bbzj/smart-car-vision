@@ -1152,7 +1152,8 @@ struct ProcessOptions {
     track::FrontendConfig frontend;
     cv::Point2f vehiclePoint{config::kVehicleX, config::kVehicleY}; // 鸟瞰坐标系中的车辆参考点。
     float lookaheadPx = config::kLookahead; // 预瞄距离（鸟瞰像素）；场上可用 --lookahead 覆盖。
-    float ringSpeedMps = 0.f; // 真实车速（来自 F407 STATUS v2）；用于入环提前量及虚拟边线 SE(2) 推进。
+    float ringSpeedMps = 0.f; // 真实车速（来自 F407 STATUS v2/v3）；用于入环提前量及虚拟边线 SE(2) 推进。
+    bool ringSpeedKnown = false; // true 表示 ringSpeedMps 来自 F407 实测（含停车 0.0 m/s），禁止虚拟边线用假车速盲推抽风。
     float frameDtSec = 0.f;   // 可选固定帧间隔（秒）；0 表示使用 steady_clock 实测墙钟间隔。
     // 路障检测默认**关闭**：当前只调巡线/元素，不做路障绕行，省下每帧约 2 ms。
     // 需要路障时用 --obstacle（或 --obstacle-every N）打开。
@@ -1239,8 +1240,10 @@ inline void resetVisionState() {
 inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
                               const ProcessOptions& options = ProcessOptions{}){
     FrameResult result;
-    const bool renderMaze = options.renderDiagnostics || remote.wants("maze");
-    const bool renderBird = options.renderDiagnostics || saveBirdImage || remote.wants("bird");
+    const bool wantDash = remote.wants("maze") || remote.wants("dashboard") ||
+                          remote.wants("hud") || remote.wants("sim");
+    const bool renderMaze = options.renderDiagnostics || wantDash || remote.wants("pov");
+    const bool renderBird = options.renderDiagnostics || saveBirdImage || wantDash || remote.wants("bird");
     const bool renderObstacles = options.renderDiagnostics || remote.wants("obstacles");
 
     leftLine.clear();
@@ -1255,9 +1258,9 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         img.rows != bird::kInputHeight) {
         CV_Error(cv::Error::StsBadSize,"Calibration tables require a 640x480 input image");
     }
-    // 灰度与模糊只服务 Gray 前端和 maze 调试图；HSV 实车运行且不看 maze 时
-    // 省掉这两步整帧运算（640x480 上约 2-3 ms）。
-    if (options.mode == TrackMode::Gray || renderMaze) {
+    // 灰度与模糊只服务 Gray 前端；HSV 实车直接用真彩色原图做图传底图，
+    // 既让黄/红/绿路障、蓝底白道与 Tag36h11 清晰醒目，又在开启 --tcp 时省下整帧 640x480 高斯模糊 (~5ms)！
+    if (options.mode == TrackMode::Gray) {
         // 灰度化。
         cv::cvtColor(img, gray, cv::COLOR_BGR2GRAY);
         // 高斯滤波。
@@ -1341,7 +1344,12 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     // 仅在有调试窗口订阅、显式保存时生成原图边线叠加图，避免无订阅时复制和绘制整帧。
     cv::Mat vis;
     if (renderMaze) {
-        cv::cvtColor(blurred, vis, cv::COLOR_GRAY2BGR);
+        if (options.mode == TrackMode::Gray && !blurred.empty()) {
+            cv::cvtColor(blurred, vis, cv::COLOR_GRAY2BGR);
+        } else {
+            // HSV 模式保留真彩色现场画面（微压亮 8% 突出彩色补线、路障与数独 Tag 对比度）
+            vis = img.clone();
+        }
         if (seedY >= 0) {
             cv::line(vis, cv::Point(0, seedY), cv::Point(vis.cols - 1, seedY), cv::Scalar(0, 255, 255), 1);
             cv::circle(vis, cv::Point(leftX + 1, seedY), 5, cv::Scalar(0, 255, 0), 2);
@@ -1862,7 +1870,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
             if (virtualCrossTrack.stepCoast(virtual_edge::Kind::Cross, 0,
                                             vehiclePoint, options.ringSpeedMps, options.frameDtSec,
                                             350.f, 0.45f, false, result.mask, {}, roadHalfWidth,
-                                            realL, realR, now) &&
+                                            realL, realR, now, options.ringSpeedKnown) &&
                 !virtualCrossTrack.left().empty() && !virtualCrossTrack.right().empty()) {
                 fillL = virtualCrossTrack.left();
                 fillR = virtualCrossTrack.right();
@@ -1951,7 +1959,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         if (virtualRingOutTrack.stepCoast(virtual_edge::Kind::RingOut, outSide,
                                           vehiclePoint, options.ringSpeedMps, options.frameDtSec,
                                           400.f, 0.45f, true, result.mask, activeIsland, roadHalfWidth,
-                                          realOutL, realOutR, now)) {
+                                          realOutL, realOutR, now, options.ringSpeedKnown)) {
             if (findEuclideanPreviewPoint(virtualRingOutTrack.center(), vehiclePoint,
                                           exitVirtualPreview, options.lookaheadPx)) {
                 const auto cand = control::calculatePurePursuit(vehiclePoint, exitVirtualPreview,
@@ -2103,11 +2111,13 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
             // 仅当上一帧实测到了真实上分叉角（ringCornerMemory.valid）且本帧短暂顶缘反光丢角时，
             // 用真实车速 SE(2) 推进上一帧入环桥接（取代旧的硬编码 shiftY=6*missedFrames）。
             ++ringCornerMemory.missedFrames;
-            const float vEff = (std::isfinite(options.ringSpeedMps) && options.ringSpeedMps > 0.08f)
-                ? options.ringSpeedMps : 0.55f;
+            const float vEff = options.ringSpeedKnown
+                ? std::max(0.f, std::isfinite(options.ringSpeedMps) ? options.ringSpeedMps : 0.f)
+                : ((std::isfinite(options.ringSpeedMps) && options.ringSpeedMps > 0.08f) ? options.ringSpeedMps : 0.55f);
             const float dtEff = (options.frameDtSec > 0.f) ? options.frameDtSec : 0.033f;
-            const float dsPx = std::clamp(vEff * dtEff / config::kMetersPerPixel, 2.f, 35.f) *
-                               static_cast<float>(ringCornerMemory.missedFrames);
+            const float dsPx = (vEff <= 1e-4f) ? 0.f
+                : (std::clamp(vEff * dtEff / config::kMetersPerPixel, 2.f, 35.f) *
+                   static_cast<float>(ringCornerMemory.missedFrames));
             auto shiftedEdge = virtual_edge::propagatePolylineSE2(ringCornerMemory.edge, vehiclePoint, dsPx, 0.f);
             auto shiftedCenter = virtual_edge::propagatePolylineSE2(ringCornerMemory.center, vehiclePoint, dsPx, 0.f);
             if (shiftedCenter.size() >= 4 &&
@@ -2163,7 +2173,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
                 virtualRingInTrack.stepCoast(virtual_edge::Kind::RingIn, dir,
                                              vehiclePoint, options.ringSpeedMps, options.frameDtSec,
                                              450.f, 0.50f, true, result.mask, activeIsland, roadHalfWidth,
-                                             nullptr, nullptr, now)) {
+                                             nullptr, nullptr, now, options.ringSpeedKnown)) {
                 const auto& vEdge = left ? virtualRingInTrack.right() : virtualRingInTrack.left();
                 if (virtualRingInTrack.center().size() >= 4) {
                     ringTurn = {vEdge, virtualRingInTrack.center()};
@@ -2582,8 +2592,12 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
                 yCfg.triggerMaxMm = std::min(1100.f, yCfg.triggerMaxMm + (options.ringSpeedMps - 1.0f) * 150.f);
             }
             if (options.yellowBezierSteer) {
-                frenetYellowBypass.commitOrSync(target, selectedCenter, now, yCfg,
-                                                &result.mask, &result.blueMask, roadHalfWidth);
+                // 仅在真正执行了路障检测的帧（!result.obstaclesStale）刷新实测距离锚点，
+                // 避免 --obstacle-every 2 的跳帧帧误把旧距离当成新测距。
+                if (!result.obstaclesStale) {
+                    frenetYellowBypass.commitOrSync(target, selectedCenter, now, yCfg,
+                                                    &result.mask, &result.blueMask, roadHalfWidth);
+                }
             } else {
                 result.yellowBypass = obstacle_nav::planYellowBypass(
                     target, vehiclePoint, selectedCenter, yCfg,
@@ -2610,7 +2624,8 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         for (const auto* cand : roadCands) {
             if (cand == nullptr || cand->size() < 6) continue;
             if (frenetYellowBypass.stepAndProject(cand, vehiclePoint, options.ringSpeedMps, options.frameDtSec,
-                                                  roadHalfWidth, now, result.yellowBypass)) {
+                                                  roadHalfWidth, now, result.yellowBypass,
+                                                  options.ringSpeedKnown, yellowVisibleNow)) {
                 projected = true;
                 break;
             }
@@ -2654,11 +2669,12 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
                    virtualYellowTrack.stepCoast(virtual_edge::Kind::YellowBypass, 0,
                                                 vehiclePoint, options.ringSpeedMps, options.frameDtSec,
                                                 1200.f, 0.95f, true, {}, {}, roadHalfWidth,
-                                                nullptr, nullptr, now)) {
+                                                nullptr, nullptr, now, options.ringSpeedKnown)) {
             // 即使车体深入赛道外蓝区导致双边白线全部滑出摄像头视野，仍按精确 SE(2)（含航向旋转）
             // 推进摄像头外的虚拟绕障车道，并同步回写预测轨给 frenetYellowBypass 防止回归时错锁并行邻道！
-            const float effV = (std::isfinite(options.ringSpeedMps) && options.ringSpeedMps > 0.08f)
-                ? options.ringSpeedMps : 0.65f;
+            const float effV = options.ringSpeedKnown
+                ? std::max(0.f, std::isfinite(options.ringSpeedMps) ? options.ringSpeedMps : 0.f)
+                : ((std::isfinite(options.ringSpeedMps) && options.ringSpeedMps > 0.08f) ? options.ringSpeedMps : 0.65f);
             const float effDt = (options.frameDtSec > 0.f) ? options.frameDtSec : 0.017f;
             frenetYellowBypass.advanceBlind(effV * effDt, now,
                 &virtualYellowTrack.center(), &virtualYellowTrack.left(), &virtualYellowTrack.right());
@@ -2962,8 +2978,10 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
                                    hasPreview && pp.valid ? (previewPoint - vehiclePoint) : cv::Point2f(0.f, 0.f));
     }
     // 只向当前有订阅的调试窗口发送图像；没有请求时不编码 JPEG。
-    if (renderMaze) remote.imshow("maze", vis);
-    if (renderBird) remote.imshow("bird", birdView);
+    // 注：主复合仿真仪表盘由 main.cpp 在叠加 F407 遥测与 6×6 数独后推送到 "maze" / "dashboard" / "hud" / "sim"；
+    // 纯 640×480 原视角叠加图仍在 "pov" 窗口可用。
+    if (renderMaze && remote.wants("pov")) remote.imshow("pov", vis);
+    if (renderBird && remote.wants("bird")) remote.imshow("bird", birdView);
     if (remote.wants("mask") && !result.mask.empty()) remote.imshow("mask", result.mask);
     if (remote.wants("blue") && !result.blueMask.empty()) remote.imshow("blue", result.blueMask);
     if (saveBirdImage && renderBird) cv::imwrite("out_bird.png", birdView);

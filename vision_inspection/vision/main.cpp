@@ -394,7 +394,15 @@ int main(int argc, char** argv) {
         std::array<std::uint32_t, 4> tileNextResendMs{};
         std::array<std::uint8_t, 4> tileResendCount{};
         std::array<bool, 4> tileLatchedFlag{};
+        std::array<bool, 4> tileLocalizedFlag{};
         std::array<sudoku::Grid3, 4> tileLatchedCopy{};
+        sudoku::Grid6 dashPuzzle{}, dashSolution{};
+        bool dashHasSolution = false;
+        std::vector<int> dashTagIds;
+        std::vector<std::vector<cv::Point2f>> dashTagCorners;
+        std::uint64_t dashTagsAtMs = 0;
+        double dashFps = 0.0;
+        double dashSudokuMs = 0.0;
         std::uint32_t lastLinkSession = 0;
         bool lastAutonomous = false;
         sudoku::TagZone lastTagZone{};
@@ -486,6 +494,7 @@ int main(int argc, char** argv) {
             int frameIndex = 0;
             double elapsedMs = 0.0;
             std::vector<int> ids;
+            std::vector<std::vector<cv::Point2f>> corners;
             std::vector<float> sizes;
             std::array<sudoku::TileReader::State, 4> states{};
             std::array<std::string, 4> signatures{};
@@ -547,6 +556,7 @@ int main(int argc, char** argv) {
                         batch.confirmed = tileReader->readAll(jobFrame);
                         batch.elapsedMs = std::chrono::duration<double, std::milli>(Clock::now() - tS0).count();
                         batch.ids = tileReader->lastIds();
+                        batch.corners = tileReader->lastCorners();
                         batch.sizes = tileReader->lastSizes();
                         for (int t = 0; t < 4; ++t) {
                             batch.states[static_cast<std::size_t>(t)] = tileReader->state(t);
@@ -596,7 +606,14 @@ int main(int argc, char** argv) {
             tileNextResendMs.fill(0U);
             tileResendCount.fill(0U);
             tileLatchedFlag.fill(false);
+            tileLocalizedFlag.fill(false);
             for (auto& c : tileLatchedCopy) c.fill(0);
+            dashPuzzle.fill(0);
+            dashSolution.fill(0);
+            dashHasSolution = false;
+            dashTagIds.clear();
+            dashTagCorners.clear();
+            dashTagsAtMs = 0;
         };
         std::string lastPhaseText;
         double processTotalMs = 0;
@@ -712,11 +729,14 @@ int main(int argc, char** argv) {
                 hasPrevFrameStamp = true;
             }
             options.ringSpeedMps = 0.f;
+            options.ringSpeedKnown = false;
             options.lap = 0;
             if (handshake && handshake->status()) {
                 const auto& st = *handshake->status();
-                if (st.hasSpeed && linkMs() - lastSpeedAtMs <= 2 * vision_link::kStatusPeriodMs)
+                if (st.hasSpeed && linkMs() - lastSpeedAtMs <= 2 * vision_link::kStatusPeriodMs) {
                     options.ringSpeedMps = static_cast<float>(st.speedMmps) * 0.001f;
+                    options.ringSpeedKnown = true;
+                }
                 if (st.hasV3) options.lap = st.lap;
             }
             /* 数独门控：
@@ -776,9 +796,33 @@ int main(int argc, char** argv) {
                 // 主线程只使用批次快照，不直接读 tileReader，避免与异步 worker 竞争。
                 tileLatchedFlag = batch.latched;
                 tileLatchedCopy = batch.latchedCells;
+                for (int t = 0; t < 4; ++t) {
+                    const auto slot = static_cast<std::size_t>(t);
+                    tileLocalizedFlag[slot] = batch.states[slot].localized;
+                    if (tileLatchedFlag[slot]) {
+                        const int baseR = t >= 2 ? 3 : 0;
+                        const int baseC = (t % 2 == 1) ? 3 : 0;
+                        for (int r = 0; r < 3; ++r)
+                            for (int c = 0; c < 3; ++c)
+                                dashPuzzle[static_cast<std::size_t>((baseR + r) * 6 + baseC + c)] =
+                                    tileLatchedCopy[slot][static_cast<std::size_t>(r * 3 + c)];
+                    }
+                }
+                if (batch.hasConfirmedBoard && !dashHasSolution) {
+                    dashPuzzle = batch.confirmedBoard;
+                    auto solved = batch.confirmedBoard;
+                    if (sudoku::solve(solved)) {
+                        dashSolution = solved;
+                        dashHasSolution = true;
+                    }
+                }
+                dashTagIds = batch.ids;
+                dashTagCorners = batch.corners;
+                dashTagsAtMs = linkMs();
                 lastTagZone = batch.zone;
-                lastTagZoneMs = linkMs();
+                lastTagZoneMs = dashTagsAtMs;
                 sudokuMsLast = batch.elapsedMs;
+                dashSudokuMs = batch.elapsedMs;
                 for (const auto& tile : batch.confirmed) {
                     const auto age = std::chrono::duration<double, std::milli>(Clock::now() - batch.capturedAt).count();
                     // TYPE=2 不受 200 ms 处理年龄限制；离线回放没有发送器时 sent 恒为 false。
@@ -895,6 +939,7 @@ int main(int argc, char** argv) {
                 batch.confirmed = tileReader->readAll(current);
                 batch.elapsedMs = std::chrono::duration<double, std::milli>(Clock::now() - sudokuStart).count();
                 batch.ids = tileReader->lastIds();
+                batch.corners = tileReader->lastCorners();
                 batch.sizes = tileReader->lastSizes();
                 for (int t = 0; t < 4; ++t) {
                     batch.states[static_cast<std::size_t>(t)] = tileReader->state(t);
@@ -930,6 +975,56 @@ int main(int argc, char** argv) {
             reportCaptureMs += std::chrono::duration<double, std::milli>(frameReceived - waitStart).count();
             reportProcessingMs += ms;
             remote.imshow("Camera", current);
+            // 仅当上位机 TCP 订阅了 maze/dashboard/hud/sim 时，合成 1000x528 仿真级复合仪表盘；
+            // 无客户端连接时零拷贝、零绘制开销，不影响正式 60fps 跑图。
+            if (remote.wants("maze") || remote.wants("dashboard") ||
+                remote.wants("hud") || remote.wants("sim")) {
+                debug_draw::DashboardTelemetry dt;
+                dt.fps = (dashFps > 0.1) ? dashFps : (ms > 0.1 ? 1000.0 / ms : 0.0);
+                dt.processingMs = ms;
+                dt.sudokuAsyncMs = dashSudokuMs;
+                dt.linkPhase = handshake ? handshake->phase(linkMs()) : "STANDALONE";
+                dt.lap = options.lap;
+                if (handshake && handshake->status() && handshake->status()->hasV3) {
+                    dt.odomM = static_cast<float>(handshake->status()->odomMm) * 0.001f;
+                    dt.f407TileMask = handshake->status()->tileMask;
+                }
+                dt.speedMps = options.ringSpeedMps;
+                dt.speedKnown = options.ringSpeedKnown;
+                dt.recSpeedMps = result.recommendedSpeedMps;
+                dt.pathName = result.selectedSide;
+                dt.ring = result.ring;
+                dt.cross = result.cross;
+                dt.ppValid = result.pursuit.valid;
+                dt.ppCurvature = result.pursuit.curvature;
+                dt.ppSteerDeg = result.pursuit.steeringDegrees;
+                dt.wire = result.wireObservation;
+                dt.zebraLaps = result.zebra.lapCount;
+                dt.zebraConfirmed = result.zebra.confirmed;
+                dt.zebraEarlyDecel = result.zebra.earlyDecel;
+                dt.zebraFarMm = result.zebra.farDistanceValid
+                    ? result.zebra.farDistanceMm : result.zebra.forwardDistanceMm;
+                if (result.obstacles.hasPrimary) {
+                    dt.obsColor = obstacle::colorName(result.obstacles.primary.color);
+                    dt.obsStable = result.obstacles.primary.stable;
+                    dt.obsDistMm = result.obstacles.primary.forwardDistanceMm;
+                }
+                dt.sudokuEnabled = tileReader.has_value();
+                dt.tileLatched = tileLatchedFlag;
+                dt.tileLocalized = tileLocalizedFlag;
+                dt.puzzle = dashPuzzle;
+                dt.solution = dashSolution;
+                dt.hasSolution = dashHasSolution;
+                if (linkMs() - dashTagsAtMs <= 400) {
+                    dt.visibleTagIds = dashTagIds;
+                    dt.visibleTagCorners = dashTagCorners;
+                }
+                const cv::Mat dash = debug_draw::composeSimDashboard(result.overlay, result.birdImage, dt);
+                remote.imshow("maze", dash);
+                remote.imshow("dashboard", dash);
+                remote.imshow("hud", dash);
+                remote.imshow("sim", dash);
+            }
             // 阶段 4：记录结构化逐帧指标并按指定间隔保存输入和中间结果，
             // 这样既能定位某帧误检，也能控制长录像占用空间。
             if (csv.is_open()) {
@@ -985,7 +1080,9 @@ int main(int argc, char** argv) {
                 printVisionStatus(frames - 1, result, options);
             previousRing = result.ring;
             if (periodicReport) {
-                std::cout << "fps=" << reportFrames / reportSeconds
+                dashFps = reportFrames / reportSeconds;
+                if (reportSudokuRuns > 0) dashSudokuMs = reportSudokuMs / reportSudokuRuns;
+                std::cout << "fps=" << dashFps
                           << " capture_ms=" << reportCaptureMs / reportFrames
                           << " processing_ms=" << reportProcessingMs / reportFrames
                           << " pp_valid=" << reportValid << '/' << reportFrames

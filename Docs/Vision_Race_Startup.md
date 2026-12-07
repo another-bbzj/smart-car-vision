@@ -301,5 +301,14 @@ fps=30 capture_ms=... processing_ms=... sudoku_ms=...
   --output /tmp/run-$(date +%s) --save-every 10
 
 # 远程看图（占带宽/CPU，正式跑别开）
-./vision --camera 0 --camera-mjpg --vision-uart /dev/ttyS5 --race --tcp --status
+./vision --camera 0 --camera-mjpg --vision-uart /dev/ttyS3 --race --tcp --status
 ```
+
+### TCP 图传窗口名称对照（端口 9000）
+
+| 窗口名称 | 分辨率 | 显示内容 |
+|---|---|---|
+| `maze` / `dashboard` / `hud` / `sim` | `1000×528` | **默认仿真级复合仪表盘**：顶部全宽遥测栏 + 左 640×480 真彩色原视角（含补线/路障/斑马线/AprilTag）+ 右上鸟瞰 IPM 与虚拟车道 + 右下 6×6 实时数独盘面与控制条形仪 |
+| `pov` | `640×480` | 纯真彩色原视角叠加画面（更低带宽） |
+| `bird` | `640×640` | 单独鸟瞰 IPM 画面 |
+| `Camera` / `mask` / `blue` / `obstacles` | `640×480` | 原始彩色图 / 白路掩膜 / 蓝底掩膜 / 路障检测图 |

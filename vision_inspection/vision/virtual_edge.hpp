@@ -254,7 +254,8 @@ public:
                    float roadHalfWidth,
                    const std::vector<cv::Point2f>* reanchorRealL,
                    const std::vector<cv::Point2f>* reanchorRealR,
-                   std::chrono::steady_clock::time_point now) {
+                   std::chrono::steady_clock::time_point now,
+                   bool speedKnown = false) {
         if (phase_ != Phase::Committed && phase_ != Phase::Tracking) return false;
         if (kind_ != expectedKind || (expectedSide != 0 && side_ != expectedSide)) return false;
 
@@ -265,7 +266,10 @@ public:
         }
 
         // 计算物理推进量 ds = v * dt（单位：鸟瞰像素）与航向增量 dtheta = kappa * ds。
-        const float effSpeed = (std::isfinite(speedMps) && speedMps > 0.08f) ? speedMps : 0.55f;
+        // 若 F407 实测车速已知（speedKnown=true），静止时 v=0 严格冻结，绝不凭空幻想 0.55 m/s 向前漂移！
+        const float effSpeed = speedKnown
+            ? (std::isfinite(speedMps) ? std::max(0.f, speedMps) : 0.f)
+            : ((std::isfinite(speedMps) && speedMps > 0.08f) ? speedMps : 0.55f);
         float effDt = dtSec;
         if (!(effDt > 0.f)) {
             const float wallDt = hasLastStep_
@@ -277,7 +281,7 @@ public:
         hasLastStep_ = true;
 
         const float dsM = effSpeed * effDt;
-        const float dsPx = std::clamp(dsM / config::kMetersPerPixel, 1.5f, 45.f);
+        const float dsPx = (effSpeed <= 1e-4f) ? 0.f : std::clamp(dsM / config::kMetersPerPixel, 1.5f, 45.f);
         const float dtheta = propagateRotation ? std::clamp(lastCurvature_ * dsM, -0.18f, 0.18f) : 0.f;
 
         virtualL_ = propagatePolylineSE2(virtualL_, vehiclePoint, dsPx, dtheta);

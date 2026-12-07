@@ -503,6 +503,7 @@ public:
         sEndM_ = 0.f;
         offsetM_ = 0.27f;
         hasLastTime_ = false;
+        seenThisFrame_ = false;
         lastCurvature_ = 0.f;
         hasPrevCurve_ = false;
         prevCenter_.clear();
@@ -592,12 +593,27 @@ public:
             sEndM_ = sPeak1M_ + cfg.returnLenM;
             committedAt_ = now;
             lastStepAt_ = now;
+            lastSeenAt_ = now;
             hasLastTime_ = true;
+            seenThisFrame_ = true;
         } else {
-            // 黄障仍可见时，用实测前向距离轻度校正纵向进度 sCarM_，抑制轮速标度误差。
-            const float measuredS = sObsM_ - distM;
-            const float err = std::clamp(measuredS - sCarM_, -0.04f, 0.04f);
-            sCarM_ = std::max(0.f, sCarM_ + 0.30f * err);
+            // 黄障仍可见时，直接以实测物理前向距离 distM 为真值锚定纵向进度 sCarM_，
+            // 彻底杜绝静止/台架/低速时被 0.65 m/s 假车速向前盲推造成绕障曲线周期性抽风跳变！
+            lastSeenAt_ = now;
+            seenThisFrame_ = true;
+            if (distM > sObsM_ + 0.04f) {
+                // 车被向后推或台架重新摆放：平滑重锚障碍起点，保持 sCarM_=0。
+                sObsM_ = 0.5f * sObsM_ + 0.5f * distM;
+                sPeak0M_ = std::max(0.f, sObsM_ - cfg.clearFrontM);
+                const float outLenM = std::clamp(sPeak0M_, 0.36f, 0.65f);
+                sStartM_ = std::max(0.f, sPeak0M_ - outLenM);
+                sPeak1M_ = sObsM_ + cfg.clearBackM;
+                sEndM_ = sPeak1M_ + cfg.returnLenM;
+                sCarM_ = 0.f;
+            } else {
+                const float measuredS = std::max(0.f, sObsM_ - distM);
+                sCarM_ = 0.45f * sCarM_ + 0.55f * measuredS;
+            }
         }
     }
 
@@ -609,23 +625,47 @@ public:
                         float dtSec,
                         float roadHalfWidthPx,
                         std::chrono::steady_clock::time_point now,
-                        YellowBypassPlan& outPlan) {
+                        YellowBypassPlan& outPlan,
+                        bool speedKnown = false,
+                        bool yellowVisibleNow = false) {
         outPlan = {};
         if (!active_) return false;
 
+        const bool sawNow = seenThisFrame_;
+        seenThisFrame_ = false;
+        const double sinceSeenMs = std::chrono::duration<double, std::milli>(now - lastSeenAt_).count();
         const double totalMs = std::chrono::duration<double, std::milli>(now - committedAt_).count();
-        if (totalMs > 4500.0 || sCarM_ >= sEndM_ + 0.04f) {
+        // 黄障仍稳定停留在镜头前方（例如静止摆车/台架调试）时永不超时复位，避免 1.5s 周期抽风；
+        // 仅在黄障滚出视野超过 3.2 s 或走完整个绕障弧长 sEndM_ 后结束本次绕障。
+        if ((!yellowVisibleNow && sinceSeenMs > 3200.0) ||
+            (!yellowVisibleNow && totalMs > 6000.0) ||
+            sCarM_ >= sEndM_ + 0.04f) {
             reset();
             return false;
         }
 
-        const float vEff = (std::isfinite(speedMps) && speedMps > 0.08f) ? speedMps : 0.65f;
         float dtEff = dtSec;
         if (!(dtEff > 0.f)) {
             const float wallDt = hasLastTime_
                 ? static_cast<float>(std::chrono::duration<double>(now - lastStepAt_).count())
                 : 0.017f;
             dtEff = std::clamp(wallDt, 0.005f, 0.060f);
+        }
+        // 速度推进策略：
+        // 1) 本帧已实测黄障距离（sawNow）：sCarM_ 已直接由 sObsM_ - distM 精确对齐，严禁再叠假车速；
+        // 2) F407 实测车速已知（speedKnown）：严格采用真实车速（停车=0.0 m/s 纹丝不动！）；
+        // 3) 跳帧仍可见黄障且无车速输入：不盲推进（vEff=0），等下一检测帧用实测 distM 精确更新；
+        // 4) 仅在黄障已滚出底部盲区且无 F407 车速遥测时，才回退 0.65 m/s 盲区推演。
+        const float realV = (std::isfinite(speedMps) && speedMps > 0.f) ? speedMps : 0.f;
+        float vEff = 0.f;
+        if (sawNow) {
+            vEff = 0.f;
+        } else if (speedKnown) {
+            vEff = realV;
+        } else if (yellowVisibleNow) {
+            vEff = (realV > 0.08f) ? realV : 0.f;
+        } else {
+            vEff = (realV > 0.08f) ? realV : 0.65f;
         }
         const float sNextCarM = sCarM_ + vEff * dtEff;
         if (sNextCarM >= sEndM_ + 0.04f) {
@@ -780,14 +820,14 @@ public:
             }
             if (jumps.size() >= 4) {
                 std::nth_element(jumps.begin(), jumps.begin() + jumps.size() / 2, jumps.end());
-                if (jumps[jumps.size() / 2] > 65.f) {
+                if (jumps[jumps.size() / 2] > 65.f && (!yellowVisibleNow || realV > 0.12f)) {
                     outPlan = {};
                     return false;
                 }
             }
-            // 按真实 dtEff 自适应调整 EMA 权重：60fps(16.7ms) 为 0.38，30fps(33.3ms) 自动提升到 ~0.61，
-            // 保证不同帧率下具有一致的物理时间常数（tau ≈ 35 ms），避免 30fps 绕障拖尾滞后。
-            const float emaAlpha = std::clamp(1.f - std::exp(-dtEff / 0.035f), 0.35f, 0.78f);
+            // 按真实 dtEff 自适应调整 EMA 权重：静止/低速下进一步收紧阻尼，彻底消除边线像素抖动导致的补线抖动。
+            const float baseAlpha = std::clamp(1.f - std::exp(-dtEff / 0.035f), 0.35f, 0.78f);
+            const float emaAlpha = (speedKnown && realV < 0.05f) ? std::min(baseAlpha, 0.28f) : baseAlpha;
             blendByY(outPlan.bypassCenter, predCenter, emaAlpha);
             blendByY(outPlan.leftVirtualEdge, propLine(prevLeft_), emaAlpha);
             blendByY(outPlan.rightVirtualEdge, propLine(prevRight_), emaAlpha);
@@ -825,6 +865,7 @@ private:
     float sEndM_ = 0.f;
     float offsetM_ = 0.27f;
     bool hasLastTime_ = false;
+    bool seenThisFrame_ = false;
     float lastCurvature_ = 0.f;
     bool hasPrevCurve_ = false;
     std::vector<cv::Point2f> prevCenter_;
@@ -832,6 +873,7 @@ private:
     std::vector<cv::Point2f> prevRight_;
     std::chrono::steady_clock::time_point committedAt_{};
     std::chrono::steady_clock::time_point lastStepAt_{};
+    std::chrono::steady_clock::time_point lastSeenAt_{};
     YellowBypassPlan lastPlan_;
 };
 

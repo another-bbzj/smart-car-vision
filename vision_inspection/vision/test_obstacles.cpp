@@ -190,6 +190,52 @@ int main() {
                       r.wireObservation.element != vision_link::Element::Gap,
                       "off-camera blind-zone blue coast keeps publishing bypass curvature and never false-triggers Gap");
             }
+
+            // 6. 静止摆车抗抽风回归测试（复现现场 4.4s 静止视频：v=0 + obstacleEvery=2 + dt=48ms 连跑 90 帧）：
+            //    紫线绕障曲率必须稳如磐石，绝不允许假车速盲推导致 1.5s 周期跳变到 4.0/m 再复位穿盘！
+            {
+                ProcessOptions statOpt;
+                statOpt.mode = TrackMode::Hsv;
+                statOpt.enableObstacle = true;
+                statOpt.obstacleEvery = 2;
+                statOpt.yellowBezierSteer = true;
+                statOpt.renderDiagnostics = false;
+                statOpt.curvature.enabled = true;
+                statOpt.vehiclePoint = {285.f, 510.f};
+                statOpt.lookaheadPx = 120.f;
+                statOpt.ringSpeedKnown = true;
+                statOpt.ringSpeedMps = 0.0f;
+                statOpt.frameDtSec = 0.048f;
+                resetVisionState();
+                float refK = 0.f;
+                bool refSet = false;
+                float maxDriftK = 0.f;
+                bool anySpasmSide = false;
+                for (int f = 0; f < 90; ++f) {
+                    const auto sr = img_handle(yellowFrame, false, statOpt);
+                    if (f >= 8) {
+                        if (sr.selectedSide != std::string("YELLOW_BEZIER_LEFT")) anySpasmSide = true;
+                        if (!refSet) { refK = sr.pursuit.curvature; refSet = true; }
+                        maxDriftK = std::max(maxDriftK, std::abs(sr.pursuit.curvature - refK));
+                    }
+                }
+                check(refSet && !anySpasmSide && maxDriftK < 0.02f && std::abs(refK) <= 4.01f,
+                      "stationary yellow bypass holds rock-solid curve for 90 frames (4.3s) with zero spasm/reset");
+                // 同样验证未接 F407 车速遥测（ringSpeedKnown=false）时，在台架静止面对黄障也绝不抽风重置！
+                statOpt.ringSpeedKnown = false;
+                resetVisionState();
+                refSet = false; maxDriftK = 0.f; anySpasmSide = false;
+                for (int f = 0; f < 90; ++f) {
+                    const auto sr = img_handle(yellowFrame, false, statOpt);
+                    if (f >= 8) {
+                        if (sr.selectedSide != std::string("YELLOW_BEZIER_LEFT")) anySpasmSide = true;
+                        if (!refSet) { refK = sr.pursuit.curvature; refSet = true; }
+                        maxDriftK = std::max(maxDriftK, std::abs(sr.pursuit.curvature - refK));
+                    }
+                }
+                check(refSet && !anySpasmSide && maxDriftK < 0.02f,
+                      "standalone bench stationary yellow bypass (no speed telemetry) also has zero spasm/reset");
+            }
         }
         std::cout << "All obstacle tests passed. Color thresholds need venue calibration.\n";
         return 0;
