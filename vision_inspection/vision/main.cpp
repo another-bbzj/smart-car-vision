@@ -57,6 +57,7 @@ struct Arguments {
     int cameraGain = -1; // -1=不改驱动默认增益；>=0 时显式设置 V4L2 增益。
     bool sudoku = false; // 显式开启数独识别；默认关闭，避免持续占用 CPU。
     int sudokuEvery = 2; // 每 N 帧做一次数独识别（实车 --camera 模式在独立后台核异步执行，不阻塞 60fps 主循迹）。
+    int opencvThreads = 0; // 0=OpenCV 默认；>0 时 cv::setNumThreads。Zero 3 上可试 1 降低多线程争用。
 };
 
 void usage() {
@@ -65,6 +66,7 @@ void usage() {
         "  --camera-fps N       request N fps from the camera driver (0 = leave default)\n"
         "  --camera-exposure N  omitted = keep v4l2 setting; 0 = reset auto; >0 = manual shutter (0.1ms)\n"
         "  --camera-gain N      set V4L2 camera gain (default -1 = keep driver default)\n"
+        "  --opencv-threads N   OpenCV thread count (0 = default; try 1 on Orange Pi Zero 3)\n"
         "  --race               enable curvature, obstacle, sudoku; live camera requests MJPG 60fps (auto-exposure)\n"
         "  --mode hsv|gray       default hsv; gray uses the assessment pipeline\n"
         "  --config FILE         HSV thresholds (otherwise built-in defaults)\n"
@@ -135,6 +137,7 @@ Arguments parse(int argc, char** argv) {
             a.cameraExposureSpecified = true;
         }
         else if (key == "--camera-gain") a.cameraGain = integer(value(), "--camera-gain", 0);
+        else if (key == "--opencv-threads") a.opencvThreads = integer(value(), "--opencv-threads", 0);
         else if (key == "--mode") {
             const auto v = value();
             if (v != "hsv" && v != "gray") throw std::invalid_argument("Mode must be hsv or gray");
@@ -246,6 +249,9 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "--help") { usage(); return 0; }
         const auto args = parse(argc, argv);
+        // Orange Pi Zero 3 是 4 核 A53：主循迹 + 相机 + 数独 worker 已经占 3 个核，
+        // OpenCV 再开 4 线程会互相抢核。--opencv-threads 1 常能收紧主循环抖动。
+        if (args.opencvThreads > 0) cv::setNumThreads(args.opencvThreads);
         ProcessOptions options;
         options.mode = args.mode;
         options.vehiclePoint = args.vehiclePoint;

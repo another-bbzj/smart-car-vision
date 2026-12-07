@@ -80,6 +80,46 @@ sudo nice -n -10 ./vision \
 数独区限速都不会启动。加 `--sudoku` 后，异步数独 worker 才会工作（主线程仍跑 60 fps）。
 如果加 `--sudoku` 后帧率掉，先把 `--sudoku-every` 改 3 或 4。
 
+### 从 50 推到 60（按顺序试）
+
+你 50 fps 那条命令带了 `--tcp`，先去掉；然后按下面顺序逐项加/减，每步看
+`--status` 的 `fps= / capture_ms= / processing_ms= / sudoku_async_ms=`：
+
+1. 去掉 `--tcp`（图像编码/推流最伤帧率）；
+2. `--obstacle` → `--obstacle-every 2`（黄障稳定器仍够用）；
+3. 去掉 `--single-edge-arc-extend`（单边帧的圆弧延长很费时）；
+4. `--sudoku-every 2` → `4`；
+5. 加 `--opencv-threads 1`（Zero 3 只有 4 核，主循迹/相机/数独 worker 已占 3 核，
+   OpenCV 再开 4 线程会互相抢核）；
+6. v4l2 加 `-c exposure_dynamic_framerate=0`，避免自动曝光为了亮度把帧率降到 50；
+7. 如果 `capture_ms` 仍 > 16.7 ms，说明相机/曝光在限速：看
+   `v4l2-ctl -d /dev/video0 --list-formats-ext` 是否真有 MJPG 640x480 @60；
+   暗光下自动曝光需要 >16.7 ms 的快门，物理上不可能 60——要么补光，要么改手动
+   `auto_exposure=1 + exposure_time_absolute=100 + gain=6`。
+
+最大性能命令：
+
+```bash
+v4l2-ctl -d /dev/video0 -c auto_exposure=3 -c exposure_dynamic_framerate=0
+bash -c '
+set -e
+trap "v4l2-ctl -d /dev/video0 -c auto_exposure=3 >/dev/null 2>&1 || true" EXIT INT TERM
+sudo pkill -9 -x vision 2>/dev/null || true
+sleep 0.5
+sudo nice -n -10 ./vision \
+  --camera 0 --camera-mjpg --camera-fps 60 \
+  --mode hsv --single-edge-trusted \
+  --publish-curvature --obstacle-every 2 --yellow-bezier-steer \
+  --sudoku --sudoku-every 4 \
+  --vision-uart /dev/ttyS3 \
+  --vehicle-point 285 510 --lookahead 130 \
+  --opencv-threads 1 --status
+'
+```
+
+确认稳定 60 后，正式跑可以把 `--status` 去掉（它每秒打印一次，开销很小，但比赛不需要）。
+`--opencv-threads 1` 需要重新编译后的二进制；它默认 0（OpenCV 自己决定），不影响旧命令。
+
 ### 黄障补线
 
 `--yellow-bezier-steer` 让图像端**直接把三阶贝塞尔绕障中线作为选中中线**：
