@@ -216,6 +216,16 @@ static void test_track_curvature_v2(void)
     data[0]=0; data[1]=VISION_CURVATURE_ESTIMATED;
     n = make_frame_v(2,f,1,7,session,0,data,16); feed(&v,f,n,80,0);
     assert(v.last_reject == VISION_REJECT_PAYLOAD);
+
+    /* 斑马线元素码 VISION_ELEMENT_ZEBRA(9) 被接收；越界元素码 10 拒绝。 */
+    data[0]=0; data[1]=VISION_CURVATURE_VALID;
+    data[10]=VISION_ELEMENT_ZEBRA; data[11]=255U;
+    data[14]=0; data[15]=0;
+    n = make_frame_v(2,f,1,8,session,0,data,16); feed(&v,f,n,90,0);
+    assert(CarVision_GetObservation(&v,90,&o) && o.element == VISION_ELEMENT_ZEBRA);
+    data[10]=10U;
+    n = make_frame_v(2,f,1,9,session,0,data,16); feed(&v,f,n,100,0);
+    assert(v.last_reject == VISION_REJECT_PAYLOAD);
 }
 
 static void test_last_reject(void)

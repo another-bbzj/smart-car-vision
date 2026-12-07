@@ -40,9 +40,11 @@ inline bool mapCurvature(const control::PurePursuitResult& pp, bool seedFound,
     observation.curvatureMilli = static_cast<std::int16_t>(std::lround(value));
     observation.validMask |= CurvatureValid;
     if (estimated) {
-        // 单边估计固定标记并按控制端约定使用 450，不冒充双边实测的 1000。
+        // 单边估计固定标记并按控制端约定使用 450，不冒充双边实测的 1000；
+        // 有路障元素时保留检测置信度（不低于 450），避免单边帧压低路障识别分。
         observation.validMask |= EstimatedCurvature;
-        observation.confidence = 450;
+        if (observation.element == Element::None) observation.confidence = 450;
+        else observation.confidence = std::max<std::uint16_t>(observation.confidence, 450);
         return true;
     }
     // v1 只有一个共用 confidence。无路障时 1000 表示门禁通过，而非统计概率；

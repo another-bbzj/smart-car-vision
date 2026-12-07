@@ -47,6 +47,7 @@
 #include "Platform_Main.h"
 #include "Proto_VisionStatus.h"
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 /* 整车控制对象：目标、实测、PID 和保护计时。 */
@@ -460,6 +461,9 @@ static void poll_menu(void)
         view.race_fault_reason = track.fault_reason;
         view.phase = (uint8_t)track.phase;
         view.degraded = (car.motion == CAR_MOTION_RACE) ? track.degraded : 0;
+        view.zebra_active = (car.motion == CAR_MOTION_RACE) ? track.zebra_active : 0;
+        view.obs_approach = (car.motion == CAR_MOTION_RACE) ? track.obs_approach : 0;
+        view.bypass_stage = (car.motion == CAR_MOTION_RACE) ? track.bypass_stage : 0;
         view.lap = track.lap;
         view.distance = track.distance;
         view.yaw_deg = track.yaw * 57.29578f;
@@ -553,6 +557,13 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
     {
         Car_LocalStop(&car);
         stop_release_ms -= BOARD_PERIOD_MS;
+    }
+
+    if (car.bt_stop_req)
+    {
+        car.bt_stop_req = 0U;
+        Car_LocalStop(&car);
+        Menu_Disarm(&menu);
     }
 
     if (finish_pending)
@@ -700,6 +711,12 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
             result_status = SUDOKU_WAITING;
             Menu_ShowResult(&menu);
             Car_LocalStop(&car);
+        }
+        else if (!track.yaw_enable)
+        {
+            /* 旁路陀螺角速度环（仅跑速度环）时切回左右轮独立速度环 PID 闭环差速，
+             * 避免 Car_RaceDirect 的纯开环前馈 PWM 被电机死区和万向轮摩擦吞掉。 */
+            Car_RaceWheels(&car, cmd.rpm);
         }
         else
         {
@@ -1006,6 +1023,262 @@ static void launch_status_tick(uint32_t now)
     }
 }
 
+/* 手机文本遥测速率（仅 BT_TELEM_TEXT 模式有效，9600 下约占 30% 带宽）。 */
+#define BT_TEXT_PERIOD_MS          250U
+#define BT_TEXT_CHANGE_MIN_GAP_MS  100U
+
+static const char *bt_element_name(uint8_t el)
+{
+    switch (el)
+    {
+        case VISION_ELEMENT_NONE:   return "NONE";
+        case VISION_ELEMENT_RING:   return "RING";
+        case VISION_ELEMENT_CROSS:  return "CROSS";
+        case VISION_ELEMENT_GAP:    return "GAP";
+        case VISION_ELEMENT_GREEN:  return "GREEN";
+        case VISION_ELEMENT_YELLOW: return "YELLOW";
+        case VISION_ELEMENT_RED:    return "RED";
+        case VISION_ELEMENT_FINISH: return "FINISH";
+        case VISION_ELEMENT_TAG:    return "TAG";
+        case VISION_ELEMENT_ZEBRA:  return "ZEBRA";
+        case 254U:                  return "NO_VIS";
+        case 255U:                  return "STALE";
+        default:                    return "UNK";
+    }
+}
+
+static const char *bt_phase_name(uint8_t phase)
+{
+    switch (phase)
+    {
+        case TRACK_SEGMENT_TRACK:    return "TRK";
+        case TRACK_SEGMENT_GAP:      return "GAP";
+        case TRACK_SEGMENT_BYPASS:   return "BYP";
+        case TRACK_SEGMENT_RED:      return "RED";
+        case TRACK_SEGMENT_FINISHED: return "FIN";
+        case TRACK_SEGMENT_FAULT:    return "FLT";
+        default:                     return "UNK";
+    }
+}
+
+/* 不用 printf %f：整数放大 100 倍格式化两位小数，兼容 MicroLIB 且零告警。 */
+static void bt_fmt_2dp(char *buf, size_t size, float val)
+{
+    long centi;
+    unsigned long mag;
+    char sign;
+
+    if (!isfinite(val))
+    {
+        (void)snprintf(buf, size, "---");
+        return;
+    }
+    if (val > 99.99f) val = 99.99f;
+    if (val < -99.99f) val = -99.99f;
+    centi = (long)((val >= 0.0f) ? (val * 100.0f + 0.5f) : (val * 100.0f - 0.5f));
+    sign = (centi < 0L) ? '-' : '+';
+    mag = (unsigned long)((centi < 0L) ? -centi : centi);
+    (void)snprintf(buf, size, "%c%lu.%02lu", sign, mag / 100UL, mag % 100UL);
+}
+
+static void bt_text_push(const char *s)
+{
+    size_t len = strlen(s);
+    uint32_t mask = __get_PRIMASK();
+
+    __disable_irq();
+    (void)Vofa_PushFrame((const uint8_t *)s, (uint32_t)len);
+    __set_PRIMASK(mask);
+}
+
+static void poll_bt_text(void)
+{
+    static uint8_t prev_valid;
+    static uint8_t prev_el, prev_state, prev_phase, prev_kcode;
+    static uint32_t last_ms;
+    uint32_t now = HAL_GetTick();
+    uint32_t mask;
+    uint8_t telem_mode, events, state, motion, fault, phase, lap, have_curve;
+    uint8_t fresh, link_alive, vis_fault, el, k_code, k_has_val, changed;
+    int16_t rpm_l, rpm_r;
+    float curve_cmd;
+    CarVisionObservation obs;
+    const char *k_stat;
+    char k_str[12], d_str[12], sec_str[20], hdr[24], el_tag[8], line[96];
+
+    memset(&obs, 0, sizeof(obs));
+    mask = __get_PRIMASK();
+    __disable_irq();
+    telem_mode = car.bt_telem_mode;
+    events = car.bt_text_event;
+    car.bt_text_event = 0U;
+    state = car.state;
+    motion = car.motion;
+    fault = car.fault;
+    rpm_l = telemetry_i16(car.speed[0], 1.0f);
+    rpm_r = telemetry_i16(car.speed[1], 1.0f);
+    phase = (uint8_t)track.phase;
+    lap = track.lap;
+    have_curve = track.have_curve;
+    curve_cmd = track.curve_cmd;
+    fresh = CarVision_GetObservation(&vision, now, &obs);
+    link_alive = CarVision_LinkAlive(&vision, now);
+    vis_fault = Uart_VisionFault();
+    __set_PRIMASK(mask);
+
+    if (telem_mode == BT_TELEM_BINARY)
+    {
+        prev_valid = 0U;
+        return;
+    }
+
+    if (events & BT_EVT_STOP)
+    {
+        bt_text_push("[BT] STOP OK\r\n");
+    }
+    if (events & BT_EVT_TEXT_ON)
+    {
+        bt_text_push("[BT] TEXT LIVE\r\n");
+    }
+    if (events & BT_EVT_TEXT_OFF)
+    {
+        bt_text_push("[BT] TEXT MUTE (send ON/T to resume)\r\n");
+    }
+    if (events & BT_EVT_HELP)
+    {
+        bt_text_push("[BT] CMD: STOP(S/0) STAT(?) ON(T) OFF BIN HELP\r\n");
+    }
+
+    if (fresh)
+    {
+        el = obs.element;
+    }
+    else if (!link_alive || vis_fault)
+    {
+        el = 254U;
+    }
+    else
+    {
+        el = 255U;
+    }
+
+    if (fresh && (obs.valid_mask & VISION_CURVATURE_VALID))
+    {
+        bt_fmt_2dp(k_str, sizeof(k_str), obs.curvature_inv_m);
+        k_has_val = 1U;
+        if (obs.valid_mask & VISION_CURVATURE_ESTIMATED)
+        {
+            k_stat = "EST";
+            k_code = 2U;
+        }
+        else
+        {
+            k_stat = "OK";
+            k_code = 1U;
+        }
+    }
+    else if (motion == CAR_MOTION_RACE && have_curve)
+    {
+        bt_fmt_2dp(k_str, sizeof(k_str), curve_cmd);
+        k_has_val = 1U;
+        k_stat = "HOLD";
+        k_code = 3U;
+    }
+    else if (fresh)
+    {
+        k_has_val = 0U;
+        k_stat = "NONE";
+        k_code = 4U;
+    }
+    else
+    {
+        k_has_val = 0U;
+        k_stat = "LOST";
+        k_code = 5U;
+    }
+    if (!k_has_val)
+    {
+        (void)snprintf(k_str, sizeof(k_str), "---");
+    }
+
+    changed = (uint8_t)(!prev_valid || el != prev_el || state != prev_state ||
+                        phase != prev_phase || k_code != prev_kcode);
+    if (!((events & BT_EVT_STATUS) ||
+          (telem_mode == BT_TELEM_TEXT &&
+           (!prev_valid ||
+            (uint32_t)(now - last_ms) >= BT_TEXT_PERIOD_MS ||
+            (changed && (uint32_t)(now - last_ms) >= BT_TEXT_CHANGE_MIN_GAP_MS)))))
+    {
+        return;
+    }
+
+    if (state == CAR_STOP)
+    {
+        (void)snprintf(hdr, sizeof(hdr), "[STOP]");
+    }
+    else if (state == CAR_FAULT)
+    {
+        (void)snprintf(hdr, sizeof(hdr), "[FLT%u]", (unsigned)fault);
+    }
+    else if (motion == CAR_MOTION_RACE)
+    {
+        (void)snprintf(hdr, sizeof(hdr), "[RACE:%s L%u]", bt_phase_name(phase), (unsigned)lap);
+    }
+    else
+    {
+        (void)snprintf(hdr, sizeof(hdr), "[MAN]");
+    }
+
+    if (fresh && el == VISION_ELEMENT_TAG && obs.tag_id < 8U)
+    {
+        (void)snprintf(el_tag, sizeof(el_tag), "#%u", (unsigned)obs.tag_id);
+    }
+    else
+    {
+        el_tag[0] = '\0';
+    }
+
+    if (fresh && (obs.valid_mask & VISION_DISTANCE_VALID))
+    {
+        char dist_num[10];
+        bt_fmt_2dp(dist_num, sizeof(dist_num), obs.distance_m);
+        (void)snprintf(d_str, sizeof(d_str), " D=%s", (dist_num[0] == '+') ? (dist_num + 1) : dist_num);
+    }
+    else
+    {
+        d_str[0] = '\0';
+    }
+
+    if (motion == CAR_MOTION_RACE)
+    {
+        char cmd_num[10];
+        bt_fmt_2dp(cmd_num, sizeof(cmd_num), curve_cmd);
+        (void)snprintf(sec_str, sizeof(sec_str), " CMD=%s", cmd_num);
+    }
+    else if (fresh && (obs.valid_mask & VISION_TRACK_CURVATURE_VALID))
+    {
+        char kt_num[10];
+        bt_fmt_2dp(kt_num, sizeof(kt_num), obs.track_curvature_inv_m);
+        (void)snprintf(sec_str, sizeof(sec_str), " KT=%s", kt_num);
+    }
+    else
+    {
+        sec_str[0] = '\0';
+    }
+
+    (void)snprintf(line, sizeof(line), "%s EL=%s%s%s K=%s(%s)%s RPM=%d/%d\r\n",
+                   hdr, bt_element_name(el), el_tag, d_str, k_str, k_stat, sec_str,
+                   (int)rpm_l, (int)rpm_r);
+    bt_text_push(line);
+
+    prev_valid = 1U;
+    prev_el = el;
+    prev_state = state;
+    prev_phase = phase;
+    prev_kcode = k_code;
+    last_ms = now;
+}
+
 /*
  * 函数名称：Car_PIT_Handler
  * 函数功能：5 ms 控制中断：采样、解析、控制、输出、视觉、遥测。
@@ -1158,49 +1431,57 @@ void Car_PIT_Handler(void)
 
     finish_tick(HAL_GetTick());
 
-    /* 发车状态帧（A9）：给网页显示与菜单一致的条件/握手/确认数。 */
-    launch_status_tick(HAL_GetTick());
+    /* 仅二进制模式发送 A5/A6/A7/A8/A9，避免手机文本模式下串口混入二进制乱码。 */
+    if (car.bt_telem_mode == BT_TELEM_BINARY)
+    {
+        /* 发车状态帧（A9）：给网页显示与菜单一致的条件/握手/确认数。 */
+        launch_status_tick(HAL_GetTick());
+
+        if (car.yaw_tune_stream)
+        {
+            /* 偏航率调参模式：A8 独占遥测（9 B × 66.7 Hz ≈ 600 B/s）。
+             * A5/A6/A7 暂停，保证 9600 蓝牙也有足够带宽。 */
+            telemetry_fast = telemetry_slow = telemetry_diag = 0U;
+            if (++telemetry_yaw >= TELEMETRY_YAW_TICKS)
+            {
+                telemetry_yaw = 0U;
+                telemetry_yaw_frame();
+            }
+        }
+        else
+        {
+            telemetry_yaw = 0U;
+
+            /* 打包二进制遥测：快帧 100 Hz、慢帧 20 Hz。 */
+            if (++telemetry_fast >= BOARD_TELEMETRY_FAST_TICKS)
+            {
+                telemetry_fast = 0;
+                telemetry_fast_frame(&car);
+            }
+
+            if (++telemetry_slow >= BOARD_TELEMETRY_SLOW_TICKS)
+            {
+                telemetry_slow = 0;
+                telemetry_slow_frame(&car);
+            }
+
+            /* 曲率滤波/偏航率环诊断帧，2 Hz。 */
+            if (++telemetry_diag >= TELEMETRY_DIAG_TICKS)
+            {
+                telemetry_diag = 0;
+                telemetry_diag_frame();
+            }
+        }
+    }
+    else
+    {
+        telemetry_fast = telemetry_slow = telemetry_diag = telemetry_yaw = 0U;
+    }
 
 #if BOARD_VISION_ENABLE
     /* F407 -> Pi 状态帧：放在视觉解析之后，保证本拍统计已更新。 */
     vision_status_tick(HAL_GetTick());
 #endif
-
-    if (car.yaw_tune_stream)
-    {
-        /* 偏航率调参模式：A8 独占遥测（9 B × 66.7 Hz ≈ 600 B/s）。
-         * A5/A6/A7 暂停，保证 9600 蓝牙也有足够带宽。 */
-        telemetry_fast = telemetry_slow = telemetry_diag = 0U;
-        if (++telemetry_yaw >= TELEMETRY_YAW_TICKS)
-        {
-            telemetry_yaw = 0U;
-            telemetry_yaw_frame();
-        }
-    }
-    else
-    {
-        telemetry_yaw = 0U;
-
-        /* 打包二进制遥测：快帧 100 Hz、慢帧 20 Hz。 */
-        if (++telemetry_fast >= BOARD_TELEMETRY_FAST_TICKS)
-        {
-            telemetry_fast = 0;
-            telemetry_fast_frame(&car);
-        }
-
-        if (++telemetry_slow >= BOARD_TELEMETRY_SLOW_TICKS)
-        {
-            telemetry_slow = 0;
-            telemetry_slow_frame(&car);
-        }
-
-        /* 曲率滤波/偏航率环诊断帧，2 Hz。 */
-        if (++telemetry_diag >= TELEMETRY_DIAG_TICKS)
-        {
-            telemetry_diag = 0;
-            telemetry_diag_frame();
-        }
-    }
 }
 
 /*
@@ -1349,6 +1630,7 @@ void Car_Main(void)
     for (;;)
     {
         poll_params();
+        poll_bt_text();
         Vofa_Poll();
         Gyro_Poll(chassis_still);
         Lcd_Poll(HAL_GetTick());                     /* 周期整屏重画 / SPI 超时后重初始化 */

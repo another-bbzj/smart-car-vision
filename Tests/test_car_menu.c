@@ -431,6 +431,16 @@ int main(void)
     menu.params_status = PARAMS_SAVED;
     press(&menu,&car,KEY_BACK,START_READY);
 
+    /* 纯斯坦利开关: 默认 0 -> UP 切到 1 (屏蔽曲率, 仅横偏+航向角)。 */
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.item[MENU_NAV] == NAV_ITEM_PURE_STANLEY);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.candidate == 0U);
+    press(&menu,&car,KEY_UP,START_READY);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.nav.pure_stanley_enable == 1U);
+    press(&menu,&car,KEY_BACK,START_READY);
+
     /* 降速惩罚倍率: 索引 3 (100%) -> 向下两格为索引 1 (30%)。 */
     press(&menu,&car,KEY_UP,START_READY);
     assert(menu.item[MENU_NAV] == NAV_ITEM_ERR_SLOW);

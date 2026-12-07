@@ -92,8 +92,9 @@ enum
     VISION_ELEMENT_GREEN,  /* 4：绿灯 */
     VISION_ELEMENT_YELLOW, /* 5：黄灯 */
     VISION_ELEMENT_RED,    /* 6：红灯 */
-    VISION_ELEMENT_FINISH, /* 7：终点候选 */
-    VISION_ELEMENT_TAG     /* 8：Tag */
+    VISION_ELEMENT_FINISH, /* 7：终点候选（兼容起终点斑马线） */
+    VISION_ELEMENT_TAG,    /* 8：Tag */
+    VISION_ELEMENT_ZEBRA   /* 9：斑马线（触发平滑减速 / 过线计圈） */
 };
 
 /*

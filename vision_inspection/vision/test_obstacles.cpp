@@ -1,4 +1,5 @@
 #include "obstacle_detector.hpp"
+#include "img_handle.hpp"
 #include <iostream>
 #include <stdexcept>
 
@@ -88,6 +89,107 @@ int main() {
             check(maxHits == 2, "a single old track is advanced once per frame");
             check(!merged.primary.stable || merged.primary.hits >= c.confirmationFrames,
                   "stability never comes from duplicate hits on one track");
+        }
+
+        // 端到端标定距离 + TYPE=1 有效位 + 三阶贝塞尔黄障绕行 + 场外红/黄过滤测试。
+        {
+            auto makeTrackFrame = [](const cv::Point& discPt, int discRadius, const cv::Scalar& discColor) {
+                cv::Mat frame(480, 640, CV_8UC3, cv::Scalar(180, 50, 20)); // 蓝底
+                cv::rectangle(frame, cv::Rect(170, 0, 300, 480), cv::Scalar(225, 225, 225), cv::FILLED); // 白色赛道
+                if (discRadius > 0) cv::circle(frame, discPt, discRadius, discColor, cv::FILLED);
+                return frame;
+            };
+
+            // 1. 黄色路障（img_y=200 -> 约 394 mm）：连续 3 帧稳定输出 element=5, DistanceValid, distanceMm，
+            //    并生成无碰撞三阶贝塞尔绕障路径；默认不抢 F407 entry_yaw，开启 yellowBezierSteer 时视觉输出绕行曲率。
+            ProcessOptions opt;
+            opt.mode = TrackMode::Hsv;
+            opt.enableObstacle = true;
+            opt.renderDiagnostics = false;
+            opt.curvature.enabled = true;
+            opt.vehiclePoint = {285.f, 510.f};
+            opt.lookaheadPx = 108.f;
+
+            const auto yellowFrame = makeTrackFrame({320, 200}, 22, cv::Scalar(0, 220, 220));
+            resetVisionState();
+            FrameResult r;
+            for (int i = 0; i < 3; ++i) r = img_handle(yellowFrame, false, opt);
+            check(r.obstacles.hasPrimary && r.obstacles.primary.stable && r.obstacles.primary.distanceValid,
+                  "yellow obstacle stabilizes with valid calibrated bird-view distance");
+            check(r.wireObservation.element == vision_link::Element::YellowObstacle &&
+                  (r.wireObservation.validMask & vision_link::DistanceValid) != 0 &&
+                  (r.wireObservation.validMask & vision_link::CurvatureValid) != 0,
+                  "yellow obstacle publishes element=5 with BOTH DistanceValid and CurvatureValid");
+            check(r.wireObservation.distanceMm >= 340 && r.wireObservation.distanceMm <= 450,
+                  "yellow obstacle forward distance matches LUT calibration (~394 mm)");
+            check(r.yellowBypass.valid && r.yellowBypass.minClearancePx >= 65.f &&
+                  r.yellowBypass.bypassCenter.size() >= 15,
+                  "cubic Bezier yellow bypass path is valid with safe lateral clearance");
+            const int straightCurvMilli = r.wireObservation.curvatureMilli;
+
+            // 开启 --yellow-bezier-steer：视觉直接按三阶贝塞尔向左绕障（左转为正 wire curvature）
+            opt.yellowBezierSteer = true;
+            resetVisionState();
+            for (int i = 0; i < 3; ++i) r = img_handle(yellowFrame, false, opt);
+            check(r.selectedSide == std::string("YELLOW_BEZIER_LEFT") &&
+                  r.wireObservation.curvatureMilli > straightCurvMilli + 250,
+                  "yellow-bezier-steer bends Pure Pursuit smoothly left around the yellow disc");
+
+            // 2. 红色路障（img_y=250 -> 约 291 mm），且大面积近距薄件（radius=36, area~4000）不打穿 roadMask。
+            opt.yellowBezierSteer = false;
+            const auto redFrame = makeTrackFrame({320, 250}, 36, cv::Scalar(0, 0, 235));
+            resetVisionState();
+            for (int i = 0; i < 3; ++i) r = img_handle(redFrame, false, opt);
+            check(r.seedFound && r.wireObservation.element == vision_link::Element::RedObstacle &&
+                  (r.wireObservation.validMask & vision_link::DistanceValid) != 0 &&
+                  r.wireObservation.distanceMm >= 240 && r.wireObservation.distanceMm <= 340,
+                  "close large red obstacle keeps road seed intact and publishes calibrated ~291 mm distance");
+            const auto encoded = vision_link::encodeTrack(10, 0x12345678, 15, r.wireObservation);
+            const std::uint16_t wireDist = static_cast<std::uint16_t>((encoded[26] << 8) | encoded[27]);
+            const std::uint16_t wireMask = static_cast<std::uint16_t>((encoded[14] << 8) | encoded[15]);
+            check(encoded[24] == 6 && (wireMask & vision_link::DistanceValid) != 0 &&
+                  wireDist == r.wireObservation.distanceMm,
+                  "TYPE=1 wire bytes encode red element=6, DistanceValid bit3, and big-endian distanceMm");
+
+            // 3. 赛道外远侧红/黄干扰物：被赛道走廊过滤，不误报路障。
+            const auto offTrackRed = makeTrackFrame({75, 260}, 20, cv::Scalar(0, 0, 235));
+            resetVisionState();
+            for (int i = 0; i < 3; ++i) r = img_handle(offTrackRed, false, opt);
+            check(r.wireObservation.element == vision_link::Element::None &&
+                  (r.wireObservation.validMask & vision_link::DistanceValid) == 0,
+                  "off-track red clutter outside white road corridor is rejected");
+
+            // 4. 顶灯强反光黄盘（图3复现）：低饱和黄盘 + 顶部大块白色反光斑仍稳定检出并激活绕障。
+            {
+                auto glareYellow = makeTrackFrame({320, 210}, 24, cv::Scalar(155, 225, 225)); // S≈79→淡黄
+                cv::ellipse(glareYellow, {320, 200}, {16, 10}, 0, 0, 360, cv::Scalar(242, 242, 242), cv::FILLED);
+                opt.yellowBezierSteer = true;
+                resetVisionState();
+                for (int i = 0; i < 3; ++i) r = img_handle(glareYellow, false, opt);
+                check(r.obstacles.hasPrimary && r.obstacles.primary.stable &&
+                      r.obstacles.primary.color == obstacle::Color::Yellow &&
+                      r.selectedSide == std::string("YELLOW_BEZIER_LEFT"),
+                      "glare-washed yellow disc (Photo 3) still stabilizes and engages purple bypass");
+            }
+
+            // 5. 绕到摄像头外纯蓝区域（双白边全出画面，seedFound=false）：
+            //    SE(2) 摄像头外虚拟绕障轨仍持续输出有效曲率，绝不发 TX:BLOCKED 也绝不误报断路 Gap！
+            {
+                cv::Mat allBlue(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+                opt.yellowBezierSteer = true;
+                opt.ringSpeedMps = 0.85f;
+                opt.frameDtSec = 0.017f;
+                resetVisionState();
+                for (int i = 0; i < 3; ++i) r = img_handle(yellowFrame, false, opt);
+                check(r.selectedSide == std::string("YELLOW_BEZIER_LEFT"),
+                      "yellow bypass commits before entering off-camera blue zone");
+                for (int i = 0; i < 5; ++i) r = img_handle(allBlue, false, opt);
+                check(!r.seedFound && r.previewFound && r.pursuit.valid &&
+                      r.selectedSide == std::string("YELLOW_BEZIER_VEDGE_L") &&
+                      (r.wireObservation.validMask & vision_link::CurvatureValid) != 0 &&
+                      r.wireObservation.element != vision_link::Element::Gap,
+                      "off-camera blind-zone blue coast keeps publishing bypass curvature and never false-triggers Gap");
+            }
         }
         std::cout << "All obstacle tests passed. Color thresholds need venue calibration.\n";
         return 0;

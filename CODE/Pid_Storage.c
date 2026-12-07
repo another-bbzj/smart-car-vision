@@ -125,7 +125,8 @@ static int valid_nav(const TrackNavParams *n) {
            n->curve_slow_enable <= 1U &&
            (n->err_slow_pct == 0U || n->err_slow_pct == 30U ||
             n->err_slow_pct == 60U || n->err_slow_pct == 100U) &&
-           n->curve_min_v_x100 >= 20U && n->curve_min_v_x100 <= 95U;
+           n->curve_min_v_x100 >= 20U && n->curve_min_v_x100 <= 95U &&
+           n->pure_stanley_enable <= 1U;
 }
 
 static int valid(const CarParams *p) {
@@ -240,8 +241,8 @@ static int decode(const uint32_t *r,CarParams *p) {
         Track_NavDefaults(&p->nav);
     } else if(r[1]==4U && r[3]==10U) {
         /* v4：r[10..13] 紧凑打包角速度Kp/Ki/Kd、转向限幅、开关与全部 TrackNavParams。 */
-        if((r[12]>>31)!=0U) return 0;
         Track_CurveDefaults(&p->curve);
+        Track_NavDefaults(&p->nav);
         p->yaw_kp=(float)(r[10]&0x7FFU)/100.0f;
         p->yaw_ki=(float)((r[10]>>11)&0xFFFFU)/100.0f;
         p->nav.vis_alpha_x100=(uint16_t)(((r[10]>>27)&0x1FU)*5U);
@@ -260,6 +261,7 @@ static int decode(const uint32_t *r,CarParams *p) {
         p->nav.heading_kp_x100=(uint16_t)(((r[12]>>18)&0xFFU)*10U);
         p->nav.curve_slow_enable=((r[12]>>26)&1U) ? 0U : 1U;
         p->nav.curve_min_v_x100=(uint16_t)(20U + (((r[12]>>27)&0x0FU)*5U));
+        p->nav.pure_stanley_enable=(uint8_t)((r[12]>>31)&1U);
 
         p->curve.curve_limit_milli=(uint16_t)((r[13]&0xFFU)*100U);
         p->curve.omega_limit_milli=(uint16_t)(((r[13]>>8)&0xFFU)*100U);
@@ -359,7 +361,8 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
           (((uint32_t)quantize_step(p->nav.ay_max_x100, 10U) & 0x3FU) << 12) |
           (((uint32_t)quantize_step(p->nav.heading_kp_x100, 10U) & 0xFFU) << 18) |
           ((uint32_t)(p->nav.curve_slow_enable ? 0U : 1U) << 26) |
-          (((uint32_t)quantize_step((uint16_t)(p->nav.curve_min_v_x100 - 20U), 5U) & 0x0FU) << 27);
+          (((uint32_t)quantize_step((uint16_t)(p->nav.curve_min_v_x100 - 20U), 5U) & 0x0FU) << 27) |
+          ((uint32_t)(p->nav.pure_stanley_enable ? 1U : 0U) << 31);
     r[13]=((uint32_t)quantize_step(p->curve.curve_limit_milli, 100U) & 0xFFU) |
           (((uint32_t)quantize_step(p->curve.omega_limit_milli, 100U) & 0xFFU) << 8) |
           (((uint32_t)quantize_step(p->nav.decel_x100, 10U) & 0x7FU) << 16) |

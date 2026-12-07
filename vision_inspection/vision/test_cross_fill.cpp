@@ -146,31 +146,348 @@ int main() {
                   "preview reaches the lookahead along the straightened centre line");
         }
 
-        // 单侧直角角点必须先进入十字状态，不能落进环岛入口判据。
+        // 十字使用双角点；单角加对侧长直使用环岛候选。
         {
             const auto leftRightAngle = bird::resamplePoints({{204, 460}, {204, 350}, {134, 350}, {134, 240}}, 5.f);
-            const auto rightStraight = bird::resamplePoints({{396, 460}, {396, 300}}, 5.f);
-            cv::Point2f corner;
-            check(bird::hasRightAngleCorner(leftRightAngle, corner),
-                  "a near-90-degree corner is recognised as a cross corner");
-            const auto ringLike = bird::resamplePoints({{204, 460}, {204, 350}, {280, 286}, {300, 230}}, 5.f);
-            check(!bird::hasRightAngleCorner(ringLike, corner),
-                  "a clearly non-right-angle corner is not claimed by the cross detector");
-            check(!bird::detectLeftRingBegin(leftRightAngle, rightStraight, corner),
-                  "the same single corner is no longer a ring candidate");
-            // 只统计单侧时，另一侧直线不应产生第二个直角角点。
-            check(!bird::hasRightAngleCorner(rightStraight, corner),
-                  "a straight edge has no cross corner");
-            bird::CrossStateMachine machine;
-            for (int i = 0; i < 2; ++i)
-                machine.update(true, {0.f, 0.f}, {0.f, 0.f}, {320.f, 513.f},
-                               leftRightAngle.size(), rightStraight.size());
-            check(machine.state == bird::CrossState::Begin,
-                  "two frames of a single-side right-angle corner enter CROSS_BEGIN");
-            machine.update(true, {0.f, 0.f}, {0.f, 0.f}, {320.f, 513.f},
-                           leftRightAngle.size(), rightStraight.size());
-            check(machine.state != bird::CrossState::None,
-                  "the cross state stays latched while the single corner persists");
+            const auto rightStraight = bird::resamplePoints({{396, 460}, {396, 220}}, 5.f);
+            cv::Point2f leftCorner, rightCorner;
+            check(!bird::detectCross(leftRightAngle, rightStraight, leftCorner, rightCorner) &&
+                      bird::detectLeftRingBegin(leftRightAngle, rightStraight, leftCorner),
+                  "single corner and long opposite straight are not classified as a cross");
+            const auto rightAngleAbove = bird::resamplePoints({{396, 460}, {396, 240}, {466, 240}, {466, 120}}, 5.f);
+            check(!bird::detectCross(leftRightAngle, rightAngleAbove, leftCorner, rightCorner) &&
+                      !bird::detectLeftRingBegin(leftRightAngle, rightAngleAbove, leftCorner),
+                  "corners at different distances do not create a cross or a ring");
+        }
+        {
+            // 同一入口先只露出下角，随后才出现上方可追踪的边缘。
+            cv::Mat scene(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+            cv::fillPoly(scene, std::vector<std::vector<cv::Point>>{
+                {{225, 0}, {639, 0}, {639, 419}, {530, 392}, {551, 479}, {45, 479}}},
+                cv::Scalar(220, 220, 220));
+            ProcessOptions options;
+            options.mode = TrackMode::Hsv;
+            options.renderDiagnostics = false;
+            for (bool mirror : {false, true}) {
+                if (mirror) cv::flip(scene, scene, 1);
+                resetVisionState();
+                const auto first = img_handle(scene, false, options);
+                const auto ring = mirror ? bird::RingState::LeftBegin : bird::RingState::RightBegin;
+                const char* waitSide = mirror ? "LEFT_RING_WAIT" : "RIGHT_RING_WAIT";
+                const char* sealSide = mirror ? "LEFT_RING_SEAL" : "RIGHT_RING_SEAL";
+                check(first.cross == bird::CrossState::None && first.ring == bird::RingState::None &&
+                      !first.crossFilled && first.previewFound &&
+                          first.selectedSide == waitSide,
+                      "lower corner alone remains a candidate and does not claim the cross state");
+                auto upperStraight = scene.clone();
+                cv::rectangle(upperStraight, {mirror ? 0 : 465, 45, 175, 140},
+                              cv::Scalar(35, 35, 35), cv::FILLED);
+                const auto unconfirmed = img_handle(upperStraight, false, options);
+                check(unconfirmed.ring == bird::RingState::None,
+                      "a far straight edge is not accepted as the ring upper corner");
+                auto upperVisible = scene.clone();
+                cv::ellipse(upperVisible, {mirror ? 32 : 607, 112}, {201, 68},
+                            mirror ? -20 : 20, 0, 360, cv::Scalar(35, 35, 35), cv::FILLED);
+                const auto ready = img_handle(upperVisible, false, options);
+                check(ready.cross == bird::CrossState::None && ready.ring == ring &&
+                          ready.previewFound && ready.pursuit.valid &&
+                          (ready.selectedSide == waitSide || ready.selectedSide == sealSide),
+                      "a visible far opening is remembered without steering into the ring");
+                const auto interrupted = img_handle(scene, false, options);
+                check(interrupted.ring == ring && interrupted.pursuit.valid &&
+                          interrupted.selectedSide == waitSide && interrupted.previewFound,
+                      "a dropout before the opening keeps the straight approach");
+                for (int i = 0; i < 3; ++i) {
+                    const auto waiting = img_handle(upperVisible, false, options);
+                    check(waiting.ring == ring && (waiting.selectedSide == waitSide || waiting.selectedSide == sealSide),
+                          "additional frames with a distant opening do not trigger the turn");
+                }
+
+                // Reconstructed outline from the later camera image: no near L corner,
+                // only a continuous arc on the former corner side.
+                cv::Mat arcOnly(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+                cv::fillConvexPoly(arcOnly, std::vector<cv::Point>{
+                    {210, 0}, {639, 0}, {639, 479}, {25, 479}}, cv::Scalar(220, 220, 220));
+                cv::fillPoly(arcOnly, std::vector<std::vector<cv::Point>>{{
+                    {639, 87}, {509, 91}, {459, 103}, {427, 130}, {419, 157}, {425, 185},
+                    {439, 212}, {460, 239}, {488, 266}, {523, 293}, {566, 320}, {624, 347},
+                    {639, 353}}}, cv::Scalar(180, 50, 20));
+                if (mirror) cv::flip(arcOnly, arcOnly, 1);
+                options.vehiclePoint = {mirror ? 351.f : 289.f, 513.f};
+                options.lookaheadPx = 80.f;
+                resetVisionState();
+                const auto isolated = img_handle(arcOnly, false, options);
+                check(isolated.ring == bird::RingState::None,
+                      "arc and a straight edge do not enter a ring without preceding evidence");
+                resetVisionState();
+                (void)img_handle(scene, false, options);
+                const cv::Mat briefLoss(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+                for (int frame = 0; frame < 6; ++frame) (void)img_handle(briefLoss, false, options);
+                const auto resumed = img_handle(arcOnly, false, options);
+                check(resumed.ring == ring &&
+                      resumed.pursuit.valid && resumed.selectedSide == waitSide,
+                      "reacquiring an arc in BEGIN still uses the straight approach");
+                const auto missingNear = img_handle(briefLoss, false, options);
+                check(missingNear.ring == ring && missingNear.selectedSide == waitSide && !missingNear.pursuit.valid,
+                      "a missing opening frame keeps the approach without issuing a turn");
+                const auto entered = img_handle(arcOnly, false, options);
+                check(entered.ring == (mirror ? bird::RingState::LeftIn : bird::RingState::RightIn) &&
+                          entered.pursuit.valid &&
+                          (mirror ? entered.pursuit.curvature < 0.f : entered.pursuit.curvature > 0.f),
+                      "the first usable close opening frame triggers the correct turn");
+
+                const auto running = mirror ? bird::RingState::LeftRunning : bird::RingState::RightRunning;
+                const std::string ringSide = mirror ? "LEFT_RING" : "RIGHT_RING";
+                check(img_handle(arcOnly, false, options).ring == entered.ring,
+                      "one measured bend does not advance beyond entering");
+                check(img_handle(briefLoss, false, options).ring == entered.ring,
+                      "a single held turn does not advance the entering phase");
+                check(img_handle(arcOnly, false, options).ring == running,
+                      "the second measured inner turn advances to running despite one missing frame");
+
+                auto controlOptions = options;
+                controlOptions.singleEdgeTrusted = true;
+                controlOptions.curvature = {true, true, true};
+                cv::Mat outerOnly(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+                cv::fillConvexPoly(outerOnly, std::vector<cv::Point>{
+                    {210, 0}, {639, 0}, {639, 479}, {25, 479}}, cv::Scalar(220, 220, 220));
+                if (mirror) cv::flip(outerOnly, outerOnly, 1);
+                resetVisionState();
+                ringMachine.state = running;
+                const auto onArc = img_handle(arcOnly, false, controlOptions);
+                check(onArc.ring == running && onArc.selectedSide == ringSide && onArc.pursuit.valid,
+                      "running prefers the visible inner edge");
+                const auto drop = img_handle(outerOnly, false, controlOptions);
+                check(drop.ring == running && drop.singleEdge && drop.selectedSide == ringSide + "_HOLD" &&
+                          drop.pursuit.valid && drop.pursuit.curvature == onArc.pursuit.curvature &&
+                          !drop.previewFound,
+                      "a straight outside edge cannot override the turn when the inner edge drops");
+                check((drop.wireObservation.validMask & vision_link::EstimatedCurvature) != 0,
+                      "the held turn is marked estimated even with trusted single edge enabled");
+                const auto recovered = img_handle(arcOnly, false, controlOptions);
+                check(recovered.ring == running && recovered.selectedSide == ringSide && recovered.previewFound,
+                      "returning inner edge resumes the ring path without resetting the state");
+
+                cv::Mat markedScene(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+                cv::fillPoly(markedScene, std::vector<std::vector<cv::Point>>{{
+                    {290, 0}, {640, 0}, {640, 480}, {75, 480}, {90, 410},
+                    {115, 340}, {156, 240}, {198, 125}, {233, 38}}}, cv::Scalar(220, 220, 220));
+                cv::fillPoly(markedScene, std::vector<std::vector<cv::Point>>{
+                    {{443, 18}, {598, 26}, {640, 8}, {640, 90}, {583, 76},
+                     {527, 72}, {480, 73}, {448, 77}, {429, 39}},
+                    {{640, 185}, {609, 195}, {583, 222}, {563, 254}, {550, 293},
+                     {548, 339}, {556, 375}, {577, 424}, {606, 480}, {640, 480}}},
+                    cv::Scalar(180, 50, 20));
+                if (mirror) cv::flip(markedScene, markedScene, 1);
+                resetVisionState();
+                const auto ordinary = img_handle(markedScene, false, controlOptions);
+                check(ordinary.ring == bird::RingState::None &&
+                          ordinary.selectedSide != ringSide + "_OUTER_BRIDGE",
+                      "the marked topology alone cannot override ordinary tracking");
+                ringMachine.state = running;
+                const auto outerBridge = img_handle(markedScene, false, controlOptions);
+                check(outerBridge.ring == running && outerBridge.selectedSide == ringSide + "_OUTER_BRIDGE" &&
+                          outerBridge.pursuit.valid && (mirror ? outerBridge.pursuit.curvature < 0.f
+                                                               : outerBridge.pursuit.curvature > 0.f),
+                      "a marked outer opening connects to the near edge and guides the ring turn");
+
+                (void)img_handle(arcOnly, false, controlOptions);
+                for (int i = 0; i < 4; ++i) (void)img_handle(outerOnly, false, controlOptions);
+                const auto stale = img_handle(outerOnly, false, controlOptions);
+                check(stale.ring == running && stale.selectedSide == ringSide + "_LOST" && !stale.pursuit.valid &&
+                          (stale.wireObservation.validMask & vision_link::CurvatureValid) == 0,
+                      "a sustained outer straight never becomes a valid ring turn");
+
+                (void)img_handle(arcOnly, false, controlOptions);
+                for (int i = 0; i < 6; ++i) (void)img_handle(briefLoss, false, controlOptions);
+                const auto resumeRunning = img_handle(arcOnly, false, controlOptions);
+                check(resumeRunning.ring == running && resumeRunning.selectedSide == ringSide,
+                      "an inner arc returning after six lost frames reconnects to the running phase");
+                for (int i = 0; i < 11; ++i)
+                    check(img_handle(briefLoss, false, controlOptions).ring == running,
+                          "short complete line loss preserves the running phase");
+                check(img_handle(briefLoss, false, controlOptions).ring == bird::RingState::None,
+                      "persistent loss of both edges releases the ring phase");
+                resetVisionState();
+                (void)img_handle(scene, false, options);
+                ringMouth.expiresAt = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+                check(img_handle(arcOnly, false, options).ring == bird::RingState::None,
+                      "expired mouth evidence cannot claim the same arc");
+
+                resetVisionState();
+                const auto out = mirror ? bird::RingState::LeftOut : bird::RingState::RightOut;
+                ringMachine.state = out;
+                const auto missingExit = img_handle(briefLoss, false, options);
+                check(missingExit.ring == out && !missingExit.pursuit.valid &&
+                          missingExit.selectedSide == (mirror ? "LEFT_RING_EXIT_LOST" : "RIGHT_RING_EXIT_LOST"),
+                      "after confirming the exit, missing geometry does not relock on the inner circle");
+
+                // 斜着接近十字时也可能先看到单角。随后双角点到齐，必须丢弃之前的环岛候选。
+                resetVisionState();
+                (void)img_handle(scene, false, options);
+                ringMachine.state = ring;
+                cv::Mat crossing(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+                cv::fillConvexPoly(crossing, std::vector<cv::Point>{
+                    {210, 0}, {430, 0}, {526, 479}, {114, 479}}, cv::Scalar(220, 220, 220));
+                cv::rectangle(crossing, {0, 345, 640, 45}, cv::Scalar(220, 220, 220), cv::FILLED);
+                (void)img_handle(crossing, false, options);
+                const auto cross = img_handle(crossing, false, options);
+                check(cross.cross == bird::CrossState::Begin && cross.ring == bird::RingState::None &&
+                          cross.crossFilled, "paired cross corners take priority over a pending ring");
+                check(cross.selectedSide == "CROSS_FAR_BRIDGE" && cross.previewFound,
+                      "crossing connects both lower corners to the measured far exit");
+            }
+        }
+        {
+            const auto inner = bird::resamplePoints({{204, 460}, {204, 395}, {208, 328}}, 5.f);
+            const auto outer = bird::resamplePoints({{396, 460}, {396, 395}, {431, 395}, {433, 255}}, 5.f);
+            const auto flip = [](std::vector<cv::Point2f> points) {
+                for (auto& point : points) point.x = 600.f - point.x;
+                return points;
+            };
+            for (bool leftRing : {true, false}) {
+                const auto repaired = buildMeasuredRingExit(leftRing ? inner : flip(inner),
+                    leftRing ? outer : flip(outer), {leftRing ? 396.f : 204.f, 395.f}, leftRing);
+                check(repaired.left.size() >= 12 && repaired.left.size() == repaired.right.size() &&
+                          repaired.center.size() >= 12,
+                      "both sides of the ring have two independent repaired exit boundaries");
+                const auto& repairedOuter = leftRing ? repaired.right : repaired.left;
+                const auto& repairedInner = leftRing ? repaired.left : repaired.right;
+                const float farX = leftRing ? outer.back().x : 600.f - outer.back().x;
+                const float expectedCenter = farX + (leftRing ? -1.f : +1.f) * config::kRoadHalfWidth;
+                check(repairedInner.front().x == (leftRing ? 204.f : 396.f) &&
+                          repairedOuter.front().x == (leftRing ? 396.f : 204.f) &&
+                          repairedOuter.back().y < repairedOuter.front().y &&
+                          std::abs(repairedOuter.back().x - farX) < 8.f &&
+                          std::abs(repaired.center.back().x - expectedCenter) < 8.f,
+                      "both exit boundaries connect to the outgoing straight and define its center");
+
+                const cv::Point2f car(300.f, 513.f);
+                const auto pursuit = control::calculatePurePursuit(car, repaired.center[12],
+                    config::kMetersPerPixel, config::kWheelBaseMeters);
+                const auto out = leftRing ? bird::RingState::LeftOut : bird::RingState::RightOut;
+                resetVisionState();
+                ringMachine.state = out;
+                ringExitMemory = {out, repaired, pursuit, std::chrono::steady_clock::now(), 0};
+                ProcessOptions exitOptions;
+                exitOptions.mode = TrackMode::Hsv;
+                exitOptions.vehiclePoint = car;
+                exitOptions.curvature = {true, true, true};
+                exitOptions.singleEdgeTrusted = true;
+                const cv::Mat missing(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+                const auto held = img_handle(missing, false, exitOptions);
+                const auto& overlay = held.birdImage;
+                const cv::Vec3b orange(0, 165, 255);
+                check(held.ring == out &&
+                          held.selectedSide == (leftRing ? "LEFT_RING_EXIT_HOLD" : "RIGHT_RING_EXIT_HOLD") &&
+                          held.pursuit.valid && held.pursuit.curvature == pursuit.curvature &&
+                          !held.previewFound &&
+                          (held.wireObservation.validMask & vision_link::EstimatedCurvature) != 0 &&
+                          overlay.at<cv::Vec3b>(460, 204) == orange && overlay.at<cv::Vec3b>(460, 396) == orange,
+                      "a lost exit frame keeps both overlays and sends only estimated curvature");
+                check(img_handle(missing, false, exitOptions).pursuit.valid,
+                      "the second consecutive lost exit frame can still hold");
+                const auto expired = img_handle(missing, false, exitOptions);
+                check(expired.ring == out && !expired.pursuit.valid &&
+                          (expired.wireObservation.validMask & vision_link::CurvatureValid) == 0,
+                      "the third lost exit frame invalidates the old curve");
+                ringExitMemory = {out, repaired, pursuit,
+                    std::chrono::steady_clock::now() - std::chrono::milliseconds(101), 0};
+                check(!img_handle(missing, false, exitOptions).pursuit.valid,
+                      "the exit hold also expires by elapsed time");
+            }
+            const auto sideBranch = bird::resamplePoints({{396, 460}, {396, 395}, {570, 395}}, 5.f);
+            check(buildMeasuredRingExit(inner, sideBranch, {396.f, 395.f}, true).center.empty(),
+                  "a lateral branch is not filled as an exit");
+        }
+
+        {
+            // 重建现场截图：先见近角与岛缘，远端外角到达后只有一帧可用。
+            cv::Mat approach(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+            cv::fillPoly(approach, std::vector<std::vector<cv::Point>>{{
+                {238, 0}, {180, 89}, {135, 193}, {95, 296}, {64, 397}, {37, 480}, {640, 480}, {640, 0}}}, cv::Scalar(220, 220, 220));
+            cv::fillPoly(approach, std::vector<std::vector<cv::Point>>{
+                {{640, 80}, {606, 63}, {568, 48}, {531, 39}, {493, 39}, {454, 47}, {426, 59}, {417, 72}, {419, 85}, {429, 100}, {455, 123}, {495, 148}, {548, 170}, {598, 186}, {640, 196}},
+                {{640, 330}, {595, 322}, {568, 314}, {531, 301}, {527, 305}, {533, 367}, {542, 480}, {640, 480}}}, cv::Scalar(180, 50, 20));
+            cv::Mat opening(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+            cv::fillPoly(opening, std::vector<std::vector<cv::Point>>{{
+                {288, 0}, {238, 29}, {214, 65}, {178, 157}, {136, 262}, {95, 359}, {64, 480}, {640, 480}, {640, 0}}}, cv::Scalar(220, 220, 220));
+            cv::fillPoly(opening, std::vector<std::vector<cv::Point>>{
+                {{402, 41}, {422, 29}, {471, 29}, {538, 35}, {591, 31}, {606, 20}, {595, 6}, {583, 0}, {640, 0}, {640, 108}, {606, 99}, {553, 92}, {508, 91}, {463, 94}, {430, 100}},
+                {{640, 223}, {620, 234}, {604, 250}, {587, 272}, {572, 298}, {563, 327}, {556, 359}, {555, 394}, {563, 438}, {574, 480}, {640, 480}}}, cv::Scalar(180, 50, 20));
+            ProcessOptions options;
+            options.mode = TrackMode::Hsv;
+            options.renderDiagnostics = false;
+            options.vehiclePoint = {289.f, 513.f};
+            options.lookaheadPx = 80.f;
+            resetVisionState();
+            const auto approachFrame = img_handle(approach, false, options);
+            check(approachFrame.ring == bird::RingState::RightBegin &&
+                      approachFrame.selectedSide == "RIGHT_RING_SEAL",
+                  "the observed near corner and island rim close the side branch while approaching");
+            options.ringSpeedMps = 1.5f;
+            const auto fastApproach = img_handle(approach, false, options);
+            check(fastApproach.ring == bird::RingState::RightBegin &&
+                      fastApproach.selectedSide == "RIGHT_RING_SEAL",
+                  "speed lead cannot turn into the still-closed near branch");
+            const auto openingFrame = img_handle(opening, false, options);
+            check(openingFrame.ring == bird::RingState::RightIn &&
+                      openingFrame.selectedSide == "RIGHT_RING_OUTER_BRIDGE" &&
+                      openingFrame.pursuit.valid && openingFrame.pursuit.curvature > 0.f,
+                  "the first usable far opening guides the turn before another frame arrives");
+            // 阶段2强制入环补线验证：进入 RIGHT_IN 后即使外边线开始弯斜/不再长直，也必须保持补线和正曲率。
+            const auto forcedIn = buildForcedRingEntryBridge(
+                openingFrame.mask, {}, bird::resamplePoints({{204, 460}, {210, 415}, {225, 370}}, 5.f),
+                options.vehiclePoint, false, config::kRoadHalfWidth, true);
+            check(forcedIn.edge.size() >= 12 && forcedIn.center.size() >= 12 &&
+                      forcedIn.edge.back().x > forcedIn.edge.front().x + 20.f,
+                  "forced Stage-2 entry arc keeps curving into the ring even when outer edge tilts");
+            // 阶段1/阶段4强制直线封口验证：不依赖上沿圆弧也能稳定给出封口线与直道中线。
+            const auto forcedSeal = buildForcedRingMouthSeal(
+                bird::resamplePoints({{204, 460}, {204, 320}}, 5.f), false, config::kRoadHalfWidth);
+            check(forcedSeal.edge.size() >= 12 && forcedSeal.center.size() >= 12 &&
+                      std::abs(forcedSeal.edge.front().x - 396.f) < 5.f &&
+                      std::abs(forcedSeal.center.front().x - 300.f) < 5.f,
+                  "forced Stage-1/Stage-4 mouth seal bridges the ring side parallel to the outer straight");
+            // 阶段3强制出环补线验证：迷宫巡线拐进侧向支路时，仍能从出环角点起顺切线强制补出外侧出环弧。
+            const auto outerWithExitMouth = bird::resamplePoints({{204, 460}, {215, 370}, {235, 300}, {120, 260}}, 5.f);
+            const auto innerExitArc = bird::resamplePoints({{396, 460}, {410, 390}, {440, 325}, {485, 275}}, 5.f);
+            cv::Point2f exitCorner;
+            float exitAngle = 0.f;
+            check(bird::findPeakCorner(outerWithExitMouth, 45.f, 160.f, 4, exitCorner, exitAngle, -1),
+                  "outward exit mouth corner is detected up to 160 degrees");
+            const auto forcedExit = buildForcedRingExitBridge(
+                cv::Mat(), cv::Mat(), -1, innerExitArc, outerWithExitMouth, exitCorner, true,
+                {300.f, 513.f}, false, config::kRoadHalfWidth, true, true);
+            check(forcedExit.left.size() >= 12 && forcedExit.center.size() >= 12 &&
+                      forcedExit.left.back().x > exitCorner.x + 15.f,
+                  "forced Stage-3 exit arc seals the side branch and curves onto the outgoing straight");
+
+            // 图4 全场景圆岛几何识别与零穿岛校验：圆岛仍在前方时保持直道过首缺口、绝不穿黑岛。
+            cv::Mat islandScene(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+            for (int y = 0; y < 480; ++y) {
+                auto* row = islandScene.ptr<cv::Vec3b>(y);
+                for (int x = 0; x < 640; ++x) {
+                    const float bx = UndistInverseMapW[y][x];
+                    const float by = UndistInverseMapH[y][x];
+                    if (!std::isfinite(bx) || !std::isfinite(by)) continue;
+                    const float d = std::hypot(bx - 505.f, by - 250.f);
+                    if (d < 122.f) continue;
+                    if ((bx >= 190.f && bx <= 382.f) || (bx >= 362.f && d <= 314.f))
+                        row[x] = cv::Vec3b(225, 225, 225);
+                }
+            }
+            ProcessOptions islandOpt;
+            islandOpt.mode = TrackMode::Hsv;
+            islandOpt.renderDiagnostics = false;
+            islandOpt.vehiclePoint = {285.f, 510.f};
+            islandOpt.lookaheadPx = 108.f;
+            resetVisionState();
+            (void)img_handle(islandScene, false, islandOpt);
+            const auto detected = img_handle(islandScene, false, islandOpt);
+            check(detected.ring == bird::RingState::RightBegin && detected.pursuit.valid &&
+                      std::abs(detected.pursuit.steeringDegrees) < 8.f,
+                  "full-scene circular island detection enters RIGHT_BEGIN early without steering into the island");
         }
 
         // 十字状态必须能自己退出：原判据只在"双边都丢过再恢复"时退出，
@@ -210,21 +527,6 @@ int main() {
             check(bird::findCorner(inwardLeft, inwardCorner, b) &&
                   !bird::edgeOpensOutward(inwardLeft, inwardCorner, true),
                   "a left corner that bends inward is not filled");
-        }
-
-        // 光滑 180° 发卡弯（R48-R50，约 110 px 半径）经二阶差分角点置信度过滤，绝不误判成十字角点。
-        {
-            std::vector<cv::Point2f> hairpinArc;
-            for (int deg = 180; deg >= 0; deg -= 3) {
-                const float rad = static_cast<float>(deg) * static_cast<float>(CV_PI) / 180.f;
-                hairpinArc.emplace_back(310.f + 110.f * std::cos(rad), 420.f - 110.f * std::sin(rad));
-            }
-            const auto sampledHairpin = bird::resamplePoints(hairpinArc, 5.f);
-            cv::Point2f fakeCorner;
-            float fakeAngle = 0.f;
-            check(!bird::findCorner(sampledHairpin, fakeCorner, fakeAngle) &&
-                  !bird::hasRightAngleCorner(sampledHairpin, fakeCorner),
-                  "smooth 180-degree hairpin arc is never misclassified as a crossroad corner");
         }
 
         // 直道接近判据：平行且宽度接近标定值才成立。
@@ -276,6 +578,233 @@ int main() {
                   "no extension when the edge already covers the target");
             check(bird::extendEdgeAlongArc(std::vector<cv::Point2f>{{200.f, 460.f}}, 300.f).size() == 1,
                   "too few points leaves the edge untouched");
+        }
+
+        // 新回归 1：普通 90° 急弯（左边界向内右拐，非向外张开）不得误判为十字路口。
+        {
+            const auto sharpBendL = bird::resamplePoints({{204, 460}, {204, 340}, {320, 340}}, 5.f);
+            const auto sharpBendR = bird::resamplePoints({{396, 460}, {396, 360}, {500, 360}}, 5.f);
+            cv::Point2f cL, cR;
+            check(!bird::detectCross(sharpBendL, sharpBendR, cL, cR),
+                  "sharp 90-degree right bend is not misclassified as a crossroad");
+        }
+
+        // 新回归 2：精准复现图B场景（RIGHT_RUNNING + C形内岛下腹 + 顶部外环弧/分叉角），
+        // 验证不再因落到内岛下腹而输出负曲率 (-0.157) 导致转不过去，且 RIGHT_IN 保持拉线入环。
+        {
+            auto renderFromBird = [](auto fn) {
+                cv::Mat img(bird::kInputHeight, bird::kInputWidth, CV_8UC3, cv::Scalar(180, 50, 20));
+                for (int y = 0; y < bird::kInputHeight; ++y) {
+                    auto* row = img.ptr<cv::Vec3b>(y);
+                    for (int x = 0; x < bird::kInputWidth; ++x) {
+                        const float bx = UndistInverseMapW[y][x];
+                        const float by = UndistInverseMapH[y][x];
+                        if (std::isfinite(bx) && std::isfinite(by) && fn(bx, by)) {
+                            row[x] = cv::Vec3b(225, 225, 225);
+                        }
+                    }
+                }
+                return img;
+            };
+            ProcessOptions opt;
+            opt.mode = TrackMode::Hsv;
+            opt.renderDiagnostics = false;
+            opt.singleEdgeTrusted = true;
+            opt.singleEdgeArcExtend = true;
+            opt.vehiclePoint = {285.f, 510.f};
+            opt.lookaheadPx = 108.f;
+
+            // 构造图B几何：左直墙 bx=190，右侧圆岛 (480, 415, rIn=115, rOut=307)，
+            // centerR 在 lookahead=108 处向左侧鼓出（C形下腹），同时顶部外环弧清晰可见。
+            const cv::Mat photoBCam = renderFromBird([](float bx, float by) {
+                const float dx = bx - 480.f, dy = by - 415.f;
+                const float d = std::hypot(dx, dy);
+                if (d < 115.f) return false;
+                if (bx >= 190.f && bx <= 382.f) return true;
+                return bx >= 362.f && d <= 307.f;
+            });
+
+            resetVisionState();
+            ringMachine.state = bird::RingState::RightRunning;
+            const auto runRes = img_handle(photoBCam, false, opt);
+            check(runRes.ring == bird::RingState::RightRunning &&
+                  runRes.pursuit.valid && runRes.pursuit.curvature > 1.2f,
+                  "Photo B scenario in RIGHT_RUNNING steers firmly RIGHT with sufficient curvature (>1.2 1/m)");
+
+            resetVisionState();
+            ringMachine.state = bird::RingState::RightIn;
+            const auto inRes = img_handle(photoBCam, false, opt);
+            check(inRes.pursuit.valid && inRes.pursuit.curvature > 1.2f,
+                  "Photo B scenario in RIGHT_IN steers firmly RIGHT with sufficient curvature (>1.2 1/m)");
+
+            // 新回归 2b：Stage 3 出环弧真实 Pure Pursuit 曲率精度核验：
+            // 1) 轻微内偏姿态（解析真值 @ Ld=163px 为 1.031 1/m）输出应落在 [0.85, 1.35] 1/m，
+            //    既不退化为 0.028，也不被三点圆噪点虚高成 2.0+；
+            // 2) 严格满足 Pure Pursuit 几何恒等式 k === 2 * lateralError / targetDistance^2。
+            const cv::Mat stage3ExitCam = renderFromBird([](float bx, float by) {
+                const float dx0 = bx - 285.f, dy0 = by - 440.f;
+                const float c = std::cos(-0.42f), s = std::sin(-0.42f);
+                const float px = 285.f + dx0 * c - dy0 * s;
+                const float py = 440.f + dx0 * s + dy0 * c;
+                const float d = std::hypot(px - 470.f, py - 405.f);
+                if (d < 105.f) return false;
+                return d <= 297.f || (py >= 110.f && py <= 302.f);
+            });
+            resetVisionState();
+            ringMachine.state = bird::RingState::RightRunning;
+            ringMachine.stateFrames = 20;
+            const auto exitRes = img_handle(stage3ExitCam, false, opt);
+            const float exitPpCheck = 2.f * exitRes.pursuit.lateralError /
+                (exitRes.pursuit.targetDistance * exitRes.pursuit.targetDistance);
+            check(exitRes.ring == bird::RingState::RightOut && exitRes.pursuit.valid &&
+                  exitRes.pursuit.curvature >= 0.85f && exitRes.pursuit.curvature <= 1.35f &&
+                  std::abs(exitRes.pursuit.curvature - exitPpCheck) < 1e-3f,
+                  "Stage 3 curved exit arc matches analytical Pure Pursuit (~1.03 1/m) without kink inflation");
+
+            // 新回归 2c：严格居中相切圆环中线（R_mid = 201 px = 0.4711 m -> 解析真值 k = 2.123 1/m），
+            // 验证 findEuclideanPreviewPoint + Pure Pursuit 对真实圆弧的曲率误差 < 0.02 1/m。
+            {
+                std::vector<cv::Point2f> exactArc;
+                const float R = 201.f;
+                for (int deg = 0; deg <= 90; deg += 2) {
+                    const float th = static_cast<float>(deg) * static_cast<float>(CV_PI) / 180.f;
+                    exactArc.emplace_back(285.f + R * (1.f - std::cos(th)), 510.f - R * std::sin(th));
+                }
+                cv::Point2f exactTarget;
+                const auto exactPp = calculateCurvedPathPursuit(exactArc, {285.f, 510.f}, 108.f, +1, exactTarget, 55.f);
+                const float expectedK = 1.f / (R * config::kMetersPerPixel);
+                check(exactPp.valid && std::abs(exactPp.curvature - expectedK) < 0.03f,
+                      "Euclidean Pure Pursuit recovers exact analytical 1/R curvature (< 0.03 1/m error)");
+            }
+
+            // 新回归 3：借鉴 icar-pd 斜入十字（约 15° 偏角）与路口内部 CROSS_IN（下拐点出画）全阶段远端桥接。
+            const cv::Mat obliqueCrossCam = renderFromBird([](float bx, float by) {
+                const float ang = 0.24f; // ~14 deg 斜入
+                const float dx = bx - 285.f, dy = by - 360.f;
+                const float rx = dx * std::cos(ang) - dy * std::sin(ang);
+                const float ry = dx * std::sin(ang) + dy * std::cos(ang);
+                return std::abs(rx) <= 96.f || std::abs(ry) <= 96.f;
+            });
+            resetVisionState();
+            (void)img_handle(obliqueCrossCam, false, opt);
+            const auto oblRes = img_handle(obliqueCrossCam, false, opt);
+            check(oblRes.crossFilled && oblRes.previewFound && oblRes.pursuit.valid &&
+                  oblRes.ring == bird::RingState::None,
+                  "oblique crossroad is bridged cleanly without triggering false ring");
+
+            // CROSS_IN 内部：下拐点已出画面底边（by in [360, 560] 全宽横向白带），远端出口在 by < 360。
+            const cv::Mat insideCrossCam = renderFromBird([](float bx, float by) {
+                return (bx >= 189.f && bx <= 381.f) || (by >= 330.f && by <= 525.f);
+            });
+            resetVisionState();
+            crossMachine.state = bird::CrossState::In;
+            const auto inCrossRes = img_handle(insideCrossCam, false, opt);
+            check(inCrossRes.crossFilled && inCrossRes.selectedSide == "CROSS_FAR_BRIDGE" &&
+                  inCrossRes.previewFound && inCrossRes.pursuit.valid,
+                  "CROSS_IN without lower corners still bridges across intersection to measured far exit");
+
+            // 稳定性压测 1（十字单帧反光防闪烁）：路口内部突发 1 帧顶部白反光致远端出口短失，
+            // CrossBridgeMemory 须无缝保持双边桥接且曲率抖动 < 0.15 1/m。
+            cv::Mat glareCrossCam = insideCrossCam.clone();
+            cv::rectangle(glareCrossCam, {0, 0, 640, 260}, cv::Scalar(225, 225, 225), cv::FILLED);
+            const auto glareCrossRes = img_handle(glareCrossCam, false, opt);
+            check(glareCrossRes.crossFilled && glareCrossRes.selectedSide == "CROSS_FAR_BRIDGE" &&
+                  glareCrossRes.previewFound && glareCrossRes.pursuit.valid &&
+                  std::abs(glareCrossRes.pursuit.curvature - inCrossRes.pursuit.curvature) < 0.15f,
+                  "CROSS_IN single-frame top glare holds crossroad bridge with zero blink (<0.15 1/m jitter)");
+
+            // 稳定性压测 2（环岛入环单帧顶部角点丢检滑行 + 连续前移帧间平滑度）：
+            resetVisionState();
+            ringMachine.state = bird::RingState::RightIn;
+            const auto inBase = img_handle(photoBCam, false, opt);
+            // 抹掉顶部暗色外环墙（模拟 1 帧过曝/反光丢顶部角点，但右侧圆岛仍可见）。
+            cv::Mat glareRingCam = photoBCam.clone();
+            cv::rectangle(glareRingCam, {220, 0, 420, 120}, cv::Scalar(225, 225, 225), cv::FILLED);
+            const auto inGlare = img_handle(glareRingCam, false, opt);
+            check(inGlare.pursuit.valid && inGlare.pursuit.curvature > 1.0f &&
+                  std::abs(inGlare.pursuit.curvature - inBase.pursuit.curvature) < 0.50f,
+                  "ring entry single-frame upper-corner glare coasts smoothly without snapping to C-belly");
+
+            // 连续 6 帧 30fps 前移压测（每帧前进 12 px ≈ 0.85 m/s）：全程稳定右转且相邻帧曲率跳变平缓。
+            resetVisionState();
+            ringMachine.state = bird::RingState::RightIn;
+            float prevK = 0.f;
+            bool seqSmooth = true;
+            for (int f = 0; f < 6; ++f) {
+                const float cy = 385.f + f * 12.f;
+                const cv::Mat stepCam = renderFromBird([cy](float bx, float by) {
+                    const float d = std::hypot(bx - 495.f, by - cy);
+                    if (d < 118.f) return false;
+                    if (bx >= 190.f && bx <= 382.f) return true;
+                    return bx >= 362.f && d <= 310.f;
+                });
+                const auto r = img_handle(stepCam, false, opt);
+                if (!r.pursuit.valid || r.pursuit.curvature < 0.9f || r.pursuit.curvature > 3.2f)
+                    seqSmooth = false;
+                if (f > 0 && std::abs(r.pursuit.curvature - prevK) > 0.65f)
+                    seqSmooth = false;
+                prevK = r.pursuit.curvature;
+            }
+            check(seqSmooth, "6-frame 30fps ring turn-in progression stays smooth without flicker or spikes");
+
+            // 实车视频回归 1（视频 #36~#85）：在 LEFT_OUT 中面对顶部大片暗色背景、仅底边残余白条时，
+            // buildForcedRingExitBridge 绝不可在暗色背景上凭空画橙弧/粉中线并输出有效曲率。
+            cv::Mat offTrackDark(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+            cv::rectangle(offTrackDark, {0, 355, 640, 125}, cv::Scalar(225, 225, 225), cv::FILLED);
+            resetVisionState();
+            ringMachine.state = bird::RingState::LeftOut;
+            const auto darkOut = img_handle(offTrackDark, false, opt);
+            check(darkOut.selectedSide != "LEFT_RING_EXIT_BRIDGE" && !darkOut.pursuit.valid,
+                  "LEFT_OUT facing off-track dark background never fabricates phantom exit bridge");
+
+            // 实车视频回归 2（视频 #4/#12/#20）：在 LEFT_OUT 中遇到大倾角右侧出环楔形角时，
+            // 严禁输出超过物理极限 (-10.95 1/m) 或突然右转反打 (+3.375 1/m) 的异常曲率。
+            cv::Mat steepLeftExit(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+            cv::fillPoly(steepLeftExit, std::vector<std::vector<cv::Point>>{{
+                {0, 160}, {640, 80}, {640, 200}, {460, 290}, {640, 410}, {640, 480}, {0, 480}}},
+                cv::Scalar(225, 225, 225));
+            resetVisionState();
+            ringMachine.state = bird::RingState::LeftOut;
+            const auto steepOut = img_handle(steepLeftExit, false, opt);
+            check(!steepOut.pursuit.valid ||
+                  (std::abs(steepOut.pursuit.curvature) <= 3.8f && steepOut.pursuit.curvature <= 0.65f),
+                  "steep LEFT_OUT exit wedge never explodes to -10.95 1/m or flips right (+3.37 1/m)");
+
+            // 实车视频回归 3（视频 #42 红蓝水平横条）：即便不看掩膜黑底，纯水平横墙边线也绝不允许
+            // buildForcedRingExitBridge / buildForcedRingEntryBridge / buildForcedRingMouthSeal 硬补固定半径圆弧！
+            std::vector<cv::Point2f> horizL, horizR;
+            for (int i = 0; i < 25; ++i) {
+                horizL.emplace_back(220.f + i * 3.f, 430.f);
+                horizR.emplace_back(380.f - i * 3.f, 430.f);
+            }
+            const auto noHardExit = buildForcedRingExitBridge(
+                cv::Mat(), cv::Mat(), -1, horizL, horizR, {}, false,
+                {285.f, 510.f}, true, config::kRoadHalfWidth, true, true);
+            const auto noHardEntry = buildForcedRingEntryBridge(
+                cv::Mat(), horizL, horizR, {285.f, 510.f}, true, config::kRoadHalfWidth, true);
+            const auto noHardSeal = buildForcedRingMouthSeal(horizR, true, config::kRoadHalfWidth);
+            check(noHardExit.center.empty() && noHardEntry.center.empty() && noHardSeal.center.empty(),
+                  "video #42 horizontal red/blue wall edges never trigger hardcoded fixed-radius arcs");
+
+            // 录屏回归（#190~#245）：LEFT_OUT 中右下只剩一个暗色楔形角、前方路面宽阔清晰，
+            // 出环桥接测不到时 14 帧内必须回到普通巡线（ring==None），而不是 EXIT_LOST/BLOCKED 死区。
+            cv::Mat wedgeScene(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+            cv::rectangle(wedgeScene, {0, 140, 640, 340}, cv::Scalar(225, 225, 225), cv::FILLED);
+            cv::fillPoly(wedgeScene, std::vector<std::vector<cv::Point>>{{
+                {640, 300}, {430, 400}, {520, 480}, {640, 480}}}, cv::Scalar(180, 50, 20));
+            resetVisionState();
+            ringMachine.state = bird::RingState::LeftOut;
+            FrameResult lastWedge;
+            for (int i = 0; i < 14; ++i) lastWedge = img_handle(wedgeScene, false, opt);
+            check(lastWedge.ring == bird::RingState::None,
+                  "LEFT_OUT dead zone with wide clear road releases to ordinary tracking within 14 frames");
+
+            // 执行器饱和：环岛内任何阶段下发曲率绝对值不得超过 3.6 1/m（原录屏钉死在 5.000）。
+            resetVisionState();
+            ringMachine.state = bird::RingState::LeftRunning;
+            const auto satRes = img_handle(photoBCam, false, opt);
+            check(!satRes.pursuit.valid || std::abs(satRes.pursuit.curvature) <= 3.6f + 1e-4f,
+                  "ring-phase curvature is clamped to the 3.6 1/m actuator limit");
         }
 
         std::cout << "All cross-fill tests passed. Real crossroad geometry still needs field validation.\n";

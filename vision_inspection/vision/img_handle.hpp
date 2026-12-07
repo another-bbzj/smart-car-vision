@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
@@ -18,9 +19,13 @@
 #include "debug_draw.hpp"
 #include "pure_pursuit.hpp"
 #include "ring_state.hpp"
+#include "ring_geometry.hpp"
 #include "gap_state.hpp"
 #include "obstacle_detector.hpp"
+#include "obstacle_bezier.hpp"
 #include "obstacle_task.hpp"
+#include "zebra_detector.hpp"
+#include "virtual_edge.hpp"
 #include "vision_link.hpp"
 #include "curvature_observation.hpp"
 #include "global.hpp"
@@ -56,7 +61,7 @@ inline std::vector<cv::Point> mazeWalk(const cv::Mat& img, int startX, int start
     pts.reserve(maxPts);
 
     int x = startX, y = startY, dir = startDir, turn = 0;
-    int bestY = y, minX = x, maxX = x, sinceProgress = 0;
+    int bestY = y, sinceProgress = 0;
 
     while((int)pts.size() < maxPts && turn < 4 &&
            x > half && x < W - half - 1 &&
@@ -83,7 +88,6 @@ inline std::vector<cv::Point> mazeWalk(const cv::Mat& img, int startX, int start
         const int front = img.at<uchar>(y + fy, x + fx);
         const int diag  = img.at<uchar>(y + dy2, x + dx2);
 
-        bool moved = false;
         if (front < localThres) {
             // 正前方是墙：原地转向，不移动。
             dir = (dir + blockTurn) % 4;
@@ -93,42 +97,935 @@ inline std::vector<cv::Point> mazeWalk(const cv::Mat& img, int startX, int start
             x += fx;  y += fy;
             pts.emplace_back(x, y);
             turn = 0;
-            moved = true;
         } else {
             // 斜前方也通：斜走一步，并调整方向。
             x += dx2; y += dy2;
             dir = (dir + diagTurn) % 4;
             pts.emplace_back(x, y);
             turn = 0;
-            moved = true;
         }
 
-        // 闭环噪点防打转（参考 RunACCM2025）：若刚走出小闭环，提前结束避免空耗步数。
-        if (moved && pts.size() >= 6) {
-            const std::size_t n = pts.size();
-            const std::size_t lookback = std::min<std::size_t>(n - 4, 16);
-            bool looped = false;
-            for (std::size_t k = 4; k <= lookback; ++k) {
-                if (pts[n - 1 - k].x == x && pts[n - 1 - k].y == y) {
-                    looped = true;
-                    break;
-                }
-            }
-            if (looped) break;
-        }
-
-        // 包络推进保护：180° 发卡弯在弯顶会横向延伸并向下折返，仅看 y < bestY 会拦腰斩断。
-        if (y < bestY || x < minX || x > maxX) {
-            if (y < bestY) bestY = y;
-            if (x < minX) minX = x;
-            if (x > maxX) maxX = x;
-            sinceProgress = 0;
-        } else {
-            ++sinceProgress;
-        }
+        // 停滞保护：防止在丢线处反复摆动耗尽搜索步数。
+        if (y < bestY) { bestY = y; sinceProgress = 0; }
+        else           { ++sinceProgress; }
     }
     return pts;
 }
+
+// 环岛上拐点二次搜边：从下拐点上方的白路沿列向前找边，再沿入口方向展开。
+// 一段连续的弧形上沿可以作为引导依据，单条直边和零散黑点不确认环岛。
+inline std::vector<cv::Point> findRingUpperRim(const cv::Mat& road, cv::Point mouth, bool leftRing) {
+    if (road.empty() || mouth.x < 0 || mouth.x >= road.cols ||
+        mouth.y < road.rows / 5 || mouth.y >= road.rows) return {};
+    constexpr std::size_t span = 14;
+    const int direction = leftRing ? -1 : 1;
+    const int firstX = std::clamp(mouth.x - direction * (road.cols / 5), 5, road.cols - 6);
+    const int startY = mouth.y - 12;
+    const int minY = road.rows / 10;
+    std::vector<cv::Point> rim;
+    bool curved = false;
+    for (int x = firstX; x >= 5 && x < road.cols - 5; x += 4 * direction) {
+        int y = startY;
+        while (y >= minY && road.at<uchar>(y, x)) --y;
+        if (startY - y < 18 || y < minY + 7 ||
+            cv::countNonZero(road(cv::Rect(x, y - 7, 1, 8))) > 2 ||
+            (!rim.empty() && std::abs(y + 1 - rim.back().y) > 24)) {
+            if (curved) break;
+            rim.clear();
+            continue;
+        }
+        rim.emplace_back(x, y + 1);
+        if (rim.size() > span) {
+            const auto first = rim.size() - span - 1;
+            curved = curved || rim[first + span / 2].y -
+                0.5f * (rim[first].y + rim.back().y) >= 6.f;
+        }
+    }
+    if (!curved) return {};
+    // 只用朝入口方向连续的近端可见段，接着沿圆弧向远处。
+    const auto nearest = std::max_element(rim.begin(), rim.end(),
+        [](const cv::Point& a, const cv::Point& b) { return a.y < b.y; });
+    return {std::make_reverse_iterator(nearest + 1), rim.rend()};
+}
+
+// 用近端的实测走向接到远端实测点，替代突变成斜直线。参数均为本车鸟瞰坐标。
+inline std::vector<cv::Point2f> joinRingLandmarks(const cv::Point2f& start,
+                                                 const cv::Point2f& nearDirection,
+                                                 const cv::Point2f& target,
+                                                 const cv::Point2f& farDirection = {}) {
+    const float ahead = start.y - target.y;
+    if (ahead < 20.f || ahead > 520.f || std::abs(target.x - start.x) > 300.f) return {};
+    const float slope = nearDirection.y < -1.f
+        ? std::clamp(nearDirection.x / -nearDirection.y, -1.f, 1.f) : 0.f;
+    const float lead = 0.3f * ahead;
+    const cv::Point2f control(std::clamp(start.x + slope * lead,
+        std::min(start.x, target.x), std::max(start.x, target.x)), start.y - lead);
+    const bool alignExit = farDirection.y < -1.f;
+    const cv::Point2f exitControl = alignExit
+        ? target + farDirection * (lead / farDirection.y) : target;
+    std::vector<cv::Point2f> guide;
+    for (int i = 0; i <= 24; ++i) {
+        const float t = static_cast<float>(i) / 24.f;
+        const float u = 1.f - t;
+        if (alignExit) {
+            guide.push_back(start * (u*u*u) + control * (3.f*u*u*t) +
+                            exitControl * (3.f*u*t*t) + target * (t*t*t));
+        } else {
+            guide.push_back(start * (u*u) + control * (2.f*u*t) + target * (t*t));
+        }
+    }
+    return guide;
+}
+
+inline std::vector<cv::Point2f> guideToRingUpperRim(const std::vector<cv::Point>& rim,
+                                                    const std::vector<cv::Point2f>& outerCenter,
+                                                    const cv::Point2f& vehicle, bool leftRing) {
+    if (rim.size() < 4 || outerCenter.size() < 2) return {};
+    std::vector<cv::Point2f> mapped;
+    bird::transformPoints(rim, mapped);
+    const auto edge = bird::resamplePoints(bird::smoothPoints(mapped), config::kSampleSpacing);
+    const auto inside = bird::offsetToCenter(edge, config::kRoadHalfWidth, leftRing ? +1 : -1);
+    const auto& start = outerCenter.front();
+    const float toward = leftRing ? -1.f : 1.f;
+    for (const auto& target : inside) {
+        const float nearDistance = vehicle.y - target.y;
+        if (nearDistance < 40.f || nearDistance > 2.8f * config::kRoadHalfWidth ||
+            start.y - target.y < 30.f ||
+            (target.x - vehicle.x) * toward < 0.12f * config::kRoadHalfWidth)
+            continue;
+        const auto direction = outerCenter[std::min<std::size_t>(6, outerCenter.size() - 1)] - start;
+        const auto guide = joinRingLandmarks(start, direction, target);
+        if (!guide.empty()) return bird::resamplePoints(guide, config::kSampleSpacing);
+    }
+    return {};
+}
+
+struct RingEdgeGuide {
+    std::vector<cv::Point2f> edge;
+    std::vector<cv::Point2f> center;
+};
+
+// 校验外侧长直边前方是否真的有白色直道延续：环岛口外侧直道继续往前通，
+// 而 U 型弯/S 弯正前方很快会撞上弯道外墙（非白色），据此过滤图3类急弯误判。
+inline bool hasStraightOuterCorridor(const cv::Mat& road,
+                                     const std::vector<cv::Point2f>& outer,
+                                     bool leftRing, float halfWidth) {
+    if (road.empty() || outer.size() < 12) return true;
+    const std::size_t tip = std::min(outer.size() - 1, std::size_t(24));
+    const cv::Point2f chord = outer[tip] - outer.front();
+    const float chordLen = static_cast<float>(cv::norm(chord));
+    if (chordLen < 35.f || chord.y >= -15.f) return false;
+    const cv::Point2f dir = chord / chordLen;
+    // 从外侧边线向车道中心偏移半个路宽。
+    const float toCenter = leftRing ? -1.f : +1.f;
+    const cv::Point2f inward(-dir.y * toCenter, dir.x * toCenter);
+    int checked = 0, whiteCount = 0;
+    for (float ahead : {95.f, 140.f, 185.f}) {
+        const cv::Point2f probe = outer.front() + dir * ahead + inward * (0.55f * halfWidth);
+        const cv::Point imgPt = bird::transformBirdPointToImage(probe);
+        if (imgPt.x < 2 || imgPt.x >= road.cols - 2 || imgPt.y < 2 || imgPt.y >= road.rows - 2) continue;
+        ++checked;
+        if (cv::countNonZero(road(cv::Rect(imgPt.x - 1, imgPt.y - 1, 3, 3))) >= 5) ++whiteCount;
+    }
+    return checked == 0 || whiteCount * 2 >= checked;
+}
+
+// 阶段 1（图1 水平红线）与阶段 4（图2 左侧绿色横线）的强制直线封口补线：
+// 只要外侧边线可用，直接沿外侧边线走向向环岛侧平移一个整车宽（2*halfWidth）生成封口线，
+// 不再依赖脆弱的上沿圆弧或单帧下角点，做到早出现、稳持续、不闪断。
+inline RingEdgeGuide buildForcedRingMouthSeal(const std::vector<cv::Point2f>& outer,
+                                              bool leftRing, float halfWidth,
+                                              bool hasLowerCorner = false,
+                                              const cv::Point2f& lowerCorner = {}) {
+    if (outer.size() < 8) return {};
+    const std::size_t fitEnd = std::min(outer.size() - 1, std::size_t(30));
+    const cv::Point2f chord = outer[fitEnd] - outer.front();
+    const float chordLen = static_cast<float>(cv::norm(chord));
+    if (chordLen < 25.f || chord.y >= -12.f || chord.y / chordLen > -0.40f) return {};
+    const cv::Point2f dir = chord / chordLen;
+    const float towardSign = leftRing ? -1.f : +1.f;
+    const cv::Point2f toward(-dir.y * towardSign, dir.x * towardSign);
+    const float roadWidth = 2.f * halfWidth;
+
+    cv::Point2f startPt = outer.front() + toward * roadWidth;
+    if (hasLowerCorner && std::isfinite(lowerCorner.x) && std::isfinite(lowerCorner.y)) {
+        const float lat = (lowerCorner - outer.front()).dot(toward);
+        if (lat >= 0.55f * roadWidth && lat <= 1.45f * roadWidth &&
+            std::abs(lowerCorner.y - outer.front().y) <= 220.f) {
+            startPt = lowerCorner;
+        }
+    }
+    const float outerAdvance = std::max(chordLen, outer.front().y - outer.back().y);
+    const float sealLen = std::clamp(outerAdvance, 140.f, 2.8f * halfWidth);
+    const cv::Point2f endPt = startPt + dir * sealLen;
+    auto edge = bird::resamplePoints({startPt, endPt}, config::kSampleSpacing);
+    auto center = bird::offsetToCenter(outer, halfWidth, leftRing ? -1 : +1);
+    if (edge.size() < 2 || center.size() < 2) return {};
+    return {std::move(edge), bird::smoothPoints(center)};
+}
+
+inline RingEdgeGuide sealRingMouth(const cv::Point& lower, const std::vector<cv::Point>& rim,
+                                  const std::vector<cv::Point2f>& outer, bool left, float halfWidth) {
+    if (lower.x < 0 || rim.empty() || !bird::isLongStraight(outer)) return {};
+    const cv::Point2f corner(UndistInverseMapW[lower.y][lower.x], UndistInverseMapH[lower.y][lower.x]);
+    const auto chord = outer[20] - outer.front();
+    const float direction = left ? -1.f : 1.f;
+    const auto toward = cv::Point2f(-chord.y, chord.x) * (direction / static_cast<float>(cv::norm(chord)));
+    const float width = 2.f * halfWidth;
+    cv::Point2f end;
+    float best = 0.34f * width;
+    for (const auto& pixel : rim) {
+        const cv::Point2f point(UndistInverseMapW[pixel.y][pixel.x], UndistInverseMapH[pixel.y][pixel.x]);
+        const float ahead = corner.y - point.y;
+        const float error = std::abs((point - outer.front()).dot(toward) - width);
+        if (ahead >= 30.f && ahead <= 3.2f * halfWidth && error < best) {
+            best = error;
+            end = point;
+        }
+    }
+    if (best >= 0.34f * width || std::abs((corner - outer.front()).dot(toward) - width) > 0.34f * width)
+        return {};
+    auto center = bird::offsetToCenter(outer, halfWidth, left ? -1 : +1);
+    if (center.size() != outer.size()) return {};
+    for (std::size_t i = 0; i < outer.size(); ++i) {
+        const float fraction = (corner.y - outer[i].y) / (corner.y - end.y);
+        if (fraction >= 0.f && fraction <= 1.f) {
+            const auto sealedEdge = corner + (end - corner) * fraction;
+            const float ramp = std::min({1.f, fraction * 5.f, (1.f - fraction) * 5.f});
+            center[i] += (((sealedEdge + outer[i]) * 0.5f) - center[i]) * ramp;
+        }
+    }
+    return {bird::resamplePoints({corner, end}, config::kSampleSpacing), bird::smoothPoints(center)};
+}
+
+inline RingEdgeGuide buildRingOuterBridge(const cv::Mat& road,
+                                            const std::vector<cv::Point2f>& inner,
+                                            const std::vector<cv::Point2f>& outer,
+                                            bool leftRing, float halfWidth,
+                                            bool requireStraightOuter = true) {
+    if (road.empty() || outer.size() < 6) return {};
+    if (requireStraightOuter && (inner.size() < 12 || !bird::isLongStraight(outer))) return {};
+    // 扩大纵向搜索区域到画面 4/5，避开 120° 广角顶部极端畸变区（y<24）的远处相邻赛道角点，
+    // 并按近到远排序优先匹配当前环岛外角。
+    const int searchTop = 24;
+    const int searchH = std::max(20, (requireStraightOuter ? road.rows * 3 / 5 : road.rows * 4 / 5) - searchTop);
+    const cv::Rect search(12, searchTop, road.cols - 24, searchH);
+    std::vector<cv::Point2f> corners;
+    cv::goodFeaturesToTrack(road(search), corners, 32, 0.02, 10.0);
+    std::sort(corners.begin(), corners.end(),
+              [](const cv::Point2f& a, const cv::Point2f& b) { return a.y > b.y; });
+    const float width = 2.f * halfWidth;
+    const int toward = leftRing ? -1 : +1;
+    const auto start = outer.front();
+    const auto patchWhite = [&](int cx, int cy) {
+        if (cx < 1 || cx >= road.cols - 1 || cy < 1 || cy >= road.rows - 1) return false;
+        return cv::countNonZero(road(cv::Rect(cx - 1, cy - 1, 3, 3))) >= 5;
+    };
+    for (const auto& corner : corners) {
+        const cv::Point p(cvRound(corner.x) + search.x, cvRound(corner.y) + search.y);
+        if (patchWhite(p.x + 8 * toward, p.y - 8) ||
+            !patchWhite(p.x + 8 * toward, p.y + 8) ||
+            !patchWhite(p.x - 8 * toward, p.y + 4)) continue;
+        const cv::Point2f target(UndistInverseMapW[p.y][p.x], UndistInverseMapH[p.y][p.x]);
+        const float ahead = start.y - target.y;
+        const float minAhead = requireStraightOuter ? halfWidth : 35.f;
+        if (ahead < minAhead || ahead > 4.6f * halfWidth ||
+            toward * (target.x - start.x) < (requireStraightOuter ? 0.6f * width : 0.35f * width)) continue;
+        const auto closest = [&](const cv::Point2f& point) {
+            cv::Point2f match;
+            float distance = std::numeric_limits<float>::max();
+            for (const auto& sample : inner) {
+                const auto delta = sample - point;
+                const float squared = delta.dot(delta);
+                if (squared < distance) {
+                    match = sample;
+                    distance = squared;
+                }
+            }
+            return std::make_pair(match, distance);
+        };
+        if (inner.size() >= 8) {
+            const float separation = closest(target).second;
+            if (separation < 0.45f * width * width || separation > 2.2f * width * width) continue;
+        }
+        const auto nearDir = outer[std::min<std::size_t>(6, outer.size() - 1)] - start;
+        auto edge = bird::resamplePoints(joinRingLandmarks(start, nearDir, target),
+                                        config::kSampleSpacing);
+        auto center = bird::offsetToCenter(edge, halfWidth, toward);
+        if (center.size() != edge.size() || center.size() < 8) continue;
+        int paired = 0, visible = 0, dark = 0;
+        const float tolerance = 0.65f * halfWidth;
+        for (std::size_t i = 0; i < center.size(); ++i) {
+            if (inner.size() >= 8) {
+                const auto expectedInner = 2.f * center[i] - edge[i];
+                const auto [match, distance] = closest(expectedInner);
+                if (distance <= tolerance * tolerance) {
+                    center[i] = (edge[i] + match) * 0.5f;
+                    ++paired;
+                }
+            }
+            const auto pixel = bird::transformBirdPointToImage(center[i]);
+            if (pixel.x >= 0) {
+                ++visible;
+                if (!road.at<uchar>(pixel)) ++dark;
+            }
+        }
+        const int minPaired = requireStraightOuter ? 12 : (inner.size() >= 8 ? 5 : 0);
+        if (paired >= minPaired && visible >= 8 && dark * 10 <= visible * 2)
+            return {std::move(edge), bird::smoothPoints(center)};
+    }
+    return {};
+}
+
+// 阶段 2（图1 弧形红线）三层强制入环外边线补线：
+// 层1：实测远端外角连线；层2：实测内环弧向外推 2*halfWidth 接续外沿弧线；
+// 层3：外角/内弧短暂遮挡时按外边线近端切向生成向环内弯曲的弧线；
+// 全部层级严格遵守“不穿暗色圆岛/不离白路”铁律，杜绝图1/图3穿岛补线。
+inline RingEdgeGuide buildForcedRingEntryBridge(const cv::Mat& road,
+                                                const std::vector<cv::Point2f>& inner,
+                                                const std::vector<cv::Point2f>& outer,
+                                                const cv::Point2f& vehicle,
+                                                bool leftRing, float halfWidth,
+                                                bool seedFound,
+                                                const ring_geo::RingIslandInfo& island = {}) {
+    if (auto measured = buildRingOuterBridge(road, inner, outer, leftRing, halfWidth, false);
+        !measured.center.empty() && ring_geo::isPathCollisionFree(road, measured.center, island, halfWidth)) {
+        return measured;
+    }
+    if (!seedFound) return {};
+    (void)vehicle;
+
+    const int toward = leftRing ? -1 : +1;
+    const float roadWidth = 2.f * halfWidth;
+
+    // 层2：用内环实测弧外推 2*halfWidth 生成对应外边线弧，贴合真实入环几何。
+    if (inner.size() >= 8) {
+        const auto inferredOuter = bird::offsetToCenter(inner, roadWidth, -toward);
+        if (inferredOuter.size() >= 8) {
+            const cv::Point2f start = (outer.size() >= 2 &&
+                cv::norm(outer.front() - inferredOuter.front()) <= 1.25f * halfWidth)
+                ? outer.front() : inferredOuter.front();
+            const cv::Point2f nearDir = outer.size() >= 6
+                ? (outer[5] - outer.front())
+                : (inferredOuter[5] - inferredOuter.front());
+            std::size_t bestIdx = 0;
+            float bestAhead = 0.f;
+            for (std::size_t i = 4; i < inferredOuter.size(); ++i) {
+                const float ahead = start.y - inferredOuter[i].y;
+                const float bend = static_cast<float>(toward) * (inferredOuter[i].x - start.x);
+                if (ahead >= 45.f && ahead <= 340.f && bend >= 16.f && ahead > bestAhead) {
+                    bestAhead = ahead;
+                    bestIdx = i;
+                }
+            }
+            if (bestIdx > 0) {
+                auto edge = joinRingLandmarks(start, nearDir, inferredOuter[bestIdx]);
+                if (!edge.empty()) {
+                    for (std::size_t i = bestIdx + 1; i < inferredOuter.size(); ++i) {
+                        if (inferredOuter[i].y < edge.back().y + 5.f) edge.push_back(inferredOuter[i]);
+                    }
+                    edge = bird::resamplePoints(edge, config::kSampleSpacing);
+                    auto center = bird::offsetToCenter(edge, halfWidth, toward);
+                    if (center.size() >= 8 && ring_geo::isPathCollisionFree(road, center, island, halfWidth))
+                        return {std::move(edge), bird::smoothPoints(center)};
+                }
+            }
+        }
+    }
+
+    // 层3：严禁无实测边线或面对水平横墙（如视频 #42 红蓝横条）时凭空硬套固定半径圆弧；
+    // 必须有真实向前延伸的外侧边线（纵深 >= 30 px 且近端切向明确朝前），且通过零穿岛/白路校验才允许生成。
+    if (outer.size() < 6 || (outer.front().y - outer.back().y) < 30.f) return {};
+    if (outer.size() < 4 && inner.size() >= 8) return {};
+    const cv::Point2f start = outer.front();
+    const cv::Point2f d0 = outer[5] - outer.front();
+    const float len0 = static_cast<float>(cv::norm(d0));
+    if (len0 <= 1e-3f || d0.y / len0 > -0.35f) return {};
+    cv::Point2f heading = d0 / len0;
+    const float radius = 2.55f * halfWidth;
+    const float spacing = config::kSampleSpacing;
+    const float dth = static_cast<float>(toward) * (spacing / radius);
+    const float c = std::cos(dth), s = std::sin(dth);
+    std::vector<cv::Point2f> edge;
+    edge.reserve(44);
+    cv::Point2f pt = start;
+    edge.push_back(pt);
+    for (int i = 0; i < 42; ++i) {
+        heading = cv::Point2f(heading.x * c - heading.y * s, heading.x * s + heading.y * c);
+        if (heading.y > -0.15f) break;
+        pt += heading * spacing;
+        edge.push_back(pt);
+    }
+    auto center = bird::offsetToCenter(edge, halfWidth, toward);
+    if (center.size() < 8) return {};
+    if (!ring_geo::isPathCollisionFree(road, center, island, halfWidth)) return {};
+    return {std::move(edge), bird::smoothPoints(center)};
+}
+
+struct RingExitBridge {
+    std::vector<cv::Point2f> left;
+    std::vector<cv::Point2f> right;
+    std::vector<cv::Point2f> center;
+};
+
+struct RingExitMemory {
+    bird::RingState phase = bird::RingState::None;
+    RingExitBridge bridge;
+    control::PurePursuitResult pursuit;
+    std::chrono::steady_clock::time_point measuredAt{};
+    int missedFrames = 0;
+
+    bool canHold(bird::RingState current, std::chrono::steady_clock::time_point now) const {
+        return current == phase && pursuit.valid && missedFrames <= 2 &&
+               now - measuredAt <= std::chrono::milliseconds(100);
+    }
+};
+
+inline RingExitBridge buildMeasuredRingExit(const std::vector<cv::Point2f>& inner,
+                                            const std::vector<cv::Point2f>& outer,
+                                            const cv::Point2f& corner, bool leftRing,
+                                            float roadHalfWidth = config::kRoadHalfWidth) {
+    const auto at = std::find(outer.begin(), outer.end(), corner);
+    if (at == outer.end() || inner.size() < 2) return {};
+    const int towardOuter = leftRing ? +1 : -1;
+    const float roadWidth = 2.f * roadHalfWidth;
+    const auto inferredOuter = bird::offsetToCenter(inner, roadWidth, towardOuter);
+    if (inferredOuter.size() < 2) return {};
+    const auto& nearOuter = cv::norm(outer.front() - inferredOuter.front()) <= 0.5f * roadHalfWidth
+        ? outer : inferredOuter;
+    const auto nearDirection = [](const std::vector<cv::Point2f>& edge) {
+        return edge[std::min<std::size_t>(6, edge.size() - 1)] - edge.front();
+    };
+    constexpr std::ptrdiff_t span = 16;
+    for (auto start = at + 1; outer.end() - start > span && start - at <= 18; ++start) {
+        const auto chord = start[span] - *start;
+        const float length = static_cast<float>(cv::norm(chord));
+        if (-chord.y < 55.f || length < 60.f) continue;
+        bool straight = true;
+        for (auto pt = start + 1; pt != start + span; ++pt) {
+            const auto delta = *pt - *start;
+            if (std::abs(chord.x * delta.y - chord.y * delta.x) > 7.f * length) {
+                straight = false;
+                break;
+            }
+        }
+        if (!straight) continue;
+        const std::vector<cv::Point2f> farOuter(start, start + span + 1);
+        const auto farInner = bird::offsetToCenter(farOuter, roadWidth, -towardOuter);
+        if (farInner.size() != farOuter.size()) continue;
+        auto innerBridge = joinRingLandmarks(inner.front(), nearDirection(inner), farInner.front(), chord);
+        auto outerBridge = joinRingLandmarks(nearOuter.front(), nearDirection(nearOuter), farOuter.front(), chord);
+        if (innerBridge.empty() || outerBridge.empty()) continue;
+        innerBridge.insert(innerBridge.end(), farInner.begin() + 1, farInner.end());
+        outerBridge.insert(outerBridge.end(), farOuter.begin() + 1, farOuter.end());
+        RingExitBridge bridge;
+        bridge.left = leftRing ? std::move(innerBridge) : std::move(outerBridge);
+        bridge.right = leftRing ? std::move(outerBridge) : std::move(innerBridge);
+        std::vector<cv::Point2f> midpoints;
+        for (std::size_t i = 0; i < bridge.left.size(); ++i)
+            midpoints.push_back((bridge.left[i] + bridge.right[i]) * 0.5f);
+        bool laneOpen = true;
+        for (std::size_t i = 0; i < midpoints.size(); ++i) {
+            const auto forward = midpoints[std::min(i + 1, midpoints.size() - 1)] -
+                                 midpoints[i > 0 ? i - 1 : 0];
+            const auto across = bridge.right[i] - bridge.left[i];
+            const float length = static_cast<float>(cv::norm(forward));
+            if (forward.y >= -0.1f || across.dot({-forward.y, forward.x}) < roadHalfWidth * length ||
+                cv::norm(across) > 1.4f * roadWidth) {
+                laneOpen = false;
+                break;
+            }
+        }
+        if (!laneOpen) continue;
+        bridge.center = bird::resamplePoints(midpoints, config::kSampleSpacing);
+        return bridge;
+    }
+    return {};
+}
+
+// 阶段 3（图2 右下绿色弧线）三层强制出环外侧弧线补线：
+// 层1：原 buildMeasuredRingExit 双边实测；
+// 层2：mazeWalk 拐进侧向支路时，直接跨缺口扫描远端出环直道外沿再做贝塞尔拼接；
+// 层3：出环口已确认或已在 OUT 且路面可见时，按内弧外推或几何出环弧强制补出外侧弧线。
+inline RingExitBridge buildForcedRingExitBridge(const cv::Mat& road, const cv::Mat& blue, int seedY,
+                                                const std::vector<cv::Point2f>& inner,
+                                                const std::vector<cv::Point2f>& outer,
+                                                const cv::Point2f& outerCorner, bool outerCornerFound,
+                                                const cv::Point2f& vehicle, bool leftRing,
+                                                float roadHalfWidth, bool seedFound, bool allowForced,
+                                                const ring_geo::RingIslandInfo& island = {}) {
+    if (outerCornerFound) {
+        if (auto measured = buildMeasuredRingExit(inner, outer, outerCorner, leftRing, roadHalfWidth);
+            !measured.center.empty()) {
+            return measured;
+        }
+    }
+
+    const int towardExit = leftRing ? -1 : +1; // 从外侧指向环岛/出环转向方向
+    const float roadWidth = 2.f * roadHalfWidth;
+    const auto nearDirection = [](const std::vector<cv::Point2f>& edge) {
+        return edge.size() >= 2
+            ? edge[std::min<std::size_t>(6, edge.size() - 1)] - edge.front()
+            : cv::Point2f(0.f, -30.f);
+    };
+
+    // 层2：跨出环缺口在掩膜上搜寻远端主直道外沿，解决迷宫巡线拐入侧向直道的问题。
+    if (outerCornerFound && !road.empty() && !blue.empty() && seedY > 30 &&
+        bird::edgeOpensOutward(outer, outerCorner, !leftRing)) {
+        const int rows = road.rows, cols = road.cols;
+        const int firstY = std::min(static_cast<int>(rows * 0.72f), seedY - 18);
+        const int side = leftRing ? -1 : +1; // leftRing 外侧在右(-1)，rightRing 外侧在左(+1)
+        const auto toBird = [](int x, int y) {
+            return cv::Point2f(UndistInverseMapW[y][x], UndistInverseMapH[y][x]);
+        };
+        for (int y = firstY; y >= rows / 6; y -= 3) {
+            const auto* white = road.ptr<uchar>(y);
+            const auto* outside = blue.ptr<uchar>(y);
+            for (int x = 0; x < cols;) {
+                if (!white[x]) { ++x; continue; }
+                const int l = x;
+                while (x < cols && white[x]) ++x;
+                const int r = x - 1;
+                if (r - l < cols / 10) continue;
+                const int edgeX = leftRing ? r : l;
+                if (edgeX < 9 || edgeX >= cols - 9) continue;
+                if (!outside[edgeX + (leftRing ? 4 : -4)]) continue;
+                const auto farPt = toBird(edgeX + (leftRing ? -1 : 1), y);
+                const float gap = outerCorner.y - farPt.y;
+                if (!std::isfinite(gap) || gap < 30.f || gap > 270.f) continue;
+                if (static_cast<float>(towardExit) * (farPt.x - outerCorner.x) < -50.f) continue;
+                std::vector<cv::Point2f> mapped;
+                bird::transformPoints(mazeWalk(road, edgeX + (leftRing ? -1 : 1), y, side, true), mapped);
+                const auto farOuter = bird::resamplePoints(bird::smoothPoints(mapped), config::kSampleSpacing);
+                if (farOuter.size() < 10) continue;
+                const auto farChord = farOuter[9] - farOuter.front();
+                if (-farChord.y < 30.f) continue;
+                const auto farInner = bird::offsetToCenter(farOuter, roadWidth, towardExit);
+                if (farInner.size() != farOuter.size()) continue;
+                const cv::Point2f nearOuterStart = outer.size() >= 2
+                    ? outer.front()
+                    : (inner.size() >= 2 ? inner.front() - cv::Point2f(static_cast<float>(towardExit) * roadWidth, 0.f)
+                                         : cv::Point2f(vehicle.x - static_cast<float>(towardExit) * roadHalfWidth, vehicle.y - 45.f));
+                const cv::Point2f nearInnerStart = inner.size() >= 2
+                    ? inner.front()
+                    : nearOuterStart + cv::Point2f(static_cast<float>(towardExit) * roadWidth, 0.f);
+                auto outerBridge = joinRingLandmarks(nearOuterStart, nearDirection(outer), farOuter.front(), farChord);
+                auto innerBridge = joinRingLandmarks(nearInnerStart, nearDirection(inner), farInner.front(), farChord);
+                if (outerBridge.empty() || innerBridge.empty()) continue;
+                outerBridge.insert(outerBridge.end(), farOuter.begin() + 1, farOuter.end());
+                innerBridge.insert(innerBridge.end(), farInner.begin() + 1, farInner.end());
+                RingExitBridge bridge;
+                bridge.left = leftRing ? std::move(innerBridge) : std::move(outerBridge);
+                bridge.right = leftRing ? std::move(outerBridge) : std::move(innerBridge);
+                std::vector<cv::Point2f> midpoints;
+                const std::size_t n = std::min(bridge.left.size(), bridge.right.size());
+                midpoints.reserve(n);
+                for (std::size_t i = 0; i < n; ++i)
+                    midpoints.push_back((bridge.left[i] + bridge.right[i]) * 0.5f);
+                bridge.center = bird::resamplePoints(midpoints, config::kSampleSpacing);
+                if (bridge.center.size() >= 8) return bridge;
+            }
+        }
+    }
+
+    // 层3：严禁盲目硬补线！必须满足以下两项实测几何前提之一，否则直接返回空：
+    //   (a) 已锚定真实出环外张角点（anchoredAtCorner），且角点前外边线确实向前延伸；
+    //   (b) 实测内环弧仍清晰向前延伸（inner >= 8 点且纵深 >= 40 px），由真实内弧外推外沿。
+    // 绝不对水平横墙（视频 #42 红蓝横条）或丢边黑屏套固定 heading=(0,-1) + 固定半径画假弧！
+    if (!allowForced || !seedFound) return {};
+
+    std::vector<cv::Point2f> prefixOuter;
+    cv::Point2f startOuter;
+    cv::Point2f heading(0.f, 0.f);
+    bool hasValidHeading = false;
+    bool anchoredAtCorner = false;
+    if (outerCornerFound && outer.size() >= 4) {
+        const auto at = std::find(outer.begin(), outer.end(), outerCorner);
+        if (at != outer.end()) {
+            const std::size_t idx = static_cast<std::size_t>(std::distance(outer.begin(), at));
+            if (idx >= 3 && (outer.front().y - outer[idx].y) >= 20.f) {
+                const std::size_t anchor = idx > 1 ? idx - 1 : idx;
+                const std::size_t backIdx = anchor >= 6 ? anchor - 6 : 0;
+                const cv::Point2f d = outer[anchor] - outer[backIdx];
+                const float len = static_cast<float>(cv::norm(d));
+                if (len > 1e-3f && d.y / len <= -0.35f) {
+                    prefixOuter.assign(outer.begin(), outer.begin() + static_cast<std::ptrdiff_t>(anchor + 1));
+                    startOuter = prefixOuter.back();
+                    heading = d / len;
+                    hasValidHeading = true;
+                    anchoredAtCorner = true;
+                }
+            }
+        }
+    }
+    const bool innerValidForward = inner.size() >= 8 && (inner.front().y - inner.back().y) >= 40.f;
+    if (!anchoredAtCorner) {
+        // 无真实出环角点且无真实前向内环弧（如视频 #42 仅剩底边水平红蓝横线），直接拒绝硬补线！
+        if (!innerValidForward) return {};
+        const bool outerValidForward = outer.size() >= 6 && (outer.front().y - outer.back().y) >= 30.f;
+        if (outerValidForward) {
+            const cv::Point2f d = outer[5] - outer.front();
+            const float len = static_cast<float>(cv::norm(d));
+            if (len > 1e-3f && d.y / len <= -0.35f) {
+                startOuter = outer.front();
+                heading = d / len;
+                hasValidHeading = true;
+            }
+        }
+        if (!hasValidHeading) {
+            const auto inf = bird::offsetToCenter(inner, roadWidth, -towardExit);
+            if (inf.size() < 6) return {};
+            const cv::Point2f d = inner[5] - inner.front();
+            const float len = static_cast<float>(cv::norm(d));
+            if (len <= 1e-3f || d.y / len > -0.35f) return {};
+            startOuter = inf.front();
+            heading = d / len;
+            hasValidHeading = true;
+        }
+    }
+    if (!hasValidHeading) return {};
+    // 限制起弧切向不偏过 48°（修复实车视频 #4/#12 因 55°~81° 侧向起弧把内推中线砸到车轮旁导致 k=-10.95 1/m）。
+    if (heading.y > -0.66f) {
+        const float sx = heading.x >= 0.f ? 1.f : -1.f;
+        heading = cv::Point2f(sx * 0.751f, -0.66f);
+    }
+
+    std::vector<cv::Point2f> tailArc;
+    if (inner.size() >= 8) {
+        const auto inferredOuter = bird::offsetToCenter(inner, roadWidth, -towardExit);
+        if (inferredOuter.size() >= 8) {
+            std::size_t bestIdx = 0;
+            float bestAhead = 0.f;
+            for (std::size_t i = 4; i < inferredOuter.size(); ++i) {
+                const float ahead = startOuter.y - inferredOuter[i].y;
+                if (ahead >= 45.f && ahead <= 300.f && ahead > bestAhead) {
+                    bestAhead = ahead;
+                    bestIdx = i;
+                }
+            }
+            if (bestIdx > 0) {
+                tailArc = joinRingLandmarks(startOuter, heading * 30.f, inferredOuter[bestIdx]);
+                if (!tailArc.empty()) tailArc = bird::resamplePoints(tailArc, config::kSampleSpacing);
+            }
+        }
+    }
+    if (tailArc.size() < 8) {
+        tailArc.clear();
+        // 若进入出环角时车身已明显偏向出口侧（>25°），用更舒缓的汇入半径避免过弯拉成 80° 水平线。
+        const bool alreadyAngled = static_cast<float>(towardExit) * heading.x >= 0.42f;
+        const float radius = (alreadyAngled ? 3.80f : 2.75f) * roadHalfWidth;
+        const float spacing = config::kSampleSpacing;
+        const float dth = static_cast<float>(towardExit) * (spacing / radius);
+        const float c = std::cos(dth), s = std::sin(dth);
+        cv::Point2f pt = startOuter;
+        cv::Point2f h = heading;
+        tailArc.push_back(pt);
+        const int maxSteps = anchoredAtCorner ? 30 : 40;
+        for (int i = 0; i < maxSteps; ++i) {
+            const cv::Point2f nextH(h.x * c - h.y * s, h.x * s + h.y * c);
+            // 出环弧切向倾角封顶在 ~56°（h.y <= -0.55），超过后转为直行汇出，不再死卷成水平线！
+            if (nextH.y <= -0.55f) h = nextH;
+            pt += h * spacing;
+            tailArc.push_back(pt);
+        }
+    }
+    std::vector<cv::Point2f> outerArc;
+    if (!prefixOuter.empty()) {
+        outerArc = std::move(prefixOuter);
+        if (tailArc.size() > 1) outerArc.insert(outerArc.end(), tailArc.begin() + 1, tailArc.end());
+        // 在内推中线前先平滑拼接角处切向，避免 offsetToCenter 在出环拐点处产生波纹。
+        outerArc = bird::resamplePoints(bird::smoothPoints(outerArc, 3), config::kSampleSpacing);
+    } else {
+        outerArc = bird::resamplePoints(bird::smoothPoints(tailArc, 2), config::kSampleSpacing);
+    }
+    auto innerArc = bird::offsetToCenter(outerArc, roadWidth, towardExit);
+    auto center = bird::offsetToCenter(outerArc, roadHalfWidth, towardExit);
+    if (center.size() < 8 || innerArc.size() != outerArc.size()) return {};
+    // 若实测内环弧仍可见，在合理距离内融合真实内边，避免中线偏向内岛。
+    if (inner.size() >= 8) {
+        const float tolSq = (0.65f * roadHalfWidth) * (0.65f * roadHalfWidth);
+        for (std::size_t i = 0; i < center.size(); ++i) {
+            cv::Point2f bestMatch;
+            float bestDist = tolSq;
+            bool matched = false;
+            for (const auto& s : inner) {
+                const auto delta = s - innerArc[i];
+                const float d2 = delta.dot(delta);
+                if (d2 < bestDist) { bestDist = d2; bestMatch = s; matched = true; }
+            }
+            if (matched) {
+                innerArc[i] = bestMatch;
+                center[i] = (outerArc[i] + bestMatch) * 0.5f;
+            }
+        }
+    }
+    RingExitBridge bridge;
+    bridge.left = leftRing ? std::move(innerArc) : std::move(outerArc);
+    bridge.right = leftRing ? std::move(outerArc) : std::move(innerArc);
+    bridge.center = bird::resamplePoints(bird::smoothPoints(center, 3), config::kSampleSpacing);
+    // 铁律校验：在真实掩膜下，强制出环中线必须 80%+ 落在白色路面且绝不切穿暗区（彻底根治视频 #36~#85 黑地画假弧）。
+    if (!road.empty() && !ring_geo::isPathCollisionFree(road, bridge.center, island, roadHalfWidth)) {
+        return {};
+    }
+    return bridge;
+}
+
+// 参考 icar-pd：用同侧上下端点补线。远端双边须位于驶入方向且宽度合理。
+inline bool bridgeMeasuredCross(const cv::Mat& road, const cv::Mat& blue, int seedY,
+                                const std::vector<cv::Point2f>& left,
+                                const std::vector<cv::Point2f>& right,
+                                const cv::Point2f& lowerLeft, const cv::Point2f& lowerRight,
+                                std::vector<cv::Point2f>& fillLeft, std::vector<cv::Point2f>& fillRight) {
+    if (road.empty() || blue.empty() || left.empty() || right.empty()) return false;
+    const auto leftAt = std::find(left.begin(), left.end(), lowerLeft);
+    const auto rightAt = std::find(right.begin(), right.end(), lowerRight);
+    if (leftAt == left.end() || rightAt == right.end()) return false;
+    const auto mouth = (lowerLeft + lowerRight) * 0.5f;
+    const auto approach = mouth - (left.front() + right.front()) * 0.5f;
+    const float width = lowerRight.x - lowerLeft.x;
+    if (approach.y > -15.f || width < 60.f || width > 360.f) return false;
+    const float slope = approach.x / approach.y;
+    const int rows = road.rows;
+    const int cols = road.cols;
+    const int firstY = std::min(static_cast<int>(rows * 0.65f), seedY - 24);
+    auto toBird = [](int x, int y) {
+        return cv::Point2f(UndistInverseMapW[y][x], UndistInverseMapH[y][x]);
+    };
+    auto follow = [&](int x, int y, int side) {
+        std::vector<cv::Point2f> mapped;
+        bird::transformPoints(mazeWalk(road, x, y, side, true), mapped);
+        return bird::resamplePoints(bird::smoothPoints(mapped), config::kSampleSpacing);
+    };
+    for (int y = firstY; y >= rows / 6; y -= 3) {
+        const auto* white = road.ptr<uchar>(y);
+        const auto* outside = blue.ptr<uchar>(y);
+        for (int x = 0; x < cols;) {
+            if (!white[x]) { ++x; continue; }
+            const int l = x;
+            while (x < cols && white[x]) ++x;
+            const int r = x - 1;
+            if (l < 9 || r >= cols - 9 || r - l < cols / 10 ||
+                !outside[l - 4] || !outside[r + 4]) continue;
+            const auto farL = toBird(l + 1, y), farR = toBird(r - 1, y);
+            const auto mid = (farL + farR) * 0.5f;
+            const float gap = mouth.y - mid.y;
+            const float farWidth = farR.x - farL.x;
+            if (!std::isfinite(gap) || !std::isfinite(farWidth) ||
+                gap < 30.f || gap > 390.f || farWidth < 0.55f * width || farWidth > 1.65f * width ||
+                std::abs(mid.x - (mouth.x - slope * gap)) > 0.32f * width ||
+                farL.y > lowerLeft.y - 20.f || farR.y > lowerRight.y - 20.f) continue;
+            const auto farEdgeL = follow(l + 1, y, +1), farEdgeR = follow(r - 1, y, -1);
+            if (farEdgeL.size() < 12 || farEdgeR.size() < 12) continue;
+            const auto followsApproach = [slope](const std::vector<cv::Point2f>& edge) {
+                const auto d = edge[10] - edge.front();
+                return d.y < -25.f && std::abs(d.x - slope * d.y) < 28.f;
+            };
+            if (!followsApproach(farEdgeL) || !followsApproach(farEdgeR)) continue;
+            fillLeft.assign(left.begin(), leftAt + 1);
+            fillRight.assign(right.begin(), rightAt + 1);
+            fillLeft.insert(fillLeft.end(), farEdgeL.begin(), farEdgeL.end());
+            fillRight.insert(fillRight.end(), farEdgeR.begin(), farEdgeR.end());
+            fillLeft = bird::resamplePoints(fillLeft, config::kSampleSpacing);
+            fillRight = bird::resamplePoints(fillRight, config::kSampleSpacing);
+            return true;
+        }
+    }
+    return false;
+}
+
+// 入环只用车前目标。可测到的局部圆弧提供转弯前馈，避免近端预瞄刚好贴着车头时给出过小曲率。
+inline control::PurePursuitResult calculateRingInPursuit(
+    const std::vector<cv::Point2f>& center, const cv::Point2f& vehicle, float lookahead,
+    int turnDirection, bool requireMeasuredArc, cv::Point2f& target,
+    bool useArcFeedforward = true, float extraLookahead = 0.f) {
+    if (center.size() < 2) return {};
+    const float aheadY = vehicle.y - 14.f;
+    const auto first = std::find_if(center.begin(), center.end(),
+        [aheadY](const cv::Point2f& p) { return p.y < aheadY; });
+    if (first == center.end()) return {};
+    auto last = first;
+    float distance = 0.f;
+    for (auto next = std::next(first); next != center.end() && next->y < aheadY; ++next) {
+        distance += static_cast<float>(cv::norm(*next - *last));
+        last = next;
+        if (distance >= lookahead) break;
+    }
+    if (distance < 10.f) return {};
+    target = *last;
+    auto pp = control::calculatePurePursuit(vehicle, target, config::kMetersPerPixel,
+                                             config::kWheelBaseMeters);
+    if (!pp.valid) return {};
+
+    // 两组三点圆须给出方向一致、接近的曲率，排除折角或孤立跳点。
+    float arc = 0.f;
+    constexpr std::ptrdiff_t stride = 4;
+    if (useArcFeedforward && center.end() - first >= 2 * stride + 3) {
+        const auto curvatureAt = [](auto i) {
+            const auto ab = i[stride] - i[0];
+            const auto bc = i[2 * stride] - i[stride];
+            const double length = cv::norm(ab) * cv::norm(bc) * cv::norm(ab + bc);
+            return length > 1e-3 ? static_cast<float>(
+                2.0 * (ab.x * bc.y - ab.y * bc.x) / (length * config::kMetersPerPixel)) : 0.f;
+        };
+        const float k1 = turnDirection * curvatureAt(first);
+        const float k2 = turnDirection * curvatureAt(first + 2);
+        if (std::min(k1, k2) >= 0.65f && std::max(k1, k2) <= 5.f &&
+            std::max(k1, k2) <= 2.f * std::min(k1, k2))
+            arc = 0.5f * (k1 + k2);
+    }
+    if (requireMeasuredArc && arc <= 0.f) return {};
+    const float pursuit = turnDirection * pp.curvature;
+    // 真实弧度可以补足小曲率。目标已明显在反方向时，交给丢帧处理。
+    if (pursuit < -0.25f || std::max(pursuit, arc) < 0.65f) return {};
+    float curvature = std::max(pursuit, arc);
+    if (extraLookahead > 0.f && pursuit < arc && curvature < 5.f) {
+        // 仅用实际可见中线加预瞄。量到更强的同向转弯时，把预瞄增量加到原曲率上。
+        const float extendedLookahead = lookahead + extraLookahead;
+        float extendedDistance = distance;
+        auto farther = last;
+        for (auto next = std::next(last); next != center.end() && next->y < aheadY; ++next) {
+            extendedDistance += static_cast<float>(cv::norm(*next - *farther));
+            farther = next;
+            if (extendedDistance >= extendedLookahead) break;
+        }
+        if (farther != last && extendedDistance >= extendedLookahead) {
+            const auto extended = control::calculatePurePursuit(vehicle, *farther,
+                config::kMetersPerPixel, config::kWheelBaseMeters);
+            const float inward = turnDirection * extended.curvature;
+            if (extended.valid && inward > std::max(0.f, pursuit)) {
+                curvature += inward - pursuit;
+                pp = extended;
+                target = *farther;
+            }
+        }
+    }
+    pp.curvature = turnDirection * std::min(5.f, curvature);
+    pp.steeringDegrees = std::atan(config::kWheelBaseMeters * pp.curvature) * 180.f / static_cast<float>(CV_PI);
+    return pp;
+}
+
+// 精确欧氏预瞄圆交点：求路径 center 与以 vehicle 为圆心、lookahead 为半径的圆的线性插值交点，
+// 确保实际预瞄弦长精确等于标定 lookahead（消除补线起点靠前时按弧长累加把 L_d 拉长 1.5x~2x 导致的曲率失真）。
+inline bool findEuclideanPreviewPoint(const std::vector<cv::Point2f>& center,
+                                      const cv::Point2f& vehicle,
+                                      cv::Point2f& previewPoint,
+                                      float lookahead) {
+    if (center.size() < 2 || !std::isfinite(lookahead) || lookahead <= 0.f) return false;
+    const float aheadY = vehicle.y - 12.f;
+    std::size_t startIdx = 0;
+    float bestD2 = std::numeric_limits<float>::max();
+    bool foundAhead = false;
+    for (std::size_t i = 0; i < center.size(); ++i) {
+        if (center[i].y >= aheadY) continue;
+        const auto d = center[i] - vehicle;
+        const float d2 = d.dot(d);
+        if (d2 < bestD2) { bestD2 = d2; startIdx = i; foundAhead = true; }
+    }
+    if (!foundAhead) return false;
+    if (bestD2 >= lookahead * lookahead) {
+        previewPoint = center[startIdx];
+        return true;
+    }
+    for (std::size_t i = startIdx + 1; i < center.size(); ++i) {
+        if (center[i].y >= aheadY) continue;
+        const cv::Point2f a = center[i - 1];
+        const cv::Point2f b = center[i];
+        const float da = static_cast<float>(cv::norm(a - vehicle));
+        const float db = static_cast<float>(cv::norm(b - vehicle));
+        if (db >= lookahead) {
+            const float denom = db - da;
+            const float t = denom > 1e-4f ? std::clamp((lookahead - da) / denom, 0.f, 1.f) : 1.f;
+            previewPoint = a + (b - a) * t;
+            return true;
+        }
+    }
+    previewPoint = center.back();
+    return previewPoint.y < aheadY;
+}
+
+// 诚实精确的补线弯道 Pure Pursuit：
+// 1) 始终以精确欧氏预瞄圆求交，保证 k === 2*Δx / L_d^2 与画面 PREVIEW 严格几何一致（绝不偷改 k 脱离预瞄点）；
+// 2) 若当前短预瞄刚好被车身微小侧偏抵消、且长弦圆拟合（非噪点三点圆）确认前方为真实弯道时，
+//    仅把 PREVIEW 沿中线适度前推到 lookahead + extraLookahead，再按该真实 PREVIEW 点严格计算 Pure Pursuit！
+inline control::PurePursuitResult calculateCurvedPathPursuit(
+    const std::vector<cv::Point2f>& center, const cv::Point2f& vehicle, float lookahead,
+    int turnDirection, cv::Point2f& target, float extraLookahead = 40.f) {
+    if (center.size() < 2) return {};
+    if (!findEuclideanPreviewPoint(center, vehicle, target, lookahead)) return {};
+    auto pp = control::calculatePurePursuit(vehicle, target, config::kMetersPerPixel,
+                                            config::kWheelBaseMeters);
+    if (!pp.valid || turnDirection == 0 || extraLookahead <= 0.f) return pp;
+
+    // 仅当远端欧氏预瞄点（lookahead + extraLookahead）给出更明确、同向的真实 Pure Pursuit 曲率，
+    // 且当前短预瞄偏小（如车身微偏抵消弯道起弧）时，平滑推进预瞄点——但曲率始终 100% 等于该预瞄点的精确 Pure Pursuit！
+    const float kNear = turnDirection * pp.curvature;
+    if (kNear >= -0.35f && kNear < 1.2f) {
+        cv::Point2f farTarget;
+        if (findEuclideanPreviewPoint(center, vehicle, farTarget, lookahead + extraLookahead)) {
+            const auto ppFar = control::calculatePurePursuit(vehicle, farTarget,
+                config::kMetersPerPixel, config::kWheelBaseMeters);
+            const float kFar = turnDirection * ppFar.curvature;
+            if (ppFar.valid && kFar > kNear + 0.25f) {
+                target = farTarget;
+                pp = ppFar;
+            }
+        }
+    }
+    return pp;
+}
+
+// 入口处内弧可能先靠近车，再向外展开。在原距离转不进去时，只试更近的实测弧点。
+inline control::PurePursuitResult calculateVisibleRingArc(
+    const std::vector<cv::Point2f>& center, const cv::Point2f& vehicle, float lookahead,
+    int direction, cv::Point2f& target) {
+    for (float scale : {1.f, 0.75f, 0.625f}) {
+        const float range = scale == 1.f ? lookahead : std::max(40.f, lookahead * scale);
+        if (scale < 1.f && range >= lookahead) continue;
+        const auto pp = calculateRingInPursuit(center, vehicle, range, direction, true, target,
+                                               true, scale == 1.f ? 20.f : 0.f);
+        if (pp.valid) return pp;
+    }
+    return {};
+}
+
+enum class RingInAction { Measured, Estimated, Wait, Abandon };
+
+// 只存最后一帧可信的入环转向和参与该转向的补边。
+class RingInContinuity {
+public:
+    RingInAction update(int direction, control::PurePursuitResult& pp,
+                        std::chrono::steady_clock::time_point now, bool requireInwardTurn = true,
+                        const std::vector<cv::Point2f>* bridge = nullptr) {
+        if (direction_ != direction) {
+            *this = {};
+            direction_ = direction;
+        }
+        if (pp.valid && std::isfinite(pp.curvature) &&
+            (!requireInwardTurn || direction * pp.curvature >= 0.65f)) {
+            last_ = pp;
+            lastTime_ = now;
+            misses_ = 0;
+            if (bridge) lastBridge_ = *bridge;
+            else lastBridge_.clear();
+            return RingInAction::Measured;
+        }
+        pp = {};
+        if ((++misses_ > 4 && lastBridge_.empty()) ||
+            (last_.valid && now - lastTime_ > std::chrono::milliseconds(160)))
+            return RingInAction::Abandon;
+        if (!last_.valid) return RingInAction::Wait;
+        pp = last_;
+        return RingInAction::Estimated;
+    }
+    const std::vector<cv::Point2f>& lastBridge() const { return lastBridge_; }
+
+private:
+    int direction_ = 0;
+    int misses_ = 0;
+    control::PurePursuitResult last_;
+    std::vector<cv::Point2f> lastBridge_;
+    std::chrono::steady_clock::time_point lastTime_{};
+};
 
 
 // 寻找起始行。
@@ -197,6 +1094,47 @@ inline bool findMazeStartRow(const cv::Mat& gray, int& seedY, int& leftX, int& r
 static bird::CrossStateMachine crossMachine;
 static bird::CenterLineSelector centerSelector;
 static bird::RingStateMachine ringMachine;
+struct RingMouthCandidate {
+    int side = 0;  // -1 左，+1 右
+    cv::Point lower{-1, -1};
+    std::chrono::steady_clock::time_point expiresAt{};
+    std::vector<cv::Point2f> lastSeal;
+    std::chrono::steady_clock::time_point sealAt{};
+
+    bool active(std::chrono::steady_clock::time_point now) const {
+        return side != 0 && now < expiresAt;
+    }
+};
+static RingMouthCandidate ringMouth;
+static RingInContinuity ringInContinuity;
+static RingExitMemory ringExitMemory;
+// 借鉴 icar-pd 帧间时序记忆：抑制 120° 远端分叉角点与十字远端出口的单帧闪烁/反光跳变。
+struct SpurroadCornerMemory {
+    bool valid = false;
+    int side = 0; // -1 左环岛，+1 右环岛
+    cv::Point2f corner{0.f, 0.f};
+    std::vector<cv::Point2f> edge;
+    std::vector<cv::Point2f> center;
+    std::chrono::steady_clock::time_point updatedAt{};
+    int missedFrames = 0;
+};
+struct CrossBridgeMemory {
+    bool valid = false;
+    cv::Point2f upperL{0.f, 0.f}, upperR{0.f, 0.f};
+    std::vector<cv::Point2f> fillL, fillR;
+    std::chrono::steady_clock::time_point updatedAt{};
+    int missedFrames = 0;
+};
+static SpurroadCornerMemory ringCornerMemory;
+static CrossBridgeMemory crossBridgeMemory;
+static virtual_edge::VirtualTrack virtualCrossTrack;
+static virtual_edge::VirtualTrack virtualRingInTrack;
+static virtual_edge::VirtualTrack virtualRingOutTrack;
+static virtual_edge::VirtualTrack virtualYellowTrack;
+static obstacle_nav::FrenetYellowBypass frenetYellowBypass;
+static int ringRetryCooldown = 0;
+static int ringIslandSide = 0;
+static int ringIslandStreak = 0;
 // 处理连续帧时复用状态机，保留断路阶段和路障轨迹；resetVisionState 会清空它们。
 static task::GapStateMachine gapMachine;
 static obstacle::Stabilizer obstacleStabilizer;
@@ -204,6 +1142,7 @@ static obstacle::Stabilizer obstacleStabilizer;
 static obstacle::Observation lastObstacleObservation;
 static int obstacleFrameCounter = 0;
 static obstacle_task::Machine obstacleTaskMachine;
+static zebra::Stabilizer zebraStabilizer;
 // 图像处理入口可选择原灰度算法或新增 HSV 前端，便于同一数据集对比。
 enum class TrackMode { Gray, Hsv };
 struct ProcessOptions {
@@ -212,12 +1151,19 @@ struct ProcessOptions {
     track::FrontendConfig frontend;
     cv::Point2f vehiclePoint{config::kVehicleX, config::kVehicleY}; // 鸟瞰坐标系中的车辆参考点。
     float lookaheadPx = config::kLookahead; // 预瞄距离（鸟瞰像素）；场上可用 --lookahead 覆盖。
+    float ringSpeedMps = 0.f; // 真实车速（来自 F407 STATUS v2）；用于入环提前量及虚拟边线 SE(2) 推进。
+    float frameDtSec = 0.f;   // 可选固定帧间隔（秒）；0 表示使用 steady_clock 实测墙钟间隔。
     // 路障检测默认**关闭**：当前只调巡线/元素，不做路障绕行，省下每帧约 2 ms。
     // 需要路障时用 --obstacle（或 --obstacle-every N）打开。
     bool enableObstacle = false;
+    bool enableZebra = true; // 斑马线起终点/计圈检测（耗时 <0.25ms），仅在 HSV 普通直道上报 FinishCandidate(7)
     // 打开后每隔 N 帧做一次（N>=1）。跳帧时沿用上一帧候选，稳定器不被推进，
     // 因此确认延迟按 N 放大：N=2 时 3 次命中约需 5-6 帧而不是 3 帧。
     int obstacleEvery = 1;
+    // true 时，视觉识别到黄色路障后直接用三阶贝塞尔绕障中心线接管 Pure Pursuit 曲率；
+    // 默认 false：保留直道中线让 F407 控制端在触发距离内以零偏航初值切入 200 Hz 贝塞尔惯导绕障，
+    // 同时视觉画面仍绘制贝塞尔绕障预览曲线与距离标定。
+    bool yellowBezierSteer = false;
     bool singleEdgePreview = false; // HSV 双边检测失败时，允许用可信单边生成调试预瞄。
     // true：单边推算曲率按“实测”发布（mask=bit2、置信度 1000，不带 bit4）。
     // 这是控制端安全语义的变更：控制端将不再对它做 200 ms 衰减兜底。
@@ -246,13 +1192,18 @@ struct FrameResult {
     bird::RingState ring = bird::RingState::None;
     std::string selectedSide = "NONE";
     control::PurePursuitResult pursuit;
-    bird::RoadPoseError roadPose;
-    float trackCurvatureInvM = 0.f;
+    bird::RoadPoseError roadPose;    // 道路 Frenet 位姿误差（供 TYPE=1 v2 bit0/bit1 Stanley 前馈）
+    float trackCurvatureInvM = 0.f;  // 赛道本体局部曲率（右转为正，供 TYPE=1 v2 bit5）
     bool trackCurvatureValid = false;
+    float farCurvature = 0.f;        // 远端 0.65~0.95m 预瞄曲率峰值（1/m），供高速入弯前提前减速
+    float recommendedSpeedMps = 0.f; // 基于侧向附着与远端元素（斑马线/环岛/黄障/急弯）的建议车速（m/s）
     task::GapOutput gap;
     obstacle::Observation obstacles; // 当前帧三色障碍候选、主目标和可视化图。
     bool obstaclesStale = false; // true 表示本帧跳过了路障检测，候选沿用上一帧。
+    obstacle_nav::YellowBypassPlan yellowBypass; // 黄色路障三阶贝塞尔绕障规划（鸟瞰系）。
+    virtual_edge::Snapshot virtualEdge; // 当前帧生效的赛道系虚拟边线状态快照。
     obstacle_task::Event obstacleEvent; // 路障策略输出给控制组的单个待处理事件。
+    zebra::Observation zebra; // 斑马线起终点/计圈检测结果。
     vision_link::TrackObservation wireObservation; // 映射到 F407 TYPE=1 协议的本帧道路/元素观测。
     cv::Mat mask, blueMask, overlay, birdImage; // 循线前端和鸟瞰处理的调试图像。
 };
@@ -261,9 +1212,23 @@ inline void resetVisionState() {
     crossMachine = bird::CrossStateMachine{};
     centerSelector = bird::CenterLineSelector{};
     ringMachine = bird::RingStateMachine{};
+    ringMouth = {};
+    ringInContinuity = {};
+    ringExitMemory = {};
+    ringCornerMemory = {};
+    crossBridgeMemory = {};
+    virtualCrossTrack.reset();
+    virtualRingInTrack.reset();
+    virtualRingOutTrack.reset();
+    virtualYellowTrack.reset();
+    frenetYellowBypass.reset();
+    ringRetryCooldown = 0;
+    ringIslandSide = 0;
+    ringIslandStreak = 0;
     gapMachine.reset();
     obstacleStabilizer.reset();
     obstacleTaskMachine.reset();
+    zebraStabilizer.reset();
     lastObstacleObservation = obstacle::Observation{};
     obstacleFrameCounter = 0;
 }
@@ -342,15 +1307,17 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     }
     result.seedFound = seedY >= 0;
     result.seedY = seedY;
-    // 路障单独处理，不混入白色赛道掩膜：先按颜色和形状找候选，再跨帧关联。
-    // 输出坐标仍是图像像素；此处不根据颜色触发绕行或停车动作。
-    // 路障检测可按帧间隔跳过：跳帧时复用上一帧候选（稳定器不推进），
-    // 但丢弃其调试图，避免把上一帧的画面叠加到当前帧。
+    // 路障单独处理，不混入白色赛道掩膜：先按颜色和形状找候选，再跨帧关联；
+    // 逆透视鸟瞰距离标定、赛道走廊过滤与贝塞尔绕障规划在阶段 3 赛道中线确定后执行。
     if (!options.enableObstacle) {
         result.obstacles = obstacle::Observation{};
     } else {
         const int obstacleEvery = std::max(1, options.obstacleEvery);
-        if (obstacleFrameCounter++ % obstacleEvery == 0) {
+        // 平时按 obstacleEvery 隔帧省算力；一旦发现待确认路障候选，立即连检两帧快速确认，
+        // 避免 30fps + --obstacle-every 2 时把 3 帧确认拖长到 200 ms（多靠近 17 cm）！
+        const bool fastConfirm = !lastObstacleObservation.candidates.empty() &&
+            (!lastObstacleObservation.hasPrimary || !lastObstacleObservation.primary.stable);
+        if (fastConfirm || (obstacleFrameCounter++ % obstacleEvery == 0)) {
             lastObstacleObservation =
                 obstacleStabilizer.update(obstacle::detect(img, {}, sharedHsv, renderObstacles));
             result.obstacles = lastObstacleObservation;
@@ -359,30 +1326,6 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
             result.obstacles.overlay.release();
             result.obstaclesStale = true;
         }
-    }
-    // 将稳定主目标映射为控制仓库定义的 TYPE=1 元素码；未标定字段保持无效。
-    if (result.obstacles.hasPrimary && result.obstacles.primary.stable) {
-        const auto& target = result.obstacles.primary;
-        const auto color = target.color == obstacle::Color::Green ? vision_link::Element::GreenObstacle :
-            target.color == obstacle::Color::Yellow ? vision_link::Element::YellowObstacle :
-            target.color == obstacle::Color::Red ? vision_link::Element::RedObstacle : vision_link::Element::None;
-        result.wireObservation.element = color;
-        result.wireObservation.confidence = vision_link::confidencePermille(target.confidence);
-        result.wireObservation.tagId = 255;
-        result.wireObservation.distanceMm = 0;
-        result.wireObservation.validMask = 0;
-    }
-    if (options.obstacleTaskInputProvided && options.lap >= 1) {
-        obstacle_task::Input taskInput;
-        taskInput.lap = options.lap;
-        taskInput.ackEventId = options.obstacleAckEventId;
-        taskInput.ack = options.obstacleAck;
-        for (const auto& candidate : result.obstacles.candidates) {
-            if (candidate.stable) taskInput.targets.push_back(candidate);
-        }
-        result.obstacleEvent = obstacleTaskMachine.update(taskInput);
-    } else {
-        result.obstacleEvent = obstacleTaskMachine.current();
     }
     // 断路阶段机需要路线定位、编码器与 IMU 数据；图像模块本身不臆测断路入口。
     if (options.gapInputProvided) {
@@ -442,30 +1385,292 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
 
     // 阶段 3：检测十字/环岛并推进对应状态机；特殊场景下据状态选择
     // 可用的单侧推算中线，普通赛道则沿常规中线继续。
-    const bool crossFound = bird::detectCross(
+    const bool crossSignal = bird::detectCross(
         sampleL, sampleR, leftCorner, rightCorner);
 
-    // 十字口另一侧角点常因车身偏斜暂时看不到，只看得到单侧直角。
-    // 要求角点外侧确实向外张开，防止 180° 发卡弯内折角误进十字逻辑。
-    cv::Point2f leftCrossOnly(0.f, 0.f), rightCrossOnly(0.f, 0.f);
-    const bool leftCrossOnlyFound = !crossFound && bird::hasRightAngleCorner(sampleL, leftCrossOnly) &&
-        bird::edgeOpensOutward(sampleL, leftCrossOnly, true);
-    const bool rightCrossOnlyFound = !crossFound && bird::hasRightAngleCorner(sampleR, rightCrossOnly) &&
-        bird::edgeOpensOutward(sampleR, rightCrossOnly, false);
-    const bool singleSideCrossCorner = leftCrossOnlyFound != rightCrossOnlyFound;
-    // 十字信号：双侧角点，或仅一侧直角角点。
-    const bool crossSignal = crossFound || singleSideCrossCorner;
-    if (!crossFound && singleSideCrossCorner) {
-        if (leftCrossOnlyFound) leftCorner = leftCrossOnly; else rightCorner = rightCrossOnly;
+    const auto now = std::chrono::steady_clock::now();
+    // 物理帧间隔（秒）：实车由 main.cpp 传入真实帧间隔（60fps=0.0167s / 30fps=0.0333s）；
+    // 未指定时（离线单测/静图）保持确定性 1/30 s 语义。
+    const float stateDt = (options.frameDtSec > 0.004f && options.frameDtSec < 0.2f)
+        ? options.frameDtSec : (1.f / 30.f);
+    // BEGIN 只是入口确认。真正入环前，两侧成对角点可以接管为十字。
+    if (crossSignal && (ringMachine.state == bird::RingState::LeftBegin ||
+                       ringMachine.state == bird::RingState::RightBegin)) {
+        ringMachine = {};
+        ringInContinuity = {};
     }
-
     cv::Point2f ringCorner(0.f, 0.f);
-    const bool checkRingEntry = !crossSignal && ringMachine.state == bird::RingState::None &&
+    if (ringRetryCooldown > 0) --ringRetryCooldown;
+    // 外墙同向急拐（发卡弯一票否决）：真正的右环岛左侧外墙必须贯通直行，
+    // 若外墙远端自身向候选环岛同侧急拐 >= 26°，说明前方是 180° 发卡弯（如图4）而非环岛！
+    auto outerWallBendsInward = [](const std::vector<cv::Point2f>& outer, bool leftCand) -> bool {
+        if (outer.size() < 14) return false;
+        const cv::Point2f v0 = outer[5] - outer[0];
+        const cv::Point2f v1 = outer.back() - outer[outer.size() - 6];
+        const float l0 = static_cast<float>(cv::norm(v0)), l1 = static_cast<float>(cv::norm(v1));
+        if (l0 < 10.f || l1 < 10.f) return false;
+        const float cross = v0.x * v1.y - v0.y * v1.x; // 鸟瞰上行(-y)：右弯为正，左弯为负
+        const float dot = v0.dot(v1);
+        const float deg = std::atan2(cross, dot) * 180.f / static_cast<float>(CV_PI);
+        return leftCand ? (deg < -26.f) : (deg > 26.f);
+    };
+    const bool yellowRingLockout = frenetYellowBypass.active() ||
+        (options.enableObstacle && options.yellowBezierSteer && result.obstacles.hasPrimary &&
+         result.obstacles.primary.stable && result.obstacles.primary.color == obstacle::Color::Yellow &&
+         result.obstacles.primary.center.y >= 110.f);
+    const bool checkRingEntry = ringRetryCooldown == 0 && !crossSignal && !yellowRingLockout &&
+        ringMachine.state == bird::RingState::None &&
         crossMachine.state == bird::CrossState::None;
-    const bool leftRingBegin = checkRingEntry &&
-        bird::detectLeftRingBegin(sampleL, sampleR, ringCorner);
-    const bool rightRingBegin = checkRingEntry &&
-        bird::detectRightRingBegin(sampleL, sampleR, ringCorner);
+    cv::Point2f leftRingCorner(0.f, 0.f), rightRingCorner(0.f, 0.f);
+    const bool leftMouthSeen = checkRingEntry && !outerWallBendsInward(sampleR, true) &&
+        bird::detectLeftRingBegin(sampleL, sampleR, leftRingCorner);
+    const bool rightMouthSeen = checkRingEntry && !outerWallBendsInward(sampleL, false) &&
+        bird::detectRightRingBegin(sampleL, sampleR, rightRingCorner);
+    if (leftMouthSeen && !rightMouthSeen) ringCorner = leftRingCorner;
+    else if (rightMouthSeen && !leftMouthSeen) ringCorner = rightRingCorner;
+    const auto previousRing = ringMachine.state;
+    const bool ringAtMouth = previousRing == bird::RingState::LeftBegin ||
+        previousRing == bird::RingState::RightBegin ||
+        (previousRing == bird::RingState::LeftIn && sampleL.size() < 20) ||
+        (previousRing == bird::RingState::RightIn && sampleR.size() < 20);
+    const int mouthSide = leftMouthSeen != rightMouthSeen ? (leftMouthSeen ? -1 : 1) : 0;
+    const int rememberedSide = ringMouth.active(now) ? ringMouth.side : 0;
+    bool sawMouthCorner = false;
+    cv::Point2f mouthCornerBird(0.f, 0.f);
+    if (crossSignal || crossMachine.state != bird::CrossState::None ||
+        result.gap.phase != task::GapPhase::Disabled ||
+        (!checkRingEntry && !ringAtMouth)) {
+        ringMouth = {};
+    } else {
+        // 只保留方向和搜索区域，每帧必须重新看到可用的引导；
+        // 且外张方向必须与当前候选侧一致，防止普通弯道反复刷新过期时间。
+        cv::Point2f lower = ringCorner;
+        float angle = 0.f;
+        const int activeSide = previousRing == bird::RingState::LeftBegin ||
+            previousRing == bird::RingState::LeftIn ? -1 : 1;
+        const bool refresh = mouthSide != 0 || (ringAtMouth &&
+            bird::findRingEntryCorner(activeSide < 0 ? sampleL : sampleR, lower, angle, activeSide));
+        if (refresh) {
+            const int side = mouthSide != 0 ? mouthSide : activeSide;
+            cv::Point point(-1, -1);
+            float nearest = 35.f * 35.f;
+            for (const auto& p : side < 0 ? leftLine : rightLine) {
+                const cv::Point2f mapped(UndistInverseMapW[p.y][p.x], UndistInverseMapH[p.y][p.x]);
+                const auto delta = mapped - lower;
+                const float distance = delta.dot(delta);
+                if (distance < nearest) { nearest = distance; point = p; }
+            }
+            if (point.x >= 0) {
+                sawMouthCorner = true;
+                mouthCornerBird = lower;
+                if (ringMouth.side != side) ringMouth = {};
+                ringMouth.side = side;
+                ringMouth.lower = point;
+                ringMouth.expiresAt = now + std::chrono::milliseconds(450);
+            }
+        } else if (checkRingEntry && ringMouth.active(now)) {
+            // 尚未入环时若对侧外边线已经弯成普通急弯，或恢复双边直道，立刻清除旧候选记忆。
+            const auto& candOuter = ringMouth.side < 0 ? sampleR : sampleL;
+            if ((candOuter.size() >= 30 && !bird::isLongStraight(candOuter)) ||
+                bird::straightApproach(sampleL, sampleR)) {
+                ringMouth = {};
+            }
+        }
+    }
+    const bool isBegin = previousRing == bird::RingState::LeftBegin ||
+                         previousRing == bird::RingState::RightBegin;
+    // 全场景多曲线几何识别（像图4一样直接捕捉圆环内岛轮廓、切点、顶部外环弧线与远端外角点）。
+    ring_geo::RingIslandInfo activeIsland;
+    ring_geo::RingUpperOuterInfo activeUpperOuter;
+    ring_geo::UnifiedRingGuide islandGuide;
+    bool islandConfirmedBegin = false;
+    int islandConfirmedSide = 0;
+    if (options.mode == TrackMode::Hsv && !result.mask.empty() && !crossSignal &&
+        crossMachine.state == bird::CrossState::None &&
+        result.gap.phase == task::GapPhase::Disabled) {
+        if (previousRing != bird::RingState::None) {
+            const bool activeLeft = previousRing == bird::RingState::LeftBegin ||
+                previousRing == bird::RingState::LeftIn ||
+                previousRing == bird::RingState::LeftRunning ||
+                previousRing == bird::RingState::LeftOut ||
+                previousRing == bird::RingState::LeftEnd;
+            const auto& aOuter = activeLeft ? sampleR : sampleL;
+            const auto& aInner = activeLeft ? sampleL : sampleR;
+            activeIsland = ring_geo::detectRingIsland(result.mask, aOuter, activeLeft, roadHalfWidth);
+            if (activeIsland.valid) {
+                activeUpperOuter = ring_geo::detectRingUpperOuterArc(result.mask, aOuter, activeIsland, activeLeft);
+                islandGuide = ring_geo::buildIslandAwareRingGuide(result.mask, aOuter, aInner,
+                    activeIsland, activeUpperOuter, vehiclePoint, options.lookaheadPx, activeLeft, roadHalfWidth);
+            }
+            ringIslandStreak = 0;
+            ringIslandSide = 0;
+        } else if (checkRingEntry) {
+            int candSide = 0;
+            if (ringMouth.active(now)) candSide = ringMouth.side;
+            else if (bird::isLongStraight(sampleL) && !bird::isLongStraight(sampleR)) candSide = +1;
+            else if (bird::isLongStraight(sampleR) && !bird::isLongStraight(sampleL)) candSide = -1;
+            if (candSide != 0) {
+                const bool candLeft = candSide < 0;
+                const auto& cOuter = candLeft ? sampleR : sampleL;
+                const auto& cInner = candLeft ? sampleL : sampleR;
+                const bool hairpinVeto = outerWallBendsInward(cOuter, candLeft);
+                auto candIsland = hairpinVeto ? ring_geo::RingIslandInfo{}
+                    : ring_geo::detectRingIsland(result.mask, cOuter, candLeft, roadHalfWidth);
+                if (candIsland.valid && candIsland.hasWhiteAbove && candIsland.hasWhiteBelow) {
+                    activeIsland = std::move(candIsland);
+                    activeUpperOuter = ring_geo::detectRingUpperOuterArc(result.mask, cOuter, activeIsland, candLeft);
+                    islandGuide = ring_geo::buildIslandAwareRingGuide(result.mask, cOuter, cInner,
+                        activeIsland, activeUpperOuter, vehiclePoint, options.lookaheadPx, candLeft, roadHalfWidth);
+                    ringIslandStreak = (candSide == ringIslandSide) ? ringIslandStreak + 1 : 1;
+                    ringIslandSide = candSide;
+                    if (ringIslandStreak >= 2 && islandGuide.valid) {
+                        islandConfirmedBegin = true;
+                        islandConfirmedSide = candSide;
+                        if (ringMouth.side != candSide) ringMouth = {};
+                        ringMouth.side = candSide;
+                        ringMouth.lower = activeIsland.tangentImg;
+                        ringMouth.expiresAt = now + std::chrono::milliseconds(450);
+                    }
+                } else {
+                    ringIslandStreak = 0;
+                    ringIslandSide = 0;
+                }
+            } else {
+                ringIslandStreak = 0;
+                ringIslandSide = 0;
+            }
+        } else {
+            ringIslandStreak = 0;
+            ringIslandSide = 0;
+        }
+    } else {
+        ringIslandStreak = 0;
+        ringIslandSide = 0;
+    }
+    // 借鉴 icar-pd：每帧在 HSV 路面掩膜上提取逐行白块分裂岔路顶点（spurroad），
+    // 为环岛入环拉线（_corner）与十字远端识别提供拓扑级角点锚点。
+    const std::vector<ring_geo::SpurroadVertex> spurroads =
+        (options.mode == TrackMode::Hsv && !result.mask.empty() &&
+         result.gap.phase == task::GapPhase::Disabled)
+            ? ring_geo::detectSpurroadVertices(result.mask, seedY)
+            : std::vector<ring_geo::SpurroadVertex>{};
+
+    // 铁律：圆岛下方仍有首缺口且圆岛近端下沿仍在预瞄前方较远处（如图3/图4）时，
+    // 绝不允许提前从 BEGIN 切入 IN 拐撞圆岛！
+    const bool islandAheadBlockingTurn = isBegin && activeIsland.valid && activeIsland.hasWhiteBelow &&
+        (vehiclePoint.y - activeIsland.bottomPt.y) > (options.lookaheadPx + 25.f);
+    cv::Point2f islandTurnTarget;
+    control::PurePursuitResult islandTurnPursuit;
+    if (isBegin && islandGuide.valid && islandGuide.readyToTurn && !islandAheadBlockingTurn) {
+        const int dir = previousRing == bird::RingState::LeftBegin ? -1 : +1;
+        islandTurnPursuit = calculateRingInPursuit(islandGuide.center, vehiclePoint, options.lookaheadPx,
+                                                   dir, false, islandTurnTarget, false);
+    }
+    // 内弧接续只确认入口，不能跳过 BEGIN。单帧圆弧也不能新建环岛；
+    // 在 NONE 阶段用内弧确认入口时，对侧外边线仍须呈直道且前方直道畅通，防止 U 型弯/S 弯误触发。
+    const int arcSide = isBegin ? (previousRing == bird::RingState::LeftBegin ? -1 : 1)
+                                : (ringMouth.active(now) ? ringMouth.side : 0);
+    cv::Point2f mouthArcTarget;
+    control::PurePursuitResult mouthArc;
+    std::vector<cv::Point2f> mouthArcCenter;
+    if (!crossSignal && result.seedFound &&
+        result.gap.phase == task::GapPhase::Disabled &&
+        (isBegin || (options.mode == TrackMode::Hsv && checkRingEntry && rememberedSide != 0 &&
+                     rememberedSide == ringMouth.side && ringMouth.active(now)))) {
+        const bool left = arcSide < 0;
+        const auto& inner = left ? sampleL : sampleR;
+        const auto& outer = left ? sampleR : sampleL;
+        const bool outerStillStraight = isBegin ||
+            ((bird::isLongStraight(outer) || bird::isShortStraight(outer)) &&
+             hasStraightOuterCorridor(result.mask, outer, left, roadHalfWidth));
+        if (outerStillStraight) {
+            mouthArcCenter = bird::offsetToCenter(inner, roadHalfWidth, left ? +1 : -1);
+            mouthArc = calculateVisibleRingArc(mouthArcCenter, vehiclePoint, roadHalfWidth * (5.f / 6.f),
+                                              arcSide, mouthArcTarget);
+        }
+    }
+    // 为伺服响应和图像采集留出约 65 ms 的前进距离，上限 9.5 cm（避免 1.65~1.90 m/s 高速下提前 20 cm 切蓝区撞岛）。
+    const float speedLead = std::clamp(std::max(0.f, options.ringSpeedMps) * 0.065f, 0.f, 0.095f) /
+                            config::kMetersPerPixel;
+    const auto openingWithinReach = [&](const cv::Point2f& opening, float extra = 0.f) {
+        const auto delta = opening - vehiclePoint;
+        const float reach = roadHalfWidth + speedLead + extra;
+        return -delta.y >= 14.f && -delta.y <= reach && cv::norm(delta) <= 1.25f * reach;
+    };
+    // 适配 120° 广角标定（画面底边已在 by≈510 贴近车头），给内弧触发额外留出 24 px 提前余量。
+    const bool mouthArcNear = mouthArc.valid && openingWithinReach(mouthArcTarget, 24.f);
+    std::vector<cv::Point2f> ringGuide;
+    RingEdgeGuide mouthSeal;
+    if (!mouthArcNear && (checkRingEntry || ringAtMouth) && !crossSignal &&
+        result.seedFound && ringMouth.active(now) &&
+        !result.mask.empty() && result.gap.phase == task::GapPhase::Disabled) {
+        const bool left = ringMouth.side < 0;
+        const auto& outer = left ? sampleR : sampleL;
+        const bool corridorClear = ringAtMouth ||
+            hasStraightOuterCorridor(result.mask, outer, left, roadHalfWidth);
+        const auto rim = corridorClear ? findRingUpperRim(result.mask, ringMouth.lower, left)
+                                       : std::vector<cv::Point>{};
+        if (!rim.empty()) {
+            const auto outerCenter = bird::offsetToCenter(outer, roadHalfWidth, left ? -1 : +1);
+            ringGuide = guideToRingUpperRim(rim, outerCenter, vehiclePoint, left);
+            if (sawMouthCorner) {
+                mouthSeal = sealRingMouth(ringMouth.lower, rim, outer, left, roadHalfWidth);
+                if (!mouthSeal.edge.empty()) {
+                    ringMouth.lastSeal = mouthSeal.edge;
+                    ringMouth.sealAt = now;
+                }
+            }
+        }
+    }
+    cv::Point2f guideTarget;
+    control::PurePursuitResult guidePursuit;
+    if (isBegin && !ringGuide.empty() && openingWithinReach(ringGuide.back()))
+        guidePursuit = calculateRingInPursuit(ringGuide, vehiclePoint, options.lookaheadPx,
+                                             ringMouth.side, false, guideTarget, false);
+    const bool guideNear = guidePursuit.valid;
+    const bool beforeClosedBranch = !mouthSeal.edge.empty() &&
+        vehiclePoint.y - mouthSeal.edge.front().y > 0.45f * roadHalfWidth;
+    RingEdgeGuide entryBridge;
+    cv::Point2f entryBridgeTarget;
+    control::PurePursuitResult entryBridgePursuit;
+    // 远端外角可能先于内弧预瞄点出现；必须先通过近端第一缺口（!sawMouthCorner 且 !beforeClosedBranch），
+    // 防止还在第一缺口前就把中间圆岛底缘误当成远端入环外角而提前右拐撞岛。
+    if (isBegin && !crossSignal && !sawMouthCorner && !beforeClosedBranch && ringMouth.active(now) &&
+        result.gap.phase == task::GapPhase::Disabled) {
+        const bool left = previousRing == bird::RingState::LeftBegin;
+        entryBridge = buildRingOuterBridge(result.mask, left ? sampleL : sampleR,
+                                          left ? sampleR : sampleL, left, roadHalfWidth, true);
+        entryBridgePursuit = calculateRingInPursuit(entryBridge.center, vehiclePoint,
+            options.lookaheadPx + 0.25f * roadHalfWidth, left ? -1 : +1, false, entryBridgeTarget, false);
+        const float entryExtra = std::max(0.35f * roadHalfWidth,
+                                          options.lookaheadPx - roadHalfWidth + 0.35f * roadHalfWidth);
+        if (entryBridgePursuit.valid && !openingWithinReach(entryBridgeTarget, entryExtra))
+            entryBridgePursuit = {};
+        if (!entryBridgePursuit.valid && !islandAheadBlockingTurn &&
+            options.mode == TrackMode::Hsv && !result.mask.empty()) {
+            const auto sb = ring_geo::buildIcarSpurroadEntryBridge(
+                result.mask, left ? sampleR : sampleL, left ? sampleL : sampleR,
+                spurroads, activeUpperOuter, activeIsland, vehiclePoint, left, roadHalfWidth);
+            if (sb.valid) {
+                cv::Point2f sbTarget;
+                const auto sbPp = calculateRingInPursuit(sb.center, vehiclePoint,
+                    options.lookaheadPx + 0.25f * roadHalfWidth, left ? -1 : +1, false, sbTarget, false);
+                if (sbPp.valid && openingWithinReach(sbTarget, entryExtra)) {
+                    entryBridge = {sb.edge, sb.center};
+                    entryBridgeTarget = sbTarget;
+                    entryBridgePursuit = sbPp;
+                }
+            }
+        }
+    }
+    const bool leftRingBegin = checkRingEntry && (options.mode == TrackMode::Gray
+        ? leftMouthSeen
+        : (((mouthArc.valid || !ringGuide.empty()) && ringMouth.side < 0) ||
+           (islandConfirmedBegin && islandConfirmedSide < 0)));
+    const bool rightRingBegin = checkRingEntry && (options.mode == TrackMode::Gray
+        ? rightMouthSeen
+        : (((mouthArc.valid || !ringGuide.empty()) && ringMouth.side > 0) ||
+           (islandConfirmedBegin && islandConfirmedSide > 0)));
     cv::Point2f ringLeftCorner(0.f, 0.f);
     cv::Point2f ringRightCorner(0.f, 0.f);
     float ringLeftAngle = 0.f;
@@ -479,62 +1684,353 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     bird::RingState ringState = ringMachine.state;
 
     const bool ringActive = ringState != bird::RingState::None;
-    if (ringActive || (!crossSignal && crossMachine.state == bird::CrossState::None)) {
-        ringState = ringMachine.update(ringActive ? false : leftRingBegin,
-            ringActive ? false : rightRingBegin, ringLeftCornerFound,
-            ringRightCornerFound, sampleL, sampleR);
-    } else {
-        ringMachine.entryFrames = ringMachine.entrySide = 0;
+    const bool gapFree = result.gap.phase == task::GapPhase::Disabled;
+    RingExitBridge ringExit;
+    if (ringState == bird::RingState::LeftRunning || ringState == bird::RingState::LeftOut) {
+        const bool inOut = ringState == bird::RingState::LeftOut;
+        cv::Point2f exitCorner = ringRightCorner;
+        float exitAngle = 0.f;
+        // 出环外侧夹角往往是锐角楔形（边线转角可达 135°~160°），且应提前在 320 px 内识别出环口。
+        const bool outwardExitCorner = bird::findPeakCorner(sampleR, 45.f, 160.f, 4, exitCorner, exitAngle, +1);
+        const bool hasExitCorner = outwardExitCorner || ringRightCornerFound;
+        if (!outwardExitCorner) exitCorner = ringRightCorner;
+        const bool exitCornerNear = hasExitCorner && !sampleR.empty() &&
+            cv::norm(exitCorner - sampleR.front()) < 320.f;
+        const bool exitOpensOut = exitCornerNear &&
+            (outwardExitCorner || bird::edgeOpensOutward(sampleR, exitCorner, false));
+        const bool outerAlreadyStraight = inOut && bird::isShortStraight(sampleR);
+        const bool allowForcedExit = (inOut && !outerAlreadyStraight) ||
+            (!inOut && exitOpensOut && ringMachine.stateFrames >= 10);
+        if (exitCornerNear || allowForcedExit) {
+            ringExit = buildForcedRingExitBridge(result.mask, result.blueMask, seedY,
+                sampleL, sampleR, exitCorner, exitCornerNear, vehiclePoint, true,
+                roadHalfWidth, result.seedFound, allowForcedExit, activeIsland);
+        }
+    } else if (ringState == bird::RingState::RightRunning || ringState == bird::RingState::RightOut) {
+        const bool inOut = ringState == bird::RingState::RightOut;
+        cv::Point2f exitCorner = ringLeftCorner;
+        float exitAngle = 0.f;
+        const bool outwardExitCorner = bird::findPeakCorner(sampleL, 45.f, 160.f, 4, exitCorner, exitAngle, -1);
+        const bool hasExitCorner = outwardExitCorner || ringLeftCornerFound;
+        if (!outwardExitCorner) exitCorner = ringLeftCorner;
+        const bool exitCornerNear = hasExitCorner && !sampleL.empty() &&
+            cv::norm(exitCorner - sampleL.front()) < 320.f;
+        const bool exitOpensOut = exitCornerNear &&
+            (outwardExitCorner || bird::edgeOpensOutward(sampleL, exitCorner, true));
+        const bool outerAlreadyStraight = inOut && bird::isShortStraight(sampleL);
+        const bool allowForcedExit = (inOut && !outerAlreadyStraight) ||
+            (!inOut && exitOpensOut && ringMachine.stateFrames >= 10);
+        if (exitCornerNear || allowForcedExit) {
+            ringExit = buildForcedRingExitBridge(result.mask, result.blueMask, seedY,
+                sampleR, sampleL, exitCorner, exitCornerNear, vehiclePoint, false,
+                roadHalfWidth, result.seedFound, allowForcedExit, activeIsland);
+        }
+    }
+    cv::Point2f exitPreview;
+    control::PurePursuitResult exitPursuit;
+    if (gapFree && !ringExit.center.empty()) {
+        const int exitDir = (ringState == bird::RingState::LeftRunning ||
+                             ringState == bird::RingState::LeftOut) ? -1 : +1;
+        exitPursuit = calculateCurvedPathPursuit(ringExit.center, vehiclePoint,
+                                                 options.lookaheadPx, exitDir, exitPreview, 55.f);
+        // 出环物理门禁（修复实车视频 #4/#12/#20/#76）：
+        // 1) 预瞄点必须在车前方 >= 45 px，拒绝底边侧向残段算出的 -10.95 1/m (-60.7°) 极端打死；
+        // 2) 禁止出环阶段突然反打（如 LEFT_OUT 爆出 +3.375 / +5.948 1/m 右转）；
+        // 3) 曲率幅值上限 <= 3.8 1/m（~31.7° 物理极限），超限按退化无效丢弃。
+        if (exitPursuit.valid) {
+            const float forwardPx = vehiclePoint.y - exitPreview.y;
+            if (forwardPx < 45.f ||
+                exitDir * exitPursuit.curvature < -0.65f ||
+                std::abs(exitPursuit.curvature) > 3.8f) {
+                exitPursuit = {};
+            }
+        }
+    }
+    // IN 的阶段计数只接受本帧测得的转向；掉线保持的曲率不能推动状态机。
+    const bool deferRingStep = gapFree &&
+        (ringState == bird::RingState::LeftIn || ringState == bird::RingState::RightIn);
+    if (!deferRingStep) {
+        if (ringActive || (!crossSignal && crossMachine.state == bird::CrossState::None)) {
+            const bool upperVisible = mouthArc.valid || !ringGuide.empty() || entryBridgePursuit.valid ||
+                                      islandGuide.valid;
+            // 若环岛侧紧贴车头仍存在完整笔直的未开缺口内墙（>=22 点直边），说明尚未抵达环岛开口，禁止提前切入 IN 拐进蓝区！
+            const auto& beginInner = (previousRing == bird::RingState::LeftBegin) ? sampleL : sampleR;
+            const bool innerWallStillClosed = isBegin && beginInner.size() >= 22 &&
+                (vehiclePoint.y - beginInner.front().y) < 85.f &&
+                bird::isShortStraight(beginInner);
+            const bool upperNear = !beforeClosedBranch && !islandAheadBlockingTurn && !innerWallStillClosed &&
+                (mouthArcNear || guideNear || entryBridgePursuit.valid || islandTurnPursuit.valid);
+            ringState = ringMachine.update(ringActive ? false : leftRingBegin,
+                ringActive ? false : rightRingBegin, ringLeftCornerFound,
+                ringRightCornerFound, sampleL, sampleR, upperVisible, upperNear,
+                false, exitPursuit.valid,
+                false, isBegin && ringMouth.active(now), false, stateDt);
+        } else {
+            ringMachine.entryFrames = ringMachine.entrySide = 0;
+        }
+    }
+    if (ringActive && ringState == bird::RingState::None) {
+        const bool finishedExit = previousRing == bird::RingState::LeftOut ||
+            previousRing == bird::RingState::RightOut ||
+            previousRing == bird::RingState::LeftEnd ||
+            previousRing == bird::RingState::RightEnd;
+        ringMouth = {};
+        ringInContinuity = {};
+        ringExitMemory = {};
+        ringCornerMemory = {};
+        ringRetryCooldown = finishedExit ? 25 : 12;
     }
     // 车辆参考点：供状态机和预瞄计算使用。
     cv::Point2f previewPoint;
 
-    // 更新十字状态；已激活的环岛屏蔽新的十字检测。
-    const bird::CrossState state = crossMachine.update(!ringActive && crossSignal, leftCorner,
-        rightCorner, vehiclePoint, sampleL.size(), sampleR.size());
+    // 借鉴 icar-pd：在非环岛且未成对检测到双拐点时，补充检测斜入十字（单侧外张直角 + 宽幅横向白带）。
+    bool obliqueCrossSignal = false;
+    cv::Point2f obliqueCorner(0.f, 0.f);
+    bool obliqueIsLeft = false;
+    if (options.crossFill && options.mode == TrackMode::Hsv && !ringActive &&
+        ringState == bird::RingState::None && !leftRingBegin && !rightRingBegin &&
+        !ringMouth.active(now) && !crossSignal && !result.mask.empty() && gapFree) {
+        obliqueCrossSignal = ring_geo::detectObliqueCross(
+            result.mask, sampleL, sampleR, obliqueCorner, obliqueIsLeft, roadHalfWidth);
+    }
+    const bool anyCrossSignal = crossSignal || obliqueCrossSignal;
+    const cv::Point2f crossInputLeft = crossSignal ? leftCorner
+        : (obliqueCrossSignal && obliqueIsLeft ? obliqueCorner : cv::Point2f(0.f, -1000.f));
+    const cv::Point2f crossInputRight = crossSignal ? rightCorner
+        : (obliqueCrossSignal && !obliqueIsLeft ? obliqueCorner : cv::Point2f(0.f, -1000.f));
 
-    // 几何补线不要求双角点确认；环岛已激活或本帧有环岛入口候选时，不把环岛角点拉直。
-    // 已确认十字时按角点直接补；仅单侧角点时还要求对侧是真长直道、且角点处确实向外张开，
-    // 否则普通弯道会被拉直成假直道。
+    // 更新十字状态；已激活的环岛屏蔽新的十字检测。
+    const bird::CrossState state = crossMachine.update(!ringActive && anyCrossSignal, crossInputLeft,
+        crossInputRight, vehiclePoint, sampleL.size(), sampleR.size(), stateDt);
+
+    // 十字全阶段补线（借鉴 icar-pd）：支持直入十字、斜入十字与 CROSS_IN（下拐点出画后继续跨路口桥接远端出口）。
     std::vector<cv::Point2f> fillL, fillR;
     bird::CrossFillSides filled;
-    if (options.crossFill && !ringActive && ringState == bird::RingState::None &&
-        !leftRingBegin && !rightRingBegin &&
-        (crossSignal || ringLeftCornerFound != ringRightCornerFound)) {
-        bool allowL = false, allowR = false;
-        if (crossFound) {
-            allowL = ringLeftCornerFound && bird::edgeOpensOutward(sampleL, ringLeftCorner, true);
-            allowR = ringRightCornerFound && bird::edgeOpensOutward(sampleR, ringRightCorner, false);
-        } else if (singleSideCrossCorner || ringLeftCornerFound != ringRightCornerFound) {
-            allowL = ringLeftCornerFound && bird::isLongStraight(sampleR) &&
-                     bird::edgeOpensOutward(sampleL, ringLeftCorner, true);
-            allowR = ringRightCornerFound && bird::isLongStraight(sampleL) &&
-                     bird::edgeOpensOutward(sampleR, ringRightCorner, false);
+    bool crossFarBridged = false;
+    ring_geo::CrossBridgeResult crossIcar;
+    const bool needInCrossBridge = state != bird::CrossState::None &&
+        (sampleL.size() < 35 || sampleR.size() < 35 ||
+         !bird::isLongStraight(sampleL) || !bird::isLongStraight(sampleR));
+    if (options.crossFill && !ringActive && ringState == bird::RingState::None && gapFree &&
+        (anyCrossSignal || needInCrossBridge)) {
+        const bool hasCrossMem = crossBridgeMemory.valid &&
+            now - crossBridgeMemory.updatedAt <= std::chrono::milliseconds(180);
+        if (crossSignal) {
+            crossFarBridged = bridgeMeasuredCross(result.mask, result.blueMask, seedY,
+                sampleL, sampleR, leftCorner, rightCorner, fillL, fillR);
+            if (crossFarBridged) filled = {true, true};
         }
-        if (allowL || allowR) {
+        if (!crossFarBridged && options.mode == TrackMode::Hsv &&
+            !result.mask.empty() && !result.blueMask.empty()) {
+            auto followCrossEdge = [&](int x, int y, int side) {
+                std::vector<cv::Point2f> mapped;
+                bird::transformPoints(mazeWalk(result.mask, x, y, side, true), mapped);
+                return bird::resamplePoints(bird::smoothPoints(mapped), config::kSampleSpacing);
+            };
+            const bool hasLL = crossSignal || (obliqueCrossSignal && obliqueIsLeft);
+            const bool hasLR = crossSignal || (obliqueCrossSignal && !obliqueIsLeft);
+            crossIcar = ring_geo::bridgeCrossroadIcar(
+                result.mask, result.blueMask, seedY, sampleL, sampleR,
+                hasLL, hasLL ? (crossSignal ? leftCorner : obliqueCorner) : cv::Point2f(0.f, 0.f),
+                hasLR, hasLR ? (crossSignal ? rightCorner : obliqueCorner) : cv::Point2f(0.f, 0.f),
+                vehiclePoint, roadHalfWidth, followCrossEdge,
+                hasCrossMem ? &crossBridgeMemory.upperL : nullptr,
+                hasCrossMem ? &crossBridgeMemory.upperR : nullptr);
+            if (crossIcar.valid) {
+                fillL = crossIcar.fillL;
+                fillR = crossIcar.fillR;
+                filled = {true, true};
+                crossFarBridged = true;
+            }
+        }
+        if (crossFarBridged && !fillL.empty() && !fillR.empty()) {
+            const auto crossC = bird::offsetToCenter(fillL, roadHalfWidth, +1);
+            const cv::Point2f uL = crossIcar.valid ? crossIcar.upperL : fillL.back();
+            const cv::Point2f uR = crossIcar.valid ? crossIcar.upperR : fillR.back();
+            crossBridgeMemory = {true, uL, uR, fillL, fillR, now, 0};
+            virtualCrossTrack.observeMeasured(virtual_edge::Kind::Cross, 0,
+                fillL, fillR, crossC, uL, uR, 0.f, now, 1);
+        } else if (!crossFarBridged && state != bird::CrossState::None &&
+                   !result.mask.empty() && cv::countNonZero(result.mask) > static_cast<int>(result.mask.total() / 10)) {
+            // 赛道系虚拟边线 SE(2) 推进 + 2-DoF 距离加权直边重锚：
+            // 取代原硬编码 shiftY=5*missedFrames，按真实车速 v*dt 推进虚拟十字轨，
+            // 仅写入独立的 fillL/fillR，绝不污染实测 sampleL/sampleR。
+            const std::vector<cv::Point2f>* realL = bird::isShortStraight(sampleL) ? &sampleL : nullptr;
+            const std::vector<cv::Point2f>* realR = bird::isShortStraight(sampleR) ? &sampleR : nullptr;
+            if (virtualCrossTrack.stepCoast(virtual_edge::Kind::Cross, 0,
+                                            vehiclePoint, options.ringSpeedMps, options.frameDtSec,
+                                            350.f, 0.45f, false, result.mask, {}, roadHalfWidth,
+                                            realL, realR, now) &&
+                !virtualCrossTrack.left().empty() && !virtualCrossTrack.right().empty()) {
+                fillL = virtualCrossTrack.left();
+                fillR = virtualCrossTrack.right();
+                crossIcar.valid = true;
+                crossIcar.upperL = virtualCrossTrack.anchorA();
+                crossIcar.upperR = virtualCrossTrack.anchorB();
+                filled = {true, true};
+                crossFarBridged = true;
+                result.virtualEdge = virtualCrossTrack.snapshot();
+            }
+        }
+        if (!crossFarBridged && anyCrossSignal) {
             const float targetY = vehiclePoint.y - (options.lookaheadPx + 60.f);
-            filled = bird::fillCrossCorners(sampleL, sampleR, allowL, ringLeftCorner,
-                                           allowR, ringRightCorner, targetY, fillL, fillR);
+            const bool hasLL = crossSignal || (obliqueCrossSignal && obliqueIsLeft);
+            const bool hasLR = crossSignal || (obliqueCrossSignal && !obliqueIsLeft);
+            filled = bird::fillCrossCorners(sampleL, sampleR,
+                hasLL, crossSignal ? leftCorner : obliqueCorner,
+                hasLR, crossSignal ? rightCorner : obliqueCorner,
+                targetY, fillL, fillR);
         }
+    } else if (ringActive || (state == bird::CrossState::None && !anyCrossSignal)) {
+        crossBridgeMemory = {};
+        if (virtualCrossTrack.active()) virtualCrossTrack.releaseWithBlend(5);
     }
     const bool crossFilled = filled.left || filled.right;
     const auto centerL = bird::offsetToCenter(filled.left ? fillL : sampleL, roadHalfWidth, +1);
     const auto centerR = bird::offsetToCenter(filled.right ? fillR : sampleR, roadHalfWidth, -1);
-    // 只把实际补过的边画成橙色，方便检查是哪侧在补线。
-    if (renderBird && filled.left) bird::drawPoints(birdView, fillL, cv::Scalar(0, 165, 255));
-    if (renderBird && filled.right) bird::drawPoints(birdView, fillR, cv::Scalar(0, 165, 255));
 
+    std::vector<cv::Point2f> crossMidCenter;
+    if (crossFarBridged && filled.left && filled.right && fillL.size() >= 4 && fillR.size() >= 4) {
+        // 双侧远端十字桥接同时存在时，直接取 fillL(y) 与 fillR(y) 的逐行几何中点，
+        // 彻底根除单侧法向 offsetToCenter 在远端圆角衔接处的尖峰偏摆！
+        const float yMax = std::min(fillL.front().y, fillR.front().y);
+        const float yMin = std::max(fillL.back().y, fillR.back().y);
+        for (float y = yMax; y >= yMin; y -= config::kSampleSpacing) {
+            float xL = 0.f, xR = 0.f;
+            if (virtual_edge::sampleXAtY(fillL, y, xL) && virtual_edge::sampleXAtY(fillR, y, xR) &&
+                xR > xL + 40.f && xR - xL < 3.0f * roadHalfWidth) {
+                crossMidCenter.emplace_back(0.5f * (xL + xR), y);
+            }
+        }
+        if (crossMidCenter.size() >= 4) {
+            crossMidCenter = bird::smoothPoints(crossMidCenter, 2);
+        } else {
+            crossMidCenter.clear();
+        }
+    }
     const auto singleFillCenter = bird::selectSingleCrossFill(filled.left, filled.right, centerL, centerR);
     bird::CenterLineSelection selected;
+    const bool leftOut = ringState == bird::RingState::LeftOut;
+    const bool rightOut = ringState == bird::RingState::RightOut;
+    const bool leftEnd = ringState == bird::RingState::LeftEnd;
+    const bool rightEnd = ringState == bird::RingState::RightEnd;
+    const bool endingRing = leftEnd || rightEnd;
+    const bool approachingRing = ringState == bird::RingState::LeftBegin || ringState == bird::RingState::RightBegin;
+    const bool leftApproach = approachingRing ? ringState == bird::RingState::LeftBegin : ringMouth.side < 0;
+    const auto& approachOuter = leftApproach ? sampleR : sampleL;
+    // BEGIN 阶段只要外侧边线足够可见（不限于 40 点），就保持直道引导并强制补出阶段1直线封口（图1水平红线）。
+    const bool approachOuterUsable = approachingRing && approachOuter.size() >= 8;
+    const bool straightApproach = (approachingRing || (checkRingEntry && ringMouth.active(now))) &&
+                                  (bird::isLongStraight(approachOuter) || approachOuterUsable);
+    RingEdgeGuide forcedApproachSeal;
+    if (approachingRing && mouthSeal.edge.empty() && approachOuterUsable) {
+        forcedApproachSeal = buildForcedRingMouthSeal(approachOuter, leftApproach, roadHalfWidth,
+                                                      sawMouthCorner, mouthCornerBird);
+        if (!forcedApproachSeal.edge.empty()) {
+            ringMouth.lastSeal = forcedApproachSeal.edge;
+            ringMouth.sealAt = now;
+        }
+    }
+    const bool exitBridged = (leftOut || rightOut) && exitPursuit.valid;
+    bool exitVirtualTracked = false;
+    cv::Point2f exitVirtualPreview(0.f, 0.f);
+    control::PurePursuitResult exitVirtualPursuit;
+    if (exitBridged) {
+        virtualRingOutTrack.observeMeasured(virtual_edge::Kind::RingOut, leftOut ? -1 : +1,
+            ringExit.left, ringExit.right, ringExit.center, {}, {}, exitPursuit.curvature, now, 1);
+        ringExitMemory = {ringState, std::move(ringExit), exitPursuit, now, 0};
+    } else if ((leftOut || rightOut) && gapFree && !bird::straightApproach(sampleL, sampleR) &&
+               !result.mask.empty() && cv::countNonZero(result.mask) > static_cast<int>(result.mask.total() / 12)) {
+        // 出环角点滑出画面底部后，通过 SE(2) 刚体递推持续推进已提交的出环虚拟桥接轨，
+        // 重新计算纯跟踪预瞄，避免原 2 帧静态冻结后掉入 EXIT_LOST。
+        const int outSide = leftOut ? -1 : +1;
+        const std::vector<cv::Point2f>* realOutL = (!leftOut && bird::isShortStraight(sampleL)) ? &sampleL : nullptr;
+        const std::vector<cv::Point2f>* realOutR = (leftOut && bird::isShortStraight(sampleR)) ? &sampleR : nullptr;
+        if (virtualRingOutTrack.stepCoast(virtual_edge::Kind::RingOut, outSide,
+                                          vehiclePoint, options.ringSpeedMps, options.frameDtSec,
+                                          400.f, 0.45f, true, result.mask, activeIsland, roadHalfWidth,
+                                          realOutL, realOutR, now)) {
+            if (findEuclideanPreviewPoint(virtualRingOutTrack.center(), vehiclePoint,
+                                          exitVirtualPreview, options.lookaheadPx)) {
+                const auto cand = control::calculatePurePursuit(vehiclePoint, exitVirtualPreview,
+                    config::kMetersPerPixel, config::kWheelBaseMeters);
+                if (cand.valid && std::abs(cand.curvature) <= 4.0f) {
+                    exitVirtualPursuit = cand;
+                    exitVirtualTracked = true;
+                    result.virtualEdge = virtualRingOutTrack.snapshot();
+                }
+            }
+        }
+        ++ringExitMemory.missedFrames;
+        if (!ringExitMemory.canHold(ringState, now)) ringExitMemory = {};
+    } else {
+        ++ringExitMemory.missedFrames;
+        if (!gapFree || !ringExitMemory.canHold(ringState, now)) ringExitMemory = {};
+        if (!(leftOut || rightOut) && virtualRingOutTrack.active()) virtualRingOutTrack.releaseWithBlend(5);
+    }
+    const bool exitStraight = (leftOut || rightOut) && bird::isShortStraight(leftOut ? sampleR : sampleL);
+    const bool exitHeld = (leftOut || rightOut) && !exitBridged && !exitVirtualTracked &&
+                          ringExitMemory.pursuit.valid && !bird::straightApproach(sampleL, sampleR);
+    // 阶段 4（图2 左侧绿色横线）：出环回主直道后强制封住环岛另一侧缺口，防止二次入环。
+    RingEdgeGuide forcedExitSeal;
+    if ((endingRing || (exitStraight && !exitBridged && !exitHeld))) {
+        const bool isLeftSeal = endingRing ? leftEnd : leftOut;
+        const auto& exitOuter = isLeftSeal ? sampleR : sampleL;
+        if (exitOuter.size() >= 8) {
+            forcedExitSeal = buildForcedRingMouthSeal(exitOuter, isLeftSeal, roadHalfWidth, false, {});
+        }
+    }
+    const bool leftRunning = ringState == bird::RingState::LeftRunning;
+    const bool runningRing = leftRunning || ringState == bird::RingState::RightRunning;
     // 单边可见长度不足时，先沿末端圆弧延长出"模拟边线"，再内推中线；
     // 这样快弯里只剩一小段边线时，预瞄点和曲率仍能算出来。
     std::vector<cv::Point2f> extEdgeBuffer, extCenterBuffer;
-    if (result.singleEdge) {
+    if (leftOut || rightOut) {
+        if (exitBridged) {
+            selected = {&ringExitMemory.bridge.center, leftOut ? "LEFT_RING_EXIT_BRIDGE" : "RIGHT_RING_EXIT_BRIDGE"};
+        } else if (exitVirtualTracked) {
+            selected = {&virtualRingOutTrack.center(), leftOut ? "LEFT_RING_EXIT_VEDGE" : "RIGHT_RING_EXIT_VEDGE"};
+        } else if (exitHeld) {
+            selected = {nullptr, leftOut ? "LEFT_RING_EXIT_HOLD" : "RIGHT_RING_EXIT_HOLD"};
+        } else if (exitStraight) {
+            selected = {!forcedExitSeal.center.empty() ? &forcedExitSeal.center : (leftOut ? &centerR : &centerL),
+                        leftOut ? "LEFT_RING_EXIT_STRAIGHT" : "RIGHT_RING_EXIT_STRAIGHT"};
+        } else {
+            // 出口引导暂时丢失时不能重新选择内圆，否则会在 OUT 中继续绕圈。
+            selected = {nullptr, leftOut ? "LEFT_RING_EXIT_LOST" : "RIGHT_RING_EXIT_LOST"};
+        }
+    } else if (endingRing) {
+        if (!forcedExitSeal.center.empty()) {
+            selected = {&forcedExitSeal.center, leftEnd ? "LEFT_RING_EXIT_SEAL" : "RIGHT_RING_EXIT_SEAL"};
+        } else {
+            selected = bird::selectRingCenter(ringState, centerL, centerR);
+        }
+    } else if (approachingRing && !mouthSeal.center.empty()) {
+        selected = {&mouthSeal.center, leftApproach ? "LEFT_RING_SEAL" : "RIGHT_RING_SEAL"};
+    } else if (approachingRing && islandGuide.valid) {
+        selected = {&islandGuide.center, leftApproach ? "LEFT_RING_WAIT" : "RIGHT_RING_WAIT"};
+    } else if (approachingRing && !forcedApproachSeal.center.empty()) {
+        selected = {&forcedApproachSeal.center, leftApproach ? "LEFT_RING_WAIT" : "RIGHT_RING_WAIT"};
+    } else if (approachingRing || straightApproach) {
+        selected = {straightApproach ? (leftApproach ? &centerR : &centerL) : nullptr,
+                    leftApproach ? "LEFT_RING_WAIT" : "RIGHT_RING_WAIT"};
+    } else if (runningRing) {
+        const auto& inner = leftRunning ? centerL : centerR;
+        if (inner.size() >= 12)
+            selected = {&inner, leftRunning ? "LEFT_RING" : "RIGHT_RING"};
+    } else if (crossFarBridged) {
+        if (crossMidCenter.size() >= 4) {
+            selected = {&crossMidCenter, "CROSS_FAR_BRIDGE"};
+        } else {
+            selected = centerSelector.update(state, centerL, centerR,
+                vehiclePoint, fillL.size(), fillR.size());
+        }
+    } else if (result.singleEdge && !crossFilled) {
         // 单边路况（包括环岛内侧线暂时消失）仍用可见边线推中线，不能被
         // Cross/Ring/Gap/Obstacle 场景标志清空；只保留几何长度与点数下限。
         const bool visibleLeft = leftX >= 0;
         const auto& edge0 = visibleLeft ? sampleL : sampleR;
-        const bool longEnough = edge0.size() >= 12 && bird::polylineLength(edge0) >= 40.f;
+        const bool longEnough = edge0.size() >= 12 && edge0.front().y - edge0.back().y >= 40.f;
         const std::vector<cv::Point2f>* edgeUse = &edge0;
         if (!longEnough && options.singleEdgeArcExtend && edge0.size() >= 6) {
             // 按"边线自身近端"往前延长一个预瞄距离，再留 10 px 保证预瞄点有落点。
@@ -545,7 +2041,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
             edgeUse = &extEdgeBuffer;
         }
         extCenterBuffer = bird::offsetToCenter(*edgeUse, roadHalfWidth, visibleLeft ? +1 : -1);
-        if (edgeUse->size() >= 12 && bird::polylineLength(*edgeUse) >= 40.f &&
+        if (edgeUse->size() >= 12 && edgeUse->front().y - edgeUse->back().y >= 40.f &&
             extCenterBuffer.size() >= 2)
             selected = {&extCenterBuffer, visibleLeft ? "SINGLE_LEFT_EST" : "SINGLE_RIGHT_EST"};
     } else if (singleFillCenter.line) {
@@ -560,6 +2056,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         selected = centerSelector.update(state, centerL, centerR,
             vehiclePoint, sampleL.size(), sampleR.size());
     }
+    if (crossFarBridged && selected.line) selected.side = "CROSS_FAR_BRIDGE";
     const std::vector<cv::Point2f>* selectedCenter = selected.line;
 
     // 仅用于图传：控制路径没有选出中线时（未开单边回退，或单边线没过门槛），
@@ -568,7 +2065,124 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     std::vector<cv::Point2f> debugSample, debugCenter;
     cv::Point2f debugPreview(0.f, 0.f);
     bool hasDebugPreview = false;
-    if ((selectedCenter == nullptr || result.singleEdge) && (renderBird || renderMaze) &&
+    const bool enteringRing = ringState == bird::RingState::LeftIn || ringState == bird::RingState::RightIn;
+    RingEdgeGuide ringTurn;
+    bool usingIslandSafeGuide = false;
+    bool virtualRingInActive = false;
+    ring_geo::SpurroadEntryBridge spurroadBridge;
+    if (gapFree && (enteringRing || runningRing) && options.mode == TrackMode::Hsv && !result.mask.empty()) {
+        const bool isLeft = enteringRing ? (ringState == bird::RingState::LeftIn) : leftRunning;
+        const int sideSign = isLeft ? -1 : +1;
+        const auto& sInner = isLeft ? sampleL : sampleR;
+        const bool hasCornerMem = ringCornerMemory.valid && ringCornerMemory.side == sideSign &&
+            now - ringCornerMemory.updatedAt <= std::chrono::milliseconds(200);
+        // 环内巡航（RUNNING）仅在刚入环 1.0 秒内用入环分叉桥接保稳；之后画面远端的尖角多为出环口，
+        // 继续向它拉线会把车提前拽向出口（实车录屏 #110/#140 青色圆圈落在出环尖角）。
+        const bool allowSpurroad = enteringRing || ringMachine.stateTimeSec <= 1.0f;
+        spurroadBridge = allowSpurroad ? ring_geo::buildIcarSpurroadEntryBridge(
+            result.mask, isLeft ? sampleR : sampleL, sInner,
+            spurroads, activeUpperOuter, activeIsland, vehiclePoint, isLeft, roadHalfWidth,
+            hasCornerMem ? &ringCornerMemory.corner : nullptr, false)
+            : ring_geo::SpurroadEntryBridge{};
+        if (spurroadBridge.valid) {
+            cv::Point2f spTmp;
+            const auto spMeasurePp = calculateCurvedPathPursuit(spurroadBridge.center, vehiclePoint,
+                                                                options.lookaheadPx, sideSign, spTmp, 45.f);
+            const float spK = spMeasurePp.valid ? spMeasurePp.curvature : (static_cast<float>(sideSign) * 1.6f);
+            ringCornerMemory = {true, sideSign, spurroadBridge.corner,
+                                spurroadBridge.edge, spurroadBridge.center, now, 0};
+            std::vector<cv::Point2f> emptyEdge;
+            virtualRingInTrack.observeMeasured(virtual_edge::Kind::RingIn, sideSign,
+                isLeft ? emptyEdge : spurroadBridge.edge,
+                isLeft ? spurroadBridge.edge : emptyEdge,
+                spurroadBridge.center, spurroadBridge.corner, {}, spK, now, 1);
+        } else if (enteringRing && hasCornerMem && ringCornerMemory.missedFrames < 2 &&
+                   (activeIsland.valid || sInner.size() >= 8) && !ringCornerMemory.center.empty()) {
+            // 仅当上一帧实测到了真实上分叉角（ringCornerMemory.valid）且本帧短暂顶缘反光丢角时，
+            // 用真实车速 SE(2) 推进上一帧入环桥接（取代旧的硬编码 shiftY=6*missedFrames）。
+            ++ringCornerMemory.missedFrames;
+            const float vEff = (std::isfinite(options.ringSpeedMps) && options.ringSpeedMps > 0.08f)
+                ? options.ringSpeedMps : 0.55f;
+            const float dtEff = (options.frameDtSec > 0.f) ? options.frameDtSec : 0.033f;
+            const float dsPx = std::clamp(vEff * dtEff / config::kMetersPerPixel, 2.f, 35.f) *
+                               static_cast<float>(ringCornerMemory.missedFrames);
+            auto shiftedEdge = virtual_edge::propagatePolylineSE2(ringCornerMemory.edge, vehiclePoint, dsPx, 0.f);
+            auto shiftedCenter = virtual_edge::propagatePolylineSE2(ringCornerMemory.center, vehiclePoint, dsPx, 0.f);
+            if (shiftedCenter.size() >= 4 &&
+                ring_geo::isPathCollisionFree(result.mask, shiftedCenter, activeIsland, roadHalfWidth)) {
+                spurroadBridge.valid = true;
+                spurroadBridge.corner = virtual_edge::propagatePointSE2(ringCornerMemory.corner, vehiclePoint, dsPx, 0.f);
+                spurroadBridge.edge = std::move(shiftedEdge);
+                spurroadBridge.center = std::move(shiftedCenter);
+            }
+        } else if (hasCornerMem) {
+            ++ringCornerMemory.missedFrames;
+            if (ringCornerMemory.missedFrames >= 3) ringCornerMemory = {};
+        } else {
+            ringCornerMemory = {};
+        }
+    } else {
+        ringCornerMemory = {};
+        if (virtualRingInTrack.active()) virtualRingInTrack.releaseWithBlend(5);
+    }
+    if (gapFree && enteringRing) {
+        const bool left = ringState == bird::RingState::LeftIn;
+        const int dir = left ? -1 : +1;
+        bool useSpurroad = false;
+        if (spurroadBridge.valid) {
+            cv::Point2f spTarget;
+            const auto spPp = calculateCurvedPathPursuit(spurroadBridge.center, vehiclePoint,
+                                                         options.lookaheadPx, dir, spTarget, 45.f);
+            if (spPp.valid && dir * spPp.curvature >= 0.65f) {
+                ringTurn = {spurroadBridge.edge, spurroadBridge.center};
+                useSpurroad = true;
+            }
+        }
+        if (!useSpurroad && islandGuide.valid) {
+            ringTurn = {islandGuide.outerEdge, islandGuide.center};
+            usingIslandSafeGuide = true;
+            cv::Point2f igTmp;
+            const auto igPp = calculateRingInPursuit(islandGuide.center, vehiclePoint,
+                                                     options.lookaheadPx, dir, false, igTmp, false);
+            const float igK = igPp.valid ? igPp.curvature : (static_cast<float>(dir) * 1.6f);
+            std::vector<cv::Point2f> emptyEdge;
+            virtualRingInTrack.observeMeasured(virtual_edge::Kind::RingIn, dir,
+                left ? emptyEdge : islandGuide.outerEdge,
+                left ? islandGuide.outerEdge : emptyEdge,
+                islandGuide.center, islandGuide.outerEdge.empty() ? cv::Point2f(0.f, 0.f) : islandGuide.outerEdge.back(),
+                {}, igK, now, 1);
+        } else if (!useSpurroad && entryBridgePursuit.valid) {
+            ringTurn = std::move(entryBridge);
+        } else if (!useSpurroad) {
+            // 实测入环角点/圆岛暂时被顶缘遮挡（且本帧仍检出赛道 seedFound）时，
+            // 优先由已提交的 SE(2) 虚拟入环弧接力，按 bit4(estimated) 上报且不干扰 ringMachine 实测计数。
+            if (result.seedFound && !result.mask.empty() &&
+                cv::countNonZero(result.mask) > static_cast<int>(result.mask.total() / 12) &&
+                virtualRingInTrack.stepCoast(virtual_edge::Kind::RingIn, dir,
+                                             vehiclePoint, options.ringSpeedMps, options.frameDtSec,
+                                             450.f, 0.50f, true, result.mask, activeIsland, roadHalfWidth,
+                                             nullptr, nullptr, now)) {
+                const auto& vEdge = left ? virtualRingInTrack.right() : virtualRingInTrack.left();
+                if (virtualRingInTrack.center().size() >= 4) {
+                    ringTurn = {vEdge, virtualRingInTrack.center()};
+                    usingIslandSafeGuide = true;
+                    result.virtualEdge = virtualRingInTrack.snapshot();
+                    virtualRingInActive = true;
+                }
+            }
+            if (!virtualRingInActive) {
+                ringTurn = buildForcedRingEntryBridge(result.mask, left ? sampleL : sampleR,
+                                                      left ? sampleR : sampleL, vehiclePoint,
+                                                      left, roadHalfWidth, result.seedFound, activeIsland);
+            }
+        }
+    } else if (gapFree && runningRing) {
+        ringTurn = buildRingOuterBridge(result.mask, leftRunning ? sampleL : sampleR,
+                                        leftRunning ? sampleR : sampleL, leftRunning, roadHalfWidth, true);
+    }
+    bool usingRingTurn = false;
+    if (!enteringRing && !runningRing && !leftOut && !rightOut && !endingRing &&
+        (selectedCenter == nullptr || result.singleEdge) && (renderBird || renderMaze) &&
         (!debugLeft.empty() || !debugRight.empty())) {
         const bool debugVisibleLeft = !debugLeft.empty();
         std::vector<cv::Point2f> ipmDebug;
@@ -590,49 +2204,634 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
 //    std::cout << "state=" << static_cast<int>(state)<< " selectedSide=" << selected.side
 //           << " leftCount=" << sampleL.size()<< " rightCount=" << sampleR.size()<< std::endl;
 
-    // 阶段 4：沿选中的中线寻找预瞄点，换算预瞄角与 Pure Pursuit 转向量；
-    // 同时只读提取道路系位姿与赛道局部曲率供 TYPE=1 v2 协议打包。
-    // 沿选中的中线寻找预瞄点。
-    const float lookahead = options.lookaheadPx;
+    // 阶段 4：沿选中的中线寻找预瞄点，换算预瞄角与 Pure Pursuit 转向量。
+    // 速度自适应动态预瞄：低速 (<=1.10 m/s) 与旧定长预瞄严格一致；
+    // 高速 (1.4~2.6 m/s) 自动将预瞄由 108px(0.29m) 平滑拉长至 135~223px(0.36~0.60m)，
+    // 抵消 55~90 ms 图像+串口+舵机相位滞后并消除高速直道画龙；环内/绕障保持紧凑上限防切岛/擦障。
+    const bool inTightRing = enteringRing || runningRing || leftOut || rightOut;
+    const float speedExtraLookahead = (options.ringSpeedMps > 1.10f)
+        ? std::clamp((options.ringSpeedMps - 1.10f) * 85.f, 0.f, 115.f)
+        : 0.f;
+    const float lookahead = inTightRing
+        ? std::min(options.lookaheadPx + speedExtraLookahead * 0.25f, 145.f)
+        : (options.lookaheadPx + speedExtraLookahead);
     bool hasPreview = false;
 
-    if (selectedCenter != nullptr) {
-        hasPreview = bird::findPreviewPoint(*selectedCenter, vehiclePoint, previewPoint, lookahead);
-        result.roadPose = bird::calculateRoadPoseError(
-            *selectedCenter, vehiclePoint, config::kMetersPerPixel);
-        bool trackKappaOk = false;
-        const float signedTrackKappaPx = bird::estimateSignedPathCurvaturePx(
-            *selectedCenter, 0, 6, 20, &trackKappaOk);
-        if (trackKappaOk && config::kMetersPerPixel > 0.f) {
-            const float invM = signedTrackKappaPx / config::kMetersPerPixel;
-            if (std::isfinite(invM)) {
-                result.trackCurvatureInvM = invM;
-                result.trackCurvatureValid = true;
+    if (selectedCenter != nullptr) {hasPreview = bird::findPreviewPoint
+        (*selectedCenter,vehiclePoint,previewPoint,lookahead);
+    }
+    control::PurePursuitResult pp;
+    if (exitBridged) {
+        previewPoint = exitPreview;
+        hasPreview = true;
+        pp = exitPursuit;
+    } else if (exitVirtualTracked) {
+        previewPoint = exitVirtualPreview;
+        hasPreview = true;
+        pp = exitVirtualPursuit;
+    } else if (exitHeld) {
+        pp = ringExitMemory.pursuit;
+    } else if (hasPreview && !enteringRing) {
+        pp = control::calculatePurePursuit(vehiclePoint, previewPoint,
+            config::kMetersPerPixel, config::kWheelBaseMeters);
+    }
+    bool ringEstimated = exitHeld || exitVirtualTracked;
+    if (enteringRing && gapFree) {
+        const bool left = ringState == bird::RingState::LeftIn;
+        const int direction = left ? -1 : +1;
+        constexpr float innerArcExtraLookahead = 20.f;
+        if (!ringTurn.center.empty()) {
+            if (entryBridgePursuit.valid && !usingIslandSafeGuide) {
+                pp = entryBridgePursuit;
+                previewPoint = entryBridgeTarget;
+            } else if (!usingIslandSafeGuide) {
+                pp = calculateCurvedPathPursuit(ringTurn.center, vehiclePoint, lookahead,
+                                                direction, previewPoint, 45.f);
+                if (pp.valid && direction * pp.curvature < 0.65f) pp = {};
+            } else {
+                pp = calculateRingInPursuit(ringTurn.center, vehiclePoint, lookahead, direction,
+                                            false, previewPoint, false);
+                // 若基于圆岛几何重建出了安全绕岛中线，且当前尚未进入强弯段（且无近端内弧急转接管），
+                // 直接采用安全绕岛预瞄（例如图1车头偏右正对圆岛时安全向左绕开），杜绝撞岛。
+                if (!pp.valid && usingIslandSafeGuide && !(isBegin && mouthArcNear) &&
+                    bird::findPreviewPoint(ringTurn.center, vehiclePoint, previewPoint, lookahead)) {
+                    const auto safePp = control::calculatePurePursuit(vehiclePoint, previewPoint,
+                        config::kMetersPerPixel, config::kWheelBaseMeters);
+                    if (safePp.valid) pp = safePp;
+                }
+            }
+            usingRingTurn = pp.valid;
+            if (usingRingTurn)
+                selected = {&ringTurn.center, left ? "LEFT_RING_OUTER_BRIDGE" : "RIGHT_RING_OUTER_BRIDGE"};
+        }
+        if (!pp.valid && isBegin && mouthArcNear) {
+            selected = {&mouthArcCenter, left ? "LEFT_RING_ARC" : "RIGHT_RING_ARC"};
+            pp = mouthArc;
+            previewPoint = mouthArcTarget;
+        }
+        if (!pp.valid && guideNear) {
+            selected = {&ringGuide, left ? "LEFT_RING_UPPER" : "RIGHT_RING_UPPER"};
+            pp = guidePursuit;
+            previewPoint = guideTarget;
+        }
+        if (!pp.valid) {
+            selected = {left ? &centerL : &centerR, left ? "LEFT_RING_ARC" : "RIGHT_RING_ARC"};
+            pp = calculateRingInPursuit(*selected.line, vehiclePoint, lookahead, direction,
+                                        false, previewPoint, true, innerArcExtraLookahead);
+            if (!pp.valid)
+                pp = calculateVisibleRingArc(*selected.line, vehiclePoint, lookahead, direction, previewPoint);
+        }
+        if (!pp.valid && !ringGuide.empty()) {
+            selected = {&ringGuide, left ? "LEFT_RING_UPPER" : "RIGHT_RING_UPPER"};
+            pp = calculateRingInPursuit(*selected.line, vehiclePoint, lookahead, direction, false, previewPoint, false);
+        }
+        if (!pp.valid) {
+            selected = {left ? &centerR : &centerL, left ? "LEFT_RING_OUTER_ARC" : "RIGHT_RING_OUTER_ARC"};
+            pp = calculateRingInPursuit(*selected.line, vehiclePoint, lookahead, direction, true, previewPoint);
+        }
+        if (virtualRingInActive && usingRingTurn && pp.valid) {
+            // 虚拟入环弧接力帧：诚实标记 ringEstimated=true（bit4），不冒充实测推进 ringMachine 状态。
+            ringEstimated = true;
+            hasPreview = true;
+            selected = {&ringTurn.center, left ? "LEFT_RING_IN_VEDGE" : "RIGHT_RING_IN_VEDGE"};
+            if (deferRingStep) {
+                ringState = ringMachine.update(false, false, ringLeftCornerFound,
+                    ringRightCornerFound, sampleL, sampleR, !ringGuide.empty(), false, false, false, false,
+                    false, false, stateDt);
+            }
+        } else {
+        const auto action = ringInContinuity.update(direction, pp, now, !usingIslandSafeGuide,
+                                                   usingRingTurn ? &ringTurn.edge : nullptr);
+        hasPreview = action == RingInAction::Measured;
+        if (deferRingStep) {
+            cv::Point2f verifiedTarget;
+            const bool innerArc = hasPreview && calculateVisibleRingArc(left ? centerL : centerR,
+                vehiclePoint, lookahead, direction, verifiedTarget).valid;
+            // 借鉴 icar-pd：上分叉角点（spurroad / 顶部外环角）仍在车前方 > 75 px 且入环行驶距离未超 0.68 m 时，
+            // 保持在 IN 阶段持续外边拉线入环；按真实车速折算时长（0.80m/s→0.85s，1.65m/s→0.41s），
+            // 避免高速过环时被固定 0.85s 锁死在 IN 直到跑完半个圆环！
+            const float maxInHoldSec = std::clamp(0.68f / std::max(0.80f, options.ringSpeedMps), 0.30f, 0.85f);
+            const bool entryCornerStillVisible = spurroadBridge.valid &&
+                (vehiclePoint.y - spurroadBridge.corner.y) > 75.f &&
+                ringMachine.stateTimeSec < maxInHoldSec;
+            ringState = ringMachine.update(false, false, ringLeftCornerFound,
+                ringRightCornerFound, sampleL, sampleR, !ringGuide.empty(), false, innerArc, false, hasPreview,
+                false, entryCornerStillVisible, stateDt);
+        }
+        if (action == RingInAction::Estimated) {
+            ringEstimated = true;
+            selected = {nullptr, left ? "LEFT_RING_HOLD" : "RIGHT_RING_HOLD"};
+        } else if (action == RingInAction::Wait) {
+            selected = {nullptr, left ? "LEFT_RING_LOST" : "RIGHT_RING_LOST"};
+        } else if (action == RingInAction::Abandon) {
+            ringMachine = {};
+            ringMouth = {};
+            ringInContinuity = {};
+            ringRetryCooldown = 10;
+            ringState = bird::RingState::None;
+            const auto ordinary = centerSelector.update(state, centerL, centerR,
+                vehiclePoint, sampleL.size(), sampleR.size());
+            selected = {ordinary.line, "RING_ABORT"};
+            hasPreview = selected.line &&
+                bird::findPreviewPoint(*selected.line, vehiclePoint, previewPoint, lookahead);
+            if (hasPreview) {
+                pp = control::calculatePurePursuit(vehiclePoint, previewPoint,
+                    config::kMetersPerPixel, config::kWheelBaseMeters);
+            }
+        }
+        }
+        selectedCenter = selected.line;
+    } else if (runningRing && gapFree) {
+        const int direction = leftRunning ? -1 : +1;
+        // 1) 借鉴 icar-pd：若进入环岛时上分叉角点（spurroad / 顶部外环角）仍清晰可见，
+        // 优先用平滑外凸贝塞尔拉线把车头稳稳带入环道，直接解决图B“进入时转不过去”的问题。
+        if (spurroadBridge.valid) {
+            cv::Point2f spTarget;
+            const auto spCand = calculateCurvedPathPursuit(spurroadBridge.center, vehiclePoint,
+                                                           lookahead, direction, spTarget, 45.f);
+            if (spCand.valid && direction * spCand.curvature >= 0.65f) {
+                ringTurn = {spurroadBridge.edge, spurroadBridge.center};
+                usingRingTurn = true;
+                pp = spCand;
+                previewPoint = spTarget;
+                selected = {&ringTurn.center, leftRunning ? "LEFT_RING_OUTER_BRIDGE" : "RIGHT_RING_OUTER_BRIDGE"};
+            }
+        }
+        if (!usingRingTurn && !ringTurn.center.empty()) {
+            cv::Point2f target;
+            const auto candidate = calculateRingInPursuit(ringTurn.center, vehiclePoint, lookahead, direction,
+                                                          false, target, true, 25.f);
+            if (candidate.valid) {
+                usingRingTurn = true;
+                pp = candidate;
+                previewPoint = target;
+                selected = {&ringTurn.center, leftRunning ? "LEFT_RING_OUTER_BRIDGE" : "RIGHT_RING_OUTER_BRIDGE"};
+            }
+        }
+        // 2) 防御图B同款 C 形内岛下腹反拐（k=-0.157）：若当前选中内环中线但近端预瞄落到向反方向鼓出的下腹，
+        // 主动沿内环中线越过下腹向远端探寻真正向环内转弯的上半弧，必要时回退到圆岛几何安全引导。
+        if (!usingRingTurn && pp.valid && direction * pp.curvature < 0.35f && selected.line != nullptr) {
+            bool fixedWrongWay = false;
+            for (float extraLa : {50.f, 90.f, 130.f}) {
+                cv::Point2f aheadTarget;
+                const auto aheadCand = calculateRingInPursuit(*selected.line, vehiclePoint, lookahead + extraLa,
+                                                              direction, false, aheadTarget, false);
+                if (aheadCand.valid && direction * aheadCand.curvature >= 0.65f) {
+                    pp = aheadCand;
+                    previewPoint = aheadTarget;
+                    fixedWrongWay = true;
+                    break;
+                }
+            }
+            if (!fixedWrongWay && islandGuide.valid) {
+                cv::Point2f igTarget;
+                const auto igCand = calculateRingInPursuit(islandGuide.center, vehiclePoint, lookahead,
+                                                           direction, false, igTarget, false);
+                if (igCand.valid && direction * igCand.curvature >= 0.55f) {
+                    ringTurn = {islandGuide.outerEdge, islandGuide.center};
+                    usingRingTurn = true;
+                    pp = igCand;
+                    previewPoint = igTarget;
+                    selected = {&ringTurn.center, leftRunning ? "LEFT_RING_OUTER_BRIDGE" : "RIGHT_RING_OUTER_BRIDGE"};
+                }
+            }
+        }
+        if (!pp.valid) {
+            const auto& outer = leftRunning ? centerR : centerL;
+            pp = calculateVisibleRingArc(outer, vehiclePoint, lookahead, direction, previewPoint);
+            if (pp.valid)
+                selected = {&outer, leftRunning ? "LEFT_RING_OUTER_ARC" : "RIGHT_RING_OUTER_ARC"};
+        }
+        // 120° 广角在环内常出现单边裁切（内环出画、只剩弯曲外墙）：
+        // 若严格三点圆因边缘拉伸抖动未通过，且外墙确为向环内弯曲的弧线（绝不接受直边），
+        // 配合 --single-edge-arc-extend 沿末端圆弧延长后继续循环，防止中途掉进 RING_LOST。
+        if (!pp.valid) {
+            const auto& outerRaw = leftRunning ? sampleR : sampleL;
+            const bool outerNotStraight = outerRaw.size() >= 6 &&
+                !bird::isLongStraight(outerRaw) && !bird::isShortStraight(outerRaw);
+            if (outerNotStraight) {
+                const std::vector<cv::Point2f>* useOuterCenter = leftRunning ? &centerR : &centerL;
+                if (options.singleEdgeArcExtend && outerRaw.size() < 18) {
+                    extEdgeBuffer = bird::extendEdgeAlongArc(outerRaw, outerRaw.front().y - (lookahead + 15.f));
+                    extCenterBuffer = bird::offsetToCenter(extEdgeBuffer, roadHalfWidth, leftRunning ? -1 : +1);
+                    if (extCenterBuffer.size() >= 6) useOuterCenter = &extCenterBuffer;
+                }
+                cv::Point2f outerTarget;
+                const auto candidate = calculateRingInPursuit(*useOuterCenter, vehiclePoint, lookahead,
+                                                              direction, false, outerTarget, false);
+                if (candidate.valid && direction * candidate.curvature >= 0.40f) {
+                    pp = candidate;
+                    previewPoint = outerTarget;
+                    selected = {useOuterCenter, leftRunning ? "LEFT_RING_OUTER_ARC" : "RIGHT_RING_OUTER_ARC"};
+                }
+            }
+        }
+        const auto action = ringInContinuity.update(direction, pp, now, false,
+                                                   usingRingTurn ? &ringTurn.edge : nullptr);
+        hasPreview = action == RingInAction::Measured;
+        if (action == RingInAction::Estimated) {
+            ringEstimated = true;
+            selected = {nullptr, leftRunning ? "LEFT_RING_HOLD" : "RIGHT_RING_HOLD"};
+        } else if (!hasPreview) {
+            selected = {nullptr, leftRunning ? "LEFT_RING_LOST" : "RIGHT_RING_LOST"};
+        }
+        selectedCenter = selected.line;
+    } else {
+        ringInContinuity = {};
+    }
+    // 执行器物理饱和（实车录屏 #0~#60：LEFT_RING_OUTER_ARC 长时间钉死在 k=+5.000 / -39.1°）：
+    // 车辆前轮实际转角上限约 31°（k≈3.6 1/m），环岛中线真实曲率仅 ~2.0 1/m；
+    // 环岛各阶段统一把下发曲率限幅到 3.6 1/m（保持符号与预瞄点不变），避免舵机满舵画龙。
+    if (pp.valid && (ringState != bird::RingState::None) && std::abs(pp.curvature) > 3.6f) {
+        pp.curvature = std::copysign(3.6f, pp.curvature);
+        pp.steeringDegrees = std::atan(config::kWheelBaseMeters * pp.curvature) * 180.f /
+                             static_cast<float>(CV_PI);
+    } else if (pp.valid && std::abs(pp.curvature) > 6.5f) {
+        // 急弯外漂/单边极限救车限幅：避免单边近端预瞄算出 |k| > 20 触发协议拒发(tx=0)导致弯心丢控直飞出界！
+        pp.curvature = std::copysign(6.5f, pp.curvature);
+        pp.steeringDegrees = std::atan(config::kWheelBaseMeters * pp.curvature) * 180.f /
+                             static_cast<float>(CV_PI);
+    }
+    // 漂移出界极限视觉救车（眼睛带飞回正）：
+    // 当高速甩尾或舵机延迟导致车体半出界（seedFound=false 或单/双边短暂脱靶 !pp.valid），
+    // 但镜头内仍清晰可见大块偏向左/右一侧的白色赛道（非前方居中的 160 cm 断路！）时，
+    // 直接把可见白路质心逆透视回鸟瞰系，算出一阶纯跟踪回正曲率把车硬拽回赛道，绝不盲飞出界！
+    bool driftRecoveryActive = false;
+    if (!pp.valid && options.mode == TrackMode::Hsv &&
+        (options.singleEdgeTrusted || options.curvature.publishSingleEdge) &&
+        ringState == bird::RingState::None &&
+        (state == bird::CrossState::None || state == bird::CrossState::In) && gapFree &&
+        !result.mask.empty() && !result.blueMask.empty()) {
+        const cv::Rect nearRoad(result.blueMask.cols * 15 / 100, result.blueMask.rows / 2,
+                                result.blueMask.cols * 70 / 100, result.blueMask.rows * 45 / 100);
+        const double nearArea = static_cast<double>(nearRoad.area());
+        const bool looksLikeCenteredGap =
+            cv::countNonZero(result.blueMask(nearRoad)) >= 0.55 * nearArea &&
+            cv::countNonZero(result.mask(nearRoad)) <= 0.15 * nearArea;
+        double sumBx = 0.0, sumBy = 0.0;
+        int cnt = 0;
+        const int y0 = std::max(80, result.mask.rows / 5);
+        const int y1 = std::min(result.mask.rows - 8, result.mask.rows * 94 / 100);
+        for (int py = y0; py < y1; py += 4) {
+            const uchar* row = result.mask.ptr<uchar>(py);
+            for (int px = 8; px < result.mask.cols - 8; px += 4) {
+                if (!row[px]) continue;
+                const float bx = UndistInverseMapW[py][px];
+                const float by = UndistInverseMapH[py][px];
+                if (!std::isfinite(bx) || !std::isfinite(by)) continue;
+                const float fwdPx = vehiclePoint.y - by;
+                if (fwdPx >= 35.f && fwdPx <= 420.f && std::abs(bx - vehiclePoint.x) <= 460.f) {
+                    sumBx += bx;
+                    sumBy += by;
+                    ++cnt;
+                }
+            }
+        }
+        // 4x4 降采样 >= 220 点 ≈ 3500 原图白路像素：确认真实赛道仍在视野侧方而非孤立反光点；
+        // 若看起来像居中直道断路（looksLikeCenteredGap），仅当可见白路大幅偏离车头中心（>=95px ≈ 22cm，明显漂出弯外）才救车，
+        // 绝不干扰 160cm 直道断路（Element::Gap）的正常上报！
+        if (cnt >= 220) {
+            const cv::Point2f targetBird(static_cast<float>(sumBx / cnt), static_cast<float>(sumBy / cnt));
+            const float absDx = std::abs(targetBird.x - vehiclePoint.x);
+            if ((!looksLikeCenteredGap && (absDx >= 32.f || !result.seedFound)) ||
+                (looksLikeCenteredGap && absDx >= 95.f)) {
+                auto recPp = control::calculatePurePursuit(vehiclePoint, targetBird,
+                    config::kMetersPerPixel, config::kWheelBaseMeters);
+                if (recPp.valid) {
+                    if (std::abs(recPp.curvature) > 4.5f) {
+                        recPp.curvature = std::copysign(4.5f, recPp.curvature);
+                        recPp.steeringDegrees = std::atan(config::kWheelBaseMeters * recPp.curvature) * 180.f /
+                                                static_cast<float>(CV_PI);
+                    }
+                    pp = recPp;
+                    previewPoint = targetBird;
+                    hasPreview = true;
+                    driftRecoveryActive = true;
+                    if (state != bird::CrossState::None) {
+                        crossMachine = bird::CrossStateMachine{};
+                    }
+                    selected = {nullptr, targetBird.x < vehiclePoint.x ? "DRIFT_RECOVER_L" : "DRIFT_RECOVER_R"};
+                }
             }
         }
     }
-    float previewAngle = 0.f;
-
-    if (hasPreview) {previewAngle = bird::calculatePreviewAngle(
-            vehiclePoint, previewPoint);
+    // 阶段 4b：路障逆透视地平面距离标定 + 三阶贝塞尔黄障绕行规划 + TYPE=1 距离/有效位填充。
+    // 赛题规则：红/黄/绿路障均为半径 5 cm 圆形薄件平贴路面，通过 UndistInverseMapW/H 直接换算物理前向距离 (mm)。
+    if (options.enableObstacle && !result.obstacles.candidates.empty()) {
+        const cv::Point seedImg = result.seedFound
+            ? cv::Point((leftX >= 0 && rightX >= 0) ? (leftX + rightX) / 2
+                        : (leftX >= 0 ? std::min(result.mask.cols - 1, leftX + 20)
+                                      : std::max(0, rightX - 20)),
+                        seedY)
+            : cv::Point(-1, -1);
+        obstacle_nav::calibrateObstacles(result.obstacles, vehiclePoint, selectedCenter, roadHalfWidth,
+                                         {}, &result.blueMask, seedImg);
+        if (renderObstacles && !result.obstacles.overlay.empty()) {
+            for (const auto& d : result.obstacles.candidates) {
+                if (!d.distanceValid) continue;
+                const cv::Scalar col = d.color == obstacle::Color::Red ? cv::Scalar(0, 0, 255) :
+                    d.color == obstacle::Color::Yellow ? cv::Scalar(0, 220, 220) : cv::Scalar(0, 220, 0);
+                cv::putText(result.obstacles.overlay,
+                            cv::format("%.0fmm%s", d.forwardDistanceMm, d.stable ? "*" : ""),
+                            d.bbox.tl() + cv::Point(0, d.bbox.height + 15),
+                            cv::FONT_HERSHEY_SIMPLEX, 0.48, col, 1, cv::LINE_AA);
+            }
+        }
     }
-    control::PurePursuitResult pp;
+    if (options.enableObstacle && result.obstacles.hasPrimary &&
+        result.obstacles.primary.stable && result.obstacles.primary.onTrack) {
+        const auto& target = result.obstacles.primary;
+        const auto color = target.color == obstacle::Color::Green ? vision_link::Element::GreenObstacle :
+            target.color == obstacle::Color::Yellow ? vision_link::Element::YellowObstacle :
+            target.color == obstacle::Color::Red ? vision_link::Element::RedObstacle : vision_link::Element::None;
+        result.wireObservation.element = color;
+        result.wireObservation.confidence = vision_link::confidencePermille(target.confidence);
+        result.wireObservation.tagId = 255;
+        if (target.distanceValid) {
+            result.wireObservation.distanceMm = static_cast<std::uint16_t>(
+                std::clamp(std::lround(target.forwardDistanceMm), 0l, 65535l));
+            result.wireObservation.validMask |= vision_link::DistanceValid;
+        } else {
+            result.wireObservation.distanceMm = 0;
+            result.wireObservation.validMask &= static_cast<std::uint16_t>(~vision_link::DistanceValid);
+        }
+        // 黄色路障：构造三阶贝塞尔绕障车道；默认只叠加显示并保持直道航向供 F407 按距离绕障，
+        // 若显式启用 --yellow-bezier-steer 则提交到赛道 Frenet (s, l(s)) 虚拟绕障车道，
+        // 实时贴合当帧可见真实赛道法向，无陀螺也零航向漂移、黄障滚出底部视野也不消失！
+        if (target.color == obstacle::Color::Yellow &&
+            ringState == bird::RingState::None && state == bird::CrossState::None && gapFree) {
+            obstacle_nav::YellowBypassConfig yCfg;
+            if (options.ringSpeedMps > 1.0f) {
+                // 补偿高速（1.3~2.0 m/s）下图像+串口+舵机综合相位滞后，提前外切维持大安全裕量。
+                yCfg.clearFrontM = std::min(0.19f, yCfg.clearFrontM + (options.ringSpeedMps - 1.0f) * 0.11f);
+                yCfg.triggerMaxMm = std::min(1100.f, yCfg.triggerMaxMm + (options.ringSpeedMps - 1.0f) * 150.f);
+            }
+            if (options.yellowBezierSteer) {
+                frenetYellowBypass.commitOrSync(target, selectedCenter, now, yCfg,
+                                                &result.mask, &result.blueMask, roadHalfWidth);
+            } else {
+                result.yellowBypass = obstacle_nav::planYellowBypass(
+                    target, vehiclePoint, selectedCenter, yCfg,
+                    &result.mask, &result.blueMask, roadHalfWidth);
+            }
+        }
+    }
+    // 仅当显式开启 --yellow-bezier-steer 时，由赛道系 Frenet (s, l(s)) 虚拟绕障车道驱动 Pure Pursuit。
+    // 重要：鸟瞰坐标系不受 640x480 摄像头视野裁剪，即使绕障中线与预瞄点摆到摄像头左侧之外，
+    // 甚至双白边短暂全部滑出画面，仍由 SE(2) 刚体旋转+平移持续输出有效曲率，且不误报断路 Gap！
+    bool yellowBypassActive = false;
+    if (options.yellowBezierSteer &&
+        ringState == bird::RingState::None && state == bird::CrossState::None && gapFree &&
+        frenetYellowBypass.active()) {
+        const bool yellowVisibleNow = result.obstacles.hasPrimary &&
+            result.obstacles.primary.stable && result.obstacles.primary.onTrack &&
+            result.obstacles.primary.color == obstacle::Color::Yellow;
+        // 稳定性与防跳邻道核心：按“同侧优先→对侧备选→当前中线”依次尝试投影，
+        // 若首选边线跳到旁边并行邻道（stepAndProject 内 65px 邻道拦截拒收），自动切换对侧边线或落入 SE(2) 盲区回正！
+        const std::array<const std::vector<cv::Point2f>*, 3> roadCands = (frenetYellowBypass.side() < 0)
+            ? std::array<const std::vector<cv::Point2f>*, 3>{&centerL, selectedCenter, &centerR}
+            : std::array<const std::vector<cv::Point2f>*, 3>{&centerR, selectedCenter, &centerL};
+        bool projected = false;
+        for (const auto* cand : roadCands) {
+            if (cand == nullptr || cand->size() < 6) continue;
+            if (frenetYellowBypass.stepAndProject(cand, vehiclePoint, options.ringSpeedMps, options.frameDtSec,
+                                                  roadHalfWidth, now, result.yellowBypass)) {
+                projected = true;
+                break;
+            }
+        }
+        if (projected && result.yellowBypass.valid) {
+            cv::Point2f bezTarget;
+            const float yellowLookahead = std::min(lookahead, 145.f);
+            if (findEuclideanPreviewPoint(result.yellowBypass.bypassCenter, vehiclePoint, bezTarget, yellowLookahead)) {
+                auto bezPp = control::calculatePurePursuit(
+                    vehiclePoint, bezTarget, config::kMetersPerPixel, config::kWheelBaseMeters);
+                if (bezPp.valid) {
+                    // 限制绕障瞬间最大曲率到 ±4.0 1/m，避免过猛甩头（-148°）把车甩进并行邻道。
+                    if (std::abs(bezPp.curvature) > 4.0f) {
+                        bezPp.curvature = std::copysign(4.0f, bezPp.curvature);
+                        bezPp.steeringDegrees = std::atan(config::kWheelBaseMeters * bezPp.curvature) * 180.f /
+                                                static_cast<float>(CV_PI);
+                    }
+                    pp = bezPp;
+                    previewPoint = bezTarget;
+                    hasPreview = true;
+                    yellowBypassActive = true;
+                    frenetYellowBypass.setLastCurvature(bezPp.curvature);
+                    const bool leftBypass = result.yellowBypass.bypassSide < 0;
+                    selected = {&result.yellowBypass.bypassCenter,
+                                yellowVisibleNow
+                                    ? (leftBypass ? "YELLOW_BEZIER_LEFT" : "YELLOW_BEZIER_RIGHT")
+                                    : (leftBypass ? "YELLOW_BEZIER_VEDGE_L" : "YELLOW_BEZIER_VEDGE_R")};
+                    selectedCenter = selected.line;
+                    virtualYellowTrack.observeMeasured(virtual_edge::Kind::YellowBypass,
+                        result.yellowBypass.bypassSide,
+                        result.yellowBypass.leftVirtualEdge, result.yellowBypass.rightVirtualEdge,
+                        result.yellowBypass.bypassCenter, result.yellowBypass.obstacleBird, {},
+                        bezPp.curvature, now, 1);
+                    if (!yellowVisibleNow) {
+                        result.virtualEdge = {virtual_edge::Kind::YellowBypass, virtual_edge::Phase::Tracking,
+                                              result.yellowBypass.bypassSide, frenetYellowBypass.sCarM(), 0.f, 0};
+                    }
+                }
+            }
+        } else if (virtualYellowTrack.active() &&
+                   virtualYellowTrack.stepCoast(virtual_edge::Kind::YellowBypass, 0,
+                                                vehiclePoint, options.ringSpeedMps, options.frameDtSec,
+                                                1200.f, 0.95f, true, {}, {}, roadHalfWidth,
+                                                nullptr, nullptr, now)) {
+            // 即使车体深入赛道外蓝区导致双边白线全部滑出摄像头视野，仍按精确 SE(2)（含航向旋转）
+            // 推进摄像头外的虚拟绕障车道，并同步回写预测轨给 frenetYellowBypass 防止回归时错锁并行邻道！
+            const float effV = (std::isfinite(options.ringSpeedMps) && options.ringSpeedMps > 0.08f)
+                ? options.ringSpeedMps : 0.65f;
+            const float effDt = (options.frameDtSec > 0.f) ? options.frameDtSec : 0.017f;
+            frenetYellowBypass.advanceBlind(effV * effDt, now,
+                &virtualYellowTrack.center(), &virtualYellowTrack.left(), &virtualYellowTrack.right());
+            result.yellowBypass.valid = true;
+            result.yellowBypass.bypassSide = virtualYellowTrack.side();
+            result.yellowBypass.leftVirtualEdge = virtualYellowTrack.left();
+            result.yellowBypass.rightVirtualEdge = virtualYellowTrack.right();
+            result.yellowBypass.bypassCenter = virtualYellowTrack.center();
+            cv::Point2f bezTarget;
+            const float yellowLookahead = std::min(lookahead, 145.f);
+            if (findEuclideanPreviewPoint(virtualYellowTrack.center(), vehiclePoint, bezTarget, yellowLookahead)) {
+                auto bezPp = control::calculatePurePursuit(
+                    vehiclePoint, bezTarget, config::kMetersPerPixel, config::kWheelBaseMeters);
+                if (bezPp.valid) {
+                    if (std::abs(bezPp.curvature) > 4.0f) {
+                        bezPp.curvature = std::copysign(4.0f, bezPp.curvature);
+                        bezPp.steeringDegrees = std::atan(config::kWheelBaseMeters * bezPp.curvature) * 180.f /
+                                                static_cast<float>(CV_PI);
+                    }
+                    pp = bezPp;
+                    previewPoint = bezTarget;
+                    hasPreview = true;
+                    yellowBypassActive = true;
+                    virtualYellowTrack.setCurvature(bezPp.curvature);
+                    frenetYellowBypass.setLastCurvature(bezPp.curvature);
+                    selected = {&virtualYellowTrack.center(),
+                                virtualYellowTrack.side() < 0 ? "YELLOW_BEZIER_VEDGE_L" : "YELLOW_BEZIER_VEDGE_R"};
+                    selectedCenter = selected.line;
+                    result.virtualEdge = virtualYellowTrack.snapshot();
+                }
+            }
+        }
+    } else if (!options.yellowBezierSteer) {
+        if (virtualYellowTrack.active()) virtualYellowTrack.reset();
+        if (frenetYellowBypass.active()) frenetYellowBypass.reset();
+    }
+    if (options.enableZebra && options.mode == TrackMode::Hsv &&
+        ringState == bird::RingState::None && state == bird::CrossState::None && gapFree) {
+        result.zebra = zebraStabilizer.update(
+            zebra::detectFrame(img, sharedHsv, result.blueMask, vehiclePoint), stateDt);
+        if (result.zebra.confirmed && result.wireObservation.element == vision_link::Element::None) {
+            result.wireObservation.element = vision_link::Element::FinishCandidate;
+            result.wireObservation.confidence = vision_link::confidencePermille(result.zebra.confidence);
+            result.wireObservation.tagId = static_cast<std::uint8_t>(std::min(7, result.zebra.lapCount));
+            if (result.zebra.distanceValid) {
+                result.wireObservation.distanceMm = static_cast<std::uint16_t>(
+                    std::clamp(std::lround(result.zebra.forwardDistanceMm), 0l, 65535l));
+                result.wireObservation.validMask |= vision_link::DistanceValid;
+            }
+        }
+    }
+    if (options.obstacleTaskInputProvided && options.lap >= 1) {
+        obstacle_task::Input taskInput;
+        taskInput.lap = options.lap;
+        taskInput.ackEventId = options.obstacleAckEventId;
+        taskInput.ack = options.obstacleAck;
+        for (const auto& candidate : result.obstacles.candidates) {
+            if (candidate.stable && candidate.onTrack) taskInput.targets.push_back(candidate);
+        }
+        result.obstacleEvent = obstacleTaskMachine.update(taskInput);
+    } else {
+        result.obstacleEvent = obstacleTaskMachine.current();
+    }
 
-if (hasPreview) {
-    pp = control::calculatePurePursuit(vehiclePoint, previewPoint,
-        config::kMetersPerPixel, config::kWheelBaseMeters);
-}
+    const float previewAngle = hasPreview ? bird::calculatePreviewAngle(vehiclePoint, previewPoint) : 0.f;
+    const auto drawColoredCurve = [&](const std::vector<cv::Point2f>& edge, const cv::Scalar& color, int radius = 2) {
+        if (edge.empty()) return;
+        if (renderBird) bird::drawPoints(birdView, edge, color);
+        if (renderMaze) {
+            std::vector<cv::Point> imagePoints;
+            bird::transformBirdPointsToImage(edge, imagePoints);
+            imgviz::drawPoints(vis, imagePoints, color, radius);
+        }
+    };
+    const auto drawBirdMarker = [&](const cv::Point2f& pt, const cv::Scalar& color, int r = 6) {
+        if (!std::isfinite(pt.x) || !std::isfinite(pt.y)) return;
+        if (renderBird && pt.x >= 0 && pt.x < birdView.cols && pt.y >= 0 && pt.y < birdView.rows)
+            cv::circle(birdView, cv::Point(cvRound(pt.x), cvRound(pt.y)), r, color, 2);
+        if (renderMaze) {
+            const cv::Point imgPt = bird::transformBirdPointToImage(pt);
+            if (imgPt.x >= 0 && imgPt.x < vis.cols && imgPt.y >= 0 && imgPt.y < vis.rows)
+                cv::circle(vis, imgPt, r + 1, color, 2, cv::LINE_AA);
+        }
+    };
+    const auto drawRepairedEdge = [&](const std::vector<cv::Point2f>& edge) {
+        drawColoredCurve(edge, cv::Scalar(0, 165, 255), 2);
+    };
+    // 十字补线同步绘制到 bird 与 maze 双画面，并标记远端实测出口双上拐点（洋红圆圈）。
+    if (filled.left && (renderBird || renderMaze)) drawRepairedEdge(fillL);
+    if (filled.right && (renderBird || renderMaze)) drawRepairedEdge(fillR);
+    if (crossIcar.valid && (renderBird || renderMaze)) {
+        drawBirdMarker(crossIcar.upperL, cv::Scalar(255, 0, 255), 6);
+        drawBirdMarker(crossIcar.upperR, cv::Scalar(255, 0, 255), 6);
+    }
+    if (spurroadBridge.valid && usingRingTurn && (renderBird || renderMaze)) {
+        drawBirdMarker(spurroadBridge.corner, cv::Scalar(255, 255, 0), 7);
+    }
+    // 像图4一样把识别到的圆岛轮廓（翠绿）、切点、顶部外环弧线（青绿）及远端外角全部可视化。
+    if (activeIsland.valid && (renderBird || renderMaze)) {
+        drawColoredCurve(activeIsland.birdArc, cv::Scalar(0, 255, 80), 2);
+        drawBirdMarker(activeIsland.tangentPt, cv::Scalar(0, 255, 80), 6);
+    }
+    if (activeUpperOuter.valid && (renderBird || renderMaze)) {
+        drawColoredCurve(activeUpperOuter.birdArc, cv::Scalar(120, 255, 120), 2);
+        drawBirdMarker(activeUpperOuter.farCorner, cv::Scalar(0, 255, 255), 6);
+    }
+    if ((exitBridged || exitHeld) && (renderBird || renderMaze)) {
+        drawRepairedEdge(bird::resamplePoints(ringExitMemory.bridge.left, config::kSampleSpacing));
+        drawRepairedEdge(bird::resamplePoints(ringExitMemory.bridge.right, config::kSampleSpacing));
+    }
+    // 赛道系虚拟边线（SE(2) 推进中）以春绿色突出显示，方便现场/图传直观区分“实测边线”与“虚拟持续轨道”。
+    if (result.virtualEdge.phase == virtual_edge::Phase::Tracking && (renderBird || renderMaze)) {
+        const cv::Scalar vEdgeColor(80, 255, 140);
+        if (result.virtualEdge.kind == virtual_edge::Kind::Cross) {
+            drawColoredCurve(virtualCrossTrack.left(), vEdgeColor, 2);
+            drawColoredCurve(virtualCrossTrack.right(), vEdgeColor, 2);
+        } else if (result.virtualEdge.kind == virtual_edge::Kind::RingIn) {
+            drawColoredCurve(virtualRingInTrack.left(), vEdgeColor, 2);
+            drawColoredCurve(virtualRingInTrack.right(), vEdgeColor, 2);
+            drawColoredCurve(virtualRingInTrack.center(), cv::Scalar(180, 255, 80), 2);
+        } else if (result.virtualEdge.kind == virtual_edge::Kind::RingOut) {
+            drawColoredCurve(virtualRingOutTrack.left(), vEdgeColor, 2);
+            drawColoredCurve(virtualRingOutTrack.right(), vEdgeColor, 2);
+            drawColoredCurve(virtualRingOutTrack.center(), cv::Scalar(180, 255, 80), 2);
+        } else if (result.virtualEdge.kind == virtual_edge::Kind::YellowBypass) {
+            drawColoredCurve(virtualYellowTrack.center(), vEdgeColor, 2);
+        }
+    }
+    // 严格单源可视化：只绘制本帧真正驱动紫线（selectedCenter）的补边，杜绝“画了补线但紫线没跟随”的假象！
+    if (selectedCenter == &forcedExitSeal.center && !forcedExitSeal.edge.empty() && (renderBird || renderMaze)) {
+        drawRepairedEdge(forcedExitSeal.edge);
+    }
+    if (usingRingTurn) drawRepairedEdge(ringTurn.edge);
+    else if (ringEstimated && !exitHeld && !exitVirtualTracked) drawRepairedEdge(ringInContinuity.lastBridge());
+    if (approachingRing && (renderBird || renderMaze)) {
+        if (selectedCenter == &mouthSeal.center && !mouthSeal.edge.empty()) {
+            drawRepairedEdge(mouthSeal.edge);
+        } else if (selectedCenter == &forcedApproachSeal.center && !forcedApproachSeal.edge.empty()) {
+            drawRepairedEdge(forcedApproachSeal.edge);
+        } else if (selectedCenter == &islandGuide.center && islandGuide.valid) {
+            if (!islandGuide.sealEdge.empty()) drawRepairedEdge(islandGuide.sealEdge);
+            drawRepairedEdge(islandGuide.outerEdge);
+        }
+    }
+    // 路障鸟瞰位置（半径 5 cm ≈ 21 px）与黄色路障虚拟绕障车道可视化：
+    // 仅当 yellowBypassActive==true（即紫线 selectedCenter 真正跟随绕障轨道）时才绘制春绿色虚拟车道边界，
+    // 且不再额外叠加一条脱节的黄色虚线（紫线本身就是激活的绕障中线！）；未开 --yellow-bezier-steer 时只标黄框测距，不画假轨迹。
+    if (options.enableObstacle && (renderBird || renderMaze)) {
+        constexpr int kDiscRadiusPx = 21; // 5 cm / 2.34375 mm/px
+        for (const auto& d : result.obstacles.candidates) {
+            if (!d.distanceValid) continue;
+            const cv::Scalar col = d.color == obstacle::Color::Red ? cv::Scalar(40, 40, 255) :
+                d.color == obstacle::Color::Yellow ? cv::Scalar(0, 230, 255) : cv::Scalar(40, 230, 40);
+            if (renderBird && d.birdCenter.x >= 0 && d.birdCenter.x < birdView.cols &&
+                d.birdCenter.y >= 0 && d.birdCenter.y < birdView.rows) {
+                const cv::Point cPt(cvRound(d.birdCenter.x), cvRound(d.birdCenter.y));
+                cv::circle(birdView, cPt, kDiscRadiusPx, col, d.stable ? 2 : 1, cv::LINE_AA);
+                cv::putText(birdView, cv::format("%s %.0fmm", obstacle::colorName(d.color), d.forwardDistanceMm),
+                            cPt + cv::Point(kDiscRadiusPx + 4, 4),
+                            cv::FONT_HERSHEY_SIMPLEX, 0.45, col, 1, cv::LINE_AA);
+            }
+            if (renderMaze) {
+                cv::rectangle(vis, d.bbox, col, d.stable ? 2 : 1, cv::LINE_AA);
+                cv::putText(vis, cv::format("%s %.0fmm", obstacle::colorName(d.color), d.forwardDistanceMm),
+                            d.bbox.tl() + cv::Point(0, -6),
+                            cv::FONT_HERSHEY_SIMPLEX, 0.5, col, 2, cv::LINE_AA);
+            }
+        }
+        if (yellowBypassActive && result.yellowBypass.valid) {
+            if (!result.yellowBypass.leftVirtualEdge.empty())
+                drawColoredCurve(result.yellowBypass.leftVirtualEdge, cv::Scalar(80, 255, 140), 2);
+            if (!result.yellowBypass.rightVirtualEdge.empty())
+                drawColoredCurve(result.yellowBypass.rightVirtualEdge, cv::Scalar(80, 255, 140), 2);
+        }
+    }
     // 阶段 5：把左右推算中线、选用中线、预瞄点和状态画在鸟瞰图上，
     // 并把当前帧结果封装返回给离线日志或上层调用者。
     if (renderBird) {
-    // 单边调试线用青色边线 + 品红中线，和正式选中的白色中线区分开。
-    bird::drawPoints(birdView, debugSample, cv::Scalar(0, 255, 255));
-    bird::drawPoints(birdView, debugCenter, cv::Scalar(255, 0, 255));
-    if (result.singleEdge && selectedCenter != nullptr)
-        bird::drawPoints(birdView, *selectedCenter, cv::Scalar(255, 0, 255));
-    if (hasDebugPreview)
-        cv::circle(birdView, cv::Point(cvRound(debugPreview.x), cvRound(debugPreview.y)),
-                   6, cv::Scalar(0, 255, 255), cv::FILLED);
+    // 单边调试线用青色边线 + 品红中线，和正式选中的白色中线区分开；黄障绕行激活时隐藏以免干扰视线。
+    if (!yellowBypassActive) {
+        bird::drawPoints(birdView, debugSample, cv::Scalar(0, 255, 255));
+        bird::drawPoints(birdView, debugCenter, cv::Scalar(255, 0, 255));
+        if (result.singleEdge && selectedCenter != nullptr)
+            bird::drawPoints(birdView, *selectedCenter, cv::Scalar(255, 0, 255));
+        if (hasDebugPreview)
+            cv::circle(birdView, cv::Point(cvRound(debugPreview.x), cvRound(debugPreview.y)),
+                       6, cv::Scalar(0, 255, 255), cv::FILLED);
+    }
     debug_draw::drawCenterLines(birdView,centerL,centerR);
     if (selectedCenter != nullptr) {
         bird::drawPoints(birdView, *selectedCenter,cv::Scalar(255, 255, 255));
@@ -650,44 +2849,92 @@ if (hasPreview) {
     // 曲率上报：普通赛道默认发布；环岛/十字等元素阶段默认**不**发布（保守策略），
     // 现场要测元素曲率时用 --publish-elements 手动打开。断路盲走期间一律不发布。
     // 单边帧沿用 estimated(bit4) 语义，仍需 --single-edge-send 才真正上线。
-    const bool ordinaryTrack = state == bird::CrossState::None && !crossSignal && !crossFilled &&
+    const bool ordinaryTrack = state == bird::CrossState::None && !anyCrossSignal && !crossFilled &&
         ringState == bird::RingState::None && !leftRingBegin && !rightRingBegin &&
         result.gap.phase == task::GapPhase::Disabled;
-    const bool elementRoute = state != bird::CrossState::None || crossSignal || crossFilled ||
+    const bool elementRoute = state != bird::CrossState::None || anyCrossSignal || crossFilled ||
         ringState != bird::RingState::None || leftRingBegin || rightRingBegin;
     const bool publishRoute = result.gap.phase == task::GapPhase::Disabled &&
-        (ordinaryTrack || (options.curvature.publishElements && elementRoute));
+        (ordinaryTrack || driftRecoveryActive || (options.curvature.publishElements && elementRoute));
     // 单边帧默认按估计值(bit4)发送；--single-edge-trusted 时改按实测语义发送。
-    const bool estimated = result.singleEdge && !options.singleEdgeTrusted;
-    const bool published = vision_link::mapCurvature(
-        pp, result.seedFound, hasPreview, publishRoute,
+    // 重要：当 yellowBypassActive==true 时，即便车体深入赛道外蓝区导致双白边短暂出画（seedFound=false），
+    // 仍以鸟瞰系摄像头外虚拟轨道的实测曲率继续发车，并屏蔽断路 Gap 误报！
+    const bool estimated = ringEstimated || (result.singleEdge && !options.singleEdgeTrusted && !yellowBypassActive);
+    const bool publishedCurvature = vision_link::mapCurvature(
+        pp, result.seedFound || ringEstimated || crossFarBridged || yellowBypassActive || driftRecoveryActive,
+        hasPreview || ringEstimated || yellowBypassActive || driftRecoveryActive, publishRoute,
         options.curvature, result.wireObservation, estimated);
+    if (selectedCenter != nullptr && selectedCenter->size() >= 4) {
+        result.roadPose = bird::calculateRoadPoseError(*selectedCenter, vehiclePoint, config::kMetersPerPixel);
+        bool trackKappaOk = false;
+        const float signedTrackKappaPx = bird::estimateSignedPathCurvaturePx(*selectedCenter, 0, 6, 20, &trackKappaOk);
+        if (trackKappaOk && config::kMetersPerPixel > 0.f) {
+            const float invM = signedTrackKappaPx / config::kMetersPerPixel;
+            if (std::isfinite(invM)) {
+                result.trackCurvatureInvM = invM;
+                result.trackCurvatureValid = true;
+            }
+        }
+    }
     vision_link::mapRoadPose(
         result.roadPose.valid, result.roadPose.lateralMeters, result.roadPose.headingRad,
         result.trackCurvatureInvM, result.trackCurvatureValid,
-        published, result.singleEdge, options.curvature, result.wireObservation);
+        publishedCurvature, estimated, options.curvature, result.wireObservation);
+    if (ordinaryTrack && !yellowBypassActive && !driftRecoveryActive && !result.seedFound && !result.blueMask.empty()) {
+        // 车前中央区域大面积露出蓝底时报告断路，远端白路留给控制端接回。
+        const cv::Rect nearRoad(result.blueMask.cols * 15 / 100, result.blueMask.rows / 2,
+                                result.blueMask.cols * 70 / 100, result.blueMask.rows * 45 / 100);
+        const double area = nearRoad.area();
+        if (cv::countNonZero(result.blueMask(nearRoad)) >= 0.55 * area &&
+            cv::countNonZero(result.mask(nearRoad)) <= 0.15 * area) {
+            result.wireObservation = {};
+            result.wireObservation.element = vision_link::Element::Gap;
+            result.wireObservation.confidence = 900;
+        }
+    }
 
     // maze画面叠加选中中线及本帧曲率、十字状态与环岛状态。
     if (renderMaze) {
-        // 单边调试：无论是否参与控制都画出该侧边线、内推中线和预瞄点。
-        imgviz::drawPoints(vis, debugLeft, cv::Scalar(0, 255, 255), 2);
-        imgviz::drawPoints(vis, debugRight, cv::Scalar(0, 255, 255), 2);
-        if (!debugCenter.empty()) {
-            std::vector<cv::Point> debugCenterImage;
-            bird::transformBirdPointsToImage(debugCenter, debugCenterImage);
-            imgviz::drawPoints(vis, debugCenterImage, cv::Scalar(255, 0, 255), 2);
-        }
-        if (hasDebugPreview) {
-            const auto debugImage = bird::transformBirdPointToImage(debugPreview);
-            cv::circle(vis, debugImage, 6, cv::Scalar(0, 255, 255), 2);
+        // 单边调试：仅在未由黄障绕行接管时叠加，防止在绕障画面里画出一条穿盘的杂散紫色点线。
+        if (!yellowBypassActive) {
+            imgviz::drawPoints(vis, debugLeft, cv::Scalar(0, 255, 255), 2);
+            imgviz::drawPoints(vis, debugRight, cv::Scalar(0, 255, 255), 2);
+            if (!debugCenter.empty()) {
+                std::vector<cv::Point> debugCenterImage;
+                bird::transformBirdPointsToImage(debugCenter, debugCenterImage);
+                imgviz::drawPoints(vis, debugCenterImage, cv::Scalar(255, 0, 255), 2);
+            }
+            if (hasDebugPreview) {
+                const auto debugImage = bird::transformBirdPointToImage(debugPreview);
+                cv::circle(vis, debugImage, 6, cv::Scalar(0, 255, 255), 2);
+            }
         }
         std::vector<cv::Point> selectedCenterImage;
         if (selectedCenter != nullptr) bird::transformBirdPointsToImage(*selectedCenter, selectedCenterImage);
         // 复用 Pure Pursuit 的目标点，反查失败时绘图函数会跳过标记。
         const auto previewImage = hasPreview && pp.valid ? bird::transformBirdPointToImage(previewPoint)
                                                          : cv::Point(-1, -1);
+        if (result.zebra.rawDetected && result.zebra.roi.width > 0) {
+            const cv::Scalar zCol = result.zebra.confirmed ? cv::Scalar(0, 255, 255) : cv::Scalar(200, 220, 120);
+            cv::rectangle(vis, result.zebra.roi, zCol, result.zebra.confirmed ? 2 : 1, cv::LINE_AA);
+            cv::putText(vis,
+                        cv::format("ZEBRA%s LAP#%d %.0fmm (%d bars)",
+                                   result.zebra.confirmed ? " [OK]" : "",
+                                   result.zebra.lapCount,
+                                   result.zebra.forwardDistanceMm,
+                                   result.zebra.maxBarsInRow),
+                        cv::Point(std::max(8, result.zebra.roi.x), std::max(24, result.zebra.roi.y - 8)),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.55, zCol, 2, cv::LINE_AA);
+        }
         debug_draw::drawMazeStatus(vis, state, ringState, pp, hasPreview, selectedCenterImage, previewImage,
-                                   &result.wireObservation);
+                                   &result.wireObservation, selected.side,
+                                   result.virtualEdge.phase == virtual_edge::Phase::Tracking
+                                       ? cv::format("%s s=%.2fm res=%.1fpx",
+                                                    virtual_edge::kindName(result.virtualEdge.kind),
+                                                    result.virtualEdge.traveledM,
+                                                    result.virtualEdge.lateralResidualPx)
+                                       : std::string(),
+                                   hasPreview && pp.valid ? (previewPoint - vehiclePoint) : cv::Point2f(0.f, 0.f));
     }
     // 只向当前有订阅的调试窗口发送图像；没有请求时不编码 JPEG。
     if (renderMaze) remote.imshow("maze", vis);
@@ -695,6 +2942,37 @@ if (hasPreview) {
     if (remote.wants("mask") && !result.mask.empty()) remote.imshow("mask", result.mask);
     if (remote.wants("blue") && !result.blueMask.empty()) remote.imshow("blue", result.blueMask);
     if (saveBirdImage && renderBird) cv::imwrite("out_bird.png", birdView);
+    // 远端 0.65~0.95m 曲率前瞻与物理侧向附着速度建议（供实车 F407 与高速闭环仿真提前制动入弯/过斑马线/绕障）。
+    float peakK = (pp.valid && std::isfinite(pp.curvature)) ? std::abs(pp.curvature) : 0.f;
+    if (selectedCenter != nullptr && selectedCenter->size() >= 6) {
+        for (float extraFar : {90.f, 165.f}) {
+            cv::Point2f farPt;
+            if (bird::findPreviewPoint(*selectedCenter, vehiclePoint, farPt, options.lookaheadPx + extraFar)) {
+                const auto farPp = control::calculatePurePursuit(vehiclePoint, farPt,
+                    config::kMetersPerPixel, config::kWheelBaseMeters);
+                if (farPp.valid && std::isfinite(farPp.curvature)) {
+                    peakK = std::max(peakK, std::abs(farPp.curvature));
+                }
+            }
+        }
+    }
+    result.farCurvature = peakK;
+    // 基于轮胎侧向附着极限 a_y_safe = 4.2 m/s^2 的弯道目标车速：直道 2.50 m/s，R=0.5m 急弯/环岛自动降至 ~1.45 m/s。
+    float recV = std::min(2.50f, std::sqrt(4.20f / std::max(0.25f, peakK)));
+    if (ringState != bird::RingState::None || leftRingBegin || rightRingBegin) recV = std::min(recV, 1.48f);
+    if (yellowBypassActive || (result.obstacles.hasPrimary && result.obstacles.primary.stable &&
+                               result.obstacles.primary.color == obstacle::Color::Yellow &&
+                               result.obstacles.primary.forwardDistanceMm < 1050.f)) {
+        recV = std::min(recV, 1.50f);
+    }
+    if (result.zebra.earlyDecel || result.zebra.confirmed) {
+        recV = std::min(recV, 1.05f);
+    }
+    if (driftRecoveryActive || result.singleEdge) {
+        recV = std::min(recV, 1.45f);
+    }
+    result.recommendedSpeedMps = std::clamp(recV, 0.85f, 2.50f);
+
     result.previewFound = hasPreview;
     result.leftPoints = sampleL.size(); result.rightPoints = sampleR.size();
     result.cross = state; result.ring = ringState;

@@ -27,6 +27,104 @@ static void openloop(Car_Core *c, unsigned wheel, int pwm)
 }
 static void ticks(Car_Core *c, int n, int l, int r)
 { int i; for(i=0;i<n;i++) Car_Tick(c,l,r); }
+static void feed_text(Car_Core *c, const char *s)
+{
+    while(*s) Car_FeedByte(c, (unsigned char)*s++);
+}
+
+/* 手机 ASCII 文本指令与自动行驶期急停回归测试。 */
+static void test_phone_bluetooth_stop_and_text(void)
+{
+    Car_Core c;
+    const float ref[2] = {200.0f, 200.0f};
+    unsigned i;
+
+    Car_Init(&c);
+#if BOARD_BT_DEFAULT_TEXT
+    assert(c.bt_telem_mode == BT_TELEM_TEXT);
+#else
+    assert(c.bt_telem_mode == BT_TELEM_BINARY);
+#endif
+
+    /* 自动行驶中收到无换行的 "STOP"：立即停车、清运动模式并请求菜单撤防。 */
+    assert(Car_StartRace(&c));
+    Car_RaceDirect(&c, 220.0f, 300.0f, ref);
+    Car_Tick(&c, 8, 8);
+    assert(c.state == CAR_RUN && c.motion == CAR_MOTION_RACE);
+    feed_text(&c, "STOP");
+    assert(c.state == CAR_STOP && c.motion == CAR_MOTION_IDLE);
+    assert(c.output[0] == 0.0f && c.output[1] == 0.0f);
+    assert(c.bt_stop_req == 1U && (c.bt_text_event & BT_EVT_STOP));
+    assert(c.bt_telem_mode == BT_TELEM_TEXT);
+
+    /* 小写 "stop\r\n"、"s\n"、"0\r\n" 均可在 CAR_MOTION_RACE 下停车。 */
+    c.bt_stop_req = 0U; c.bt_text_event = 0U;
+    assert(Car_StartRace(&c));
+    feed_text(&c, "stop\r\n");
+    assert(c.state == CAR_STOP && c.motion == CAR_MOTION_IDLE && c.bt_stop_req == 1U);
+
+    c.bt_stop_req = 0U; c.bt_text_event = 0U;
+    assert(Car_StartRace(&c));
+    feed_text(&c, "s\n");
+    assert(c.state == CAR_STOP && c.motion == CAR_MOTION_IDLE && c.bt_stop_req == 1U);
+
+    c.bt_stop_req = 0U; c.bt_text_event = 0U;
+    assert(Car_StartRace(&c));
+    feed_text(&c, "0\r\n");
+    assert(c.state == CAR_STOP && c.motion == CAR_MOTION_IDLE && c.bt_stop_req == 1U);
+
+    /* 二进制 BT_CMD_STOP 在 CAR_MOTION_RACE 下允许急停，且切回 PC 二进制遥测；HEARTBEAT/WHEELS 仍拒绝。 */
+    c.bt_stop_req = 0U; c.bt_text_event = 0U;
+    assert(Car_StartRace(&c));
+    command(&c, BT_CMD_HEARTBEAT, 0, 0);
+    assert(c.result == 1U && c.state == CAR_RUN && c.motion == CAR_MOTION_RACE);
+    wheels(&c, 80, 80);
+    assert(c.result == 1U && c.state == CAR_RUN && c.motion == CAR_MOTION_RACE);
+    command(&c, BT_CMD_STOP, 0, 0);
+    assert(c.result == 0U && c.state == CAR_STOP && c.motion == CAR_MOTION_IDLE);
+    assert(c.bt_stop_req == 1U && c.bt_telem_mode == BT_TELEM_BINARY);
+
+    /* STAT / ? / OFF / ON / BIN / HELP 文本控制开关与应答事件。 */
+    c.bt_text_event = 0U;
+    feed_text(&c, "STAT\r\n");
+    assert(c.bt_telem_mode == BT_TELEM_TEXT && (c.bt_text_event & BT_EVT_STATUS));
+    c.bt_text_event = 0U;
+    feed_text(&c, "?\n");
+    assert(c.bt_text_event & BT_EVT_STATUS);
+    c.bt_text_event = 0U;
+    feed_text(&c, "OFF\r\n");
+    assert(c.bt_telem_mode == BT_TELEM_TEXT_MUTE && (c.bt_text_event & BT_EVT_TEXT_OFF));
+    c.bt_text_event = 0U;
+    feed_text(&c, "ON\r\n");
+    assert(c.bt_telem_mode == BT_TELEM_TEXT && (c.bt_text_event & (BT_EVT_TEXT_ON | BT_EVT_STATUS)));
+    c.bt_text_event = 0U;
+    feed_text(&c, "BIN\r\n");
+    assert(c.bt_telem_mode == BT_TELEM_BINARY && c.bt_text_event == 0U);
+    feed_text(&c, "HELP\r\n");
+    assert(c.bt_telem_mode == BT_TELEM_TEXT && (c.bt_text_event & BT_EVT_HELP));
+
+    /* 二进制负载恰好包含 ASCII 'S','T','O','P' (0x53 0x54 0x4F 0x50) 时，绝不能触发文本停车。 */
+    Car_Init(&c);
+    command(&c, BT_CMD_ARM, 0, 0);
+    {
+        unsigned char stop_bytes[4] = {'S', 'T', 'O', 'P'};
+        command(&c, BT_CMD_WHEELS, stop_bytes, 4);
+    }
+    assert(c.result == 0U && c.state == CAR_RUN && c.bt_stop_req == 0U);
+    assert(c.target[0] == BOARD_RPM_LIMIT && c.target[1] == BOARD_RPM_LIMIT);
+
+    /* 半截 ASCII 命令 "ST" 超时清除后，后续 "OP\r\n" 不得拼成 "STOP"。 */
+    Car_Init(&c);
+    assert(Car_StartRace(&c));
+    feed_text(&c, "ST");
+    for (i = 0U; i < (BT_TEXT_TIMEOUT_MS / BOARD_PERIOD_MS) + 2U; ++i)
+    {
+        Car_RaceDirect(&c, 200.0f, 0.0f, ref);
+        Car_Tick(&c, 8, 8);
+    }
+    feed_text(&c, "OP\r\n");
+    assert(c.state == CAR_RUN && c.motion == CAR_MOTION_RACE && c.bt_stop_req == 0U);
+}
 
 /* 命令 10：网页自动发车预备；手动 ARM/WHEELS/STOP 都应取消。 */
 static void test_auto_launch_command(void)
@@ -296,6 +394,7 @@ int main(void)
     test_auto_launch_command();
     test_yaw_command();
     test_decoupled_avg_speed_and_turn_pwm();
+    test_phone_bluetooth_stop_and_text();
     { const unsigned char *p=(const unsigned char *)"123456789"; unsigned char crc=0;
       while(*p) { crc=Car_Crc8(crc,*p++); }
       assert(crc==0xf4); }

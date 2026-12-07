@@ -101,6 +101,7 @@ enum {
     NAV_ITEM_CURVE_SLOW,      /* 急弯降速开关 (0=恒速, 1=降速) */
     NAV_ITEM_MIN_V,           /* 弯道最低速 (0.20..0.95 m/s) */
     NAV_ITEM_ERR_SLOW,        /* 降速惩罚倍率 (0%/30%/60%/100%) */
+    NAV_ITEM_PURE_STANLEY,    /* 纯斯坦利开关 (1=屏蔽曲率,仅用横偏+航向角) */
     NAV_ITEM_SAVE,            /* 保存参数到Flash */
     NAV_ITEM_COUNT
 };
@@ -182,6 +183,7 @@ typedef struct {
     MenuState menu;
     StartCondition start;
     uint8_t state, fault, motion, lap, phase, fresh, degraded; /* 整车/赛段/视觉状态 */
+    uint8_t zebra_active, obs_approach, bypass_stage;          /* 斑马线减速/路障预减速/绕障子阶段 */
     uint8_t fault_derate;                                      /* 1=当前处于故障降额（参考轮速 90%） */
     uint8_t imu_present, gyro_ok;                              /* 陀螺在位/数据新鲜 */
     uint16_t samples;                                          /* 零偏标定已采样本数 */

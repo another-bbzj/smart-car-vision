@@ -175,6 +175,11 @@ void Car_Init(Car_Core *c)
     unsigned i;
 
     memset(c, 0, sizeof(*c));
+#if BOARD_BT_DEFAULT_TEXT
+    c->bt_telem_mode = BT_TELEM_TEXT;
+#else
+    c->bt_telem_mode = BT_TELEM_BINARY;
+#endif
 
     for (i = 0; i < 2U; i++)
     {
@@ -265,6 +270,8 @@ void Car_LocalStop(Car_Core *c)
     c->state = CAR_STOP;
     c->fault = 0U;
     c->parse_state = 0U;
+    c->text_len = 0U;
+    c->text_us = 0U;
     memset(c->fault_hold, 0, sizeof(c->fault_hold));
     c->fault_derate_us = 0U;
     c->motion = CAR_MOTION_IDLE;
@@ -512,6 +519,13 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
         (c->frame_us += dt_us) >= BT_FRAME_TIMEOUT_MS * 1000U)
     {
         c->parse_state = 0U;
+    }
+
+    if (c->text_len &&
+        (c->text_us += dt_us) >= BT_TEXT_TIMEOUT_MS * 1000U)
+    {
+        c->text_len = 0U;
+        c->text_us = 0U;
     }
 
     if (c->state == CAR_RUN &&

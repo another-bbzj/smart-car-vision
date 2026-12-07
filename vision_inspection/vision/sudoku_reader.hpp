@@ -41,23 +41,36 @@ public:
 
     // 单块确认状态机：usable 表示本帧该块定位成功且九格都已识别。
     // 连续 confirmationFrames 帧格值完全一致才返回刚确认的块；
-    // 已确认的同一结果不会重复返回，格值变化后需要重新确认。
+    // 重要：小车在直道上依次驶过 4 块数独时，旧块滚出画面（usable=false）只清零当次连续计数，
+    // 绝不擦除已确认锁存的 latchedCells_，这样跑完 4 块后 confirmedBoard() 即可拼出完整 6×6 求解！
     std::optional<ConfirmedTile> observe(int index, bool usable, const Grid3& cells) {
         if (index < 0 || index > 3) return std::nullopt;
-        auto& state = states_[static_cast<std::size_t>(index)];
-        if (!usable) { state = State{}; return std::nullopt; }
+        const auto slot = static_cast<std::size_t>(index);
+        auto& state = states_[slot];
+        if (!usable) {
+            state.localized = false;
+            state.recognizedAll = false;
+            state.streak = 0;
+            state.haveLast = false;
+            state.cells.fill(0);
+            state.recognized.fill(false);
+            state.confidence = 0;
+            return std::nullopt;
+        }
         if (!state.haveLast || state.last != cells) {
             state.last = cells;
             state.haveLast = true;
             state.streak = 1;
-            state.reported = false;
-            state.confirmed = false; // 内容变了，旧确认作废
+            state.reported = (latchedConfirmed_[slot] && latchedCells_[slot] == cells);
+            state.confirmed = state.reported;
         } else if (state.streak < confirmationFrames_) {
             ++state.streak;
         }
         if (!state.reported && state.streak >= confirmationFrames_) {
             state.reported = true;
             state.confirmed = true;
+            latchedConfirmed_[slot] = true;
+            latchedCells_[slot] = cells;
             return ConfirmedTile{static_cast<std::uint8_t>(index), cells};
         }
         return std::nullopt;
@@ -84,13 +97,14 @@ public:
             const bool hasA = std::find(markers.ids.begin(), markers.ids.end(), tagA) != markers.ids.end();
             const bool hasB = std::find(markers.ids.begin(), markers.ids.end(), tagB) != markers.ids.end();
             const bool located = hasA && hasB && locateTile(bgr, markers, index, tile, c);
-            const bool usable = located && recognizeGridWith(tile, c);
+            const bool recOk = located && recognizeGridWith(tile, c);
+            const bool usable = recOk && validTileRowsCols(tile.cells);
             // 先取一份定位失败前的上下文，避免 observe 清零后丢失原因。
             std::string reason;
             if (!hasA && !hasB) reason = "tags " + std::to_string(tagA) + "/" + std::to_string(tagB) + " absent";
             else if (!hasA || !hasB) reason = "missing tag " + std::to_string(hasA ? tagB : tagA);
             else if (!located) reason = quadRejectReason(markers, tagA, tagB);
-            else if (!usable) {
+            else if (!recOk) {
                 // 无格线的板子上如果误报检测到网格，切格必然偏，这里直接暴露出来。
                 std::ostringstream text;
                 text << "grid not recognized";
@@ -98,16 +112,76 @@ public:
                                          << ' ' << tile.gridRect.width << 'x' << tile.gridRect.height;
                 else text << " grid=0 (thirds)";
                 reason = text.str();
+            } else if (!usable) {
+                reason = "duplicate digit in row/col";
             }
             const auto done = observe(index, usable, tile.cells);
+            // 高速运动模糊逐格加权概率融合：即使单帧某 1~2 格因快门拖影未达标（recOk=false），
+            // 其余清晰格仍按置信度跨帧投票累积；只要全部 9 格各自达到多帧共识且满足行列不重复，即刻锁存！
+            std::optional<ConfirmedTile> fusedDone;
+            const auto slotIdx = static_cast<std::size_t>(index);
+            if (located) {
+                tileMissedFrames_[slotIdx] = 0;
+                ++voteFrames_[slotIdx];
+                for (int k = 0; k < 9; ++k) {
+                    const auto ks = static_cast<std::size_t>(k);
+                    if (tile.recognized[ks] && tile.cells[ks] <= 6) {
+                        const std::uint8_t d = tile.cells[ks];
+                        const double w = std::max(0.45, tile.cellConfidence[ks]);
+                        cellVotes_[slotIdx][ks][d] += w;
+                        ++cellHits_[slotIdx][ks][d];
+                    } else if (tile.softCells[ks] <= 6 && tile.softConfidence[ks] >= 0.38) {
+                        // 强模糊帧单帧概率 0.38..0.55 时按半权累积软投票，跨 4+ 帧贝叶斯收敛
+                        const std::uint8_t d = tile.softCells[ks];
+                        cellVotes_[slotIdx][ks][d] += tile.softConfidence[ks] * 0.55;
+                        ++cellHits_[slotIdx][ks][d];
+                    }
+                }
+                if (!done && !latchedConfirmed_[slotIdx] && voteFrames_[slotIdx] >= confirmationFrames_) {
+                    Grid3 fused{};
+                    bool allSolid = true;
+                    const double marginRatio = (voteFrames_[slotIdx] >= 5) ? 1.30 : 1.55;
+                    for (int k = 0; k < 9; ++k) {
+                        const auto ks = static_cast<std::size_t>(k);
+                        int bestD = -1;
+                        double bestW = 0.0, secondW = 0.0;
+                        int bestH = 0;
+                        for (int d = 0; d <= 6; ++d) {
+                            const double w = cellVotes_[slotIdx][ks][static_cast<std::size_t>(d)];
+                            if (w > bestW) { secondW = bestW; bestW = w; bestD = d; bestH = cellHits_[slotIdx][ks][static_cast<std::size_t>(d)]; }
+                            else if (w > secondW) { secondW = w; }
+                        }
+                        const bool hitOk = (bestH >= confirmationFrames_ && bestW >= 0.70);
+                        const bool strongSingle = (bestH >= 1 && bestW >= 0.88 && secondW < 0.15 && voteFrames_[slotIdx] >= std::max(2, confirmationFrames_));
+                        if (bestD < 0 || (!hitOk && !strongSingle) || bestW < secondW * marginRatio) {
+                            allSolid = false;
+                            break;
+                        }
+                        fused[ks] = static_cast<std::uint8_t>(bestD);
+                    }
+                    if (allSolid && validTileRowsCols(fused)) {
+                        latchedConfirmed_[slotIdx] = true;
+                        latchedCells_[slotIdx] = fused;
+                        states_[slotIdx].confirmed = true;
+                        states_[slotIdx].reported = true;
+                        fusedDone = ConfirmedTile{static_cast<std::uint8_t>(index), fused};
+                    }
+                }
+            } else {
+                if (++tileMissedFrames_[slotIdx] >= 12) {
+                    voteFrames_[slotIdx] = 0;
+                    for (auto& arr : cellVotes_[slotIdx]) arr.fill(0.0);
+                    for (auto& arr : cellHits_[slotIdx]) arr.fill(0);
+                }
+            }
             // 记录本帧可见状态，供终端打印；必须在 observe 之后写，避免被清零覆盖。
-            auto& state = states_[static_cast<std::size_t>(index)];
+            auto& state = states_[slotIdx];
             state.localized = located;
-            state.recognizedAll = usable;
-            state.cells = tile.cells;
+            state.recognizedAll = usable || fusedDone.has_value();
+            state.cells = fusedDone ? fusedDone->cells : tile.cells;
             state.recognized = tile.recognized;
             state.confidence = tile.confidence;
-            state.reason = reason;
+            state.reason = fusedDone ? "fused multi-frame match" : reason;
             // 一次性几何快照：打印两张 Tag 的中心与重建出的四边形，
             // 用于从数值上判断标签是对角还是同边摆放。
             static bool dumpedGeometry = false;
@@ -127,6 +201,7 @@ public:
                 std::cerr << '\n';
             }
             if (done) confirmed.push_back(*done);
+            else if (fusedDone) confirmed.push_back(*fusedDone);
             // 首次定位成功的块存一份诊断图：矫正整块、九格原图、九格归一化字形。
             if (located && !dumpDir_.empty() && !dumped_[static_cast<std::size_t>(index)]) {
                 dumped_[static_cast<std::size_t>(index)] = true;
@@ -152,10 +227,31 @@ public:
     }
 
     // 清空确认与显示状态；换会话或开始新一轮时调用。
-    void reset() { for (auto& state : states_) state = State{}; }
+    void reset() {
+        for (auto& state : states_) state = State{};
+        latchedConfirmed_.fill(false);
+        for (auto& c : latchedCells_) c.fill(0);
+        voteFrames_.fill(0);
+        tileMissedFrames_.fill(0);
+        for (auto& t : cellVotes_) for (auto& cell : t) cell.fill(0.0);
+        for (auto& t : cellHits_) for (auto& cell : t) cell.fill(0);
+    }
+
+    // 任意数独专用 Tag36h11 (0..7) 进入视野即返回 true，供控制端在高速进入数独区时提前平稳降速扫描。
+    bool anySudokuTagVisible() const {
+        for (int id : lastIds_) if (id >= 0 && id <= 7) return true;
+        return false;
+    }
 
     int confirmationFrames() const { return confirmationFrames_; }
     const State& state(int index) const { return states_[static_cast<std::size_t>(index)]; }
+    bool tileLatched(int index) const { return index >= 0 && index < 4 && latchedConfirmed_[static_cast<std::size_t>(index)]; }
+    const Grid3& latchedCells(int index) const { return latchedCells_[static_cast<std::size_t>(index)]; }
+    int confirmedCount() const {
+        int n = 0;
+        for (bool ok : latchedConfirmed_) if (ok) ++n;
+        return n;
+    }
 
     // 把首次定位到的子块矫正图和九格原图、归一化字形导出到目录，便于对照调参。
     // 每块只导出一次，避免写盘拖慢实时运行。
@@ -166,17 +262,16 @@ public:
     // 与 lastIds() 对应的标签平均边长（像素），用于判断是否太小。
     const std::vector<float>& lastSizes() const { return lastSizes_; }
 
-    // 四块都已确认时拼成 6×6 题面；否则返回 false，不输出半张题面。
+    // 四块都已确认（含已驶过锁存块）时拼成 6×6 题面；否则返回 false，不输出半张题面。
     bool confirmedBoard(Grid6& full) const {
         full.fill(0);
         for (int tile = 0; tile < 4; ++tile) {
-            const auto& s = states_[static_cast<std::size_t>(tile)];
-            if (!s.confirmed) return false;
+            const auto slot = static_cast<std::size_t>(tile);
+            if (!latchedConfirmed_[slot]) return false;
             const int baseRow = tile >= 2 ? 3 : 0;
             const int baseCol = tile % 2 == 1 ? 3 : 0;
-            // 用 last（即通过确认的那份格值）拼板，避免只调用 observe 时 cells 未填。
             for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c)
-                full[(baseRow + r) * 6 + baseCol + c] = s.last[r * 3 + c];
+                full[(baseRow + r) * 6 + baseCol + c] = latchedCells_[slot][r * 3 + c];
         }
         return true;
     }
@@ -202,43 +297,55 @@ public:
     }
 
 private:
-    // 复用已缓存模板做整块识别，避免每帧重建 18 张模板。
+    // 复用已缓存模板做整块识别，避免每帧重建模板。
     bool recognizeGridWith(TileObservation& tile, const Config& c) {
         if (!tile.localized || tile.rectified.empty()) return false;
         int good = 0;
+        cv::Mat workImg = tile.rectified;
         cv::Rect grid;
-        bool haveGrid = detectGridRect(tile.rectified, grid);
-        // 无格线的板子：没有线可提取，但九个数字本身构成一块墨迹区域。
-        // 用整块墨迹的外接框当九格范围，比固定三等分更贴合真实排布。
-        if (!haveGrid) {
-            const cv::Mat probe = tileInkMask(tile.rectified, c, false);
-            if (!probe.empty()) {
-                std::vector<cv::Point> inkPoints;
-                cv::findNonZero(probe, inkPoints);
-                if (inkPoints.size() > 20) {
-                    const cv::Rect box = cv::boundingRect(inkPoints);
-                    const double area = static_cast<double>(box.area()) /
-                                        static_cast<double>(tile.rectified.total());
-                    // 太小说明只看到零星噪点；太大说明把边缘阴影也算进来了。
-                    if (area >= 0.35 && area <= 0.98) { grid = box; haveGrid = true; }
+        bool haveGrid = false;
+        bool hasLines = false;
+        if (refineGridMeshQuad(tile.rectified, workImg)) {
+            haveGrid = true;
+            hasLines = true;
+            grid = cv::Rect(0, 0, workImg.cols, workImg.rows);
+        } else {
+            workImg = tile.rectified;
+            haveGrid = detectGridRect(workImg, grid);
+            hasLines = haveGrid;
+            // 无格线的板子：用整块墨迹的外接框当九格范围。
+            if (!haveGrid) {
+                const cv::Mat probe = tileInkMask(workImg, c, false);
+                if (!probe.empty()) {
+                    std::vector<cv::Point> inkPoints;
+                    cv::findNonZero(probe, inkPoints);
+                    if (inkPoints.size() > 20) {
+                        const cv::Rect box = cv::boundingRect(inkPoints);
+                        const double area = static_cast<double>(box.area()) /
+                                            static_cast<double>(workImg.total());
+                        if (area >= 0.35 && area <= 0.98) { grid = box; haveGrid = true; }
+                    }
                 }
             }
         }
         tile.gridFound = haveGrid;
         tile.gridRect = grid;
-        // 先在整块矫正图上去掉贯穿的格线，再按格切掩膜识别：
-        // 格线贴在格子边缘，不去掉会让空白格也被判成数字。
-        const cv::Mat ink = tileInkMask(tile.rectified, c);
+        Config cropCfg = c;
+        if (hasLines && grid.width >= 210) cropCfg.cellMargin = std::max(c.cellMargin, 11);
+        const cv::Mat ink = tileInkMask(workImg, cropCfg, hasLines);
         if (ink.empty()) return false;
         for (int r = 0; r < 3; ++r) for (int col = 0; col < 3; ++col) {
             const int slot = r * 3 + col;
-            const auto cellMask = haveGrid ? cropCellIn(ink, grid, r, col, c)
-                                           : cropCell(ink, r, col, c);
-            double score = 0;
-            const auto value = recognizeCellMask(cellMask, c, templates_, score);
+            const auto cellMask = haveGrid ? cropCellIn(ink, grid, r, col, cropCfg)
+                                           : cropCell(ink, r, col, cropCfg);
+            double score = 0, softConf = 0;
+            std::uint8_t softD = 0;
+            const auto value = recognizeCellMask(cellMask, cropCfg, templates_, score, &softD, &softConf);
             tile.cells[slot] = value <= 6 ? value : 0;
             tile.recognized[slot] = value != 255;
             tile.cellConfidence[slot] = score;
+            tile.softCells[slot] = softD <= 6 ? softD : 0;
+            tile.softConfidence[slot] = softConf;
             good += tile.recognized[slot];
         }
         tile.confidence = good / 9.0;
@@ -248,6 +355,12 @@ private:
 
     int confirmationFrames_;
     std::array<State, 4> states_{};
+    std::array<bool, 4> latchedConfirmed_{};
+    std::array<Grid3, 4> latchedCells_{};
+    std::array<int, 4> voteFrames_{};
+    std::array<int, 4> tileMissedFrames_{};
+    std::array<std::array<std::array<double, 7>, 9>, 4> cellVotes_{};
+    std::array<std::array<std::array<int, 7>, 9>, 4> cellHits_{};
     std::array<std::vector<cv::Mat>, 7> templates_;
     std::vector<int> lastIds_;
     std::vector<float> lastSizes_;

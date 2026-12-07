@@ -1,0 +1,432 @@
+#pragma once
+
+#include <opencv2/opencv.hpp>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <limits>
+#include <string>
+#include <vector>
+#include "bird_view.hpp"
+#include "ring_geometry.hpp"
+#include "track_config.hpp"
+
+namespace virtual_edge {
+
+enum class Kind { None = 0, Cross, RingIn, RingOut, YellowBypass };
+enum class Phase { Idle = 0, Candidate, Committed, Tracking, Released };
+
+inline const char* kindName(Kind k) {
+    switch (k) {
+    case Kind::Cross: return "CROSS";
+    case Kind::RingIn: return "RING_IN";
+    case Kind::RingOut: return "RING_OUT";
+    case Kind::YellowBypass: return "YELLOW_BYPASS";
+    default: return "NONE";
+    }
+}
+
+inline const char* phaseName(Phase p) {
+    switch (p) {
+    case Phase::Candidate: return "CANDIDATE";
+    case Phase::Committed: return "COMMITTED";
+    case Phase::Tracking: return "TRACKING";
+    case Phase::Released: return "RELEASED";
+    default: return "IDLE";
+    }
+}
+
+// 刚体 SE(2) 逆变换推进：
+// 鸟瞰系与车体固连（车头朝 -y，右为 +x）。车辆在 dt 内前进 dsPx（像素）、右转 dthetaRad（弧度，
+// 与 Pure Pursuit 右正曲率约定一致）时，固定在赛道上的点相对车体先绕 vehiclePoint 逆时针转 -dthetaRad，
+// 再沿 +y 方向向车靠近 dsPx。
+inline cv::Point2f propagatePointSE2(const cv::Point2f& pt, const cv::Point2f& vehiclePoint,
+                                     float dsPx, float dthetaRad) {
+    const float dx = pt.x - vehiclePoint.x;
+    const float dy = pt.y - vehiclePoint.y;
+    const float c = std::cos(-dthetaRad);
+    const float s = std::sin(-dthetaRad);
+    return {vehiclePoint.x + dx * c - dy * s,
+            vehiclePoint.y + dx * s + dy * c + dsPx};
+}
+
+inline std::vector<cv::Point2f> propagatePolylineSE2(const std::vector<cv::Point2f>& src,
+                                                     const cv::Point2f& vehiclePoint,
+                                                     float dsPx, float dthetaRad) {
+    std::vector<cv::Point2f> out;
+    out.reserve(src.size());
+    for (const auto& pt : src) {
+        const cv::Point2f moved = propagatePointSE2(pt, vehiclePoint, dsPx, dthetaRad);
+        // 裁剪已经完全滑到车尾后方的旧点，保持折线始终处于车辆前向视野内。
+        if (moved.y <= vehiclePoint.y + 45.f && moved.y >= -260.f &&
+            moved.x >= -260.f && moved.x <= static_cast<float>(bird::kWidth) + 260.f) {
+            out.push_back(moved);
+        }
+    }
+    return out;
+}
+
+// 在按纵坐标有序（近到远）的折线上插值给定 y 对应的 x。
+inline bool sampleXAtY(const std::vector<cv::Point2f>& line, float y, float& xOut) {
+    if (line.size() < 2) return false;
+    for (std::size_t i = 0; i + 1 < line.size(); ++i) {
+        const float y0 = line[i].y, y1 = line[i + 1].y;
+        const float lo = std::min(y0, y1), hi = std::max(y0, y1);
+        if (y >= lo && y <= hi && std::abs(y1 - y0) > 1e-3f) {
+            const float alpha = (y - y0) / (y1 - y0);
+            xOut = line[i].x + alpha * (line[i + 1].x - line[i].x);
+            return true;
+        }
+    }
+    return false;
+}
+
+// 距离加权 2-DoF 横向 + 小角度互补重锚（抗 120° 广角远端像素拉伸噪点）：
+// 仅修正直边或可见外墙可观测的横向平移 dx 与微偏航 dtheta，绝不改动纵向进度 s（尊重孔径问题 C1）。
+// 返回估算的原始横向 RMS 残差（像素）；若重叠点不足返回 -1。
+inline float reanchorLateral2DoF(std::vector<cv::Point2f>& virtualEdge,
+                                 const std::vector<cv::Point2f>& measuredEdge,
+                                 const cv::Point2f& vehiclePoint,
+                                 float& appliedDxOut,
+                                 float& appliedDthetaOut,
+                                 float gainK = 0.18f,
+                                 float maxShiftPx = 3.0f,
+                                 float maxRotRad = 0.025f) {
+    appliedDxOut = 0.f;
+    appliedDthetaOut = 0.f;
+    if (virtualEdge.size() < 4 || measuredEdge.size() < 4) return -1.f;
+
+    double sumW = 0.0, sumWR = 0.0, sumWY = 0.0, sumWR2 = 0.0;
+    struct Sample { float y, r, w; };
+    std::vector<Sample> samples;
+    samples.reserve(measuredEdge.size());
+
+    for (const auto& mp : measuredEdge) {
+        float vx = 0.f;
+        if (!sampleXAtY(virtualEdge, mp.y, vx)) continue;
+        const float r = mp.x - vx;
+        if (std::abs(r) > 32.f) continue; // 拒野值，防止角点张口/岔路把整条虚拟边拽歪
+        const float fwdPx = std::max(0.f, vehiclePoint.y - mp.y);
+        // 距离反比降权：近处 1 px ≈ 2.3 mm 权重高，远处 120° 畸变锯齿降权。
+        const float w = 1.f / (1.f + (fwdPx / 180.f) * (fwdPx / 180.f));
+        samples.push_back({mp.y, r, w});
+        sumW += w;
+        sumWR += w * r;
+        sumWY += w * mp.y;
+        sumWR2 += w * r * r;
+    }
+    if (samples.size() < 4 || sumW <= 1e-6) return -1.f;
+
+    const float meanR = static_cast<float>(sumWR / sumW);
+    const float meanY = static_cast<float>(sumWY / sumW);
+    const float rmsR = static_cast<float>(std::sqrt(sumWR2 / sumW));
+
+    double covYR = 0.0, varY = 0.0;
+    for (const auto& s : samples) {
+        const double dy = s.y - meanY;
+        const double dr = s.r - meanR;
+        covYR += s.w * dy * dr;
+        varY += s.w * dy * dy;
+    }
+    float slopeDelta = 0.f;
+    if (varY > 400.0) { // 至少约 20 px 纵向跨度才估计旋转，避免短段噪声
+        slopeDelta = static_cast<float>(covYR / varY);
+    }
+
+    const float dxApply = std::clamp(gainK * meanR, -maxShiftPx, maxShiftPx);
+    const float dthApply = std::clamp(gainK * slopeDelta, -maxRotRad, maxRotRad);
+    appliedDxOut = dxApply;
+    appliedDthetaOut = dthApply;
+
+    for (auto& pt : virtualEdge) {
+        pt.x += dxApply + dthApply * (pt.y - meanY);
+    }
+    return rmsR;
+}
+
+inline void applyLateralDelta(std::vector<cv::Point2f>& line, float dx, float dth, float refY) {
+    if (std::abs(dx) < 1e-5f && std::abs(dth) < 1e-5f) return;
+    for (auto& pt : line) pt.x += dx + dth * (pt.y - refY);
+}
+
+// 交接平滑混合：虚拟轨道释放回切实测中线时，在若干帧内按 y 匹配做线性插值过渡，消除曲率阶跃。
+inline std::vector<cv::Point2f> blendCenterLines(const std::vector<cv::Point2f>& virtualCenter,
+                                                 const std::vector<cv::Point2f>& measuredCenter,
+                                                 float virtualWeight) {
+    virtualWeight = std::clamp(virtualWeight, 0.f, 1.f);
+    if (virtualWeight <= 0.01f || virtualCenter.size() < 3) return measuredCenter;
+    if (measuredCenter.size() < 3) return virtualCenter;
+    std::vector<cv::Point2f> out;
+    out.reserve(measuredCenter.size());
+    for (const auto& mp : measuredCenter) {
+        float vx = 0.f;
+        if (sampleXAtY(virtualCenter, mp.y, vx)) {
+            out.emplace_back(mp.x * (1.f - virtualWeight) + vx * virtualWeight, mp.y);
+        } else {
+            out.push_back(mp);
+        }
+    }
+    return out;
+}
+
+struct Snapshot {
+    Kind kind = Kind::None;
+    Phase phase = Phase::Idle;
+    int side = 0;
+    float traveledM = 0.f;
+    float lateralResidualPx = 0.f;
+    int missedFrames = 0;
+    bool active() const { return phase == Phase::Committed || phase == Phase::Tracking; }
+};
+
+// 赛道系持久虚拟边线跟踪器（严格与 sampleL/sampleR 通道隔离）：
+// 生命周期：Idle -> Candidate -> Committed -> Tracking -> Released/Idle
+// 守卫：禁止单帧误提交（可配 confirmRequired），禁止单帧抖动致死（collisionStreak>=2 才安全撤销），
+//      严格硬超时与弧长耗尽释放（防止错误提交锁死）。
+class VirtualTrack {
+public:
+    void reset() {
+        kind_ = Kind::None;
+        phase_ = Phase::Idle;
+        side_ = 0;
+        virtualL_.clear();
+        virtualR_.clear();
+        virtualCenter_.clear();
+        anchorA_ = {0.f, 0.f};
+        anchorB_ = {0.f, 0.f};
+        traveledM_ = 0.f;
+        lastCurvature_ = 0.f;
+        lateralResidualPx_ = 0.f;
+        confirmStreak_ = 0;
+        missedFrames_ = 0;
+        collisionStreak_ = 0;
+        blendRemaining_ = 0;
+        hasLastStep_ = false;
+    }
+
+    // 收到新一帧通过几何校验的补线时更新/提交；未达 confirmRequired 时停在 Candidate，不误提交。
+    void observeMeasured(Kind kind, int side,
+                         const std::vector<cv::Point2f>& vL,
+                         const std::vector<cv::Point2f>& vR,
+                         const std::vector<cv::Point2f>& vCenter,
+                         const cv::Point2f& anchorA,
+                         const cv::Point2f& anchorB,
+                         float curvatureInvM,
+                         std::chrono::steady_clock::time_point now,
+                         int confirmRequired = 1) {
+        if (vCenter.size() < 4 && vL.size() < 4 && vR.size() < 4) return;
+        const bool sameTrack = (kind_ == kind && side_ == side && phase_ != Phase::Idle && phase_ != Phase::Released);
+        if (!sameTrack) {
+            kind_ = kind;
+            side_ = side;
+            confirmStreak_ = 1;
+            committedAt_ = now;
+        } else {
+            ++confirmStreak_;
+        }
+        virtualL_ = vL;
+        virtualR_ = vR;
+        virtualCenter_ = vCenter;
+        anchorA_ = anchorA;
+        anchorB_ = anchorB;
+        if (std::isfinite(curvatureInvM)) lastCurvature_ = std::clamp(curvatureInvM, -4.5f, 4.5f);
+        lastMeasuredAt_ = now;
+        lastStepAt_ = now;
+        hasLastStep_ = true;
+        traveledM_ = 0.f;
+        missedFrames_ = 0;
+        collisionStreak_ = 0;
+        lateralResidualPx_ = 0.f;
+        phase_ = (confirmStreak_ >= std::max(1, confirmRequired)) ? Phase::Committed : Phase::Candidate;
+    }
+
+    // 当特征出画、遮挡或单帧丢检时，以真实车速 v 与曲率模型按 SE(2) 推进虚拟边线，
+    // 并利用可见实测边线做 2-DoF 距离加权横向重锚，同时执行蓝区碰撞双帧安全撤销门禁。
+    bool stepCoast(Kind expectedKind, int expectedSide,
+                   const cv::Point2f& vehiclePoint,
+                   float speedMps,
+                   float dtSec,
+                   float maxCoastMs,
+                   float maxTravelM,
+                   bool propagateRotation,
+                   const cv::Mat& roadMask,
+                   const ring_geo::RingIslandInfo& island,
+                   float roadHalfWidth,
+                   const std::vector<cv::Point2f>* reanchorRealL,
+                   const std::vector<cv::Point2f>* reanchorRealR,
+                   std::chrono::steady_clock::time_point now) {
+        if (phase_ != Phase::Committed && phase_ != Phase::Tracking) return false;
+        if (kind_ != expectedKind || (expectedSide != 0 && side_ != expectedSide)) return false;
+
+        const double elapsedMs = std::chrono::duration<double, std::milli>(now - lastMeasuredAt_).count();
+        if (elapsedMs > static_cast<double>(maxCoastMs) || traveledM_ >= maxTravelM) {
+            releaseWithBlend();
+            return false;
+        }
+
+        // 计算物理推进量 ds = v * dt（单位：鸟瞰像素）与航向增量 dtheta = kappa * ds。
+        const float effSpeed = (std::isfinite(speedMps) && speedMps > 0.08f) ? speedMps : 0.55f;
+        float effDt = dtSec;
+        if (!(effDt > 0.f)) {
+            const float wallDt = hasLastStep_
+                ? static_cast<float>(std::chrono::duration<double>(now - lastStepAt_).count())
+                : 0.017f;
+            effDt = std::clamp(wallDt, 0.005f, 0.060f);
+        }
+        lastStepAt_ = now;
+        hasLastStep_ = true;
+
+        const float dsM = effSpeed * effDt;
+        const float dsPx = std::clamp(dsM / config::kMetersPerPixel, 1.5f, 45.f);
+        const float dtheta = propagateRotation ? std::clamp(lastCurvature_ * dsM, -0.18f, 0.18f) : 0.f;
+
+        virtualL_ = propagatePolylineSE2(virtualL_, vehiclePoint, dsPx, dtheta);
+        virtualR_ = propagatePolylineSE2(virtualR_, vehiclePoint, dsPx, dtheta);
+        virtualCenter_ = propagatePolylineSE2(virtualCenter_, vehiclePoint, dsPx, dtheta);
+        anchorA_ = propagatePointSE2(anchorA_, vehiclePoint, dsPx, dtheta);
+        anchorB_ = propagatePointSE2(anchorB_, vehiclePoint, dsPx, dtheta);
+        traveledM_ += dsM;
+        ++missedFrames_;
+
+        // 2-DoF 距离加权横向/微航向重锚：把可见实测边线作为锚点修正横向漂移，不改纵向进度。
+        float totalDx = 0.f, totalDth = 0.f, resSum = 0.f;
+        int resCount = 0;
+        if (reanchorRealL != nullptr && !reanchorRealL->empty() && !virtualL_.empty()) {
+            float dx = 0.f, dth = 0.f;
+            const float r = reanchorLateral2DoF(virtualL_, *reanchorRealL, vehiclePoint, dx, dth);
+            if (r >= 0.f) { totalDx += dx; totalDth += dth; resSum += r; ++resCount; }
+        }
+        if (reanchorRealR != nullptr && !reanchorRealR->empty() && !virtualR_.empty()) {
+            float dx = 0.f, dth = 0.f;
+            const float r = reanchorLateral2DoF(virtualR_, *reanchorRealR, vehiclePoint, dx, dth);
+            if (r >= 0.f) { totalDx += dx; totalDth += dth; resSum += r; ++resCount; }
+        }
+        if (resCount > 0) {
+            const float avgDx = totalDx / static_cast<float>(resCount);
+            const float avgDth = totalDth / static_cast<float>(resCount);
+            lateralResidualPx_ = resSum / static_cast<float>(resCount);
+            // 同步微调未匹配侧边线与中心线，保持左右路宽刚性一致。
+            applyLateralDelta(virtualCenter_, avgDx, avgDth, vehiclePoint.y - 120.f);
+            if (reanchorRealL == nullptr || reanchorRealL->empty())
+                applyLateralDelta(virtualL_, avgDx, avgDth, vehiclePoint.y - 120.f);
+            if (reanchorRealR == nullptr || reanchorRealR->empty())
+                applyLateralDelta(virtualR_, avgDx, avgDth, vehiclePoint.y - 120.f);
+        }
+
+        // 若未单独传中心线但左右虚拟边有效，即时由中点生成。
+        if (virtualCenter_.size() < 4 && !virtualL_.empty() && !virtualR_.empty()) {
+            auto cL = bird::offsetToCenter(virtualL_, roadHalfWidth, +1);
+            if (cL.size() >= 4) virtualCenter_ = std::move(cL);
+        }
+
+        const bool hasGeometry = virtualCenter_.size() >= 4 || (virtualL_.size() >= 4 && virtualR_.size() >= 4);
+        if (!hasGeometry) {
+            releaseWithBlend();
+            return false;
+        }
+
+        // 安全防锁死门禁：连续 2 帧压进车前近中段蓝底（<= 175 px）或任意点穿圆岛才撤销
+        // （单帧反光不致死，远端画面顶部遮挡不误杀，但持续穿岛/穿近处蓝底必立即撤销）。
+        if (!roadMask.empty() && virtualCenter_.size() >= 4) {
+            std::vector<cv::Point2f> nearSpan;
+            nearSpan.reserve(virtualCenter_.size());
+            for (const auto& pt : virtualCenter_) {
+                if (vehiclePoint.y - pt.y <= 175.f) nearSpan.push_back(pt);
+            }
+            bool safe = true;
+            if (nearSpan.size() >= 3) {
+                safe = ring_geo::isPathCollisionFree(roadMask, nearSpan, island, roadHalfWidth);
+            }
+            if (safe && island.valid) {
+                const float minClear = std::max(18.f, island.radius + 0.30f * roadHalfWidth);
+                for (const auto& pt : virtualCenter_) {
+                    if (cv::norm(pt - island.center) < minClear) { safe = false; break; }
+                }
+            }
+            if (!safe) {
+                if (++collisionStreak_ >= 2) {
+                    releaseWithBlend();
+                    return false;
+                }
+            } else {
+                collisionStreak_ = 0;
+            }
+        }
+
+        phase_ = Phase::Tracking;
+        return true;
+    }
+
+    void setCurvature(float curvatureInvM) {
+        if (std::isfinite(curvatureInvM)) lastCurvature_ = std::clamp(curvatureInvM, -4.5f, 4.5f);
+    }
+
+    void releaseWithBlend(int blendFrames = 6) {
+        if ((phase_ == Phase::Committed || phase_ == Phase::Tracking) && virtualCenter_.size() >= 4) {
+            lastReleasedCenter_ = virtualCenter_;
+            blendRemaining_ = std::max(0, blendFrames);
+            blendTotal_ = std::max(1, blendFrames);
+        }
+        kind_ = Kind::None;
+        phase_ = Phase::Released;
+        side_ = 0;
+        virtualL_.clear();
+        virtualR_.clear();
+        virtualCenter_.clear();
+        missedFrames_ = 0;
+        collisionStreak_ = 0;
+    }
+
+    // 释放后的若干帧内将旧虚拟轨道与新实测中线平滑混合，避免交接瞬间曲率阶跃。
+    bool consumeReleaseBlend(const std::vector<cv::Point2f>& measuredCenter,
+                             std::vector<cv::Point2f>& blendedOut) {
+        if (blendRemaining_ <= 0 || lastReleasedCenter_.size() < 4 || measuredCenter.size() < 4) {
+            blendRemaining_ = 0;
+            return false;
+        }
+        const float w = static_cast<float>(blendRemaining_) / static_cast<float>(blendTotal_ + 1);
+        blendedOut = blendCenterLines(lastReleasedCenter_, measuredCenter, w);
+        --blendRemaining_;
+        if (blendRemaining_ <= 0) lastReleasedCenter_.clear();
+        return blendedOut.size() >= 4;
+    }
+
+    bool active() const { return phase_ == Phase::Committed || phase_ == Phase::Tracking; }
+    Kind kind() const { return kind_; }
+    Phase phase() const { return phase_; }
+    int side() const { return side_; }
+    float traveledM() const { return traveledM_; }
+    float lateralResidualPx() const { return lateralResidualPx_; }
+    int missedFrames() const { return missedFrames_; }
+    const std::vector<cv::Point2f>& left() const { return virtualL_; }
+    const std::vector<cv::Point2f>& right() const { return virtualR_; }
+    const std::vector<cv::Point2f>& center() const { return virtualCenter_; }
+    const cv::Point2f& anchorA() const { return anchorA_; }
+    const cv::Point2f& anchorB() const { return anchorB_; }
+
+    Snapshot snapshot() const {
+        return {kind_, phase_, side_, traveledM_, lateralResidualPx_, missedFrames_};
+    }
+
+private:
+    Kind kind_ = Kind::None;
+    Phase phase_ = Phase::Idle;
+    int side_ = 0;
+    std::vector<cv::Point2f> virtualL_, virtualR_, virtualCenter_;
+    std::vector<cv::Point2f> lastReleasedCenter_;
+    cv::Point2f anchorA_{0.f, 0.f}, anchorB_{0.f, 0.f};
+    float traveledM_ = 0.f;
+    float lastCurvature_ = 0.f;
+    float lateralResidualPx_ = 0.f;
+    int confirmStreak_ = 0;
+    int missedFrames_ = 0;
+    int collisionStreak_ = 0;
+    int blendRemaining_ = 0;
+    int blendTotal_ = 6;
+    bool hasLastStep_ = false;
+    std::chrono::steady_clock::time_point committedAt_{};
+    std::chrono::steady_clock::time_point lastMeasuredAt_{};
+    std::chrono::steady_clock::time_point lastStepAt_{};
+};
+
+} // namespace virtual_edge

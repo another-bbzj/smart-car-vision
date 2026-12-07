@@ -314,137 +314,25 @@ namespace bird {
         return center;
     }
 
-    // 计算折线弧长（鸟瞰像素）。
-    inline float polylineLength(const std::vector<cv::Point2f>& points) {
-        float total = 0.f;
-        for (std::size_t i = 1; i < points.size(); ++i)
-            total += static_cast<float>(cv::norm(points[i] - points[i - 1]));
-        return total;
-    }
-
-    // 阶段 5：从调用方给出的车辆参考点定位近端最近采样点；
-    // 180° 发卡弯回程段可能折返靠近车身，只在前 2/5 近端前缀搜索最近点，
-    // 并在沿着中心线累计弧长前瞻时保持在车辆前方（forward > 2 px），避免 Pure Pursuit 失效。
+    // 阶段 5：从调用方给出的车辆参考点定位最近采样点；参考点可在画布外，不覆盖它。
     inline bool findPreviewPoint(const std::vector<cv::Point2f>& center, const cv::Point2f& vehiclePoint,
                                  cv::Point2f& previewPoint, float lookahead) {
         if (center.size() < 2 || !std::isfinite(lookahead) || lookahead <= 0.f ||
             !std::isfinite(vehiclePoint.x) || !std::isfinite(vehiclePoint.y)) return false;
-        const std::size_t searchEnd = std::max<std::size_t>(2, (center.size() * 2) / 5);
         std::size_t nearest = 0;
         float nearestDistance = std::numeric_limits<float>::max();
-        for (std::size_t i = 0; i < searchEnd; ++i) {
+        for (std::size_t i = 0; i < center.size(); ++i) {
             const cv::Point2f delta = center[i] - vehiclePoint;
             const float distance = delta.dot(delta);
             if (distance < nearestDistance) { nearestDistance = distance; nearest = i; }
         }
-        const float minForwardY = vehiclePoint.y - 2.f;
-        bool hasForward = false;
-        cv::Point2f lastForward = center.back();
-        if (center[nearest].y < minForwardY) {
-            hasForward = true;
-            lastForward = center[nearest];
-        }
         float accumulated = 0.f;
         for (std::size_t i = nearest + 1; i < center.size(); ++i) {
             accumulated += static_cast<float>(cv::norm(center[i] - center[i - 1]));
-            if (center[i].y < minForwardY) {
-                hasForward = true;
-                lastForward = center[i];
-                if (accumulated >= lookahead) { previewPoint = center[i]; return true; }
-            } else if (hasForward) {
-                previewPoint = lastForward;
-                return true;
-            } else if (accumulated >= lookahead) {
-                previewPoint = center[i];
-                return true;
-            }
+            if (accumulated >= lookahead) { previewPoint = center[i]; return true; }
         }
-        previewPoint = hasForward ? lastForward : center.back();
+        previewPoint = center.back();
         return true;
-    }
-
-    struct RoadPoseError {
-        bool valid = false;
-        float lateralMeters = 0.f;   // 车在中线左侧为正，单位 m（对齐协议 lateral_m）
-        float headingRad = 0.f;      // 车头相对中线切向逆时针为正，单位 rad（对齐协议 heading_rad）
-    };
-
-    // 计算后轴参考点在道路 Frenet 坐标系下的横向偏差与航向误差。
-    // 鸟瞰图约定 x 向右、y 向下，车头朝 (0, -1)。
-    inline RoadPoseError calculateRoadPoseError(const std::vector<cv::Point2f>& center,
-                                                const cv::Point2f& vehiclePoint,
-                                                float metersPerPixel) {
-        RoadPoseError out;
-        if (center.size() < 4 || !std::isfinite(metersPerPixel) || metersPerPixel <= 0.f ||
-            !std::isfinite(vehiclePoint.x) || !std::isfinite(vehiclePoint.y)) {
-            return out;
-        }
-
-        const std::size_t searchEnd = std::max<std::size_t>(2, (center.size() * 2) / 5);
-        std::size_t nearest = 0;
-        float bestDistSq = std::numeric_limits<float>::max();
-        for (std::size_t i = 0; i < searchEnd; ++i) {
-            const cv::Point2f d = center[i] - vehiclePoint;
-            const float d2 = d.dot(d);
-            if (d2 < bestDistSq) { bestDistSq = d2; nearest = i; }
-        }
-
-        const std::size_t i0 = (nearest >= 2) ? (nearest - 2) : 0;
-        const std::size_t i1 = std::min(center.size() - 1, nearest + 4);
-        if (i1 <= i0) return out;
-        const cv::Point2f chord = center[i1] - center[i0];
-        const float chordLen = static_cast<float>(cv::norm(chord));
-        if (chordLen <= 1e-5f) return out;
-
-        const float tx = chord.x / chordLen;
-        const float ty = chord.y / chordLen;
-        out.headingRad = std::atan2(tx, -ty);
-
-        const cv::Point2f delta = center[nearest] - vehiclePoint;
-        const float lateralPx = delta.x * (-ty) + delta.y * tx;
-        out.lateralMeters = lateralPx * metersPerPixel;
-        out.valid = std::isfinite(out.lateralMeters) && std::isfinite(out.headingRad);
-        return out;
-    }
-
-    // 计算中线前方窗口的有符号 Menger 曲率（单位 1/px；鸟瞰图中右转为正，与 Pure Pursuit 一致）。
-    inline float estimateSignedPathCurvaturePx(const std::vector<cv::Point2f>& center,
-                                               std::size_t startIdx,
-                                               std::size_t stride = 6,
-                                               std::size_t maxSamples = 20,
-                                               bool* validOut = nullptr) {
-        if (validOut) *validOut = false;
-        if (stride == 0 || center.size() < startIdx + 2 * stride + 1) return 0.f;
-
-        float sumKappa = 0.f;
-        float maxAbsKappa = 0.f;
-        float signedPeak = 0.f;
-        int count = 0;
-        const std::size_t endIdx = std::min(center.size() - 1 - stride, startIdx + maxSamples);
-
-        for (std::size_t i = startIdx + stride; i <= endIdx; ++i) {
-            const cv::Point2f& p0 = center[i - stride];
-            const cv::Point2f& p1 = center[i];
-            const cv::Point2f& p2 = center[i + stride];
-            const float a = static_cast<float>(cv::norm(p1 - p0));
-            const float b = static_cast<float>(cv::norm(p2 - p1));
-            const float c = static_cast<float>(cv::norm(p2 - p0));
-            const float denom = a * b * c;
-            if (denom <= 1e-5f) continue;
-
-            const float cross = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
-            const float kappa = 2.f * cross / denom;
-            if (!std::isfinite(kappa)) continue;
-            sumKappa += kappa;
-            ++count;
-            if (std::abs(kappa) > maxAbsKappa) {
-                maxAbsKappa = std::abs(kappa);
-                signedPeak = kappa;
-            }
-        }
-        if (count == 0) return 0.f;
-        if (validOut) *validOut = true;
-        return 0.5f * (sumKappa / static_cast<float>(count)) + 0.5f * signedPeak;
     }
 
     // 车辆朝鸟瞰图上方行驶；返回预瞄点相对车辆的方向角，右偏为正，单位度。
@@ -468,35 +356,24 @@ namespace bird {
         return std::acos(cosine) * 180.f / static_cast<float>(CV_PI);
     }
 
-    // SJTU-AuTop 二阶差分角点置信度：|theta(i)| - 0.5*(|theta(i-w)| + |theta(i+w)|)。
-    // 180° 光滑圆弧弯顶连续转角相抵为 ~0°，真十字 L 角点两侧近似直线因而保留完整 ~90°。
-    inline float cornerConfidenceDegrees(const std::vector<cv::Point2f>& points, std::size_t index, int window) {
-        const float center = turnAngleDegrees(points, index, window);
-        if (center <= 0.f || window <= 0) return 0.f;
-        const std::size_t w = static_cast<std::size_t>(window);
-        const bool hasBefore = index >= 2 * w;
-        const bool hasAfter = index + 2 * w < points.size();
-        float before = hasBefore ? turnAngleDegrees(points, index - w, window) : 0.f;
-        float after = hasAfter ? turnAngleDegrees(points, index + w, window) : 0.f;
-        if (!hasBefore && hasAfter) before = after;
-        if (!hasAfter && hasBefore) after = before;
-        return std::max(0.f, center - 0.5f * (before + after));
-    }
-
-    // 在边线近端搜索符合置信度角度区间的局部峰值转折点。
+    // 在边线近端搜索符合角度区间的最大转折点；outwardSide != 0 时强制向外张开（-1 左边向左，+1 右边向右）。
     inline bool findCorner(const std::vector<cv::Point2f>& points, cv::Point2f& corner, float& bestAngle,
-                           int window = 4, float minAngle = 55.f, float maxAngle = 135.f) {
+                           int window = 4, float minAngle = 55.f, float maxAngle = 135.f,
+                           int outwardSide = 0) {
         if (points.size() < 2 * static_cast<std::size_t>(window) + 1) return false;
         bestAngle = 0.f;
         std::size_t bestIndex = 0;
-        const std::size_t w = static_cast<std::size_t>(window);
+        const auto w = static_cast<std::size_t>(window);
         const std::size_t searchEnd = std::min(points.size() - w - 1, static_cast<std::size_t>(100));
         for (std::size_t i = w; i <= searchEnd; ++i) {
-            const float angle = cornerConfidenceDegrees(points, i, window);
-            if (angle < minAngle || angle > maxAngle || angle <= bestAngle) continue;
-            const float prev = (i > w) ? cornerConfidenceDegrees(points, i - 1, window) : 0.f;
-            const float next = (i < searchEnd) ? cornerConfidenceDegrees(points, i + 1, window) : 0.f;
-            if (angle < prev || angle < next) continue;
+            const float angle = turnAngleDegrees(points, i, window);
+            if (!(angle >= minAngle && angle <= maxAngle && angle > bestAngle)) continue;
+            if (outwardSide != 0) {
+                const cv::Point2f before = points[i] - points[i - w];
+                const cv::Point2f after = points[i + w] - points[i];
+                const float cross = before.x * after.y - before.y * after.x;
+                if (static_cast<float>(outwardSide) * cross <= 0.f) continue;
+            }
             bestAngle = angle;
             bestIndex = i;
         }
@@ -505,21 +382,104 @@ namespace bird {
         return true;
     }
 
-    // 左右边线都出现纵向位置接近的角点时，判定为十字候选。
-    // 与单侧十字、环岛入口共用同一套角度分工：十字认 60°–120° 的近似直角，
-    // 环岛入口只认 40°–60° / 120°–140°，两段边界相接、不留空档；
-    // 正好落在 60/120 时由十字优先（crossSignal 先算并屏蔽环岛入口）。
+    // 左右边线都出现纵向位置接近且各自向外张开的角点时，判定为直入十字候选（排除普通急弯同向拐弯误判）。
+    // 兼顾锐角十字（window=4, 60°..120°）与真实 PVC 赛道圆角十字（window=8, 36°..125° 且两侧路宽显著外张），
+    // 防止在 H 方案两个带圆角的四岔十字口提前被一侧圆角带偏转进岔道。
     constexpr float kCrossAngleMinDeg = 60.f;
     constexpr float kCrossAngleMaxDeg = 120.f;
     inline bool detectCross(const std::vector<cv::Point2f>& leftEdge, const std::vector<cv::Point2f>& rightEdge,
                             cv::Point2f& leftCorner, cv::Point2f& rightCorner) {
         float leftAngle = 0.f, rightAngle = 0.f;
         const bool leftFound = findCorner(leftEdge, leftCorner, leftAngle, 4,
-                                          kCrossAngleMinDeg, kCrossAngleMaxDeg);
+                                          kCrossAngleMinDeg, kCrossAngleMaxDeg, -1);
         const bool rightFound = findCorner(rightEdge, rightCorner, rightAngle, 4,
-                                           kCrossAngleMinDeg, kCrossAngleMaxDeg);
-        if (!leftFound || !rightFound) return false;
-        return std::abs(leftCorner.y - rightCorner.y) <= 80.f;
+                                           kCrossAngleMinDeg, kCrossAngleMaxDeg, +1);
+        if (leftFound && rightFound && std::abs(leftCorner.y - rightCorner.y) <= 80.f) return true;
+
+        // 真实 PVC 圆角十字口兜底：左右两壁同时向相反外侧弯折 >= 36° 且拐点后路宽外张 >= 30 px，
+        // 数学上不可能出现在直道、普通弯道、发卡弯（双壁同向）或单侧环岛口（仅一侧张开）。
+        float wideLA = 0.f, wideRA = 0.f;
+        cv::Point2f wideLC, wideRC;
+        const bool wL = findCorner(leftEdge, wideLC, wideLA, 8, 36.f, 125.f, -1);
+        const bool wR = findCorner(rightEdge, wideRC, wideRA, 8, 36.f, 125.f, +1);
+        if (!wL || !wR || std::abs(wideLC.y - wideRC.y) > 85.f) return false;
+        const float nearWidth = rightEdge.front().x - leftEdge.front().x;
+        const float farWidth = rightEdge.back().x - leftEdge.back().x;
+        if (farWidth < nearWidth + 30.f) return false;
+        leftCorner = wideLC;
+        rightCorner = wideRC;
+        return true;
+    }
+
+    struct RoadPoseError {
+        bool valid = false;
+        float lateralMeters = 0.f;   // 车在中线左侧为正，单位 m（对齐 STM32 TYPE=1 v2 lateral_m）
+        float headingRad = 0.f;      // 车头相对中线切向逆时针为正，单位 rad（对齐 heading_rad）
+    };
+
+    // 计算后轴参考点在道路 Frenet 坐标系下的横向偏差与航向误差（供 TYPE=1 v2 bit0/bit1）。
+    inline RoadPoseError calculateRoadPoseError(const std::vector<cv::Point2f>& center,
+                                                const cv::Point2f& vehiclePoint,
+                                                float metersPerPixel) {
+        RoadPoseError out;
+        if (center.size() < 4 || !std::isfinite(metersPerPixel) || metersPerPixel <= 0.f ||
+            !std::isfinite(vehiclePoint.x) || !std::isfinite(vehiclePoint.y)) {
+            return out;
+        }
+        const std::size_t searchEnd = std::max<std::size_t>(2, (center.size() * 2) / 5);
+        std::size_t nearest = 0;
+        float bestDistSq = std::numeric_limits<float>::max();
+        for (std::size_t i = 0; i < searchEnd; ++i) {
+            const cv::Point2f d = center[i] - vehiclePoint;
+            const float d2 = d.dot(d);
+            if (d2 < bestDistSq) { bestDistSq = d2; nearest = i; }
+        }
+        const std::size_t i0 = (nearest >= 2) ? (nearest - 2) : 0;
+        const std::size_t i1 = std::min(center.size() - 1, nearest + 4);
+        if (i1 <= i0) return out;
+        const cv::Point2f chord = center[i1] - center[i0];
+        const float chordLen = static_cast<float>(cv::norm(chord));
+        if (chordLen <= 1e-5f) return out;
+        const float tx = chord.x / chordLen;
+        const float ty = chord.y / chordLen;
+        out.headingRad = std::atan2(tx, -ty);
+        const cv::Point2f delta = center[nearest] - vehiclePoint;
+        const float lateralPx = delta.x * (-ty) + delta.y * tx;
+        out.lateralMeters = lateralPx * metersPerPixel;
+        out.valid = std::isfinite(out.lateralMeters) && std::isfinite(out.headingRad);
+        return out;
+    }
+
+    // 计算中线前方窗口的有符号 Menger 曲率（单位 1/px；右转为正，供 TYPE=1 v2 bit5 trackCurvature）。
+    inline float estimateSignedPathCurvaturePx(const std::vector<cv::Point2f>& center,
+                                               std::size_t startIdx,
+                                               std::size_t stride = 6,
+                                               std::size_t maxSamples = 20,
+                                               bool* validOut = nullptr) {
+        if (validOut) *validOut = false;
+        if (stride == 0 || center.size() < startIdx + 2 * stride + 1) return 0.f;
+        float sumKappa = 0.f, maxAbsKappa = 0.f, signedPeak = 0.f;
+        int count = 0;
+        const std::size_t endIdx = std::min(center.size() - 1 - stride, startIdx + maxSamples);
+        for (std::size_t i = startIdx + stride; i <= endIdx; ++i) {
+            const cv::Point2f& p0 = center[i - stride];
+            const cv::Point2f& p1 = center[i];
+            const cv::Point2f& p2 = center[i + stride];
+            const float a = static_cast<float>(cv::norm(p1 - p0));
+            const float b = static_cast<float>(cv::norm(p2 - p1));
+            const float c = static_cast<float>(cv::norm(p2 - p0));
+            const float denom = a * b * c;
+            if (denom <= 1e-5f) continue;
+            const float cross = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
+            const float kappa = 2.f * cross / denom;
+            if (!std::isfinite(kappa)) continue;
+            sumKappa += kappa;
+            ++count;
+            if (std::abs(kappa) > maxAbsKappa) { maxAbsKappa = std::abs(kappa); signedPeak = kappa; }
+        }
+        if (count == 0) return 0.f;
+        if (validOut) *validOut = true;
+        return 0.5f * (sumKappa / static_cast<float>(count)) + 0.5f * signedPeak;
     }
 
 } // namespace bird

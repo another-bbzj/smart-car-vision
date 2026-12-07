@@ -29,7 +29,7 @@ def track_payload(valid_mask=0, confidence=0, lateral_mm=0, heading_mrad=0,
     if (not 0 <= valid_mask <= 31 or (valid_mask & 16 and not valid_mask & 4)
             or not 0 <= confidence <= 1000
             or not -1000 <= lateral_mm <= 1000 or not -3142 <= heading_mrad <= 3142
-            or not -20000 <= curvature_milli <= 20000 or not 0 <= element <= 8
+            or not -20000 <= curvature_milli <= 20000 or not 0 <= element <= 9
             or tag_id not in (*range(8), 255) or not 0 <= distance_mm <= 65535):
         raise ValueError('track observation outside protocol range')
     return struct.pack('>HHhhhBBHH', *values, 0)

@@ -133,10 +133,149 @@ static float signed_rpm(const uint8_t *p)
  * 备注信息：frames 计数包含被状态或参数校验拒绝的命令，
  *           便于上位机区分“收到了帧”和“命令生效”。
  */
+static void execute_text_stop(Car_Core *c)
+{
+    Car_LocalStop(c);
+    c->bt_stop_req = 1U;
+    c->frames++;
+    c->result = 0U;
+    if (c->bt_telem_mode == BT_TELEM_BINARY)
+    {
+        c->bt_telem_mode = BT_TELEM_TEXT;
+    }
+    c->bt_text_event |= (uint8_t)(BT_EVT_STOP | BT_EVT_STATUS);
+}
+
+static void execute_text_cmd(Car_Core *c)
+{
+    c->text_buf[c->text_len] = '\0';
+
+    if (strcmp(c->text_buf, "STOP") == 0 ||
+        strcmp(c->text_buf, "S") == 0 ||
+        strcmp(c->text_buf, "0") == 0)
+    {
+        execute_text_stop(c);
+    }
+    else if (strcmp(c->text_buf, "STAT") == 0 ||
+             strcmp(c->text_buf, "STATUS") == 0 ||
+             strcmp(c->text_buf, "?") == 0)
+    {
+        c->frames++;
+        c->result = 0U;
+        if (c->bt_telem_mode == BT_TELEM_BINARY)
+        {
+            c->bt_telem_mode = BT_TELEM_TEXT;
+        }
+        c->bt_text_event |= BT_EVT_STATUS;
+    }
+    else if (strcmp(c->text_buf, "TEXT") == 0 ||
+             strcmp(c->text_buf, "T") == 0 ||
+             strcmp(c->text_buf, "ON") == 0 ||
+             strcmp(c->text_buf, "MON") == 0)
+    {
+        c->frames++;
+        c->result = 0U;
+        c->bt_telem_mode = BT_TELEM_TEXT;
+        c->bt_text_event |= (uint8_t)(BT_EVT_TEXT_ON | BT_EVT_STATUS);
+    }
+    else if (strcmp(c->text_buf, "OFF") == 0 ||
+             strcmp(c->text_buf, "QUIET") == 0 ||
+             strcmp(c->text_buf, "MUTE") == 0)
+    {
+        c->frames++;
+        c->result = 0U;
+        c->bt_telem_mode = BT_TELEM_TEXT_MUTE;
+        c->bt_text_event |= BT_EVT_TEXT_OFF;
+    }
+    else if (strcmp(c->text_buf, "BIN") == 0 ||
+             strcmp(c->text_buf, "PC") == 0)
+    {
+        c->frames++;
+        c->result = 0U;
+        c->bt_telem_mode = BT_TELEM_BINARY;
+        c->bt_text_event = 0U;
+    }
+    else if (strcmp(c->text_buf, "HELP") == 0 ||
+             strcmp(c->text_buf, "H") == 0)
+    {
+        c->frames++;
+        c->result = 0U;
+        if (c->bt_telem_mode == BT_TELEM_BINARY)
+        {
+            c->bt_telem_mode = BT_TELEM_TEXT;
+        }
+        c->bt_text_event |= BT_EVT_HELP;
+    }
+}
+
+static void feed_text_byte(Car_Core *c, uint8_t byte)
+{
+    char ch;
+
+    if (byte == (uint8_t)'\r' || byte == (uint8_t)'\n')
+    {
+        if (c->text_len > 0U)
+        {
+            execute_text_cmd(c);
+        }
+        c->text_len = 0U;
+        c->text_us = 0U;
+        return;
+    }
+
+    if (byte == (uint8_t)' ' || byte == (uint8_t)'\t')
+    {
+        return;
+    }
+
+    if (byte >= (uint8_t)'a' && byte <= (uint8_t)'z')
+    {
+        ch = (char)(byte - ('a' - 'A'));
+    }
+    else if ((byte >= (uint8_t)'A' && byte <= (uint8_t)'Z') ||
+             (byte >= (uint8_t)'0' && byte <= (uint8_t)'9') ||
+             byte == (uint8_t)'?' || byte == (uint8_t)'_')
+    {
+        ch = (char)byte;
+    }
+    else
+    {
+        c->text_len = 0U;
+        c->text_us = 0U;
+        return;
+    }
+
+    c->text_us = 0U;
+    if (c->text_len >= (uint8_t)(sizeof(c->text_buf) - 1U))
+    {
+        memmove(c->text_buf, c->text_buf + 1U, sizeof(c->text_buf) - 2U);
+        c->text_len = (uint8_t)(sizeof(c->text_buf) - 2U);
+    }
+    c->text_buf[c->text_len++] = ch;
+
+    if (c->text_len >= 4U)
+    {
+        uint8_t n = c->text_len;
+        if (c->text_buf[n - 4U] == 'S' &&
+            c->text_buf[n - 3U] == 'T' &&
+            c->text_buf[n - 2U] == 'O' &&
+            c->text_buf[n - 1U] == 'P')
+        {
+            execute_text_stop(c);
+        }
+    }
+}
+
 static void execute(Car_Core *c)
 {
-    /* 比赛期间只允许命令 9（偏航率在线整定）；它不写轮速目标。 */
-    if (c->motion == CAR_MOTION_RACE && c->cmd != BT_CMD_YAW)
+    /* 收到合法二进制指令，自动切换回 PC 网页二进制遥测。 */
+    c->bt_telem_mode = BT_TELEM_BINARY;
+    c->bt_text_event = 0U;
+
+    /* 比赛期间允许命令 9（偏航率在线整定）和命令 2（蓝牙急停）；其余拒绝。 */
+    if (c->motion == CAR_MOTION_RACE &&
+        c->cmd != BT_CMD_YAW &&
+        c->cmd != BT_CMD_STOP)
     {
         c->result = 1;
         return;
@@ -162,13 +301,8 @@ static void execute(Car_Core *c)
 
         case 2:
             /* STOP：清除故障并立即归零，不等待速度规划曲线自然结束。 */
-            c->bench_enable = 0U;         /* 退出偏航率台架 */
-            c->bench_lease_ms = 0U;
-            c->web_auto_launch = 0U;      /* 取消网页自动发车预备 */
-            Car_ClearMotion(c);              /* 立即清零输出 */
-            c->state = CAR_STOP;          /* 回到停车状态 */
-            c->fault = 0;                 /* 清除故障码 */
-            c->link_us = 0;               /* 重置通信看门狗 */
+            Car_LocalStop(c);
+            c->bt_stop_req = 1U;
             break;
 
         case 3:
@@ -320,10 +454,16 @@ void Car_FeedByte(Car_Core *c, uint8_t byte)
     switch (c->parse_state)
     {
         case 0:
-            /* 状态 0：寻找第一个帧头字节 0xC3。 */
-            if (byte == 0xC3)
+            /* 状态 0：寻找第一个帧头字节 0xC3；非帧头则送入手机文本命令解析。 */
+            if (byte == BT_HEAD0)
             {
+                c->text_len = 0U;
+                c->text_us = 0U;
                 c->parse_state = 1;
+            }
+            else
+            {
+                feed_text_byte(c, byte);
             }
             break;
 

@@ -13,10 +13,10 @@
 #include "vision_serial.hpp"
 #include "sudoku_reader.hpp"
 #include "frame_freshness.hpp"
-#include "live_camera.hpp"
 #include <cstdlib>
 #include <optional>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 
@@ -30,9 +30,10 @@ struct Arguments {
     float lookaheadPx = config::kLookahead; // --lookahead 覆盖；单位鸟瞰像素。
     int obstacleEvery = 1; // --obstacle-every：路障检测帧间隔，>1 时按跳帧省算力。
     bool enableObstacle = false; // 路障检测默认关闭；--obstacle 打开。
+    bool yellowBezierSteer = false; // --yellow-bezier-steer：视觉直接用三阶贝塞尔绕障中线输出曲率。
     bool tcp = false, show = false, sendHello = false, status = false;
     bool publishCurvature = false; // 显式开启曲率观测，默认关闭。
-    bool publishPose = true; // 开启曲率上报时，默认同时发道路横偏 (bit0)、航向 (bit1) 与赛道曲率 (bit5)。
+    bool publishPose = true; // 开启曲率上报时，默认同时发道路横偏 (bit0)、航向 (bit1) 与赛道曲率 (bit5, TYPE=1 v2)。
     bool singleEdgePreview = false; // 显式允许普通赛道单边内推，仅作本地预瞄。
     // 单边推算曲率按“实测”发布（不带 bit4）。控制端将不再对它做 200 ms 衰减兜底，
     // 属于安全语义变更，默认关闭，需与 F407 侧一起确认后再开。
@@ -41,15 +42,16 @@ struct Arguments {
     bool singleEdgeArcExtend = false;
     bool singleEdgeSend = false; // 允许把单边估计按 bit4 上报（控制端按降级曲率处理）。
     bool legacyHello = false; // 仅用于没有 STATUS 反向线的旧部署，人工确认 STOP。
-    bool racePreset = false;  // 比赛模式启用曲率与数独，并为实时相机选择高速采集档。
+    bool racePreset = false;  // --race：等价于 --publish-curvature + --sudoku。
     // 元素段曲率默认**开启**：控制端没有环岛/十字赛段，元素里唯一的方向来源就是
     // 我们发的曲率；不发的话 200 ms 后控制端会衰减到 0 并把车带直冲出赛道。
     // 只想验证普通赛道时用 --no-publish-elements 关掉。
     bool publishElements = true;
     bool crossFill = true; // 十字补线默认开启；--no-cross-fill 可关闭。
     int maxFrames = 0, saveEvery = 1;
-    bool cameraMjpg = false;
-    int cameraFps = 0; // 0 保留驱动默认帧率。
+    bool cameraMjpg = false; // 仅显式指定时请求 MJPG，不改变其他摄像头的默认格式。
+    int cameraFps = 0; // 0=不请求帧率；>0 时向驱动请求该帧率（不一定被接受）。
+    int cameraExposure = 0; // 0=保持默认自动曝光；>0 时锁定 V4L2 手动快门（单位 0.1ms，例如 25=2.5ms 抑制高速数独拖影）。
     bool sudoku = false; // 显式开启数独识别；默认关闭，避免持续占用 CPU。
     int sudokuEvery = 2; // 每 N 帧做一次数独识别。
 };
@@ -57,8 +59,8 @@ struct Arguments {
 void usage() {
     std::cout << "Usage: ./vision (--image FILE | --video FILE | --camera INDEX) [options]\n"
         "  --camera-mjpg        explicitly request MJPG after opening a live camera\n"
-        "  --camera-fps N       override requested fps (0 = leave driver default)\n"
-        "  --race               enable curvature and sudoku; live camera requests MJPG at 60 fps\n"
+        "  --camera-fps N       request N fps from the camera driver (0 = leave default)\n"
+        "  --camera-exposure N  lock V4L2 manual shutter exposure in 0.1ms units (e.g. 25 = 2.5ms)\n"
         "  --mode hsv|gray       default hsv; gray uses the assessment pipeline\n"
         "  --config FILE         HSV thresholds (otherwise built-in defaults)\n"
         "  --vehicle-point X Y   vehicle reference in bird-view pixels (default 320 513)\n"
@@ -66,6 +68,7 @@ void usage() {
         "  --obstacle-every N    run colour obstacle detection every Nth frame (default off)\n"
         "  --obstacle           enable colour obstacle detection (default OFF)\n"
         "  --no-obstacle        keep colour obstacle detection off\n"
+        "  --yellow-bezier-steer  steer Pure Pursuit along cubic-Bezier yellow bypass path (default OFF: F407 handles bypass)\n"
         "  --output NEW_DIR      CSV and diagnostic PNGs; directory must not exist\n"
         "  --save-every N        save every Nth frame, default 1 (CSV keeps all)\n"
         "  --max-frames N        stop after N frames, 0 means unlimited\n"
@@ -86,7 +89,7 @@ void usage() {
         "  --publish-curvature  opt in to calibrated ordinary-track TYPE=1 curvature\n"
         "  --publish-elements   publish curvature during ring/cross elements (default ON)\n"
         "  --no-publish-elements  block curvature in ring/cross elements (bench only)\n"
-        "  --no-pose            disable TYPE=1 lateral/heading/v2-track-curvature fields\n"
+        "  --no-pose            disable TYPE=1 v2 road pose (bit0/bit1) and track curvature (bit5)\n"
         "No actuator commands are transmitted. Inputs must be 640x480.\n";
 }
 
@@ -110,7 +113,6 @@ float vehicleCoordinate(const std::string& text) {
 // 程序运行到一半才失败。
 Arguments parse(int argc, char** argv) {
     Arguments a;
-    std::optional<int> requestedFps;
     for (int i = 1; i < argc; ++i) {
         const std::string key = argv[i];
         auto value = [&]() -> std::string {
@@ -121,7 +123,8 @@ Arguments parse(int argc, char** argv) {
             if (!a.source.empty()) throw std::invalid_argument("Choose exactly one input source");
             a.source = key; a.path = value();
         } else if (key == "--camera-mjpg") a.cameraMjpg = true;
-        else if (key == "--camera-fps") requestedFps = integer(value(), "--camera-fps", 0);
+        else if (key == "--camera-fps") a.cameraFps = integer(value(), "--camera-fps", 0);
+        else if (key == "--camera-exposure") a.cameraExposure = integer(value(), "--camera-exposure", 0);
         else if (key == "--mode") {
             const auto v = value();
             if (v != "hsv" && v != "gray") throw std::invalid_argument("Mode must be hsv or gray");
@@ -141,6 +144,7 @@ Arguments parse(int argc, char** argv) {
         else if (key == "--obstacle-every") { a.enableObstacle = true; a.obstacleEvery = integer(value(), "--obstacle-every", 1); }
         else if (key == "--obstacle") a.enableObstacle = true;
         else if (key == "--no-obstacle") a.enableObstacle = false;
+        else if (key == "--yellow-bezier-steer") { a.enableObstacle = true; a.yellowBezierSteer = true; }
         else if (key == "--output") a.output = value();
         else if (key == "--max-frames") a.maxFrames = integer(value(), "--max-frames", 0);
         else if (key == "--save-every") a.saveEvery = integer(value(), "--save-every", 1);
@@ -164,8 +168,8 @@ Arguments parse(int argc, char** argv) {
         else if (key == "--vision-uart") a.visionUart = value();
         else if (key == "--hello") a.sendHello = true;
         else if (key == "--legacy-hello") a.sendHello = true;
-        // 比赛预设：曲率必须开启才能让 F407 进入 READY；数独否则终点会缺块。
-        else if (key == "--race") { a.racePreset = true; a.publishCurvature = true; a.sudoku = true; }
+        // 比赛预设：曲率必须开启才能让 F407 进入 READY；数独与路障距离检测一并打开。
+        else if (key == "--race") { a.racePreset = true; a.publishCurvature = true; a.sudoku = true; a.enableObstacle = true; }
         else if (key == "--publish-curvature") a.publishCurvature = true;
         else if (key == "--publish-elements") { a.publishElements = true; a.publishCurvature = true; }
         else if (key == "--no-publish-elements") a.publishElements = false;
@@ -175,9 +179,6 @@ Arguments parse(int argc, char** argv) {
     if (a.source.empty()) throw std::invalid_argument("An input source is required; use --help");
     if (a.cameraMjpg && a.source != "--camera")
         throw std::invalid_argument("--camera-mjpg requires --camera INDEX");
-    const bool raceCamera = a.racePreset && a.source == "--camera";
-    if (raceCamera) a.cameraMjpg = true;
-    a.cameraFps = requestedFps.value_or(raceCamera ? 60 : 0);
     if (!a.visionUart.empty() && a.source != "--camera")
         throw std::invalid_argument("Vision UART output is allowed only with live --camera input, never image/video replay");
     // 自动握手是默认路径：允许只给 --vision-uart，由 STATUS 驱动 HELLO。
@@ -204,20 +205,19 @@ void printVisionStatus(int frame, const FrameResult& result, const ProcessOption
               << " edges=" << result.leftPoints << '/' << result.rightPoints
               << " cross=" << cross
               << " ring=" << bird::ringStateName(result.ring)
+              << " path=" << result.selectedSide
               << " gap=" << (options.gapInputProvided ? task::gapPhaseName(result.gap.phase) : "NOT_CONNECTED")
               << " obstacle=" << (obstacles.hasPrimary ? obstacle::colorName(obstacles.primary.color) : "NONE")
               << " stable=" << (obstacles.hasPrimary && obstacles.primary.stable)
               << " task=" << (options.obstacleTaskInputProvided ? obstacle_task::phaseName(result.obstacleEvent.phase) : "NOT_CONNECTED")
               << " pp_valid=" << result.pursuit.valid
+              << " zebra=" << result.zebra.lapCount << (result.zebra.earlyDecel ? "(DECEL)" : "")
+              << " rec_v=" << result.recommendedSpeedMps
               << " wire_mask=" << wire.validMask;
     if (wire.validMask & vision_link::CurvatureValid)
         std::cout << " wire_curvature_milli=" << wire.curvatureMilli;
-    if (wire.validMask & vision_link::LateralValid)
-        std::cout << " wire_lat_mm=" << wire.lateralMm;
-    if (wire.validMask & vision_link::HeadingValid)
-        std::cout << " wire_hdg_mrad=" << wire.headingMrad;
-    if (wire.validMask & vision_link::TrackCurvatureValid)
-        std::cout << " wire_track_k_milli=" << wire.trackCurvatureMilli;
+    if (wire.validMask & vision_link::DistanceValid)
+        std::cout << " wire_dist_mm=" << wire.distanceMm;
     std::cout << std::endl;
 }
 
@@ -233,9 +233,11 @@ int main(int argc, char** argv) {
         options.lookaheadPx = args.lookaheadPx;
         options.obstacleEvery = args.obstacleEvery;
         options.enableObstacle = args.enableObstacle;
+        options.yellowBezierSteer = args.yellowBezierSteer;
         if (args.status)
             std::cerr << "[vision] obstacle_detection=" << (args.enableObstacle ? "on" : "off")
-                      << " every=" << args.obstacleEvery << '\n';
+                      << " every=" << args.obstacleEvery
+                      << " yellow_bezier_steer=" << (args.yellowBezierSteer ? "on" : "off") << '\n';
         if (args.status)
             std::cout << "[vision] vehicle_point_px=" << args.vehiclePoint.x << ',' << args.vehiclePoint.y
                       << " lookahead_px=" << args.lookaheadPx << '\n';
@@ -277,22 +279,25 @@ int main(int argc, char** argv) {
             }
             capture.set(cv::CAP_PROP_FRAME_WIDTH, config::kInputWidth);
             capture.set(cv::CAP_PROP_FRAME_HEIGHT, config::kInputHeight);
-            // 只按需请求帧率；驱动可能忽略，实际值以启动日志上报为准。
-            if (args.cameraFps > 0 && !capture.set(cv::CAP_PROP_FPS, args.cameraFps))
-                std::cerr << "[camera] driver rejected " << args.cameraFps << " fps; using negotiated rate\n";
-            // 尽量减少驱动排队；驱动可能忽略此请求，需实测确认延迟。
-            const bool bufferAccepted = capture.set(cv::CAP_PROP_BUFFERSIZE, 1);
+            // 只按需请求帧率与手动短快门；高速跑数独/斑马线时 --camera-exposure 25 (2.5ms) 可彻底抑制运动拖影。
+            if (args.cameraFps > 0) capture.set(cv::CAP_PROP_FPS, args.cameraFps);
+            if (args.cameraExposure > 0) {
+                capture.set(cv::CAP_PROP_AUTO_EXPOSURE, 1.0); // V4L2 manual mode
+                capture.set(cv::CAP_PROP_EXPOSURE, static_cast<double>(args.cameraExposure));
+            }
+            // V4L2 双缓冲（ping-pong）：BUFFERSIZE=1 时 OpenCV 解码+处理期间内核队列为 0，
+            // uvcvideo 必定丢弃下一帧导致 60fps 被硬砍半成 30fps；双缓冲配合独立采集线程
+            // 既让驱动永不断流（真 60fps），又通过覆盖最新帧槽把排队延迟压在 1 帧以内。
+            const bool bufferAccepted = capture.set(cv::CAP_PROP_BUFFERSIZE, 2);
             const auto format = static_cast<unsigned>(capture.get(cv::CAP_PROP_FOURCC));
             const char fourcc[] = {static_cast<char>(format & 0xff),
                 static_cast<char>((format >> 8) & 0xff), static_cast<char>((format >> 16) & 0xff),
                 static_cast<char>((format >> 24) & 0xff), 0};
-            std::cerr << "Camera requested " << (args.cameraMjpg ? "MJPG " : "") << "640x480";
-            if (args.cameraFps > 0) std::cerr << " at " << args.cameraFps << " fps";
-            std::cerr << ", reported "
+            std::cerr << "Camera requested " << (args.cameraMjpg ? "MJPG " : "") << "640x480, reported "
                       << capture.get(cv::CAP_PROP_FRAME_WIDTH) << 'x'
                       << capture.get(cv::CAP_PROP_FRAME_HEIGHT) << " fourcc=" << fourcc
                       << ", fps=" << capture.get(cv::CAP_PROP_FPS)
-                      << ", buffer_size_1_accepted=" << bufferAccepted << '\n';
+                      << ", buffer_size_2_accepted=" << bufferAccepted << '\n';
             return true;
         };
         if (args.source == "--image") {
@@ -300,6 +305,10 @@ int main(int argc, char** argv) {
             if (image.empty()) throw std::runtime_error("Cannot read image: " + args.path);
         } else if (args.source == "--video") {
             if (!capture.open(args.path)) throw std::runtime_error("Cannot open video: " + args.path);
+        } else if (!openCamera()) {
+            // 相机暂时不可用不退进程：主循环会继续发 CAMERA_STATUS=0 并周期重试。
+            std::cerr << "[camera] cannot open camera " << cameraIndex
+                      << " at startup; staying alive and retrying. Check v4l2-ctl --list-devices.\n";
         }
         // 阶段 2：按需启用远程看图，并准备本次运行的输出目录和逐帧 CSV。
         // 输出目录必须是新目录，避免误覆盖已有测试结果。
@@ -350,7 +359,7 @@ int main(int argc, char** argv) {
             if (!fs::create_directory(args.output)) throw std::runtime_error("Output directory already exists");
             csv.open(fs::path(args.output) / "frames.csv");
             if (!csv) throw std::runtime_error("Cannot create frames.csv");
-            csv << "frame,source_ms,processing_ms,mode,seed_found,seed_y,blue_support,left_points,right_points,cross,ring,side,preview_found,pp_valid,lateral_m,curvature,steering_deg,gap_phase,gap_fault,gap_distance_m,gap_heading_hold,gap_hold_last_steering,gap_speed_mps,obstacle_count,obstacle_color,obstacle_x,obstacle_y,obstacle_area_px,obstacle_confidence,obstacle_stable,obstacle_event_id,obstacle_phase,obstacle_action,obstacle_event_color,obstacle_event_x,obstacle_event_y,obstacle_event_confidence,obstacle_command_valid,obstacle_fault,wire_valid_mask,wire_curvature_milli,wire_confidence,wire_element\n";
+            csv << "frame,source_ms,processing_ms,mode,seed_found,seed_y,blue_support,left_points,right_points,cross,ring,side,preview_found,pp_valid,lateral_m,curvature,steering_deg,gap_phase,gap_fault,gap_distance_m,gap_heading_hold,gap_hold_last_steering,gap_speed_mps,obstacle_count,obstacle_color,obstacle_x,obstacle_y,obstacle_area_px,obstacle_confidence,obstacle_stable,obstacle_event_id,obstacle_phase,obstacle_action,obstacle_event_color,obstacle_event_x,obstacle_event_y,obstacle_event_confidence,obstacle_command_valid,obstacle_fault,wire_valid_mask,wire_curvature_milli,wire_confidence,wire_element,wire_distance_mm\n";
             if (tileReader) {
                 sudokuCsv.open(fs::path(args.output) / "sudoku.csv");
                 if (!sudokuCsv) throw std::runtime_error("Cannot create sudoku.csv");
@@ -358,6 +367,7 @@ int main(int argc, char** argv) {
             }
         }
         resetVisionState();
+        auto previousRing = bird::RingState::None;
         int frames = 0, valid = 0;
         using Clock = std::chrono::steady_clock;
         const auto start = Clock::now();
@@ -369,18 +379,55 @@ int main(int argc, char** argv) {
                 std::chrono::duration_cast<std::chrono::milliseconds>(LinkClock::now() - linkStart).count());
         };
         std::uint64_t lastCameraStatusMs = 0;
-        std::optional<LiveCamera> liveCamera;
-        if (cameraIndex >= 0) {
-            liveCamera.emplace([&](cv::Mat& imageOut) {
-                if (!capture.isOpened() && !openCamera()) return false;
-                if (capture.read(imageOut) && !imageOut.empty()) return true;
-                std::cerr << "[camera] frame read failed; retrying\n";
-                capture.release();
-                return false;
+        std::uint64_t lastSpeedAtMs = 0;
+        std::atomic<bool> cameraStreaming{false};
+        // 异步相机采集线程（仅 --camera 启用）：在独立核心上并行完成 V4L2 grab + MJPG 解码，
+        // 始终保留最新一帧供主线程消费，彻底避免 MJPG 解码与算法串行叠加掉帧。
+        struct AsyncCameraGrabber {
+            std::mutex mutex;
+            std::condition_variable cv;
+            cv::Mat latestFrame;
+            Clock::time_point latestTimestamp{};
+            std::uint64_t latestSeq = 0;
+            std::atomic<bool> stop{false};
+            std::thread worker;
+            ~AsyncCameraGrabber() {
+                stop.store(true, std::memory_order_relaxed);
+                cv.notify_all();
+                if (worker.joinable()) worker.join();
+            }
+        } grabber;
+        std::uint64_t consumedCameraSeq = 0;
+        if (args.source == "--camera") {
+            grabber.worker = std::thread([&] {
+                std::uint64_t nextRetryMs = 0;
+                while (!grabber.stop.load(std::memory_order_relaxed)) {
+                    cv::Mat decoded;
+                    const bool grabbed = capture.isOpened() && capture.grab();
+                    const auto grabbedAt = Clock::now();
+                    if (!grabbed || !capture.retrieve(decoded) || decoded.empty()) {
+                        cameraStreaming.store(false, std::memory_order_relaxed);
+                        const auto nowMs = linkMs();
+                        if (nowMs >= nextRetryMs) {
+                            nextRetryMs = nowMs + 500;
+                            const bool reopened = openCamera();
+                            std::cerr << "[camera] frame read failed; reopen "
+                                      << (reopened ? "succeeded" : "failed") << '\n';
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                        continue;
+                    }
+                    cameraStreaming.store(true, std::memory_order_relaxed);
+                    {
+                        std::lock_guard<std::mutex> lock(grabber.mutex);
+                        grabber.latestFrame = std::move(decoded);
+                        grabber.latestTimestamp = grabbedAt;
+                        ++grabber.latestSeq;
+                    }
+                    grabber.cv.notify_one();
+                }
             });
         }
-        std::uint64_t lastCameraSequence = 0, reportSkipped = 0;
-        double reportWaitMs = 0;
         std::string lastPhaseText;
         double processTotalMs = 0;
         auto reportStart = start;
@@ -395,6 +442,7 @@ int main(int argc, char** argv) {
                 const auto now = linkMs();
                 try {
                     visionSender->readStatus([&](const vision_link::F407Status& status) {
+                        if (status.hasSpeed) lastSpeedAtMs = now;
                         handshake->observe(status, now, [](std::uint32_t, std::uint32_t) {
                             // 每次重绑必须换新会话；用随机数避免与上一轮相同。
                             static std::random_device random;
@@ -426,7 +474,7 @@ int main(int argc, char** argv) {
                                   << handshake->session() << std::dec << '\n';
                     }
                     if (now - lastCameraStatusMs >= vision_link::kCameraStatusPeriodMs) {
-                        visionSender->sendCameraStatus(liveCamera && liveCamera->streaming());
+                        visionSender->sendCameraStatus(cameraStreaming.load(std::memory_order_relaxed));
                         lastCameraStatusMs = now;
                     }
                 } catch (const std::exception& ex) {
@@ -440,34 +488,54 @@ int main(int argc, char** argv) {
             }
             // 低延迟模式：只保留必要的数值处理，跳过调试图和数独识别。
             const bool lowLatency = handshake && handshake->lowLatency();
-            const bool saveImages = !args.output.empty() && frames % args.saveEvery == 0;
-            options.renderDiagnostics = (args.show || saveImages) && !lowLatency;
+            options.renderDiagnostics = (args.show || !args.output.empty()) && !lowLatency;
 
             cv::Mat current;
             double sourceMs = 0;
             const auto waitStart = Clock::now();
-            auto captureStart = waitStart;
-            Clock::time_point frameReceived;
+            auto captureStart = waitStart; // 帧真实到达时刻（用于严格计算帧龄 freshness）。
             if (args.source == "--image") {
                 if (frames > 0) break;
                 current = image;
-            } else if (liveCamera) {
-                LiveCamera::Frame frame;
-                const bool ready = liveCamera->take(frame);
-                reportWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitStart).count();
-                if (!ready) continue;
-                current = std::move(frame.image);
-                captureStart = frame.started;
-                frameReceived = frame.received;
-                reportSkipped += frame.sequence - lastCameraSequence - 1;
-                lastCameraSequence = frame.sequence;
-                sourceMs = std::chrono::duration<double, std::milli>(frameReceived - start).count();
+            } else if (args.source == "--camera") {
+                std::unique_lock<std::mutex> lock(grabber.mutex);
+                const bool ready = grabber.cv.wait_for(
+                    lock, std::chrono::milliseconds(100), [&] {
+                        return grabber.latestSeq > consumedCameraSeq ||
+                               grabber.stop.load(std::memory_order_relaxed);
+                    });
+                if (!ready || grabber.latestSeq <= consumedCameraSeq || grabber.latestFrame.empty()) {
+                    continue; // 无新帧时回到循环顶部继续推进串口握手与相机状态上报。
+                }
+                current = std::move(grabber.latestFrame);
+                captureStart = grabber.latestTimestamp;
+                consumedCameraSeq = grabber.latestSeq;
+                lock.unlock();
+                sourceMs = std::chrono::duration<double, std::milli>(captureStart - start).count();
             } else {
                 if (!capture.read(current) || current.empty()) break; // end of a decoded video
                 sourceMs = capture.get(cv::CAP_PROP_POS_MSEC);
             }
-            const auto t0 = Clock::now();
-            if (!liveCamera) frameReceived = t0;
+            const auto frameReceived = Clock::now();
+            const auto t0 = frameReceived;
+            // 传入实车真实帧间隔（秒），确保 30fps / 60fps 下环岛/十字/绕障状态机时间尺度完全一致。
+            static bool hasPrevFrameStamp = false;
+            static Clock::time_point prevFrameStamp{};
+            if (args.source == "--camera" && hasPrevFrameStamp) {
+                const float realDt = static_cast<float>(std::chrono::duration<double>(captureStart - prevFrameStamp).count());
+                options.frameDtSec = std::clamp(realDt, 0.008f, 0.080f);
+            } else {
+                options.frameDtSec = 0.f;
+            }
+            if (args.source == "--camera") {
+                prevFrameStamp = captureStart;
+                hasPrevFrameStamp = true;
+            }
+            options.ringSpeedMps = 0.f;
+            if (handshake && handshake->canTrack() && handshake->status() && handshake->status()->hasSpeed &&
+                linkMs() - lastSpeedAtMs <= 2 * vision_link::kStatusPeriodMs) {
+                options.ringSpeedMps = static_cast<float>(handshake->status()->speedMmps) * 0.001f;
+            }
             const auto result = img_handle(current, false, options);
             const auto frameReady = Clock::now();
             const double ms = std::chrono::duration<double, std::milli>(frameReady - t0).count();
@@ -584,7 +652,7 @@ int main(int argc, char** argv) {
             }
             ++reportFrames;
             reportValid += result.pursuit.valid;
-            reportCaptureMs += std::chrono::duration<double, std::milli>(frameReceived - captureStart).count();
+            reportCaptureMs += std::chrono::duration<double, std::milli>(frameReceived - waitStart).count();
             reportProcessingMs += ms;
             remote.imshow("Camera", current);
             // 阶段 4：记录结构化逐帧指标并按指定间隔保存输入和中间结果，
@@ -615,9 +683,9 @@ int main(int argc, char** argv) {
                     << event.commandValid << ',' << event.fault;
                 const auto& wire = result.wireObservation;
                 csv << ',' << wire.validMask << ',' << wire.curvatureMilli << ',' << wire.confidence
-                    << ',' << static_cast<int>(wire.element) << '\n';
+                    << ',' << static_cast<int>(wire.element) << ',' << wire.distanceMm << '\n';
                 if (!csv) throw std::runtime_error("CSV write failed");
-                if (saveImages) {
+                if (frames % args.saveEvery == 0) {
                     const std::string prefix = cv::format("%06d_", frames);
                     auto save = [&](const char* suffix, const cv::Mat& picture) {
                         if (!picture.empty() && !cv::imwrite((fs::path(args.output) / (prefix + suffix + ".png")).string(), picture))
@@ -632,8 +700,9 @@ int main(int argc, char** argv) {
             const auto reportNow = Clock::now();
             const double reportSeconds = std::chrono::duration<double>(reportNow - reportStart).count();
             const bool periodicReport = reportSeconds >= 1.0;
-            if (args.status && (frames == 1 || periodicReport))
+            if (args.status && (frames == 1 || periodicReport || result.ring != previousRing))
                 printVisionStatus(frames - 1, result, options);
+            previousRing = result.ring;
             if (periodicReport) {
                 std::cout << "fps=" << reportFrames / reportSeconds
                           << " capture_ms=" << reportCaptureMs / reportFrames
@@ -641,14 +710,10 @@ int main(int argc, char** argv) {
                           << " pp_valid=" << reportValid << '/' << reportFrames
                           << " uart_sent=" << uartSent << " uart_stale_dropped=" << uartStale
                           << " sudoku_ms=" << reportSudokuMs;
-                if (liveCamera) std::cout << " frame_wait_ms=" << reportWaitMs / reportFrames
-                                          << " camera_skipped=" << reportSkipped;
                 if (handshake) std::cout << " link=" << handshake->phase(linkMs());
                 std::cout << std::endl;
                 reportFrames = reportValid = uartSent = uartStale = 0;
                 reportCaptureMs = reportProcessingMs = reportSudokuMs = 0;
-                reportWaitMs = 0;
-                reportSkipped = 0;
                 reportStart = reportNow;
             }
             // 阶段 4：可选的交互预览。离线视频可暂停逐帧检查，ESC/q 结束。

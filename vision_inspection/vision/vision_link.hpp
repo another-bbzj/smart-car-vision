@@ -57,7 +57,7 @@ constexpr std::size_t kTrackFrameSize = 32; // 2 sync + 12 header + 16 payload +
 enum class Element : std::uint8_t {
     None = 0, Ring = 1, Cross = 2, Gap = 3,
     GreenObstacle = 4, YellowObstacle = 5, RedObstacle = 6,
-    FinishCandidate = 7, Tag = 8
+    FinishCandidate = 7, Tag = 8, Zebra = 9
 };
 
 enum ValidMask : std::uint16_t {
@@ -162,7 +162,7 @@ inline void validate(const TrackObservation& o) {
         o.lateralMm < -1000 || o.lateralMm > 1000 ||
         o.headingMrad < -3142 || o.headingMrad > 3142 ||
         o.curvatureMilli < -20000 || o.curvatureMilli > 20000 ||
-        static_cast<std::uint8_t>(o.element) > 8 ||
+        static_cast<std::uint8_t>(o.element) > 9 ||
         (o.tagId > 7 && o.tagId != 255) ||
         o.reserved != 0 ||
         (!hasTrackCurvature && o.trackCurvatureMilli != 0) ||

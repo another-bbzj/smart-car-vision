@@ -25,14 +25,67 @@
 /* ---------------------------------------------------------------------------
  * 赛场几何（实车标定，单位：米）
  * ------------------------------------------------------------------------- */
-#define TRACK_RADIUS_M              0.0325f  /* 驱动轮半径，米 */
-#define TRACK_WIDTH_M               0.173f   /* 左右轮中心距（轮距），米 */
-#define TRACK_LAP_M                 55.061f  /* 单圈赛道长度，米 */
-#define TRACK_GAP_ENTRY_M           0.0f     /* 断路入口里程；0=完全由视觉判定 */
-#define TRACK_FINISH_M              (2.0f * TRACK_LAP_M) /* 终点里程：两圈 */
-#define TRACK_BYPASS_SIDE           1.0f     /* 绕障方向：+1 左、-1 右 */
-#define TRACK_BYPASS_OFFSET_M       0.18f    /* 绕障横向偏移，米 */
-#define TRACK_YELLOW_CONFIRM_FRAMES 3U       /* 黄灯连续确认帧数，防单帧误检 */
+#define TRACK_RADIUS_M                  0.0325f  /* 驱动轮半径，米 */
+#define TRACK_WIDTH_M                   0.173f   /* 左右轮中心距（轮距），米 */
+#define TRACK_LAP_M                     55.061f  /* 单圈赛道长度，米 */
+#define TRACK_GAP_ENTRY_M               0.0f     /* 断路入口里程；0=完全由视觉判定 */
+#define TRACK_GAP_LENGTH_M              1.60f    /* 自断路入口起允许接回白路的最小里程 */
+#define TRACK_FINISH_M                  (2.0f * TRACK_LAP_M) /* 终点里程：两圈 */
+#define TRACK_START_LAP                 1U       /* 默认起步圈数：1=正常两圈；2=直接调试第二圈 */
+
+/* ---------------------------------------------------------------------------
+ * 黄/红路障识别、预减速、三段式惯导绕障与红障停 5 s 参数
+ * 说明（对齐校赛规则：黄/红薄件半径 5 cm 摆路中，车外宽 20 cm）：
+ *   - 绕障偏移 0.22 m = 路障半径 0.05 + 车半宽 0.10 + 安全余量 0.07；
+ *   - 黄障/红障均不强依赖双边实测曲率（单边补线/遮挡边线时照常识别）；
+ *   - 支持有距离标定（VISION_DISTANCE_VALID）与无距离纯元素两种视觉输入；
+ *   - 黄障采用三段式三阶贝塞尔（Cubic Bezier）S 型惯导绕障（全程保持设定巡航转速，不限速）：
+ *       发现跟踪 -> 三阶贝塞尔外切 -> 平行越障清尾 -> 三阶贝塞尔回切 + 视觉接管；
+ *   - 第二圈红障采用“多帧防抖 -> 接近预减速 -> 到点刹停 5 s -> 冷却重布防”。
+ * ------------------------------------------------------------------------- */
+#define TRACK_BYPASS_SIDE               1.0f     /* 绕障方向：+1 左、-1 右 */
+#define TRACK_BYPASS_OFFSET_M           0.22f    /* 绕障安全横向偏移，米 */
+#define TRACK_BYPASS_AFTER_M            0.42f    /* 越过路障中心后到回正目标的纵向总距离，米 */
+#define TRACK_BYPASS_CLEAR_M            0.14f    /* 平行段越过路障中心后的清尾距离，米 */
+#define TRACK_BYPASS_SPEED_MPS          0.0f     /* 绕障限速上限，m/s；0=不限速，按当前设定巡航转速全速绕障 */
+#define TRACK_BYPASS_TIMEOUT_MS         12000U   /* 绕障超时故障门限，毫秒 */
+#define TRACK_YELLOW_CONFIRM_FRAMES     3U       /* 黄障连续确认帧数，防单帧误检 */
+#define TRACK_YELLOW_APPROACH_DIST_M    1.25f    /* 黄障提前跟踪距离上限，米（用于里程递推，不限速） */
+#define TRACK_YELLOW_TRIGGER_DIST_M     0.80f    /* 黄障触发绕障距离上限，米 */
+#define TRACK_YELLOW_DEFAULT_DIST_M     0.45f    /* 无距离位时黄障默认触发距离，米 */
+#define TRACK_YELLOW_APPROACH_SPEED_MPS 0.0f     /* 黄障接近限速上限，m/s；0=不限速，保持巡航转速 */
+#define TRACK_RED_CONFIRM_FRAMES        3U       /* 红障多帧防抖确认数，防单帧误停 5 s */
+#define TRACK_RED_APPROACH_DIST_M       0.95f    /* 第二圈红障预减速距离上限，米 */
+#define TRACK_RED_STOP_DIST_M           0.28f    /* 第二圈红障刹停距离上限，米 */
+#define TRACK_RED_APPROACH_SPEED_MPS    0.24f    /* 第二圈红障接近预减速目标线速度，m/s */
+#define TRACK_RED_DWELL_MS              5000U    /* 红障静止停留时间，毫秒 */
+#define TRACK_RED_TIMEOUT_MS            12000U   /* 红障停留超时判故障，毫秒 */
+#define TRACK_OBS_MIN_CONF              0.45f    /* 有距离位时黄/红路障最低置信度 */
+#define TRACK_OBS_NODIST_MIN_CONF       0.55f    /* 无距离位时黄/红路障最低置信度 */
+#define TRACK_OBS_APPROACH_FRAMES       2U       /* 进入黄/红预减速所需连续帧数 */
+#define TRACK_OBS_REARM_DIST_M          1.00f    /* 普通路障离开后重新布防最小里程，米 */
+#define TRACK_RED_REARM_DIST_M          1.20f    /* 红障 5 s 起步后防二次误触最小里程，米 */
+
+/* ---------------------------------------------------------------------------
+ * 斑马线视觉信号减速与视觉计圈（已删除第二圈里程强制减速）
+ * 说明：
+ *   - 兼容 VISION_ELEMENT_ZEBRA (9) 与 VISION_ELEMENT_FINISH (7)；
+ *   - 采用漏桶多帧防抖，压线干扰边线时不受 measured_road 限制；
+ *   - 触发后按平滑斜坡降至目标低速，离开斑马线并走完保持距离/时间后平滑恢复；
+ *   - 第一圈跑完 ≥65% 圈长后过斑马线可同步切入第二圈（替代纯里程漂移计圈）。
+ * ------------------------------------------------------------------------- */
+#define TRACK_ZEBRA_CONFIRM_FRAMES      2U       /* 斑马线确认帧数（漏桶计数） */
+#define TRACK_ZEBRA_CONFIRM_TIMEOUT_MS  400U     /* 斑马线确认窗口超时，毫秒 */
+#define TRACK_ZEBRA_MIN_CONF            0.40f    /* 斑马线最低置信度 */
+#define TRACK_ZEBRA_TRIGGER_DIST_M      1.50f    /* 有距离位时触发减速的最大距离，米 */
+#define TRACK_ZEBRA_SPEED_RATIO         0.50f    /* 斑马线减速倍率（占当前巡航基准速） */
+#define TRACK_ZEBRA_MIN_SPEED_MPS       0.28f    /* 斑马线减速保底线速度，m/s */
+#define TRACK_ZEBRA_MAX_SPEED_MPS       0.45f    /* 斑马线减速上限线速度，m/s */
+#define TRACK_ZEBRA_DECEL_MPS2          5.0f     /* 斑马线平滑刹车减速度下限，m/s² */
+#define TRACK_ZEBRA_HOLD_DIST_M         1.20f    /* 斑马线消失后继续保持低速的里程，米 */
+#define TRACK_ZEBRA_HOLD_MS             3500U    /* 斑马线消失后低速保持时间上限，毫秒 */
+#define TRACK_ZEBRA_LAP_MIN_M           (0.65f * TRACK_LAP_M) /* 第一圈视觉斑马线计圈最小里程 */
+#define TRACK_ZEBRA_LATCH_LAP2          0U       /* 1=第一圈过斑马线进第二圈后全程锁低速；0=过区恢复 */
 
 /* ---------------------------------------------------------------------------
  * 比赛巡航转速（单位换算与菜单步进）
@@ -126,8 +179,13 @@
 /* ---------------------------------------------------------------------------
  * 赛道曲率前馈 + 偏航角/横向角与惯导融合 + 四维协同速度规划（默认启用）
  * ------------------------------------------------------------------------- */
-#define TRACK_STANLEY_NAV_ENABLE    1U       /* 1=启用复合导航（有 bit0|bit1 时自动生效） */
-#define TRACK_STANLEY_K_PSI         3.2f     /* 偏航角 + 横向角合成误差增益，(rad/s)/rad */
+#define TRACK_STANLEY_NAV_ENABLE        1U       /* 1=启用复合导航（有 bit0|bit1 时自动生效） */
+#define TRACK_PURE_STANLEY_ENABLE       0U       /* 1=纯斯坦利模式（屏蔽视觉曲率，仅用横偏+航向角） */
+#define TRACK_PURE_STANLEY_LAT_MAX      0.85f    /* 纯斯坦利横向角限幅（±48.7°），rad */
+#define TRACK_PURE_STANLEY_STEER_MAX    1.15f    /* 纯斯坦利虚拟前轮转角限幅（±65.9°，防 tan 发散），rad */
+#define TRACK_PURE_STANLEY_REF_V_MPS    0.55f    /* 速度标定基准线速度（与默认 Kpsi=3.2 对应 L_eff≈0.172 m），m/s */
+#define TRACK_PURE_STANLEY_MIN_V_SCALE  0.35f    /* 低速运动学缩放下限，保证低速仍有充足纠偏力矩，m/s */
+#define TRACK_STANLEY_K_PSI             3.2f     /* 偏航角 + 横向角合成误差增益，(rad/s)/rad */
 #define TRACK_STANLEY_K_Y           2.8f     /* 横向偏差转横向角斜率，(m/s)/m */
 #define TRACK_STANLEY_V0_MPS        0.25f    /* 低速软化偏置，m/s */
 #define TRACK_STANLEY_LAT_ANG_MAX   0.65f    /* 横向角硬限幅（±37°），rad */
@@ -186,6 +244,8 @@ typedef struct {
     uint8_t  curve_slow_enable; /* 1=启用急弯降速，0=关闭(单环/四环均恒速过弯) */
     uint8_t  err_slow_pct;    /* 误差与急弯降速惩罚倍率: 0 / 30 / 60 / 100 (%) */
     uint16_t curve_min_v_x100;/* 急弯保底最低线速度 ×100 (20..95 -> 0.20..0.95 m/s) */
+    uint8_t  pure_stanley_enable; /* 1=纯斯坦利模式(屏蔽曲率接收,仅用横偏+航向角) */
+    uint8_t  reserved;        /* 对齐保留字节，固定为 0，防 memcmp 比较未初始化填充字节 */
 } TrackNavParams;
 
 /* 赛段枚举，顺序参与菜单显示与遥测，不可随意改。 */
@@ -208,11 +268,27 @@ typedef enum {
     TRACK_FAULT_RED             /* 红障超时 */
 } TrackFaultReason;
 
+/* 绕障三段式子状态（外切 -> 平行越障清尾 -> 平滑回切）。 */
+typedef enum {
+    TRACK_BYPASS_NONE = 0,      /* 非绕障 */
+    TRACK_BYPASS_OUT,           /* 1：陀螺角度引导外切变道 */
+    TRACK_BYPASS_PASS,          /* 2：平行越障清尾 */
+    TRACK_BYPASS_RETURN         /* 3：平滑回切与视觉接管 */
+} TrackBypassStage;
+
+/* 路障接近预减速状态（仅用于状态观测与速度规划）。 */
+typedef enum {
+    TRACK_APPROACH_NONE = 0,    /* 无路障预减速 */
+    TRACK_APPROACH_YELLOW,      /* 1：黄障预减速准备绕障 */
+    TRACK_APPROACH_RED          /* 2：第二圈红障预减速准备刹停 */
+} TrackApproachState;
+
 /* 巡线状态：里程/航向积分、赛段快照与陀螺角速度环内部状态。 */
 typedef struct {
     TrackPhase phase;
     TrackFaultReason fault_reason;
     float distance, yaw;
+    float lap2_start_m;         /* 进入第 2 圈时的累计里程基准，m */
     float entry, entry_yaw;
     float offset, obstacle_m, goal_m;
     float last_gap, last_action;
@@ -221,11 +297,18 @@ typedef struct {
     float last_measured_curve;  /* 最后一次实测曲率，1/m（不含单边估计） */
     float target_rpm;           /* 菜单设定的巡航转速，rpm；<=0 时回退到 0.55 m/s */
     uint32_t entered_ms, still_ms, last_road_ms, last_curve_ms;
-    uint32_t last_yellow_ms;
+    uint32_t last_yellow_ms, last_red_ms;
+    uint32_t last_zebra_ms, zebra_last_active_ms;
     uint16_t last_sequence;
     uint8_t lap, clear_frames, held_element, have_sequence, timing_stop;
-    uint8_t yellow_frames;
+    uint8_t yellow_frames, yellow_approach_frames;
+    uint8_t red_frames, red_approach_frames;
+    uint8_t zebra_frames, zebra_active, zebra_latched;
+    uint8_t bypass_stage, obs_approach;
     uint8_t degraded, have_curve, have_step_time;
+    float yellow_dist_m;        /* 滤波后的黄障距离估计，m */
+    float red_dist_m;           /* 滤波后的红障距离估计，m */
+    float zebra_last_dist;      /* 最近一次确认斑马线时的里程，m */
 
     /* 转向限幅与陀螺角速度直出差速 PWM 状态 */
     TrackCurveParams curve;     /* 仅使用 curve_limit_milli / omega_limit_milli */
@@ -276,6 +359,7 @@ typedef struct {
 
 void Track_Start(TrackState *r);
 void Track_StartWithRpm(TrackState *r, float target_rpm);
+void Track_StartAtLap(TrackState *r, float target_rpm, uint8_t start_lap);
 
 static inline void Track_CurveDefaults(TrackCurveParams *p)
 {
@@ -310,6 +394,8 @@ static inline void Track_NavDefaults(TrackNavParams *p)
     p->curve_slow_enable = 1U;
     p->err_slow_pct = 100U;
     p->curve_min_v_x100 = (uint16_t)(TRACK_CURVE_MIN_SPEED_MPS * 100.0f + 0.5f);
+    p->pure_stanley_enable = (uint8_t)(TRACK_PURE_STANLEY_ENABLE ? 1U : 0U);
+    p->reserved = 0U;
 }
 
 void Track_SetNavParams(TrackState *r, const TrackNavParams *p);

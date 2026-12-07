@@ -142,4 +142,16 @@
 #define BOARD_TELEMETRY_FAST_TICKS 2U     /* 快帧分频：2 × 5 ms = 100 Hz */
 #define BOARD_TELEMETRY_SLOW_TICKS 10U    /* 慢帧分频：10 × 5 ms = 20 Hz */
 
+/* ---------------------------------------------------------------------------
+ * 蓝牙上电默认输出模式
+ *   1 = 默认手机串口助手可读文本状态（收到 PC 网页 C3 3C 二进制帧自动切回二进制遥测）
+ *   0 = 上电即发送 PC 网页/VOFA 二进制遥测（发送手机 ASCII 指令如 STAT/ON/STOP 可切换）
+ * ------------------------------------------------------------------------- */
+#ifndef BOARD_BT_DEFAULT_TEXT
+#define BOARD_BT_DEFAULT_TEXT    1        /* 1=上电默认手机文本状态；收到二进制帧自动切回 PC 遥测 */
+#endif
+#if BOARD_BT_DEFAULT_TEXT != 0 && BOARD_BT_DEFAULT_TEXT != 1
+#error BOARD_BT_DEFAULT_TEXT must be 0 or 1
+#endif
+
 #endif

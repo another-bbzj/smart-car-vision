@@ -29,8 +29,16 @@
  *
  *   运行视角
  *     运行中超过 BT_LINK_TIMEOUT_MS 没有有效命令即判 CAR_LINK_FAULT；
- *     自动行驶（CAR_MOTION_RACE）期间只允许命令 9（偏航率在线整定），
- *     其余命令都回 result=1，不改变车轮。
+ *     自动行驶（CAR_MOTION_RACE）期间允许命令 9（偏航率在线整定）和命令 2（STOP 急停），
+ *     其余二进制命令回 result=1，不改变车轮。
+ *
+ *   手机文本指令（ASCII，不区分大小写；收到 C3 3C 合法二进制帧自动切回 PC 二进制遥测）：
+ *     STOP / S / 0   急停（收到连续 "STOP" 不等回车立即停车），自动行驶期间亦有效
+ *     STAT / STATUS / ?  立即输出一条当前识别元素与曲率状态
+ *     TEXT / T / ON  恢复实时文本状态推送（~4 Hz + 元素/状态变化立即推送）
+ *     OFF / QUIET    暂停周期文本推送（仍响应 STOP / STAT / HELP）
+ *     BIN / PC       切回 PC 网页二进制遥测（A5/A6/A7/A8/A9）
+ *     HELP / H       打印手机可用指令摘要
  * ============================================================================
  */
 
@@ -62,6 +70,19 @@
 #define BT_YAW_GAINS             0U       /* 写 Kp/Ki 与使能位 */
 #define BT_YAW_STREAM            1U       /* 开/关 A8 偏航率数据流（3 s 租约） */
 #define BT_YAW_BENCH             2U       /* 台架：使能 + 速度 rpm + 曲率 0.001/m */
+
+/* 蓝牙遥测模式与手机文本应答事件位。 */
+#define BT_TELEM_BINARY          0U       /* PC 网页/VOFA 二进制遥测（A5/A6/A7/A8/A9） */
+#define BT_TELEM_TEXT            1U       /* 手机串口助手可读文本状态（周期输出元素与曲率） */
+#define BT_TELEM_TEXT_MUTE       2U       /* 手机文本模式但暂停周期输出（仅响应指令） */
+
+#define BT_EVT_STOP              1U       /* 回复：已执行蓝牙停车 */
+#define BT_EVT_STATUS            2U       /* 立即输出一条当前元素与曲率状态 */
+#define BT_EVT_HELP              4U       /* 输出手机指令帮助 */
+#define BT_EVT_TEXT_ON           8U       /* 回复：已恢复实时文本状态 */
+#define BT_EVT_TEXT_OFF          16U      /* 回复：已暂停周期文本状态 */
+
+#define BT_TEXT_TIMEOUT_MS       1000U    /* 手机 ASCII 命令输入超时，毫秒 */
 
 /* ---------------------------------------------------------------------------
  * 外设：协议超时（单位毫秒）

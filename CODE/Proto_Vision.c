@@ -393,7 +393,7 @@ static void accept(CarVision *v, uint32_t now, uint8_t allow_hello)
             lateral < -1000 || lateral > 1000 ||
             heading < -3142 || heading > 3142 ||
             curvature < -20000 || curvature > 20000 ||
-            p[10] > VISION_ELEMENT_TAG ||
+            p[10] > VISION_ELEMENT_ZEBRA ||
             (p[11] > 7U && p[11] != 255U) ||
             (f[2] == 1U && u16(p + 14) != 0U) ||
             track_curvature < -20000 || track_curvature > 20000)

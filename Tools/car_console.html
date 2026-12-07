@@ -1266,7 +1266,7 @@ const LAUNCH_CONDITIONS = [
 ];
 const LAUNCH_PHASES = ['视觉已关闭', '链路离线', '等待握手', '握手后无帧', '已绑定', '协议错误'];
 /* 与 Proto_Vision.h 的 VISION_ELEMENT_* 顺序一致；255 表示无新鲜观测。 */
-const LAUNCH_ELEMENTS = ['无', '环岛', '十字', '断路', '绿灯', '黄灯', '红灯', '终点', 'Tag'];
+const LAUNCH_ELEMENTS = ['无', '环岛', '十字', '断路', '绿灯', '黄灯', '红灯', '终点', 'Tag', '斑马线'];
 
 function updateLaunch(cond, phase, flags, element, confirm, state) {
   const now = performance.now();

@@ -104,6 +104,10 @@ test('A9 launch status updates the auto-launch panel', () => {
   assert.equal(h.nodes.get('autoElement').textContent, '十字');
   assert.equal(h.nodes.get('autoConfirm').textContent, '3/3');
   assert.match(h.nodes.get('autoState').textContent, /已发车/);
+
+  const zebra = launchTelemetryFrame(0, 4, 2 | 8, 9, 3, 1);
+  h.run(`feed(new Uint8Array(${JSON.stringify(zebra)}));`);
+  assert.equal(h.nodes.get('autoElement').textContent, '斑马线');
 });
 
 test('auto launch arms through command 10', async () => {

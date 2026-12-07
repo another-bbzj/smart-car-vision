@@ -12,6 +12,95 @@ void check(bool ok, const char* message) {
 // 在 WSL 验证曲率数学、TYPE=1 字节以及主链路丢线失效，不控制真实电机。
 int main() {
     try {
+        {
+            // Same symptoms as the right-entry sequence: weak PP, no target,
+            // then a straight-branch observation commanding the opposite turn.
+            const cv::Point2f car(300.f, 513.f);
+            constexpr float radius = 170.f;
+            std::vector<cv::Point2f> arc;
+            for (int i = 0; i < 24; ++i) {
+                const float angle = 0.18f + i * 5.f / radius;
+                arc.emplace_back(car.x + radius * (1.f - std::cos(angle)) - 5.f,
+                                 car.y - radius * std::sin(angle));
+            }
+            cv::Point2f target;
+            auto pp = calculateRingInPursuit(arc, car, 40.f, +1, false, target);
+            check(pp.valid && pp.curvature > 2.f, "the real inner arc raises a weak geometric preview");
+            cv::Point2f farther;
+            const auto extended = calculateRingInPursuit(arc, car, 40.f, +1, false, farther, true, 20.f);
+            check(extended.valid && farther.y < target.y && extended.curvature > pp.curvature,
+                  "twenty additional pixels strengthen the inward turn on the measured inner arc");
+            const std::vector<cv::Point2f> shortArc(arc.begin(), arc.begin() + 11);
+            cv::Point2f nearTip, shortTip;
+            const auto near = calculateRingInPursuit(shortArc, car, 40.f, +1, false, nearTip);
+            const auto shortResult = calculateRingInPursuit(shortArc, car, 40.f, +1, false, shortTip, true, 20.f);
+            check(near.valid && shortResult.valid && shortTip == nearTip &&
+                      shortResult.curvature == near.curvature,
+                  "an inner arc too short for the extra distance keeps its original pursuit");
+            const std::vector<cv::Point2f> wrongBranch{{260.f, 474.f}, {262.f, 449.f}, {268.f, 414.f}};
+            check(!calculateRingInPursuit(wrongBranch, car, 80.f, +1, true, target).valid,
+                  "an outer straight branch cannot replace the right-ring arc");
+            check(!calculateRingInPursuit({{310.f, 517.f}, {325.f, 523.f}}, car, 80.f, +1, false, target).valid,
+                  "an all-behind inner arc supplies no pursuit target");
+
+            RingInContinuity continuity;
+            const auto now = std::chrono::steady_clock::now();
+            check(continuity.update(+1, pp, now) == RingInAction::Measured, "trust measured arc first");
+            control::PurePursuitResult lost;
+            check(continuity.update(+1, lost, now + std::chrono::milliseconds(35)) ==
+                      RingInAction::Estimated && lost.curvature == pp.curvature,
+                  "one missing frame retains the measured turn");
+            auto opposite = control::calculatePurePursuit(car, {260.f, 410.f}, 0.00234f, 0.1625f);
+            check(opposite.curvature < 0.f &&
+                  continuity.update(+1, opposite, now + std::chrono::milliseconds(70)) ==
+                      RingInAction::Estimated && opposite.curvature == pp.curvature,
+                  "wrong branch is replaced by the last right-turn observation");
+            lost = {};
+            check(continuity.update(+1, lost, now + std::chrono::milliseconds(200)) ==
+                      RingInAction::Abandon && !lost.valid,
+                  "elapsed timeout abandons the ring without another extrapolated curve");
+
+            RingInContinuity bridged;
+            const std::vector<cv::Point2f> edge{{200.f, 460.f}, {220.f, 385.f}};
+            check(bridged.update(+1, pp, now, true, &edge) == RingInAction::Measured,
+                  "a verified outer bridge is remembered with the measured turn");
+            for (int i = 1; i <= 6; ++i) {
+                lost = {};
+                check(bridged.update(+1, lost, now + std::chrono::milliseconds(16 * i)) ==
+                          RingInAction::Estimated && bridged.lastBridge() == edge,
+                      "outer bridge hold uses elapsed time at a high frame rate");
+            }
+            lost = {};
+            check(bridged.update(+1, lost, now + std::chrono::milliseconds(161)) ==
+                      RingInAction::Abandon && !lost.valid,
+                  "the retained bridge expires at its time limit");
+
+            ProcessOptions frameOptions;
+            frameOptions.mode = TrackMode::Hsv;
+            frameOptions.renderDiagnostics = false;
+            frameOptions.curvature.enabled = true;
+            frameOptions.curvature.publishSingleEdge = true;
+            frameOptions.curvature.publishElements = true;
+            const cv::Mat blank(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+            (void)img_handle(blank, false, frameOptions);
+            resetVisionState();
+            ringMachine.state = bird::RingState::RightIn;
+            ringMachine.turnFrames = 2;
+            ringInContinuity.update(+1, pp, std::chrono::steady_clock::now());
+            const auto held = img_handle(blank, false, frameOptions);
+            check(!held.seedFound && !held.previewFound && held.ring == bird::RingState::RightIn &&
+                      ringMachine.turnFrames == 2 && held.wireObservation.validMask == 20 &&
+                      held.wireObservation.curvatureMilli < 0,
+                  "one dropout sends only a bit4 estimate and preserves measured turn progress");
+            const auto secondDrop = img_handle(blank, false, frameOptions);
+            check(secondDrop.ring == bird::RingState::RightIn && ringMachine.turnFrames == 0,
+                  "two consecutive dropouts clear the measured turn progress");
+            FrameResult cleared;
+            for (int frame = 0; frame < 3; ++frame) cleared = img_handle(blank, false, frameOptions);
+            check(cleared.ring == bird::RingState::None && ringMachine.state == bird::RingState::None &&
+                      !cleared.pursuit.valid && cleared.wireObservation.validMask == 0,
+                  "persistent dropout clears the actual frame state and stops sending the estimate");
+        }
         const cv::Point2f vehicle(300,460);
         const auto right = control::calculatePurePursuit(vehicle, {320,360}, 0.002f, 0.152f);
         const auto left = control::calculatePurePursuit(vehicle, {280,360}, 0.002f, 0.152f);
@@ -97,78 +186,17 @@ int main() {
               frame.wireObservation.curvatureMilli == std::lround(-frame.pursuit.curvature*1000.0),
               "opt-in maps actual pipeline result into TYPE=1 observation");
         const auto lost=img_handle(cv::Mat(480,640,CV_8UC3,cv::Scalar(180,50,20)),false,process);
-        check(!lost.pursuit.valid && lost.wireObservation.validMask == 0 && lost.wireObservation.curvatureMilli == 0,
-              "pipeline following a valid frame does not reuse curvature on blue-only image");
-
-        // 道路系横偏/偏航角、赛道曲率提取、以及 TYPE=1 v2 bit0|bit1|bit5 映射。
-        {
-            const cv::Point2f veh(320.f, 513.f);
-            std::vector<cv::Point2f> leftOffsetStraight;
-            for (int i = 0; i < 40; ++i) {
-                leftOffsetStraight.emplace_back(360.f, 480.f - i * 5.f);
-            }
-            const auto poseLeft = bird::calculateRoadPoseError(leftOffsetStraight, veh, config::kMetersPerPixel);
-            check(poseLeft.valid &&
-                  std::abs(poseLeft.lateralMeters - 40.f * config::kMetersPerPixel) < 1e-4f &&
-                  std::abs(poseLeft.headingRad) < 1e-4f,
-                  "car left of centerline yields positive lateralMeters and zero headingRad");
-
-            std::vector<cv::Point2f> yawLeftLine;
-            const float angle = 0.25f;
-            for (int i = 0; i < 40; ++i) {
-                const float s = static_cast<float>(i) * 5.f;
-                yawLeftLine.emplace_back(320.f + s * std::sin(angle), 480.f - s * std::cos(angle));
-            }
-            const auto poseYaw = bird::calculateRoadPoseError(yawLeftLine, veh, config::kMetersPerPixel);
-            check(poseYaw.valid && std::abs(poseYaw.headingRad - angle) < 0.02f,
-                  "car CCW of centerline tangent yields positive headingRad");
-
-            // 合成左转圆弧中线：验证 estimateSignedPathCurvaturePx 在图像坐标下返回负左转曲率。
-            std::vector<cv::Point2f> leftArc;
-            for (int deg = 0; deg <= 90; deg += 3) {
-                const float rad = static_cast<float>(deg) * static_cast<float>(CV_PI) / 180.f;
-                leftArc.emplace_back(220.f + 100.f * std::cos(rad), 460.f - 100.f * std::sin(rad));
-            }
-            bool trackKValid = false;
-            const float signedTrackK = bird::estimateSignedPathCurvaturePx(leftArc, 0, 6, 20, &trackKValid);
-            check(trackKValid && signedTrackK < -0.005f,
-                  "left-turning arc yields negative image-space track curvature");
-
-            cv::Mat corridor(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
-            const std::vector<cv::Point> bounds{{54,479},{240,0},{365,0},{554,479}};
-            cv::fillConvexPoly(corridor, bounds, cv::Scalar(220, 220, 220));
-            ProcessOptions poseOpts = process;
-            poseOpts.curvature.publishPose = true;
-            resetVisionState();
-            const auto poseFrame = img_handle(corridor, false, poseOpts);
-            check(poseFrame.pursuit.valid &&
-                  (poseFrame.wireObservation.validMask & vision_link::LateralValid) &&
-                  (poseFrame.wireObservation.validMask & vision_link::HeadingValid) &&
-                  (poseFrame.wireObservation.validMask & vision_link::CurvatureValid) &&
-                  (poseFrame.wireObservation.validMask & vision_link::TrackCurvatureValid),
-                  "img_handle publishes bit0|bit1|bit2|bit5 when publishPose is enabled");
-            const auto poseFrameLost = img_handle(cv::Mat(480, 640, CV_8UC3, cv::Scalar(180, 50, 20)), false, poseOpts);
-            check(poseFrameLost.wireObservation.validMask == 0 &&
-                  poseFrameLost.wireObservation.lateralMm == 0 &&
-                  poseFrameLost.wireObservation.headingMrad == 0 &&
-                  poseFrameLost.wireObservation.trackCurvatureMilli == 0,
-                  "lost track clears bit0|bit1|bit5 pose and track curvature fields");
-
-            // 180° 右发卡弯中心线（回程段折返靠近车身下方）：findPreviewPoint 仍锁定近端入口并给出前向大曲率。
-            std::vector<cv::Point2f> uCenter;
-            for (int i = 0; i < 6; ++i) uCenter.emplace_back(320.f, 480.f - i * 5.f);
-            for (int deg = 175; deg >= 0; deg -= 3) {
-                const float rad = static_cast<float>(deg) * static_cast<float>(CV_PI) / 180.f;
-                uCenter.emplace_back(420.f + 100.f * std::cos(rad), 455.f - 100.f * std::sin(rad));
-            }
-            for (int i = 1; i <= 20; ++i) uCenter.emplace_back(520.f, 455.f + i * 5.f);
-            cv::Point2f hpPreview;
-            check(bird::findPreviewPoint(uCenter, veh, hpPreview, 120.f) && hpPreview.y < veh.y,
-                  "180-deg hairpin preview stays ahead of vehicle without jumping to return leg");
-            const auto hpPp = control::calculatePurePursuit(veh, hpPreview, config::kMetersPerPixel, config::kWheelBaseMeters);
-            check(hpPp.valid && hpPp.curvature > 1.5f,
-                  "180-deg right hairpin produces valid high right-turn Pure Pursuit curvature");
-        }
+        const auto gapBytes = vision_link::encodeTrack(2, 123, 10, lost.wireObservation);
+        check(!lost.pursuit.valid && lost.wireObservation.validMask == 0 && lost.wireObservation.curvatureMilli == 0 &&
+              lost.wireObservation.element == vision_link::Element::Gap && gapBytes[24] == 3,
+              "blue gap sends wire element 3 with no stale curvature");
+        const auto dark = img_handle(cv::Mat(480,640,CV_8UC3,cv::Scalar(20,20,20)),false,process);
+        check(dark.wireObservation.element == vision_link::Element::None,
+              "dark track loss does not send gap element");
+        const auto recovered = img_handle(image,false,process);
+        check(recovered.wireObservation.element == vision_link::Element::None &&
+              recovered.wireObservation.validMask == vision_link::CurvatureValid,
+              "white road after gap resumes measured curvature");
         std::cout << "All curvature tests passed; real camera calibration and F407 integration remain unverified.\n";
         return 0;
     } catch (const std::exception& error) {

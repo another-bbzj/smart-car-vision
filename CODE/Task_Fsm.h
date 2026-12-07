@@ -177,6 +177,14 @@ typedef struct
     uint8_t index;
     uint8_t crc;
     uint8_t data[7];
+
+    /* 蓝牙手机文本终端与遥测模式（由 Proto_Bluetooth.c 与 Platform_Main.c 维护）。 */
+    uint8_t bt_telem_mode;
+    uint8_t bt_text_event;
+    uint8_t bt_stop_req;
+    uint8_t text_len;
+    uint32_t text_us;
+    char text_buf[16];
 } Car_Core;
 
 void Car_Init(Car_Core *c);

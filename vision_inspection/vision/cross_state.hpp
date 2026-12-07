@@ -38,11 +38,14 @@ struct CrossStateMachine {
     bool sawBothLinesLost = false;
     int inFrames = 0;            // CROSS_IN 持续帧数，用于超时解锁。
     int straightInFrames = 0;    // 路口内双边恢复正常的连续帧数。
+    float crossLostTimeSec = 0.f;
+    float inTimeSec = 0.f;
 
     CrossState update(bool crossFound, const cv::Point2f& leftCorner,
         const cv::Point2f& rightCorner, const cv::Point2f& vehiclePoint,
-        std::size_t leftCount, std::size_t rightCount)
+        std::size_t leftCount, std::size_t rightCount, float dtSec = 1.f / 30.f)
     {
+        const float dt = (dtSec > 0.004f && dtSec < 0.2f) ? dtSec : (1.f / 30.f);
         constexpr int confirmFrames = 2;
         constexpr float cornerNearPixels = 130.f;
         constexpr std::size_t shortLineCount = 20;
@@ -63,6 +66,7 @@ struct CrossStateMachine {
         switch (state) {
         case CrossState::None:
             crossLostFrames = 0;
+            crossLostTimeSec = 0.f;
 
             if (crossFound) {
                 ++seenFrames;
@@ -73,24 +77,30 @@ struct CrossStateMachine {
             if (seenFrames >= confirmFrames) {
                 state = CrossState::Begin;
                 crossLostFrames = 0;
+                crossLostTimeSec = 0.f;
             }
             break;
 
         case CrossState::Begin:
             if (crossFound) {
                 crossLostFrames = 0;
+                crossLostTimeSec = 0.f;
 
                 if (cornerNear || bothLinesShort) {
                     state = CrossState::In;
                     inFrames = 0;
+                    inTimeSec = 0.f;
                     straightInFrames = 0;
                 }
             } else {
                 ++crossLostFrames;
+                crossLostTimeSec += dt;
 
-                if (crossLostFrames >= 4) {
+                // 30fps 下 4 帧 = 0.133s，60fps 下约 8 帧，避免 60fps 低速接近圆角十字时过早退出 BEGIN。
+                if (crossLostTimeSec >= 0.132f) {
                     seenFrames = 0;
                     crossLostFrames = 0;
+                    crossLostTimeSec = 0.f;
                     state = CrossState::None;
                 }
             }
@@ -99,6 +109,7 @@ struct CrossStateMachine {
         case CrossState::In:
             // 路口内双边恢复正常（有十字时就计数）：连续 6 帧说明已经穿过路口。
             ++inFrames;
+            inTimeSec += dt;
             if (!crossFound && !bothLinesShort &&
                 leftCount >= shortLineCount * 2 && rightCount >= shortLineCount * 2) {
                 ++straightInFrames;
@@ -126,15 +137,16 @@ struct CrossStateMachine {
             }
 
             // 原判据要求"双边都丢过再恢复"；若某帧没触发双边丢失计数就会永久卡在路口内。
-            // 因此再加两条出路：连续 6 帧双边正常，或 IN 累计 90 帧超时。
+            // 因此再加两条出路：连续 6 帧双边正常，或 IN 累计 3.0s（30fps 90帧 / 60fps 180帧）超时。
             if ((sawBothLinesLost && recoveredFrames >= recoveredConfirmFrames) ||
-                straightInFrames >= 6 || inFrames >= 90) {
+                straightInFrames >= 6 || inTimeSec >= 2.99f) {
                 state = CrossState::None;
                 seenFrames = 0;
                 lostFrames = 0;
                 recoveredFrames = 0;
                 sawBothLinesLost = false;
                 inFrames = 0;
+                inTimeSec = 0.f;
                 straightInFrames = 0;
             }
             break;

@@ -17,8 +17,9 @@ class VisionWireTests(unittest.TestCase):
         self.assertEqual(struct.unpack('>H', data[-2:])[0], binascii.crc_hqx(data[2:-2], 0xffff))
 
     def test_invalid_fields(self):
-        for args in [dict(confidence=1001), dict(tag_id=8), dict(heading_mrad=4000), dict(valid_mask=16)]:
+        for args in [dict(confidence=1001), dict(tag_id=8), dict(heading_mrad=4000), dict(valid_mask=16), dict(element=10)]:
             with self.assertRaises(ValueError): link.track_payload(**args)
+        self.assertEqual(link.track_payload(element=9)[10], 9)
         with self.assertRaises(ValueError): link.tile_payload(0, [7] * 9)
         with self.assertRaises(ValueError): link.frame(1, 0, 123, link.track_payload(), 201)
 

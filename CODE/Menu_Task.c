@@ -135,9 +135,10 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"入弯减速率",        MENU_NAV, NAV_ITEM_DECEL,      0, 0, 0, 0},
     {"出弯加速率",        MENU_NAV, NAV_ITEM_ACCEL,      0, 0, 0, 0},
     {"急弯降速开关",      MENU_NAV, NAV_ITEM_CURVE_SLOW, 0, 0, 0, 0},
-    {"弯道最低速",        MENU_NAV, NAV_ITEM_MIN_V,      0, 0, 0, 0},
-    {"降速惩罚倍率",      MENU_NAV, NAV_ITEM_ERR_SLOW,   0, 0, 0, 0},
-    {"保存参数到Flash",   MENU_NAV, NAV_ITEM_SAVE,       0, 0, 0, 0},
+    {"弯道最低速",        MENU_NAV, NAV_ITEM_MIN_V,        0, 0, 0, 0},
+    {"降速惩罚倍率",      MENU_NAV, NAV_ITEM_ERR_SLOW,     0, 0, 0, 0},
+    {"纯斯坦利开关",      MENU_NAV, NAV_ITEM_PURE_STANLEY, 0, 0, 0, 0},
+    {"保存参数到Flash",   MENU_NAV, NAV_ITEM_SAVE,         0, 0, 0, 0},
     /* 排错速查项 (7 类高频现象，OK 直达对应调节项) */
     {"1.高频细颤/电机响", MENU_GUIDE, GUIDE_ITEM_HF_SHAKE,    0, 0, 0, 0},
     {"2.直道1-3Hz画龙",   MENU_GUIDE, GUIDE_ITEM_WEAVE,       0, 0, 0, 0},
@@ -519,6 +520,7 @@ static const NavItemSpec s_nav_specs[NAV_ITEM_SAVE] = {
     {  0U,    1U,  1U,  1U, "关则单环/四环均不弯道减速", "关=恒速过弯,防U弯降速卡死" }, /* NAV_ITEM_CURVE_SLOW */
     { 20U,   95U,  5U, 10U, "范围 0.20..0.95 m/s",       "急弯保底速,卡弯调至0.45+" }, /* NAV_ITEM_MIN_V */
     {  0U,    3U,  1U,  1U, "档位 0% / 30% / 60% / 100%", "误差/急弯降速力度,0%关闭" }, /* NAV_ITEM_ERR_SLOW */
+    {  0U,    1U,  1U,  1U, "开=屏蔽曲率,仅横偏+航向角", "纯Stanley(关曲率) | 关=默认" }, /* NAV_ITEM_PURE_STANLEY */
 };
 
 static const uint8_t s_err_slow_levels[4] = { 0U, 30U, 60U, 100U };
@@ -574,10 +576,11 @@ static unsigned nav_value(const TrackNavParams *n, unsigned item)
     case NAV_ITEM_HEADING_KP: return n->heading_kp_x100;
     case NAV_ITEM_DECEL:      return n->decel_x100;
     case NAV_ITEM_ACCEL:      return n->accel_x100;
-    case NAV_ITEM_CURVE_SLOW: return n->curve_slow_enable ? 1U : 0U;
-    case NAV_ITEM_MIN_V:      return n->curve_min_v_x100 ? n->curve_min_v_x100 : 20U;
-    case NAV_ITEM_ERR_SLOW:   return err_slow_to_idx(n->err_slow_pct);
-    default:                  return 0U;
+    case NAV_ITEM_CURVE_SLOW:   return n->curve_slow_enable ? 1U : 0U;
+    case NAV_ITEM_MIN_V:        return n->curve_min_v_x100 ? n->curve_min_v_x100 : 20U;
+    case NAV_ITEM_ERR_SLOW:     return err_slow_to_idx(n->err_slow_pct);
+    case NAV_ITEM_PURE_STANLEY: return n->pure_stanley_enable ? 1U : 0U;
+    default:                    return 0U;
     }
 }
 
@@ -589,7 +592,8 @@ static unsigned nav_step(unsigned item, unsigned current, uint8_t key_id, uint8_
     if (item >= NAV_ITEM_SAVE) {
         return 0U;
     }
-    if (item == NAV_ITEM_ENABLE || item == NAV_ITEM_CURVE_SLOW) {
+    if (item == NAV_ITEM_ENABLE || item == NAV_ITEM_CURVE_SLOW ||
+        item == NAV_ITEM_PURE_STANLEY) {
         return key_id == KEY_UP ? 1U : 0U;
     }
     sp = &s_nav_specs[item];
@@ -631,10 +635,11 @@ static uint8_t nav_apply(MenuState *m, Car_Core *car, unsigned item, unsigned ca
     case NAV_ITEM_HEADING_KP: m->nav.heading_kp_x100 = (uint16_t)candidate; break;
     case NAV_ITEM_DECEL:      m->nav.decel_x100      = (uint16_t)candidate; break;
     case NAV_ITEM_ACCEL:      m->nav.accel_x100      = (uint16_t)candidate; break;
-    case NAV_ITEM_CURVE_SLOW: m->nav.curve_slow_enable = candidate ? 1U : 0U; break;
-    case NAV_ITEM_MIN_V:      m->nav.curve_min_v_x100  = (uint16_t)candidate; break;
-    case NAV_ITEM_ERR_SLOW:   m->nav.err_slow_pct      = s_err_slow_levels[candidate]; break;
-    default:                  return FB_INVALID;
+    case NAV_ITEM_CURVE_SLOW:   m->nav.curve_slow_enable = candidate ? 1U : 0U; break;
+    case NAV_ITEM_MIN_V:        m->nav.curve_min_v_x100  = (uint16_t)candidate; break;
+    case NAV_ITEM_ERR_SLOW:     m->nav.err_slow_pct      = s_err_slow_levels[candidate]; break;
+    case NAV_ITEM_PURE_STANLEY: m->nav.pure_stanley_enable = candidate ? 1U : 0U; break;
+    default:                    return FB_INVALID;
     }
     return FB_APPLIED;
 }
@@ -1425,9 +1430,28 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         if (row == 4) snprintf(s,sizeof s,"航向 %.1f deg",v->yaw_deg);
         if (row == 5) snprintf(s,sizeof s,"数独子块 %u/4",
             (unsigned)((v->tile_mask&1)+((v->tile_mask>>1)&1)+((v->tile_mask>>2)&1)+((v->tile_mask>>3)&1)));
-        if (row == 6 && v->degraded) {
-            style = UI_STYLE_WARN;
-            snprintf(s,sizeof s,"视觉丢失: 保持上次曲率");
+        if (row == 6) {
+            if (v->phase == TRACK_SEGMENT_BYPASS) {
+                static const char *const stages[] = {"", "外切变道", "平行越障", "回正接管"};
+                unsigned st = v->bypass_stage < 4U ? v->bypass_stage : 0U;
+                style = UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"绕障: %s",stages[st]);
+            } else if (v->obs_approach == TRACK_APPROACH_RED) {
+                style = UI_STYLE_WARN;
+                snprintf(s,sizeof s,"红障预减速: 准备停5s");
+            } else if (v->obs_approach == TRACK_APPROACH_YELLOW) {
+                style = UI_STYLE_WARN;
+                snprintf(s,sizeof s,"发现黄障: 准备绕障");
+            } else if (v->zebra_active) {
+                style = UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"斑马线减速中");
+            } else if (v->degraded) {
+                style = UI_STYLE_WARN;
+                snprintf(s,sizeof s,"视觉丢失: 保持上次曲率");
+            } else if (nav_effective(m).pure_stanley_enable) {
+                style = UI_STYLE_HINT;
+                snprintf(s,sizeof s,"纯斯坦利: 已屏蔽曲率");
+            }
         }
         if (row == 7) {
             float spd0 = isfinite(v->speed[0]) ? v->speed[0] : 0.0f;
@@ -1566,7 +1590,8 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         UI_Style_Enum flash_style = (!v->params_saved) ? UI_STYLE_HINT
                                   : (v->params_dirty ? UI_STYLE_WARN : UI_STYLE_GOOD);
 
-        if (item == NAV_ITEM_ENABLE || item == NAV_ITEM_CURVE_SLOW) {
+        if (item == NAV_ITEM_ENABLE || item == NAV_ITEM_CURVE_SLOW ||
+            item == NAV_ITEM_PURE_STANLEY) {
             if (row == 2) snprintf(s,sizeof s,"当前 %s", cur ? "启用" : "关闭");
             if (row == 3) {
                 style = UI_STYLE_EDIT;

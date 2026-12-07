@@ -18,30 +18,34 @@ struct Config {
     // HSV 色相 H 的范围是 0..179；以下颜色阈值都是初值，尚未用实物校准。
     int redLowMaxH = 10;
     int redHighMinH = 170;
-    int yellowMinH = 15;
-    int yellowMaxH = 37;
-    int greenMinH = 38;
+    int yellowMinH = 14;
+    int yellowMaxH = 39;
+    int greenMinH = 40;
     int greenMaxH = 90;
     int minS = 80;
+    int yellowMinS = 48; // 黄色薄件在室内顶灯反光下饱和度易跌到 50~75，单独放宽（白路 S<35、蓝底 H∈[90,135] 不误触发）
     int minV = 60;
     int morphKernel = 3;
     int minAreaPx = 25;
     int maxAreaPx = 20000;
-    double minCircularity = 0.30;
+    double minCircularity = 0.26;
     double minExtent = 0.25;
     double maxAspectRatio = 2.8; // allow perspective ellipses, reject long strips
     double maxCenterXRatio = 0.45; // reserve a margin for frame-edge false positives
     double minCenterYRatio = 0.08;
     int confirmationFrames = 3;
-    int maxMissedFrames = 5;
+    int maxMissedFrames = 10; // 60fps 下约 166 ms，容忍头顶反光短闪不断轨
     double associationDistancePx = 45;
+    float minForwardDistanceMm = 0.f;
+    float maxForwardDistanceMm = 2500.f;
+    float maxLateralFromVehicleMm = 600.f;
 
     // 检查阈值范围和形态学参数是否合法，避免错误配置导致 OpenCV 异常或结果失真。
     bool valid() const {
         return redLowMaxH >= 0 && redLowMaxH < 30 && redHighMinH > 150 && redHighMinH <= 179 &&
             yellowMinH >= 0 && yellowMaxH <= 179 && yellowMinH < yellowMaxH &&
             greenMinH >= 0 && greenMaxH <= 179 && greenMinH < greenMaxH && yellowMaxH < greenMinH &&
-            minS >= 0 && minS <= 255 && minV >= 0 && minV <= 255 &&
+            minS >= 0 && minS <= 255 && yellowMinS >= 0 && yellowMinS <= 255 && minV >= 0 && minV <= 255 &&
             morphKernel >= 1 && morphKernel <= 11 && morphKernel % 2 == 1 &&
             minAreaPx > 0 && maxAreaPx >= minAreaPx && maxAreaPx <= 1000000 &&
             std::isfinite(minCircularity) && minCircularity > 0 && minCircularity <= 1 &&
@@ -50,7 +54,10 @@ struct Config {
             std::isfinite(maxCenterXRatio) && maxCenterXRatio >= 0.1 && maxCenterXRatio < 0.5 &&
             std::isfinite(minCenterYRatio) && minCenterYRatio >= 0 && minCenterYRatio < 1 &&
             confirmationFrames > 0 && confirmationFrames <= 30 && maxMissedFrames >= 0 && maxMissedFrames <= 60 &&
-            std::isfinite(associationDistancePx) && associationDistancePx > 0;
+            std::isfinite(associationDistancePx) && associationDistancePx > 0 &&
+            std::isfinite(minForwardDistanceMm) && std::isfinite(maxForwardDistanceMm) &&
+            minForwardDistanceMm >= 0.f && maxForwardDistanceMm > minForwardDistanceMm &&
+            std::isfinite(maxLateralFromVehicleMm) && maxLateralFromVehicleMm > 0.f;
     }
 };
 
@@ -67,6 +74,11 @@ struct Detection {
     bool stable = false;           // 是否已连续多帧关联确认。
     int hits = 0;                  // 当前轨迹连续匹配到的帧数。
     int missed = 0;                // 当前轨迹连续未匹配的帧数。
+    cv::Point2f birdCenter{0.f, 0.f}; // 逆透视鸟瞰坐标（像素）；仅 distanceValid=true 时有效。
+    float forwardDistanceMm = 0.f;    // 相对车辆参考点的前向物理距离（毫米，沿鸟瞰 -y 方向）。
+    float lateralOffsetMm = 0.f;      // 相对车辆参考点的横向物理偏移（毫米，鸟瞰右正）。
+    bool distanceValid = false;       // 逆透视标定距离是否有效且在赛道/前向合理范围内。
+    bool onTrack = true;              // 是否落在赛道走廊范围内（用于过滤场外杂色干扰）。
 };
 
 // 单帧的路障检测汇总：候选列表、当前主目标、三种颜色掩膜和可视化叠加图。
@@ -99,10 +111,16 @@ inline cv::Mat cleanMask(const cv::Mat& source, int kernel) {
 
 // 从一种颜色的二值掩膜中提取轮廓，依次按大小、圆形度、长宽比和位置过滤。
 // 合格候选会追加到 output；本函数不负责跨帧确认。
+// roi 非空时仅在该紧致外接框内搜轮廓并用 roi.tl() 还原原图坐标，结果与整图逐像素一致。
 inline void addColorCandidates(const cv::Mat& hsv, const cv::Mat& mask, Color color,
-                               const Config& c, std::vector<Detection>& output) {
+                               const Config& c, std::vector<Detection>& output,
+                               const cv::Rect& roi = cv::Rect()) {
     std::vector<std::vector<cv::Point>> contours;
-    cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+    if (roi.width > 0 && roi.height > 0) {
+        cv::findContours(mask(roi), contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE, roi.tl());
+    } else {
+        cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+    }
     for (const auto& contour : contours) {
         const double area = cv::contourArea(contour);
         if (area < c.minAreaPx || area > c.maxAreaPx || contour.size() < 5) continue;
@@ -149,18 +167,61 @@ inline Observation detect(const cv::Mat& bgr, const Config& c = {}, const cv::Ma
     if (!sharedHsv.empty() && sharedHsv.type() == CV_8UC3 &&
         sharedHsv.size() == bgr.size()) hsv = sharedHsv;
     else cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
-    cv::Mat redLow, redHigh;
-    cv::inRange(hsv, cv::Scalar(0, c.minS, c.minV), cv::Scalar(c.redLowMaxH, 255, 255), redLow);
-    cv::inRange(hsv, cv::Scalar(c.redHighMinH, c.minS, c.minV), cv::Scalar(179, 255, 255), redHigh);
-    cv::bitwise_or(redLow, redHigh, out.redMask);
-    cv::inRange(hsv, cv::Scalar(c.yellowMinH, c.minS, c.minV), cv::Scalar(c.yellowMaxH, 255, 255), out.yellowMask);
-    cv::inRange(hsv, cv::Scalar(c.greenMinH, c.minS, c.minV), cv::Scalar(c.greenMaxH, 255, 255), out.greenMask);
-    out.redMask = cleanMask(out.redMask, c.morphKernel);
-    out.yellowMask = cleanMask(out.yellowMask, c.morphKernel);
-    out.greenMask = cleanMask(out.greenMask, c.morphKernel);
-    addColorCandidates(hsv, out.greenMask, Color::Green, c, out.candidates);
-    addColorCandidates(hsv, out.yellowMask, Color::Yellow, c, out.candidates);
-    addColorCandidates(hsv, out.redMask, Color::Red, c, out.candidates);
+    // 单遍融合阈值：先用 S/V 快速过滤白路面与暗背景，再同步写三色掩膜并记录紧致外接框。
+    // 无目标颜色直接零开销跳过形态学与轮廓查找；有目标时仅在紧致 ROI 内运行，结果与整图逐比特一致。
+    const int rows = hsv.rows, cols = hsv.cols;
+    out.redMask = cv::Mat::zeros(rows, cols, CV_8UC1);
+    out.yellowMask = cv::Mat::zeros(rows, cols, CV_8UC1);
+    out.greenMask = cv::Mat::zeros(rows, cols, CV_8UC1);
+    struct ColorBounds {
+        int minX = std::numeric_limits<int>::max(), maxX = -1;
+        int minY = std::numeric_limits<int>::max(), maxY = -1;
+        int count = 0;
+        void add(int x, int y) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+            ++count;
+        }
+    } redB, yellowB, greenB;
+    const int minAnyS = std::min(c.minS, c.yellowMinS);
+    for (int y = 0; y < rows; ++y) {
+        const uchar* p = hsv.ptr<uchar>(y);
+        uchar* rRow = out.redMask.ptr<uchar>(y);
+        uchar* yRow = out.yellowMask.ptr<uchar>(y);
+        uchar* gRow = out.greenMask.ptr<uchar>(y);
+        for (int x = 0; x < cols; ++x, p += 3) {
+            if (p[1] < minAnyS || p[2] < c.minV) continue;
+            const int h = p[0], s = p[1];
+            if (s >= c.minS && (h <= c.redLowMaxH || h >= c.redHighMinH)) { rRow[x] = 255; redB.add(x, y); }
+            if (s >= c.yellowMinS && h >= c.yellowMinH && h <= c.yellowMaxH) { yRow[x] = 255; yellowB.add(x, y); }
+            if (s >= c.minS && h >= c.greenMinH && h <= c.greenMaxH) { gRow[x] = 255; greenB.add(x, y); }
+        }
+    }
+    auto processColor = [&](cv::Mat& mask, const ColorBounds& b, Color color) {
+        if (b.count == 0) return;
+        const bool glareClose = (color == Color::Yellow && c.morphKernel > 1);
+        const int pad = c.morphKernel + (glareClose ? 3 : 1);
+        const int x0 = std::max(0, b.minX - pad);
+        const int y0 = std::max(0, b.minY - pad);
+        const int x1 = std::min(cols, b.maxX + pad + 1);
+        const int y1 = std::min(rows, b.maxY + pad + 1);
+        const cv::Rect roi(x0, y0, x1 - x0, y1 - y0);
+        if (c.morphKernel > 1) {
+            cv::Mat cleaned = cleanMask(mask(roi), c.morphKernel);
+            if (glareClose) {
+                // 黄色盘顶部常出现白色反光斑把盘面打成月牙/空心环：额外做 5x5 闭运算桥接反光斑。
+                static const cv::Mat kGlareClose = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5));
+                cv::morphologyEx(cleaned, cleaned, cv::MORPH_CLOSE, kGlareClose);
+            }
+            cleaned.copyTo(mask(roi));
+        }
+        addColorCandidates(hsv, mask, color, c, out.candidates, roi);
+    };
+    processColor(out.greenMask, greenB, Color::Green);
+    processColor(out.yellowMask, yellowB, Color::Yellow);
+    processColor(out.redMask, redB, Color::Red);
     if (!out.candidates.empty()) {
         out.primary = *std::max_element(out.candidates.begin(), out.candidates.end(), [](const Detection& a, const Detection& b) {
             if (a.center.y != b.center.y) return a.center.y < b.center.y; // nearest image target first
@@ -232,7 +293,9 @@ public:
         observation.candidates.clear();
         for (const auto& track : tracks_) if (track.missed == 0) observation.candidates.push_back(track);
         if (!observation.candidates.empty()) {
+            // 优先选已稳定的目标，防止单帧近处杂色噪声顶掉连续跟踪中的红/黄路障。
             observation.primary = *std::max_element(observation.candidates.begin(), observation.candidates.end(), [](const Detection& a, const Detection& b) {
+                if (a.stable != b.stable) return !a.stable && b.stable;
                 if (a.center.y != b.center.y) return a.center.y < b.center.y;
                 return a.confidence < b.confidence;
             });

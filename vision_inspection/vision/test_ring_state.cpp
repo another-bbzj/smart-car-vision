@@ -24,14 +24,40 @@ std::vector<cv::Point2f> sampledEdge(std::initializer_list<cv::Point2f> vertices
 }
 
 // 构造一条"先竖直向上、再按 deg 度折转"的边线，用于检验角度区间。
+// outwardSign = -1 向左外张（左环岛），+1 向右外张（右环岛）。
 // 折角两侧各留 120 px，保证 ±4 采样窗口能落在直线段上。
-std::vector<cv::Point2f> kinkedEdge(float deg, float x = 150.f) {
+std::vector<cv::Point2f> kinkedEdge(float deg, float x = 150.f, float outwardSign = -1.f) {
     std::vector<cv::Point2f> v{{x, 460.f}, {x, 340.f}};
     const float rad = deg * static_cast<float>(CV_PI) / 180.f;
-    const cv::Point2f dir(std::sin(rad), -std::cos(rad));
+    const cv::Point2f dir(outwardSign * std::sin(rad), -std::cos(rad));
     for (int i = 1; i <= 24; ++i)
         v.emplace_back(x + dir.x * i * 5.f, 340.f + dir.y * i * 5.f);
     return bird::resamplePoints(v, 5.f);
+}
+
+// 构造一条模拟图3 U型弯/S弯的等宽弯道左右边线：两侧同步向右弯，宽度恒定 192 px。
+std::pair<std::vector<cv::Point2f>, std::vector<cv::Point2f>>
+uTurnEdges(float innerRadius = 60.f, float leadStraight = 110.f) {
+    std::vector<cv::Point2f> left, right;
+    const float roadW = 2.f * config::kRoadHalfWidth;
+    const float cx = 396.f + innerRadius;
+    const float cy = 460.f - leadStraight;
+    for (float y = 460.f; y >= cy; y -= 5.f) {
+        left.emplace_back(cx - innerRadius - roadW, y);
+        right.emplace_back(cx - innerRadius, y);
+    }
+    const float outerRadius = innerRadius + roadW;
+    for (int i = 1; i <= 45; ++i) {
+        const float th = i * 5.f / innerRadius;
+        if (th > static_cast<float>(CV_PI) * 0.9f) break;
+        right.emplace_back(cx - innerRadius * std::cos(th), cy - innerRadius * std::sin(th));
+    }
+    for (int i = 1; i <= 80; ++i) {
+        const float th = i * 5.f / outerRadius;
+        if (th > static_cast<float>(CV_PI) * 0.9f) break;
+        left.emplace_back(cx - outerRadius * std::cos(th), cy - outerRadius * std::sin(th));
+    }
+    return {bird::resamplePoints(left, 5.f), bird::resamplePoints(right, 5.f)};
 }
 
 int main() {
@@ -42,19 +68,29 @@ int main() {
         const auto left = straightEdge(150.f);
         const auto right = straightEdge(450.f);
 
-        // 十字近似直角（90°）不应成为环岛候选；40–60° 与 120–140° 才是环岛。
-        const auto rightAngle = kinkedEdge(90.f);
-        const auto ringAcute = kinkedEdge(50.f);
-        const auto ringObtuse = kinkedEdge(130.f);
-        const auto rightEntry = kinkedEdge(90.f, 450.f);
+        // 允许直角入环，双侧匹配角点仍优先判断为十字。
+        const auto rightAngle = kinkedEdge(90.f, 150.f, -1.f);
+        const auto ringAcute = kinkedEdge(50.f, 150.f, -1.f);
+        const auto ringObtuse = kinkedEdge(130.f, 150.f, -1.f);
+        const auto rightEntry = kinkedEdge(90.f, 450.f, +1.f);
+        const auto inwardLeftBend = kinkedEdge(70.f, 150.f, +1.f);
+        const auto inwardRightBend = kinkedEdge(70.f, 450.f, -1.f);
         cv::Point2f corner;
         float detectedAngle = 0.f;
         check(bird::findCorner(rightAngle, corner, detectedAngle),
               "generic corner detection still recognizes a right-angle cross corner");
-        check(!bird::detectLeftRingBegin(rightAngle, right, corner),
-              "right-angle corner is excluded from the left-ring entrance band");
-        check(!bird::detectRightRingBegin(left, rightEntry, corner),
-              "right-angle corner is excluded symmetrically from the right-ring entrance");
+        check(bird::detectLeftRingBegin(rightAngle, right, corner),
+              "left right-angle corner plus a long right edge is a left-ring candidate");
+        check(bird::detectRightRingBegin(left, rightEntry, corner),
+              "right right-angle corner plus a long left edge is a right-ring candidate");
+        cv::Point2f crossLeft, crossRight;
+        check(bird::detectCross(rightAngle, rightEntry, crossLeft, crossRight) &&
+              !bird::detectLeftRingBegin(rightAngle, rightEntry, corner) &&
+              !bird::detectRightRingBegin(rightAngle, rightEntry, corner),
+              "aligned corners on both sides are a cross, not a ring candidate");
+        check(!bird::detectLeftRingBegin(rightAngle, empty, corner) &&
+              !bird::detectCross(rightAngle, empty, crossLeft, crossRight),
+              "a corner without an opposite edge is not enough for either element");
         check(bird::detectLeftRingBegin(ringAcute, right, corner),
               "acute ring-like corner with an opposite straight edge is still accepted");
         check(bird::detectLeftRingBegin(ringObtuse, right, corner),
@@ -63,13 +99,68 @@ int main() {
               "corners on both sides still veto ring classification");
         check(!bird::detectLeftRingBegin(left, right, corner),
               "parallel straight edges alone do not form a ring entrance");
+        // 向内弯折（普通急弯）和图3等宽 U 型弯/S 弯绝不可误判为环岛入口。
+        check(!bird::detectLeftRingBegin(inwardLeftBend, right, corner) &&
+              !bird::detectRightRingBegin(left, inwardRightBend, corner),
+              "inward-turning bends are rejected as ring entrances");
+        {
+            const auto [uLeft, uRight] = uTurnEdges(55.f, 110.f);
+            check(!bird::detectLeftRingBegin(uLeft, uRight, corner) &&
+                  !bird::detectRightRingBegin(uLeft, uRight, corner),
+                  "constant-width U-turn hairpin (Fig.3) is not classified as a ring");
+            const auto [tightLeft, tightRight] = uTurnEdges(35.f, 160.f);
+            check(!bird::detectLeftRingBegin(tightLeft, tightRight, corner) &&
+                  !bird::detectRightRingBegin(tightLeft, tightRight, corner),
+                  "tight U-turn after straight lead-in is not classified as a ring");
+        }
         bird::RingStateMachine entryMachine;
         entryMachine.update(bird::detectLeftRingBegin(ringAcute, right, corner),
                             false, true, false, ringAcute, right);
-        check(entryMachine.state == bird::RingState::None, "one acute-corner frame does not enter LEFT_BEGIN");
-        entryMachine.update(bird::detectLeftRingBegin(ringAcute, right, corner),
-                            false, true, false, ringAcute, right);
-        check(entryMachine.state == bird::RingState::LeftBegin, "two consecutive acute-corner frames enter LEFT_BEGIN");
+        check(entryMachine.state == bird::RingState::LeftBegin, "first valid ring frame enters LEFT_BEGIN");
+        for (bool leftRing : {true, false}) {
+            const auto begin = leftRing ? bird::RingState::LeftBegin : bird::RingState::RightBegin;
+            const auto in = leftRing ? bird::RingState::LeftIn : bird::RingState::RightIn;
+            bird::RingStateMachine measured;
+            measured.state = begin;
+            const auto frame = [&](bool near, bool visible = true) {
+                return measured.update(false, false, false, false,
+                    leftRing ? empty : left, leftRing ? right : empty, visible, near);
+            };
+            check(frame(false) == begin, "far upper guide stays in the approach state");
+            check(frame(false, false) == begin, "a missing opening never commits the turn");
+            check(frame(true) == in, "the first verified close opening immediately enters the ring");
+            const auto running = leftRing ? bird::RingState::LeftRunning : bird::RingState::RightRunning;
+            const auto out = leftRing ? bird::RingState::LeftOut : bird::RingState::RightOut;
+            const auto end = leftRing ? bird::RingState::LeftEnd : bird::RingState::RightEnd;
+            const auto phase = [&](bool innerArc, bool outlet) {
+                return measured.update(false, false, true, true, leftRing ? ringAcute : left,
+                                       leftRing ? right : rightEntry, false, false, innerArc, outlet);
+            };
+            check(phase(true, true) == in && phase(true, true) == running,
+                  "inward arc must be tracked before an outlet can affect the ring state");
+            check(phase(false, false) == running && phase(false, false) == running,
+                  "an outer corner without a verified exit keeps the running state");
+            check(phase(false, true) == out,
+                  "one complete measured two-sided exit advances running to out");
+            check(measured.update(false, false, false, false, empty, empty) == out,
+                  "missing the exit in the next frame does not drop the exit phase");
+            const auto straightL = straightEdge(204.f), straightR = straightEdge(396.f);
+            for (int i = 0; i < 2; ++i)
+                check(measured.update(false, false, false, false, leftRing ? empty : straightL,
+                                      leftRing ? straightR : empty) == out,
+                      "one outside straight edge cannot end the exit phase");
+            for (int i = 0; i < 2; ++i)
+                measured.update(false, false, false, false, straightL, straightR);
+            check(measured.state == end, "exit straight recovery reaches END");
+            for (int i = 0; i < 3; ++i)
+                measured.update(false, false, false, false, straightL, straightR);
+            check(measured.state == bird::RingState::None,
+                  "END clears after the two straight edges recover, without an artificial dropout");
+            measured.state = running;
+            for (int i = 0; i < 6; ++i)
+                measured.update(false, false, false, false, straightL, straightR);
+            check(measured.state == end, "verified exit straights recover even if the outlet corner was missed");
+        }
 
         bird::RingStateMachine machine;
         // 连续上报左侧入口候选，进入 LeftBegin。
@@ -100,16 +191,16 @@ int main() {
 
         // 环岛必须能自己退出：入口误判要能撤销，Begin/End 停留过久要强制解锁。
         {
-            // 入口阶段对侧外线连续不是长直（普通急弯）→ 撤销环岛。
+            // 入口阶段对侧外线连续不是长直（普通急弯）→ 即使仍有 mouth 记忆也要撤销环岛。
             bird::RingStateMachine aborted;
             for (int i = 0; i < 4; ++i) aborted.update(true, false, false, false, left, right);
             check(aborted.state == bird::RingState::LeftBegin, "ring entrance reached LEFT_BEGIN");
             std::vector<cv::Point2f> curved;
             for (int i = 0; i < 60; ++i) curved.emplace_back(450.f + 0.03f * i * i, 460.f - i * 5.f);
             for (int i = 0; i < 4 && aborted.state != bird::RingState::None; ++i)
-                aborted.update(false, false, false, false, left, curved);
+                aborted.update(false, false, false, false, left, curved, false, false, false, false, true, true);
             check(aborted.state == bird::RingState::None,
-                  "a curving outer edge cancels a false ring entrance");
+                  "a curving outer edge cancels a false ring entrance even with remembered mouth");
 
             // Begin 停留过久 → 强制解锁，避免状态机锁死。
             bird::RingStateMachine stuck;
@@ -117,6 +208,63 @@ int main() {
             for (int i = 0; i < 130 && stuck.state != bird::RingState::None; ++i)
                 stuck.update(false, false, true, true, left, right);
             check(stuck.state == bird::RingState::None, "LEFT_BEGIN unlocks by frame timeout");
+
+            // IN 与 RUNNING 同样必须有防锁死机制：超时（按 30fps 标定）或反向急弯（S弯误入）自动退出。
+            bird::RingStateMachine stuckIn;
+            stuckIn.state = bird::RingState::RightIn;
+            for (int i = 0; i < 65 && stuckIn.state != bird::RingState::None; ++i)
+                stuckIn.update(false, false, false, false, left, right, false, false, false, false, false);
+            check(stuckIn.state == bird::RingState::None, "RIGHT_IN unlocks by frame timeout");
+
+            bird::RingStateMachine stuckRun;
+            stuckRun.state = bird::RingState::LeftRunning;
+            for (int i = 0; i < 200 && stuckRun.state != bird::RingState::None; ++i)
+                stuckRun.update(false, false, true, true, left, right);
+            check(stuckRun.state == bird::RingState::None, "LEFT_RUNNING unlocks by frame timeout");
+
+            bird::RingStateMachine sBendEscape;
+            sBendEscape.state = bird::RingState::LeftRunning;
+            std::vector<cv::Point2f> bendRightL, bendRightR;
+            for (int i = 0; i < 30; ++i) {
+                bendRightL.emplace_back(200.f + i * 3.f, 460.f - i * 5.f);
+                bendRightR.emplace_back(392.f + i * 3.f, 460.f - i * 5.f);
+            }
+            for (int i = 0; i < 6 && sBendEscape.state != bird::RingState::None; ++i)
+                sBendEscape.update(false, false, false, false, bendRightL, bendRightR);
+            check(sBendEscape.state == bird::RingState::None,
+                  "sustained opposite-direction bend (S-bend) escapes LEFT_RUNNING immediately");
+            // 借鉴 icar-pd：进入环岛时若上分叉角点（spurroad / 顶部外环角）仍在前方可见，
+            // 状态机必须保持在 IN 阶段继续外边拉线，不可提前切入 RUNNING 导致转不过去。
+            bird::RingStateMachine holdIn;
+            holdIn.state = bird::RingState::RightIn;
+            for (int i = 0; i < 6; ++i)
+                holdIn.update(false, false, false, false, left, right, true, true, true, false, true, false, true);
+            check(holdIn.state == bird::RingState::RightIn,
+                  "visible upper entry corner holds RIGHT_IN instead of jumping prematurely to RUNNING");
+            holdIn.update(false, false, false, false, left, right, false, false, true, false, true, false, false);
+            holdIn.update(false, false, false, false, left, right, false, false, true, false, true, false, false);
+            check(holdIn.state == bird::RingState::RightRunning,
+                  "once upper entry corner clears, measured inner turns advance RIGHT_IN to RIGHT_RUNNING");
+
+            // 实车视频回归：LEFT_OUT 冲出赛道连续 10 帧丢边无有效出口时立即解锁回 RING_NONE。
+            bird::RingStateMachine stuckOut;
+            stuckOut.state = bird::RingState::LeftOut;
+            for (int i = 0; i < 12 && stuckOut.state != bird::RingState::None; ++i)
+                stuckOut.update(false, false, false, false, empty, empty, false, false, false, false);
+            check(stuckOut.state == bird::RingState::None,
+                  "LEFT_OUT unlocks cleanly after 10 consecutive lost-track frames");
+
+            // 录屏回归：边线仍在（路面清晰）但出环桥接连续 12 帧测不到，也必须解锁回普通巡线。
+            bird::RingStateMachine deadZone;
+            deadZone.state = bird::RingState::LeftOut;
+            std::vector<cv::Point2f> wedge;
+            for (int i = 0; i < 30; ++i) wedge.emplace_back(500.f - i * 4.f, 460.f - i * 3.f);
+            for (int i = 0; i < 11; ++i)
+                deadZone.update(false, false, false, false, empty, wedge, false, false, false, false);
+            check(deadZone.state == bird::RingState::LeftOut, "LEFT_OUT tolerates 11 unmeasured frames");
+            deadZone.update(false, false, false, false, empty, wedge, false, false, false, false);
+            check(deadZone.state == bird::RingState::None,
+                  "LEFT_OUT with visible but unusable edges releases after 12 frames instead of a dead zone");
         }
 
         // 环岛选线回退：内侧中线过短时改用外侧中线，而不是完全丢失。

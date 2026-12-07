@@ -114,6 +114,7 @@ int main(void) {
     a.nav.vis_alpha_x100=35U; a.nav.v0_x100=30U; a.nav.ay_max_x100=180U;
     a.nav.heading_kp_x100=400U; a.nav.decel_x100=550U; a.nav.accel_x100=150U;
     a.nav.curve_slow_enable=0U; a.nav.err_slow_pct=30U; a.nav.curve_min_v_x100=45U;
+    a.nav.pure_stanley_enable=1U;
     assert(CarParams_Save(&io,&a)==PARAMS_SAVED);
     assert(CarParams_Save(&io,&a)==PARAMS_UNCHANGED);
     assert(CarParams_Load(&io,&got)==1 && CarParams_Equal(&got,&a));
@@ -121,6 +122,7 @@ int main(void) {
     assert(got.curve_enable==0U && got.yaw_enable==0U);
     assert(fabsf(got.yaw_kp-12.35f)<0.005f && fabsf(got.yaw_ki-4.25f)<0.005f);
     assert(got.nav.curve_slow_enable==0U && got.nav.err_slow_pct==30U && got.nav.curve_min_v_x100==45U);
+    assert(got.nav.pure_stanley_enable==1U);
     assert(memcmp(&got.nav,&a.nav,sizeof a.nav)==0);
     Car_Init(&car);
     assert(CarParams_Apply(&car,&got));
@@ -132,6 +134,7 @@ int main(void) {
         bad=a; bad.nav.ay_max_x100=900U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
         bad=a; bad.nav.err_slow_pct=50U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
         bad=a; bad.nav.curve_min_v_x100=15U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
+        bad=a; bad.nav.pure_stanley_enable=2U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
     }
     a.curve_enable=1U; a.yaw_enable=1U;
     a.yaw_kp=TRACK_YAW_KP; a.yaw_ki=TRACK_YAW_KI;

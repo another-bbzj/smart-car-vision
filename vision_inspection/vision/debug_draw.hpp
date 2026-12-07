@@ -101,7 +101,10 @@ inline void drawMazeStatus(cv::Mat& canvas, bird::CrossState cross, bird::RingSt
                             const control::PurePursuitResult& pp, bool previewFound,
                             const std::vector<cv::Point>& selectedCenterImage = {},
                             const cv::Point& previewImage = cv::Point(-1, -1),
-                            const vision_link::TrackObservation* wire = nullptr)
+                            const vision_link::TrackObservation* wire = nullptr,
+                            const char* path = nullptr,
+                            const std::string& virtualEdgeInfo = {},
+                            const cv::Point2f& previewRelBird = cv::Point2f(0.f, 0.f))
 {
     if (canvas.empty()) return;
     if (!selectedCenterImage.empty()) {
@@ -122,6 +125,23 @@ inline void drawMazeStatus(cv::Mat& canvas, bird::CrossState cross, bird::RingSt
         cv::putText(canvas, "PREVIEW", previewImage + cv::Point(8, -8), cv::FONT_HERSHEY_SIMPLEX, 0.45,
                     cv::Scalar(0, 0, 0), 3, cv::LINE_AA);
         cv::putText(canvas, "PREVIEW", previewImage + cv::Point(8, -8), cv::FONT_HERSHEY_SIMPLEX, 0.45,
+                    cv::Scalar(0, 255, 255), 1, cv::LINE_AA);
+    } else if (previewFound && pp.valid && std::abs(previewRelBird.x) * config::kMetersPerPixel >= 0.14f) {
+        // 预瞄点已补到摄像头 120° 视野外（鸟瞰系继续有效驱动 Pure Pursuit）：在画面对应边缘显示指向箭头与横向厘米数。
+        const bool toLeft = previewRelBird.x < 0.f;
+        const int yPos = canvas.rows * 55 / 100;
+        const int xEdge = toLeft ? 14 : (canvas.cols - 14);
+        const int xTail = toLeft ? 62 : (canvas.cols - 62);
+        cv::arrowedLine(canvas, cv::Point(xTail, yPos), cv::Point(xEdge, yPos),
+                        cv::Scalar(0, 0, 0), 5, cv::LINE_AA, 0, 0.35);
+        cv::arrowedLine(canvas, cv::Point(xTail, yPos), cv::Point(xEdge, yPos),
+                        cv::Scalar(255, 0, 255), 3, cv::LINE_AA, 0, 0.35);
+        const float dxCm = previewRelBird.x * config::kMetersPerPixel * 100.f;
+        const std::string tag = cv::format(toLeft ? "<< OFF-CAM PREVIEW (dx=%.0fcm)" : "OFF-CAM PREVIEW (dx=%+.0fcm) >>", dxCm);
+        const int tx = toLeft ? 10 : std::max(10, canvas.cols - 265);
+        cv::putText(canvas, tag, cv::Point(tx, yPos - 12), cv::FONT_HERSHEY_SIMPLEX, 0.48,
+                    cv::Scalar(0, 0, 0), 3, cv::LINE_AA);
+        cv::putText(canvas, tag, cv::Point(tx, yPos - 12), cv::FONT_HERSHEY_SIMPLEX, 0.48,
                     cv::Scalar(0, 255, 255), 1, cv::LINE_AA);
     }
     const char* crossText = cross == bird::CrossState::Begin ? "BEGIN" :
@@ -151,6 +171,28 @@ inline void drawMazeStatus(cv::Mat& canvas, bird::CrossState cross, bird::RingSt
             label(cv::format("TX: BLOCKED (mask=%u)", static_cast<unsigned>(wire->validMask)),
                   cv::Point(10, 103), 0.55, cv::Scalar(0, 0, 255));
         }
+        if (wire->element == vision_link::Element::GreenObstacle ||
+            wire->element == vision_link::Element::YellowObstacle ||
+            wire->element == vision_link::Element::RedObstacle) {
+            const char* elName = wire->element == vision_link::Element::RedObstacle ? "RED" :
+                wire->element == vision_link::Element::YellowObstacle ? "YELLOW" : "GREEN";
+            const cv::Scalar elColor = wire->element == vision_link::Element::RedObstacle ? cv::Scalar(60, 80, 255) :
+                wire->element == vision_link::Element::YellowObstacle ? cv::Scalar(0, 240, 255) : cv::Scalar(80, 255, 80);
+            const bool distOk = (wire->validMask & vision_link::DistanceValid) != 0;
+            const std::string obsText = distOk
+                ? cv::format("Obs: %s d=%u mm (%.2f m) [VALID]", elName,
+                             static_cast<unsigned>(wire->distanceMm),
+                             static_cast<double>(wire->distanceMm) * 0.001)
+                : cv::format("Obs: %s d=N/A [NO_DIST]", elName);
+            label(obsText, cv::Point(10, 153), 0.55, elColor);
+        }
     }
+    if ((ring != bird::RingState::None ||
+         (path != nullptr && (std::string(path).rfind("YELLOW_BEZIER", 0) == 0 ||
+                              std::string(path).rfind("CROSS_FAR_BRIDGE", 0) == 0))) &&
+        path != nullptr)
+        label(std::string("Path: ") + path, cv::Point(10, 128), 0.55, cv::Scalar(255, 0, 255));
+    if (!virtualEdgeInfo.empty())
+        label(std::string("VEdge: TRACKING ") + virtualEdgeInfo, cv::Point(10, 178), 0.55, cv::Scalar(80, 255, 140));
 }
 } // namespace debug_draw
