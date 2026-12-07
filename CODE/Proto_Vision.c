@@ -342,14 +342,15 @@ static void accept(CarVision *v, uint32_t now, uint8_t allow_hello)
         return;
     }
 
-    /* 非 HELLO 帧必须属于当前会话，且发送端处理年龄不能超限。 */
+    /* 非 HELLO 帧必须属于当前会话。道路观测有时效；数独块不是时敏数据，
+     * 不受 200 ms 年龄限制（否则数独识别越慢越一块都发不进来）。 */
     if (!v->session_valid || session != v->session)
     {
         v->last_reject = VISION_REJECT_SESSION;
         v->rejected_frames++;
         return;
     }
-    if (age > VIS_MAX_AGE_MS)
+    if (type == 1U && age > VIS_MAX_AGE_MS)
     {
         v->last_reject = VISION_REJECT_AGE;
         v->rejected_frames++;

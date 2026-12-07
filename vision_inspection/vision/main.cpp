@@ -33,7 +33,6 @@ struct Arguments {
     bool yellowBezierSteer = false; // --yellow-bezier-steer：视觉直接用三阶贝塞尔绕障中线输出曲率。
     bool tcp = false, show = false, sendHello = false, status = false;
     bool publishCurvature = false; // 显式开启曲率观测，默认关闭。
-    bool publishPose = true; // 开启曲率上报时，默认同时发道路横偏 (bit0)、航向 (bit1) 与赛道曲率 (bit5, TYPE=1 v2)。
     bool singleEdgePreview = false; // 显式允许普通赛道单边内推，仅作本地预瞄。
     // 单边推算曲率按“实测”发布（不带 bit4）。控制端将不再对它做 200 ms 衰减兜底，
     // 属于安全语义变更，默认关闭，需与 F407 侧一起确认后再开。
@@ -89,7 +88,6 @@ void usage() {
         "  --publish-curvature  opt in to calibrated ordinary-track TYPE=1 curvature\n"
         "  --publish-elements   publish curvature during ring/cross elements (default ON)\n"
         "  --no-publish-elements  block curvature in ring/cross elements (bench only)\n"
-        "  --no-pose            disable TYPE=1 v2 road pose (bit0/bit1) and track curvature (bit5)\n"
         "No actuator commands are transmitted. Inputs must be 640x480.\n";
 }
 
@@ -173,7 +171,6 @@ Arguments parse(int argc, char** argv) {
         else if (key == "--publish-curvature") a.publishCurvature = true;
         else if (key == "--publish-elements") { a.publishElements = true; a.publishCurvature = true; }
         else if (key == "--no-publish-elements") a.publishElements = false;
-        else if (key == "--no-pose") a.publishPose = false;
         else throw std::invalid_argument("Unknown argument: " + key);
     }
     if (a.source.empty()) throw std::invalid_argument("An input source is required; use --help");
@@ -250,7 +247,6 @@ int main(int argc, char** argv) {
         options.crossFill = args.crossFill;
         options.curvature.publishSingleEdge = args.singleEdgeSend;
         options.curvature.publishElements = args.publishElements;
-        options.curvature.publishPose = args.publishPose;
         if (args.singleEdgeSend)
             std::cerr << "Single-edge estimates will be published as TYPE=1 bit4 with confidence 450; "
                          "F407 treats them as degraded (0.18 m/s, no restart, no gap recovery).\n";
@@ -353,13 +349,21 @@ int main(int argc, char** argv) {
         std::array<std::string, 4> lastSudokuSignature; // 终端只在状态变化时打印
         std::string lastTagText;                         // 上次打印的 Tag 编号集合
         bool sudokuPrinted = false;                      // 完整题面与答案只打印一次
+        // TYPE=2 重发与第二圈数独区状态。数独块不是时敏数据：
+        // 已确认块每 500 ms 重发一次，直到 F407 STATUS v3 的 tile_mask 确认或达到次数上限。
+        std::array<std::uint32_t, 4> tileNextResendMs{};
+        std::array<std::uint8_t, 4> tileResendCount{};
+        std::uint32_t lastLinkSession = 0;
+        sudoku::TagZone lastTagZone{};
+        std::uint64_t lastTagZoneMs = 0;
+        double sudokuMsLast = 0.0;
         std::ofstream csv;
         std::ofstream sudokuCsv;
         if (!args.output.empty()) {
             if (!fs::create_directory(args.output)) throw std::runtime_error("Output directory already exists");
             csv.open(fs::path(args.output) / "frames.csv");
             if (!csv) throw std::runtime_error("Cannot create frames.csv");
-            csv << "frame,source_ms,processing_ms,mode,seed_found,seed_y,blue_support,left_points,right_points,cross,ring,side,preview_found,pp_valid,lateral_m,curvature,steering_deg,gap_phase,gap_fault,gap_distance_m,gap_heading_hold,gap_hold_last_steering,gap_speed_mps,obstacle_count,obstacle_color,obstacle_x,obstacle_y,obstacle_area_px,obstacle_confidence,obstacle_stable,obstacle_event_id,obstacle_phase,obstacle_action,obstacle_event_color,obstacle_event_x,obstacle_event_y,obstacle_event_confidence,obstacle_command_valid,obstacle_fault,wire_valid_mask,wire_curvature_milli,wire_confidence,wire_element,wire_distance_mm\n";
+            csv << "frame,source_ms,processing_ms,mode,seed_found,seed_y,blue_support,left_points,right_points,cross,ring,side,preview_found,pp_valid,lateral_m,curvature,steering_deg,gap_phase,gap_fault,gap_distance_m,gap_heading_hold,gap_hold_last_steering,gap_speed_mps,obstacle_count,obstacle_color,obstacle_x,obstacle_y,obstacle_area_px,obstacle_confidence,obstacle_stable,obstacle_event_id,obstacle_phase,obstacle_action,obstacle_event_color,obstacle_event_x,obstacle_event_y,obstacle_event_confidence,obstacle_command_valid,obstacle_fault,wire_valid_mask,wire_curvature_milli,wire_confidence,wire_element,wire_distance_mm,zebra_near_mm,zebra_far_mm,zebra_confirmed,sudoku_ms,tile_mask\n";
             if (tileReader) {
                 sudokuCsv.open(fs::path(args.output) / "sudoku.csv");
                 if (!sudokuCsv) throw std::runtime_error("Cannot create sudoku.csv");
@@ -455,6 +459,19 @@ int main(int argc, char** argv) {
                         });
                     });
                     visionSender->setSession(handshake->session());
+                    // 新会话（换一场比赛/重绑）：清空数独锁存与重发状态。
+                    // 否则同一 Pi 进程跑第二场时 reported=true，旧块永远不会重发。
+                    if (tileReader && handshake->session() != lastLinkSession) {
+                        tileReader->reset();
+                        lastSudokuSignature.fill(std::string{});
+                        lastTagText.clear();
+                        sudokuPrinted = false;
+                        lastTagZone = {};
+                        lastTagZoneMs = 0;
+                        tileNextResendMs.fill(0U);
+                        tileResendCount.fill(0U);
+                        lastLinkSession = handshake->session();
+                    }
                     const std::string phase = handshake->phase(now);
                     if (phase != lastPhaseText) {
                         lastPhaseText = phase;
@@ -532,11 +549,38 @@ int main(int argc, char** argv) {
                 hasPrevFrameStamp = true;
             }
             options.ringSpeedMps = 0.f;
-            if (handshake && handshake->canTrack() && handshake->status() && handshake->status()->hasSpeed &&
-                linkMs() - lastSpeedAtMs <= 2 * vision_link::kStatusPeriodMs) {
-                options.ringSpeedMps = static_cast<float>(handshake->status()->speedMmps) * 0.001f;
+            options.lap = 0;
+            if (handshake && handshake->status()) {
+                const auto& st = *handshake->status();
+                if (st.hasSpeed && linkMs() - lastSpeedAtMs <= 2 * vision_link::kStatusPeriodMs)
+                    options.ringSpeedMps = static_cast<float>(st.speedMmps) * 0.001f;
+                if (st.hasV3) options.lap = st.lap;
             }
-            const auto result = img_handle(current, false, options);
+            sudokuMsLast = 0.0;
+            auto result = img_handle(current, false, options);
+            // 第二圈数独区：把上一帧 Tag 底部中心反投影成前向距离，灌进本帧 TYPE=1。
+            // 必须在 sendTrack 之前；只在一帧真正看到 Tag 后延迟一帧生效，避免多发一帧覆盖曲率观测。
+            if (options.lap >= 2 && lastTagZone.visible &&
+                linkMs() - lastTagZoneMs <= 200 &&
+                result.wireObservation.element == vision_link::Element::None) {
+                const int tx = std::clamp(static_cast<int>(std::lround(lastTagZone.bottomCenter.x)),
+                                          0, config::kInputWidth - 1);
+                const int ty = std::clamp(static_cast<int>(std::lround(lastTagZone.bottomCenter.y)),
+                                          0, config::kInputHeight - 1);
+                const float bx = UndistInverseMapW[ty][tx];
+                const float by = UndistInverseMapH[ty][tx];
+                if (std::isfinite(bx) && std::isfinite(by)) {
+                    const float fwdMm = (options.vehiclePoint.y - by) * (config::kMetersPerPixel * 1000.f);
+                    if (fwdMm >= -40.f && fwdMm <= 2500.f) {
+                        result.wireObservation.element = vision_link::Element::Tag;
+                        result.wireObservation.tagId = static_cast<std::uint8_t>(lastTagZone.id);
+                        result.wireObservation.distanceMm = static_cast<std::uint16_t>(
+                            std::clamp(std::lround(fwdMm), 0l, 65535l));
+                        result.wireObservation.validMask |= vision_link::DistanceValid;
+                        result.wireObservation.confidence = 800;
+                    }
+                }
+            }
             const auto frameReady = Clock::now();
             const double ms = std::chrono::duration<double, std::milli>(frameReady - t0).count();
             processTotalMs += ms;
@@ -553,17 +597,25 @@ int main(int argc, char** argv) {
                 } else if (!freshness.send) ++uartStale;
             }
             // 数独每 N 帧识别一次；只有连续两帧完全一致的块才会发送 TYPE=2。
-            // LOW_LATENCY 时按约定跳过识别与发送；未绑定时只识别不发送。
-            if (tileReader && !lowLatency && frames % args.sudokuEvery == 0) {
+            // 数独不是时敏数据：LOW_LATENCY 不再禁止识别/发送，避免“识别慢 -> 低延迟 -> 不做数独”的死循环。
+            if (tileReader && frames % args.sudokuEvery == 0) {
                 const auto sudokuStart = Clock::now();
                 const auto confirmedTiles = tileReader->readAll(current);
+                // 不管有没有新确认的块，都刷新“最近一次看到的 Tag”位置，供第二圈区域距离使用。
+                lastTagZone = tileReader->tagZone();
+                lastTagZoneMs = linkMs();
                 for (const auto& tile : confirmedTiles) {
                     const auto age = std::chrono::duration<double, std::milli>(Clock::now() - captureStart).count();
-                    // TYPE=2 与 TYPE=1 用同一判据；离线回放没有发送器时 sent 恒为 false。
+                    // TYPE=2 不受 200 ms 处理年龄限制；离线回放没有发送器时 sent 恒为 false。
                     const bool sendable = visionSender && handshake &&
-                        vision_link::maySendBusiness(*handshake) && age <= 200.0;
-                    if (sendable) visionSender->sendTile(static_cast<std::uint16_t>(std::ceil(age)),
-                                                         tile.index, tile.cells);
+                        vision_link::maySendBusiness(*handshake);
+                    if (sendable) {
+                        visionSender->sendTile(static_cast<std::uint16_t>(std::min(age, 65535.0)),
+                                               tile.index, tile.cells);
+                        const auto slot = static_cast<std::size_t>(tile.index);
+                        tileResendCount[slot] = 1U;
+                        tileNextResendMs[slot] = static_cast<std::uint32_t>(linkMs()) + 500U;
+                    }
                     if (args.status) {
                         std::cout << "[sudoku] tile=" << int(tile.index) << " cells=";
                         for (auto v : tile.cells) std::cout << int(v);
@@ -648,7 +700,28 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                reportSudokuMs += std::chrono::duration<double, std::milli>(Clock::now() - sudokuStart).count();
+                sudokuMsLast = std::chrono::duration<double, std::milli>(Clock::now() - sudokuStart).count();
+                reportSudokuMs += sudokuMsLast;
+            }
+            // TYPE=2 周期重发：已确认块每 500 ms 重发一次，直到 F407 STATUS v3 的 tile_mask 确认。
+            // 旧 F407（只发 v2）没有 tile_mask，按次数上限停止，不会无限刷。
+            if (tileReader && visionSender && handshake && vision_link::maySendBusiness(*handshake)) {
+                const std::uint8_t acked =
+                    (handshake->status() && handshake->status()->hasV3) ? handshake->status()->tileMask : 0U;
+                const std::uint32_t nowMs = static_cast<std::uint32_t>(linkMs());
+                for (int i = 0; i < 4; ++i) {
+                    const auto slot = static_cast<std::size_t>(i);
+                    if (!tileReader->tileLatched(i)) continue;
+                    if (acked & (1U << i)) { tileNextResendMs[slot] = 0U; continue; }
+                    /* ack 丢失/对端重开后 tile_mask 会掉回 0；next=0 表示“立即补发”。 */
+                    if (tileNextResendMs[slot] == 0U) tileNextResendMs[slot] = nowMs;
+                    if (nowMs >= tileNextResendMs[slot] && tileResendCount[slot] < 10U) {
+                        visionSender->sendTile(0U, static_cast<std::uint8_t>(i),
+                                               tileReader->latchedCells(i));
+                        ++tileResendCount[slot];
+                        tileNextResendMs[slot] = nowMs + 500U;
+                    }
+                }
             }
             ++reportFrames;
             reportValid += result.pursuit.valid;
@@ -682,8 +755,14 @@ int main(int argc, char** argv) {
                     << event.centerPx.x << ',' << event.centerPx.y << ',' << event.confidence << ','
                     << event.commandValid << ',' << event.fault;
                 const auto& wire = result.wireObservation;
+                const std::uint8_t statusTileMask =
+                    (handshake && handshake->status() && handshake->status()->hasV3)
+                    ? handshake->status()->tileMask : 0U;
                 csv << ',' << wire.validMask << ',' << wire.curvatureMilli << ',' << wire.confidence
-                    << ',' << static_cast<int>(wire.element) << ',' << wire.distanceMm << '\n';
+                    << ',' << static_cast<int>(wire.element) << ',' << wire.distanceMm
+                    << ',' << result.zebra.forwardDistanceMm << ',' << result.zebra.farDistanceMm
+                    << ',' << result.zebra.confirmed << ',' << sudokuMsLast
+                    << ',' << static_cast<int>(statusTileMask) << '\n';
                 if (!csv) throw std::runtime_error("CSV write failed");
                 if (frames % args.saveEvery == 0) {
                     const std::string prefix = cv::format("%06d_", frames);

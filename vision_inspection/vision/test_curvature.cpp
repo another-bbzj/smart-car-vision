@@ -141,11 +141,11 @@ int main() {
             try { (void)vision_link::encodeTrack(1,123,0,broken); }
             catch (const std::invalid_argument&) { rejectedEstimate = true; }
             check(rejectedEstimate, "bit4 without the curvature bit is rejected");
-            broken.validMask = 1u << 6;
+            broken.validMask = 1u << 5;
             rejectedEstimate = false;
             try { (void)vision_link::encodeTrack(1,123,0,broken); }
             catch (const std::invalid_argument&) { rejectedEstimate = true; }
-            check(rejectedEstimate, "undefined valid_mask bit6 is rejected");
+            check(rejectedEstimate, "undefined valid_mask bit5 is rejected");
         }
         options.publishSingleEdge = false;
         // 元素阶段默认保守：环岛/十字不发布；显式 --publish-elements 才放行。

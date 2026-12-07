@@ -1192,9 +1192,6 @@ struct FrameResult {
     bird::RingState ring = bird::RingState::None;
     std::string selectedSide = "NONE";
     control::PurePursuitResult pursuit;
-    bird::RoadPoseError roadPose;    // 道路 Frenet 位姿误差（供 TYPE=1 v2 bit0/bit1 Stanley 前馈）
-    float trackCurvatureInvM = 0.f;  // 赛道本体局部曲率（右转为正，供 TYPE=1 v2 bit5）
-    bool trackCurvatureValid = false;
     float farCurvature = 0.f;        // 远端 0.65~0.95m 预瞄曲率峰值（1/m），供高速入弯前提前减速
     float recommendedSpeedMps = 0.f; // 基于侧向附着与远端元素（斑马线/环岛/黄障/急弯）的建议车速（m/s）
     task::GapOutput gap;
@@ -2687,10 +2684,16 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         if (result.zebra.confirmed && result.wireObservation.element == vision_link::Element::None) {
             result.wireObservation.element = vision_link::Element::FinishCandidate;
             result.wireObservation.confidence = vision_link::confidencePermille(result.zebra.confidence);
-            result.wireObservation.tagId = static_cast<std::uint8_t>(std::min(7, result.zebra.lapCount));
-            if (result.zebra.distanceValid) {
+            /* tag_id 与圈数无关：斑马线事件不使用 tag_id，保持 255。 */
+            result.wireObservation.tagId = 255;
+            /* 控制端用“远边距离 + 车尾 + 余量”判定车体完全越过。
+             * 远边不可测时回退到“近边 + 标定斑马线带宽”。 */
+            if (result.zebra.farDistanceValid || result.zebra.distanceValid) {
+                const float farMm = result.zebra.farDistanceValid
+                    ? result.zebra.farDistanceMm
+                    : result.zebra.forwardDistanceMm + zebra::Config{}.bandDepthMm;
                 result.wireObservation.distanceMm = static_cast<std::uint16_t>(
-                    std::clamp(std::lround(result.zebra.forwardDistanceMm), 0l, 65535l));
+                    std::clamp(std::lround(farMm), 0l, 65535l));
                 result.wireObservation.validMask |= vision_link::DistanceValid;
             }
         }
@@ -2860,26 +2863,9 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     // 重要：当 yellowBypassActive==true 时，即便车体深入赛道外蓝区导致双白边短暂出画（seedFound=false），
     // 仍以鸟瞰系摄像头外虚拟轨道的实测曲率继续发车，并屏蔽断路 Gap 误报！
     const bool estimated = ringEstimated || (result.singleEdge && !options.singleEdgeTrusted && !yellowBypassActive);
-    const bool publishedCurvature = vision_link::mapCurvature(
-        pp, result.seedFound || ringEstimated || crossFarBridged || yellowBypassActive || driftRecoveryActive,
-        hasPreview || ringEstimated || yellowBypassActive || driftRecoveryActive, publishRoute,
-        options.curvature, result.wireObservation, estimated);
-    if (selectedCenter != nullptr && selectedCenter->size() >= 4) {
-        result.roadPose = bird::calculateRoadPoseError(*selectedCenter, vehiclePoint, config::kMetersPerPixel);
-        bool trackKappaOk = false;
-        const float signedTrackKappaPx = bird::estimateSignedPathCurvaturePx(*selectedCenter, 0, 6, 20, &trackKappaOk);
-        if (trackKappaOk && config::kMetersPerPixel > 0.f) {
-            const float invM = signedTrackKappaPx / config::kMetersPerPixel;
-            if (std::isfinite(invM)) {
-                result.trackCurvatureInvM = invM;
-                result.trackCurvatureValid = true;
-            }
-        }
-    }
-    vision_link::mapRoadPose(
-        result.roadPose.valid, result.roadPose.lateralMeters, result.roadPose.headingRad,
-        result.trackCurvatureInvM, result.trackCurvatureValid,
-        publishedCurvature, estimated, options.curvature, result.wireObservation);
+    vision_link::mapCurvature(pp, result.seedFound || ringEstimated || crossFarBridged || yellowBypassActive || driftRecoveryActive,
+                              hasPreview || ringEstimated || yellowBypassActive || driftRecoveryActive, publishRoute,
+                              options.curvature, result.wireObservation, estimated);
     if (ordinaryTrack && !yellowBypassActive && !driftRecoveryActive && !result.seedFound && !result.blueMask.empty()) {
         // 车前中央区域大面积露出蓝底时报告断路，远端白路留给控制端接回。
         const cv::Rect nearRoad(result.blueMask.cols * 15 / 100, result.blueMask.rows / 2,

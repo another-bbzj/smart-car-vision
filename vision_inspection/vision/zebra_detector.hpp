@@ -30,6 +30,9 @@ struct Config {
     int confirmationFrames = 2;      // 连续 2 帧确认，杜绝单帧闪烁误报
     float cooldownSec = 3.0f;        // 过线计圈冷却时间（秒），防止一次过线重复计数
     float earlyDecelMaxMm = 1350.f;  // 提前减速预警距离上限（mm）：1.35 m 内见到斑马线即建议提前减速
+    // 斑马线沿行驶方向的带宽（mm）。远边不可测时，用“近边 + 该带宽”作为远边回退。
+    // 现场用卷尺量一次；不同赛道的斑马线宽度可能不同。
+    float bandDepthMm = 300.f;
 };
 
 struct Observation {
@@ -41,8 +44,10 @@ struct Observation {
     int matchingRows = 0;            // 命中斑马线特征的扫描行数
     int maxBarsInRow = 0;            // 单行最多检测到的有效黑条数
     cv::Rect roi{};                  // 原图中的斑马线外接框（可视化与掩膜桥接用）
-    float forwardDistanceMm = 0.f;   // 逆透视标定前向距离（mm）
+    float forwardDistanceMm = 0.f;   // 近边（框下边）前向距离（mm）
     bool distanceValid = false;
+    float farDistanceMm = 0.f;       // 远边（框上边）前向距离（mm）；“车体完全越过”用这个
+    bool farDistanceValid = false;
     double confidence = 0.0;         // 0..1 启发式置信度
 };
 
@@ -200,18 +205,29 @@ inline Observation detectFrame(const cv::Mat& bgr,
     const double barScore = std::min(1.0, obs.maxBarsInRow / 8.0);
     obs.confidence = std::clamp(0.45 + 0.30 * rowScore + 0.25 * barScore, 0.0, 1.0);
 
-    // 5) 用斑马线底边中点逆透视标定到车体前向物理距离（mm）。
+    // 5) 近边/远边都反投影到车体前向物理距离（mm）。
+    //    近边 = 斑马线框下边（maxY，离车最近），远边 = 框上边（minY，离车最远）。
+    //    “车体完全越过”必须等车尾越过远边；远边不可测时由调用方用“近边 + 带宽”回退。
     const int cx = std::clamp((minX + maxX) / 2, 0, config::kInputWidth - 1);
-    const int cy = std::clamp(maxY, 0, config::kInputHeight - 1);
     if (rows == config::kInputHeight && cols == config::kInputWidth) {
-        const float bx = UndistInverseMapW[cy][cx];
-        const float by = UndistInverseMapH[cy][cx];
-        if (std::isfinite(bx) && std::isfinite(by)) {
+        auto projectForwardMm = [&](int py, float& outMm) -> bool {
+            const int y = std::clamp(py, 0, config::kInputHeight - 1);
+            const float bx = UndistInverseMapW[y][cx];
+            const float by = UndistInverseMapH[y][cx];
+            if (!std::isfinite(bx) || !std::isfinite(by)) return false;
             const float fwdMm = (vehiclePoint.y - by) * (config::kMetersPerPixel * 1000.f);
-            if (fwdMm >= -40.f && fwdMm <= 2500.f) {
-                obs.forwardDistanceMm = std::max(0.f, fwdMm);
-                obs.distanceValid = true;
-            }
+            if (fwdMm < -40.f || fwdMm > 2500.f) return false;
+            outMm = std::max(0.f, fwdMm);
+            return true;
+        };
+        float nearMm = 0.f, farMm = 0.f;
+        if (projectForwardMm(maxY, nearMm)) {
+            obs.forwardDistanceMm = nearMm;
+            obs.distanceValid = true;
+        }
+        if (projectForwardMm(minY, farMm)) {
+            obs.farDistanceMm = farMm;
+            obs.farDistanceValid = true;
         }
     }
     return obs;

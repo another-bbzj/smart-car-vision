@@ -54,6 +54,9 @@
 #define VIS_MAX_FRAME     (16U + VIS_MAX_PAYLOAD)
 #define VIS_FRAME_GAP_MS  50U
 #define VIS_MAX_AGE_MS    200U
+/* 数独块不是时敏数据：TYPE=2 不受 200 ms 时效限制，收尾时多等一会儿让重发补帧。
+ * 车已停稳，等待期间不会再有电机输出。 */
+#define VIS_FINISH_TILE_WAIT_MS 2500U
 #define VIS_STATUS_TIMEOUT_MS 1000U
 /* 香橙派链路超时：任意 CRC 正确的帧（HELLO/状态/道路/数独）都算在线。
  * 状态线程约 250 ms 一帧、HELLO 约 1 s 一帧，取 1.5 s 容忍偶发丢帧。 */

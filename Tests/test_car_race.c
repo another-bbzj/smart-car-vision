@@ -839,72 +839,64 @@ static void zebra_signal_deceleration_and_lap_count(void)
 {
     TrackState r;
     CarVisionObservation o = {0};
-    unsigned i;
-    float v_normal, v_zebra_target;
+    float v_normal;
 
     Track_StartWithRpm(&r, 300.0f);
-    o.valid_mask = VISION_CURVATURE_VALID;
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
     o.confidence = 0.9f;
     o.element = VISION_ELEMENT_NONE;
     o.curvature_inv_m = 0.0f;
+    o.distance_m = 0.0f;
     o.sequence = 1U;
     (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 0U);
     v_normal = r.speed_cmd;
     assert(v_normal > 1.00f && !r.zebra_active);
 
-    /* 仅 1 帧斑马线信号不误触发（防单帧误判），即使此时压线导致 valid_mask=0 也计数。 */
-    o.valid_mask = 0U;
-    o.element = VISION_ELEMENT_ZEBRA;
-    o.confidence = 0.65f;
+    /* 仅 1 帧斑马线信号不确认。 */
+    o.element = VISION_ELEMENT_FINISH;
+    o.distance_m = 0.50f;
     ++o.sequence;
     (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 40U);
     assert(r.zebra_frames == 1U && !r.zebra_active);
 
-    /* 第 2 帧斑马线确认：立即激活斑马线减速，经平滑斜坡降至目标低速。 */
+    /* 第 2 帧确认：斑马线只置 active，不改变速度（TRACK_ZEBRA_SLOW_ENABLE=0）。 */
     ++o.sequence;
     (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 80U);
     assert(r.zebra_active == 1U);
+    assert(fabsf(r.speed_cmd - v_normal) < 0.02f);
+    assert(r.zebra_seen_valid == 1U && fabsf(r.zebra_seen_far_m - 0.50f) < 1e-4f);
 
-    o.valid_mask = VISION_CURVATURE_VALID;
-    o.element = VISION_ELEMENT_ZEBRA;
-    for (i = 0U; i < 60U; ++i)
-    {
-        if (i % 8U == 0U) ++o.sequence;
-        (void)Track_Step(&r, (i % 8U == 0U) ? &o : NULL, 0.002f, 0.002f, 0.005f, 0.0f, 1, 0, 85U + i * 5U);
-    }
-    v_zebra_target = fminf(TRACK_ZEBRA_MAX_SPEED_MPS, v_normal * TRACK_ZEBRA_SPEED_RATIO);
-    assert(r.zebra_active == 1U);
-    assert(r.speed_cmd <= v_zebra_target + 0.02f && r.speed_cmd >= TRACK_ZEBRA_MIN_SPEED_MPS - 0.01f);
-
-    /* 斑马线减速期间短暂误报 GAP 绝不误切入断路盲走。 */
+    /* 斑马线期间短暂误报 GAP 绝不误切入断路盲走。 */
     r.straight_m = 0.50f;
-    o.valid_mask = 0U;
+    o.valid_mask = VISION_CURVATURE_VALID; /* GAP 帧没有距离位 */
     o.element = VISION_ELEMENT_GAP;
     ++o.sequence;
-    (void)Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1, 0, 400U);
+    (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, 120U);
     assert(r.phase == TRACK_SEGMENT_TRACK);
 
-    /* 离开斑马线并走完 TRACK_ZEBRA_HOLD_DIST_M 后退出低速并平滑加速回巡航速度。 */
-    o.valid_mask = VISION_CURVATURE_VALID;
+    /* 车尾越过远边：0.50 + 车尾 0.20 + 余量 0.05 = 0.75 m，再走 0.80 m 记一次过线。 */
+    r.distance += 0.80f;
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
     o.element = VISION_ELEMENT_NONE;
-    for (i = 0U; i < 220U; ++i)
-    {
-        if (i % 8U == 0U) ++o.sequence;
-        (void)Track_Step(&r, (i % 8U == 0U) ? &o : NULL, 0.01f, 0.01f, 0.005f, 0.0f, 1, 0, 405U + i * 5U);
-    }
-    assert(!r.zebra_active && r.speed_cmd > v_normal - 0.05f);
-
-    /* 第一圈跑完 ≥65% 圈长后收到 FINISH(7) 斑马线信号：减速并视觉推进到第 2 圈。 */
-    Track_StartWithRpm(&r, 300.0f);
-    r.distance = TRACK_ZEBRA_LAP_MIN_M + 1.0f;
-    o.valid_mask = VISION_CURVATURE_VALID;
-    o.element = VISION_ELEMENT_FINISH;
-    o.confidence = 0.80f;
-    o.sequence = 1U;
-    (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 1000U);
     ++o.sequence;
-    (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 1040U);
-    assert(r.zebra_active == 1U && r.lap == 2U && fabsf(r.lap2_start_m - r.distance) < 0.05f);
+    (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, 160U);
+    assert(r.zebra_cross_count == 1U && r.lap == 1U);
+
+    /* 第二圈：里程到 0.9 圈后，再次远边观测 + 越过，lap 切 2。 */
+    r.distance = TRACK_ZEBRA_LAP2_RATIO * TRACK_LAP_M + 0.50f;
+    o.element = VISION_ELEMENT_FINISH;
+    o.distance_m = 0.60f;
+    ++o.sequence;
+    (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 200U);
+    ++o.sequence;
+    (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 240U);
+    assert(r.zebra_seen_valid == 1U);
+    r.distance += 0.90f;
+    o.element = VISION_ELEMENT_NONE;
+    ++o.sequence;
+    (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, 280U);
+    assert(r.zebra_cross_count == 2U && r.lap == 2U);
+    assert(fabsf(r.lap2_start_m - r.distance) < 1e-3f);
 }
 
 /* 黄/红路障精确识别：无距离位/单边遮挡识别、预减速、三段式绕障与视觉接管、红障多帧防抖与防重触发锁。 */

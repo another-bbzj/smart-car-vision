@@ -54,11 +54,11 @@ static void put_i16(uint8_t *p, int16_t value)
 
 /*
  * 函数名称：VisionStatus_Encode
- * 函数功能：把状态结构编码成 38 字节 STATUS v2 帧。
+ * 函数功能：把状态结构编码成 44 字节 STATUS v3 帧。
  * 参数说明：s   —— 待编码状态，不能为空；
- *           out —— 至少 38 字节的输出缓冲。
- * 返回参数：写入的字节数（固定 38）；参数无效返回 0。
- * 备注信息：CRC 覆盖 version 到 speed_mmps（偏移 2..35），高字节在前。
+ *           out —— 至少 44 字节的输出缓冲。
+ * 返回参数：写入的字节数（固定 44）；参数无效返回 0。
+ * 备注信息：CRC 覆盖 version 到 odom_mm（偏移 2..41），高字节在前。
  */
 uint16_t VisionStatus_Encode(const VisionStatus *s, uint8_t out[VISION_STATUS_FRAME_SIZE])
 {
@@ -72,7 +72,7 @@ uint16_t VisionStatus_Encode(const VisionStatus *s, uint8_t out[VISION_STATUS_FR
 
     out[0] = 0x5AU;               /* 方向帧头：F407 -> Pi */
     out[1] = 0xA5U;
-    out[2] = 2U;                  /* version = 2 */
+    out[2] = 3U;                  /* version = 3 */
     out[3] = 0x01U;               /* type = STATUS */
     put_u16(out + 4, VISION_STATUS_PAYLOAD_SIZE);
     put_u16(out + 6, s->seq);
@@ -89,6 +89,10 @@ uint16_t VisionStatus_Encode(const VisionStatus *s, uint8_t out[VISION_STATUS_FR
     put_u16(out + 28, s->obs_age_ms);
     put_u32(out + 30, s->uptime_ms);
     put_i16(out + 34, s->speed_mmps);   /* 车体实测速度，mm/s，前进为正 */
+
+    out[36] = s->lap;                   /* v3：当前圈数 */
+    out[37] = s->tile_mask;             /* v3：已收到数独块位图 */
+    put_u32(out + 38, (uint32_t)s->odom_mm); /* v3：累计前进里程，mm */
 
     crc = 0xFFFFU;
     for (i = 2U; i < (VISION_STATUS_FRAME_SIZE - 2U); i++)

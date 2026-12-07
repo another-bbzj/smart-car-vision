@@ -17,6 +17,15 @@ struct ConfirmedTile {
     Grid3 cells{};
 };
 
+// 最近一帧看到的数独 Tag（0..7）中最大的一个，用于第二圈“数独区”前向距离。
+// bottomCenter 取四角中 y 最大的两个点的中点：接近板子底部，反投影到地面平面误差最小。
+struct TagZone {
+    bool visible = false;
+    int id = -1;
+    float pixelSize = 0.f;
+    cv::Point2f bottomCenter{};
+};
+
 class TileReader {
 public:
     // 某一块最近一次识别的状态，既用于确认逻辑，也用于终端打印。
@@ -84,12 +93,25 @@ public:
         const auto markers = detectTags(bgr); // 一帧只做一次 ArUco 检测
         lastIds_ = markers.ids;               // 供终端打印：判断标签族是否印对
         lastSizes_.clear();
-        for (const auto& quad : markers.corners) {
+        tagZone_ = TagZone{};
+        for (std::size_t i = 0; i < markers.corners.size(); ++i) {
+            const auto& quad = markers.corners[i];
             // 用四边平均长度作为该标签在画面中的像素尺寸。
             float side = 0.f;
-            for (std::size_t i = 0; i < quad.size(); ++i)
-                side += static_cast<float>(cv::norm(quad[(i + 1) % quad.size()] - quad[i]));
-            lastSizes_.push_back(side / static_cast<float>(quad.size()));
+            for (std::size_t k = 0; k < quad.size(); ++k)
+                side += static_cast<float>(cv::norm(quad[(k + 1) % quad.size()] - quad[k]));
+            const float avg = side / static_cast<float>(quad.size());
+            lastSizes_.push_back(avg);
+            if (i >= markers.ids.size()) continue;
+            const int id = markers.ids[i];
+            if (id < 0 || id > 7 || quad.size() != 4) continue;
+            std::array<cv::Point2f, 4> pts{quad[0], quad[1], quad[2], quad[3]};
+            std::sort(pts.begin(), pts.end(), [](const cv::Point2f& a, const cv::Point2f& b) {
+                return a.y < b.y;
+            });
+            const cv::Point2f bottom = (pts[2] + pts[3]) * 0.5f;
+            if (!tagZone_.visible || avg > tagZone_.pixelSize)
+                tagZone_ = TagZone{true, id, avg, bottom};
         }
         for (int index = 0; index < 4; ++index) {
             TileObservation tile;
@@ -235,6 +257,7 @@ public:
         tileMissedFrames_.fill(0);
         for (auto& t : cellVotes_) for (auto& cell : t) cell.fill(0.0);
         for (auto& t : cellHits_) for (auto& cell : t) cell.fill(0);
+        tagZone_ = TagZone{};
     }
 
     // 任意数独专用 Tag36h11 (0..7) 进入视野即返回 true，供控制端在高速进入数独区时提前平稳降速扫描。
@@ -261,6 +284,8 @@ public:
     const std::vector<int>& lastIds() const { return lastIds_; }
     // 与 lastIds() 对应的标签平均边长（像素），用于判断是否太小。
     const std::vector<float>& lastSizes() const { return lastSizes_; }
+    // 最近一帧最大的数独 Tag（0..7）及其底部中心；没有 Tag 时 visible=false。
+    const TagZone& tagZone() const { return tagZone_; }
 
     // 四块都已确认（含已驶过锁存块）时拼成 6×6 题面；否则返回 false，不输出半张题面。
     bool confirmedBoard(Grid6& full) const {
@@ -364,6 +389,7 @@ private:
     std::array<std::vector<cv::Mat>, 7> templates_;
     std::vector<int> lastIds_;
     std::vector<float> lastSizes_;
+    TagZone tagZone_;
     std::string dumpDir_;
     std::array<bool, 4> dumped_{};
 };
