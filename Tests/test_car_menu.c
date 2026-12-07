@@ -691,6 +691,27 @@ int main(void)
     assert(strstr(rows[4],"缺失"));
     Menu_DrawRow(&view,2,board,SUDOKU_INVALID);
     assert(strstr(rows[2],"题面冲突"));
+    /* 实时数独上屏：收到任意子块时在 SUDOKU_COLLECTING 下立即画 6x6 部分盘面；解出后显示已解标题。 */
+    {
+        uint8_t partial[36] = {1,0,3,0,0,0};
+        uint8_t solved[36]  = {1,2,3,4,5,6};
+        Menu_DrawRow(&view,1,partial,SUDOKU_COLLECTING);
+        assert(strstr(rows[1],"数独实时") && strstr(rows[1],"2/4"));
+        Menu_DrawRow(&view,2,partial,SUDOKU_COLLECTING);
+        assert(strstr(rows[2],"1") && strstr(rows[2],".") && strstr(rows[2],"3"));
+        view.tile_mask = 15;
+        Menu_DrawRow(&view,1,solved,SUDOKU_SOLVED);
+        assert(strstr(rows[1],"数独已解") && strstr(rows[1],"4/4"));
+        Menu_DrawRow(&view,2,solved,SUDOKU_SOLVED);
+        assert(strstr(rows[2],"1  2  3 | 4  5  6"));
+    }
+    /* 比赛状态页第 6 行：数独区限速 100 rpm 提示。 */
+    view.menu.item[MENU_RACE] = 1;
+    view.phase = TRACK_SEGMENT_TRACK;
+    view.sudoku_zone_active = 1;
+    Menu_DrawRow(&view,6,board,SUDOKU_COLLECTING);
+    assert(strstr(rows[6],"数独区限速100rpm"));
+    view.sudoku_zone_active = 0;
 
     /* 第 6 行同时显示摄像头与香橙派。
      * 顶层 4 组占第 1..4 行；第 7 行仍是蓝牙。 */

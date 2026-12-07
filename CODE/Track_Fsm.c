@@ -668,8 +668,8 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
          * 保证整个数独板通过期间都在限速，而不是进入后固定 1 m 就提前恢复。 */
         if (r->lap >= TRACK_SUDOKU_LAP_MIN &&
             o->element == VISION_ELEMENT_TAG &&
-            (o->valid_mask & VISION_DISTANCE_VALID) &&
-            o->distance_m <= TRACK_SUDOKU_TRIGGER_DIST_M)
+            (!(o->valid_mask & VISION_DISTANCE_VALID) ||
+             o->distance_m <= TRACK_SUDOKU_TRIGGER_DIST_M))
         {
             r->sudoku_zone_active = 1U;
             r->sudoku_zone_entry_odom = r->distance;

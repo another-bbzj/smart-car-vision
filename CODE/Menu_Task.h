@@ -183,7 +183,7 @@ typedef struct {
     MenuState menu;
     StartCondition start;
     uint8_t state, fault, motion, lap, phase, fresh, degraded; /* 整车/赛段/视觉状态 */
-    uint8_t zebra_active, obs_approach, bypass_stage;          /* 斑马线减速/路障预减速/绕障子阶段 */
+    uint8_t zebra_active, sudoku_zone_active, obs_approach, bypass_stage; /* 斑马线/数独区限速/路障预减速/绕障子阶段 */
     uint8_t fault_derate;                                      /* 1=当前处于故障降额（参考轮速 90%） */
     uint8_t imu_present, gyro_ok;                              /* 陀螺在位/数据新鲜 */
     uint16_t samples;                                          /* 零偏标定已采样本数 */

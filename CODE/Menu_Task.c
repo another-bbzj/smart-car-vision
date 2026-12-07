@@ -1333,6 +1333,17 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         if (group == MENU_SENSORS && item == 3U) {
             unsigned page = m->fault_page ? 1U : 0U;
             snprintf(s,sizeof s,"故障记录 P%u/2",page + 1U);
+        } else if (group == MENU_RACE && item == 2U) {
+            unsigned cnt = (unsigned)((v->tile_mask&1)+((v->tile_mask>>1)&1)+((v->tile_mask>>2)&1)+((v->tile_mask>>3)&1));
+            if (result == SUDOKU_SOLVED) {
+                style = UI_STYLE_GOOD;
+                snprintf(s,sizeof s,"数独已解 (%u/4)",cnt ? cnt : 4U);
+            } else if (result == SUDOKU_COLLECTING && v->tile_mask != 0U) {
+                style = UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"数独实时 (%u/4)",cnt);
+            } else {
+                snprintf(s,sizeof s,"%s",node_name((uint8_t)(s_nodes[group].first + item)));
+            }
         } else {
             snprintf(s,sizeof s,"%s",node_name((uint8_t)(s_nodes[group].first + item)));
         }
@@ -1442,6 +1453,9 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             } else if (v->obs_approach == TRACK_APPROACH_YELLOW) {
                 style = UI_STYLE_WARN;
                 snprintf(s,sizeof s,"发现黄障: 准备绕障");
+            } else if (v->sudoku_zone_active) {
+                style = UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"数独区限速%urpm",(unsigned)TRACK_SUDOKU_SPEED_RPM);
             } else if (v->zebra_active) {
                 style = UI_STYLE_EDIT;
                 snprintf(s,sizeof s,"斑马线减速中");
@@ -1474,8 +1488,9 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                                 "按返回键放弃修改"));
         if (row == 7) snprintf(s,sizeof s,"发车页也可直接上下调速");
     } else if (group == MENU_RACE) {
-        if (row == 2 && result != SUDOKU_SOLVED) {
-            const char *status_text = "采集中: 完赛后自动求解";
+        int live_grid = (result == SUDOKU_COLLECTING && v->tile_mask != 0U);
+        if (row == 2 && result != SUDOKU_SOLVED && !live_grid) {
+            const char *status_text = "采集中: 识别后直接显示";
             switch (result) {
             case SUDOKU_WAITING: status_text = "已停车: 等待末尾子块"; break;
             case SUDOKU_MISSING: status_text = "缺少子块,无法求解"; break;
@@ -1486,13 +1501,24 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             }
             snprintf(s,sizeof s,"%s",status_text);
         }
-        if (result != SUDOKU_SOLVED && row >= 3 && row <= 6) {
+        if (result != SUDOKU_SOLVED && !live_grid && row >= 3 && row <= 6) {
             const char *const names[] = {"左上(Tag0/1)","右上(Tag2/3)","左下(Tag4/5)","右下(Tag6/7)"};
             unsigned t = row-3;
             snprintf(s,sizeof s,"%s  %s",names[t],(v->tile_mask & (1U<<t)) ? "已收" : "缺失");
         }
-        if (result == SUDOKU_SOLVED && row >= 2 && row <= 7) {
+        if (live_grid && board && row >= 2 && row <= 7) {
             const uint8_t *b = board+6*(row-2);
+            char c0 = (b[0] >= 1U && b[0] <= 6U) ? (char)('0' + b[0]) : '.';
+            char c1 = (b[1] >= 1U && b[1] <= 6U) ? (char)('0' + b[1]) : '.';
+            char c2 = (b[2] >= 1U && b[2] <= 6U) ? (char)('0' + b[2]) : '.';
+            char c3 = (b[3] >= 1U && b[3] <= 6U) ? (char)('0' + b[3]) : '.';
+            char c4 = (b[4] >= 1U && b[4] <= 6U) ? (char)('0' + b[4]) : '.';
+            char c5 = (b[5] >= 1U && b[5] <= 6U) ? (char)('0' + b[5]) : '.';
+            snprintf(s,sizeof s,"  %c  %c  %c | %c  %c  %c", c0,c1,c2,c3,c4,c5);
+        }
+        if (result == SUDOKU_SOLVED && board && row >= 2 && row <= 7) {
+            const uint8_t *b = board+6*(row-2);
+            style = UI_STYLE_GOOD;
             snprintf(s,sizeof s,"  %u  %u  %u | %u  %u  %u", b[0],b[1],b[2],b[3],b[4],b[5]);
         }
     } else if (is_save_item(group, item)) {

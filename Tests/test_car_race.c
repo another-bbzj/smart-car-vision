@@ -1126,6 +1126,65 @@ static void pure_stanley_without_curvature(void)
     assert(r.degraded == 1U && r.curve_cmd == 0.0f && r.omega_ref < 0.0f);
 }
 
+/* 第二圈数独区限速 100 rpm：第一圈忽略 Tag，第二圈有/无距离均立即限速到 100 rpm，离区平滑恢复。 */
+static void sudoku_zone_lap2_100rpm(void)
+{
+    TrackState r;
+    CarVisionObservation o = {0};
+    TrackDrive cmd;
+    unsigned i;
+
+    /* 1. 第一圈看到 Tag 绝不触发数独区限速，维持 300 rpm 巡航。 */
+    Track_StartWithRpm(&r, 300.0f);
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
+    o.confidence = 0.9f;
+    o.element = VISION_ELEMENT_TAG;
+    o.distance_m = 1.20f;
+    o.sequence = 1U;
+    for (i = 0U; i < 40U; ++i)
+    {
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, i * 20U);
+    }
+    assert(r.lap == 1U && r.sudoku_zone_active == 0U && cmd.target_rpm > 295.0f);
+
+    /* 2. 第二圈看到 Tag（带距离 <= 2.2 m）：立即激活数独区并平滑减速至精准 100 rpm。 */
+    Track_StartAtLap(&r, 300.0f, 2U);
+    o.element = VISION_ELEMENT_TAG;
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
+    o.distance_m = 1.50f;
+    for (i = 0U; i < 120U; ++i)
+    {
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1, 0, i * 5U);
+    }
+    assert(r.sudoku_zone_active == 1U);
+    assert(fabsf(cmd.target_rpm - (float)TRACK_SUDOKU_SPEED_RPM) < 1.5f);
+    assert(fabsf(r.speed_cmd - TRACK_RPM_TO_MPS(100.0f)) < 0.01f);
+
+    /* 3. Tag 消失并走过保持距离 TRACK_SUDOKU_HOLD_DIST_M：退出数独区并平滑提速恢复。 */
+    o.element = VISION_ELEMENT_NONE;
+    for (i = 0U; i < 200U; ++i)
+    {
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, 0.010f, 0.010f, 0.005f, 0.0f, 1, 0, 700U + i * 5U);
+    }
+    assert(r.sudoku_zone_active == 0U && cmd.target_rpm > 200.0f);
+
+    /* 4. 第二圈远端 Tag（画面上沿无地面反投影距离位）：照样第一时间限速 100 rpm。 */
+    Track_StartAtLap(&r, 300.0f, 2U);
+    o.element = VISION_ELEMENT_TAG;
+    o.valid_mask = VISION_CURVATURE_VALID;
+    o.distance_m = 0.0f;
+    for (i = 0U; i < 120U; ++i)
+    {
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1, 0, i * 5U);
+    }
+    assert(r.sudoku_zone_active == 1U);
+    assert(fabsf(cmd.target_rpm - 100.0f) < 1.5f);
+}
+
 int main(void)
 {
     TrackState r;
@@ -1154,6 +1213,7 @@ int main(void)
     runtime_nav_params_override();
     hairpin_transition_no_counter_steer();
     lap2_no_odometer_slowdown();
+    sudoku_zone_lap2_100rpm();
     zebra_signal_deceleration_and_lap_count();
     precise_yellow_and_red_obstacles();
     gap_requires_full_distance_and_consecutive_road_frames();

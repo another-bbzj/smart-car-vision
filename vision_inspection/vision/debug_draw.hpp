@@ -198,10 +198,14 @@ inline void drawMazeStatus(cv::Mat& canvas, bird::CrossState cross, bird::RingSt
                 : "Zebra: CONFIRMED [TX]";
             label(zText, cv::Point(10, 153), 0.55, cv::Scalar(0, 255, 255));
         } else if (wire->element == vision_link::Element::Tag) {
-            label(cv::format("SudokuZone: TAG#%u d=%u mm",
+            const bool distOk = (wire->validMask & vision_link::DistanceValid) != 0;
+            const std::string tText = distOk
+                ? cv::format("SudokuZone 100rpm: TAG#%u d=%u mm",
                              static_cast<unsigned>(wire->tagId),
-                             static_cast<unsigned>(wire->distanceMm)),
-                  cv::Point(10, 153), 0.55, cv::Scalar(255, 230, 80));
+                             static_cast<unsigned>(wire->distanceMm))
+                : cv::format("SudokuZone 100rpm: TAG#%u [FAR]",
+                             static_cast<unsigned>(wire->tagId));
+            label(tText, cv::Point(10, 153), 0.55, cv::Scalar(255, 230, 80));
         } else if (wire->element == vision_link::Element::Gap) {
             label("Element: GAP (160cm BLIND)", cv::Point(10, 153), 0.55, cv::Scalar(60, 160, 255));
         }
@@ -252,6 +256,7 @@ struct DashboardTelemetry {
     std::array<bool, 4> tileLocalized{};
     std::uint8_t f407TileMask = 0;
     std::array<std::uint8_t, 36> puzzle{};
+    std::array<std::uint8_t, 36> previewPuzzle{}; // 未锁存前的单帧实时识别预览数字
     std::array<std::uint8_t, 36> solution{};
     bool hasSolution = false;
     std::vector<int> visibleTagIds;
@@ -334,6 +339,20 @@ inline cv::Mat composeSimDashboard(const cv::Mat& povFrame,
         cv::putText(leftRoi, tagLbl, center + cv::Point(-10, 5), cv::FONT_HERSHEY_SIMPLEX, 0.50,
                     cv::Scalar(255, 245, 60), 1, cv::LINE_AA);
     }
+    if (t.wire.element == vision_link::Element::Tag) {
+        const bool distOk = (t.wire.validMask & vision_link::DistanceValid) != 0;
+        const std::string capTxt = distOk
+            ? cv::format("SUDOKU 100RPM | TAG#%u %.2fm",
+                         static_cast<unsigned>(t.wire.tagId),
+                         static_cast<double>(t.wire.distanceMm) * 0.001)
+            : cv::format("SUDOKU 100RPM | TAG#%u FAR",
+                         static_cast<unsigned>(t.wire.tagId));
+        const cv::Rect pill(kLeftW - 252, 8, 244, 26);
+        cv::rectangle(leftRoi, pill, cv::Scalar(15, 115, 225), cv::FILLED);
+        cv::rectangle(leftRoi, pill, cv::Scalar(80, 240, 255), 2);
+        cv::putText(leftRoi, capTxt, cv::Point(pill.x + 8, pill.y + 18),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.45, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+    }
 
     // ---- 3. 右上 360x252 鸟瞰 IPM + 虚拟车道（放大聚焦车前关键区）----
     cv::Mat birdRoi = canvas(cv::Rect(kLeftW, kBannerH, kRightW, kBirdPanelH));
@@ -360,11 +379,14 @@ inline cv::Mat composeSimDashboard(const cv::Mat& povFrame,
     const int sudY0 = kBannerH + kBirdPanelH;
     cv::Mat sudRoi = canvas(cv::Rect(sudX0, sudY0, kSudokuW, kBottomH));
     sudRoi.setTo(cv::Scalar(16, 18, 22));
+    bool anyLocalized = false;
+    for (bool loc : t.tileLocalized) if (loc) anyLocalized = true;
     const std::string sudHdr = !t.sudokuEnabled ? "6x6 SUDOKU: OFF"
         : (t.hasSolution ? "6x6 SUDOKU: SOLVED!"
-           : cv::format("6x6 SUDOKU: %d/4 TILES", confirmedTiles));
+           : (confirmedTiles > 0 ? cv::format("6x6 SUDOKU: %d/4 LIVE", confirmedTiles)
+              : (anyLocalized ? "6x6 SUDOKU: READING..." : "6x6 SUDOKU: 0/4 TILES")));
     const cv::Scalar sudHdrCol = t.hasSolution ? cv::Scalar(90, 255, 110)
-        : (confirmedTiles > 0 ? cv::Scalar(80, 230, 255) : cv::Scalar(170, 180, 195));
+        : ((confirmedTiles > 0 || anyLocalized) ? cv::Scalar(80, 230, 255) : cv::Scalar(170, 180, 195));
     cv::putText(sudRoi, sudHdr, cv::Point(10, 18), cv::FONT_HERSHEY_SIMPLEX, 0.44, sudHdrCol, 1, cv::LINE_AA);
 
     constexpr int kCell = 28;
@@ -376,6 +398,7 @@ inline cv::Mat composeSimDashboard(const cv::Mat& povFrame,
         for (int c = 0; c < 6; ++c) {
             const int idx = r * 6 + c;
             const std::uint8_t given = t.puzzle[static_cast<std::size_t>(idx)];
+            const std::uint8_t prev = t.previewPuzzle[static_cast<std::size_t>(idx)];
             const std::uint8_t ans = t.hasSolution ? t.solution[static_cast<std::size_t>(idx)] : 0;
             const int cx = gx0 + c * kCell;
             const int cy = gy0 + r * kCell;
@@ -385,6 +408,9 @@ inline cv::Mat composeSimDashboard(const cv::Mat& povFrame,
             } else if (ans >= 1 && ans <= 6) {
                 cv::putText(sudRoi, std::to_string(ans), cv::Point(cx + 8, cy + 21),
                             cv::FONT_HERSHEY_SIMPLEX, 0.62, cv::Scalar(90, 255, 105), 2, cv::LINE_AA);
+            } else if (prev >= 1 && prev <= 6) {
+                cv::putText(sudRoi, std::to_string(prev), cv::Point(cx + 8, cy + 21),
+                            cv::FONT_HERSHEY_SIMPLEX, 0.60, cv::Scalar(255, 235, 95), 1, cv::LINE_AA);
             } else {
                 cv::circle(sudRoi, cv::Point(cx + kCell / 2, cy + kCell / 2), 1, cv::Scalar(80, 88, 98), cv::FILLED);
             }

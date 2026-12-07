@@ -396,7 +396,7 @@ int main(int argc, char** argv) {
         std::array<bool, 4> tileLatchedFlag{};
         std::array<bool, 4> tileLocalizedFlag{};
         std::array<sudoku::Grid3, 4> tileLatchedCopy{};
-        sudoku::Grid6 dashPuzzle{}, dashSolution{};
+        sudoku::Grid6 dashPuzzle{}, dashPreview{}, dashSolution{};
         bool dashHasSolution = false;
         std::vector<int> dashTagIds;
         std::vector<std::vector<cv::Point2f>> dashTagCorners;
@@ -609,6 +609,7 @@ int main(int argc, char** argv) {
             tileLocalizedFlag.fill(false);
             for (auto& c : tileLatchedCopy) c.fill(0);
             dashPuzzle.fill(0);
+            dashPreview.fill(0);
             dashSolution.fill(0);
             dashHasSolution = false;
             dashTagIds.clear();
@@ -749,11 +750,18 @@ int main(int argc, char** argv) {
                  (!handshake->status()->hasV3 || options.lap >= 2));
             sudokuMsLast = 0.0;
             auto result = img_handle(current, false, options);
-            // 第二圈数独区：把上一批 Tag 底部中心反投影成前向距离，灌进本帧 TYPE=1。
-            // 必须在 sendTrack 之前；只在一帧真正看到 Tag 后延迟到下一帧生效，避免多发一帧覆盖曲率观测。
-            if (options.lap >= 2 && lastTagZone.visible &&
-                linkMs() - lastTagZoneMs <= 200 &&
+            // 第二圈数独区：看到任意数独 Tag（0..7）即向 F407 发 Element::Tag 触发 100 rpm 限速；
+            // 优先附带地面反投影前向距离，远端超出鸟瞰表时仍发 Element::Tag（不置 DistanceValid）以第一时间限速；
+            // 全部 4/4 子块均获 F407 ACK 后停止发射 Tag，使车辆平滑恢复巡航。
+            const std::uint8_t ackedMask =
+                (handshake && handshake->status() && handshake->status()->hasV3)
+                ? handshake->status()->tileMask : 0U;
+            if (options.lap >= 2 && ackedMask != 0x0FU && lastTagZone.visible &&
+                linkMs() - lastTagZoneMs <= 350 &&
                 result.wireObservation.element == vision_link::Element::None) {
+                result.wireObservation.element = vision_link::Element::Tag;
+                result.wireObservation.tagId = static_cast<std::uint8_t>(lastTagZone.id);
+                result.wireObservation.confidence = 800;
                 const int tx = std::clamp(static_cast<int>(std::lround(lastTagZone.bottomCenter.x)),
                                           0, config::kInputWidth - 1);
                 const int ty = std::clamp(static_cast<int>(std::lround(lastTagZone.bottomCenter.y)),
@@ -763,12 +771,9 @@ int main(int argc, char** argv) {
                 if (std::isfinite(bx) && std::isfinite(by)) {
                     const float fwdMm = (options.vehiclePoint.y - by) * (config::kMetersPerPixel * 1000.f);
                     if (fwdMm >= -40.f && fwdMm <= 2500.f) {
-                        result.wireObservation.element = vision_link::Element::Tag;
-                        result.wireObservation.tagId = static_cast<std::uint8_t>(lastTagZone.id);
                         result.wireObservation.distanceMm = static_cast<std::uint16_t>(
                             std::clamp(std::lround(fwdMm), 0l, 65535l));
                         result.wireObservation.validMask |= vision_link::DistanceValid;
-                        result.wireObservation.confidence = 800;
                     }
                 }
             }
@@ -796,16 +801,27 @@ int main(int argc, char** argv) {
                 // 主线程只使用批次快照，不直接读 tileReader，避免与异步 worker 竞争。
                 tileLatchedFlag = batch.latched;
                 tileLatchedCopy = batch.latchedCells;
+                dashPreview.fill(0);
                 for (int t = 0; t < 4; ++t) {
                     const auto slot = static_cast<std::size_t>(t);
-                    tileLocalizedFlag[slot] = batch.states[slot].localized;
+                    const auto& st = batch.states[slot];
+                    tileLocalizedFlag[slot] = st.localized;
+                    const int baseR = t >= 2 ? 3 : 0;
+                    const int baseC = (t % 2 == 1) ? 3 : 0;
                     if (tileLatchedFlag[slot]) {
-                        const int baseR = t >= 2 ? 3 : 0;
-                        const int baseC = (t % 2 == 1) ? 3 : 0;
                         for (int r = 0; r < 3; ++r)
                             for (int c = 0; c < 3; ++c)
                                 dashPuzzle[static_cast<std::size_t>((baseR + r) * 6 + baseC + c)] =
                                     tileLatchedCopy[slot][static_cast<std::size_t>(r * 3 + c)];
+                    } else if (st.localized) {
+                        for (int r = 0; r < 3; ++r) {
+                            for (int c = 0; c < 3; ++c) {
+                                const auto ci = static_cast<std::size_t>(r * 3 + c);
+                                if (st.recognized[ci] && st.cells[ci] >= 1 && st.cells[ci] <= 6) {
+                                    dashPreview[static_cast<std::size_t>((baseR + r) * 6 + baseC + c)] = st.cells[ci];
+                                }
+                            }
+                        }
                     }
                 }
                 if (batch.hasConfirmedBoard && !dashHasSolution) {
@@ -975,10 +991,12 @@ int main(int argc, char** argv) {
             reportCaptureMs += std::chrono::duration<double, std::milli>(frameReceived - waitStart).count();
             reportProcessingMs += ms;
             remote.imshow("Camera", current);
-            // 仅当上位机 TCP 订阅了 maze/dashboard/hud/sim 时，合成 1000x528 仿真级复合仪表盘；
-            // 无客户端连接时零拷贝、零绘制开销，不影响正式 60fps 跑图。
-            if (remote.wants("maze") || remote.wants("dashboard") ||
-                remote.wants("hud") || remote.wants("sim")) {
+            // 仅当上位机 TCP 订阅了 maze/dashboard/hud/sim 或本地开启 --show 时，合成 1000x528 仿真级复合仪表盘；
+            // 无客户端连接且无本地显示时零拷贝、零绘制开销，不影响正式 60fps 跑图。
+            const bool wantTcpDash = remote.wants("maze") || remote.wants("dashboard") ||
+                remote.wants("hud") || remote.wants("sim");
+            cv::Mat dash;
+            if (wantTcpDash || args.show) {
                 debug_draw::DashboardTelemetry dt;
                 dt.fps = (dashFps > 0.1) ? dashFps : (ms > 0.1 ? 1000.0 / ms : 0.0);
                 dt.processingMs = ms;
@@ -1013,17 +1031,20 @@ int main(int argc, char** argv) {
                 dt.tileLatched = tileLatchedFlag;
                 dt.tileLocalized = tileLocalizedFlag;
                 dt.puzzle = dashPuzzle;
+                dt.previewPuzzle = dashPreview;
                 dt.solution = dashSolution;
                 dt.hasSolution = dashHasSolution;
                 if (linkMs() - dashTagsAtMs <= 400) {
                     dt.visibleTagIds = dashTagIds;
                     dt.visibleTagCorners = dashTagCorners;
                 }
-                const cv::Mat dash = debug_draw::composeSimDashboard(result.overlay, result.birdImage, dt);
-                remote.imshow("maze", dash);
-                remote.imshow("dashboard", dash);
-                remote.imshow("hud", dash);
-                remote.imshow("sim", dash);
+                dash = debug_draw::composeSimDashboard(result.overlay, result.birdImage, dt);
+                if (wantTcpDash) {
+                    remote.imshow("maze", dash);
+                    remote.imshow("dashboard", dash);
+                    remote.imshow("hud", dash);
+                    remote.imshow("sim", dash);
+                }
             }
             // 阶段 4：记录结构化逐帧指标并按指定间隔保存输入和中间结果，
             // 这样既能定位某帧误检，也能控制长录像占用空间。
@@ -1098,6 +1119,7 @@ int main(int argc, char** argv) {
             }
             // 阶段 4：可选的交互预览。离线视频可暂停逐帧检查，ESC/q 结束。
             if (args.show) {
+                if (!dash.empty()) cv::imshow("Dashboard", dash);
                 cv::imshow("Camera", current); cv::imshow("edges", result.overlay); cv::imshow("bird", result.birdImage);
                 if (!result.mask.empty()) cv::imshow("mask", result.mask);
                 if (!result.blueMask.empty()) cv::imshow("blue", result.blueMask);

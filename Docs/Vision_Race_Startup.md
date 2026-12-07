@@ -201,15 +201,14 @@ sudo nice -n -10 ./vision \
 `./vision` 命令；退出后手动跑一次 `v4l2-ctl -d /dev/video0 -c auto_exposure=3`
 作为回调。
 
-### 数独限速的触发条件
+### 数独限速与实时上屏
 
 当前行为（`--sudoku` 开启时）：
 
-- 图像端 `lap >= 2` 且 Tag 可见 → 发 `element=8 + 距离`；
-- F407 在 Tag 距离 ≤ `TRACK_SUDOKU_TRIGGER_DIST_M`（2.2 m）时进入数独区，
-  限速 `TRACK_SUDOKU_SPEED_MPS`（0.35 m/s）；
-- **Tag 还在视野里就不断刷新保持窗口**；Tag 消失后再保持
-  `TRACK_SUDOKU_HOLD_DIST_M`（1 m）或 `HOLD_MS`（6 s），保证整个板子通过期间都在低速；
+- 图像端 `lap >= 2` 且任意数独 Tag（0..7）可见（且 4/4 子块尚未全部获 F407 ACK）→ 立即发 `element=8`（优先附带前向距离，远端越出地面映射表时仍发 `element=8`）；
+- F407 在第二圈收到 `element=8`（无距离字段或距离 ≤ `TRACK_SUDOKU_TRIGGER_DIST_M = 2.2 m`）立即进入数独区，限速 **`TRACK_SUDOKU_SPEED_RPM = 100 rpm`**（`0.34 m/s`）；
+- **Tag 还在视野里就不断刷新保持窗口**；4/4 子块 ACK 后图像端停止发射 `element=8`，Tag 消失后再保持 `TRACK_SUDOKU_HOLD_DIST_M`（1 m）或 `HOLD_MS`（6 s）平滑退出；
+- **数独实时上屏**：图像端（TCP `maze`/`dashboard` 与本地 `--show` `"Dashboard"` 窗口）收到单帧定位即青色预览、确认即白色上盘、4/4 自动绿字求解；F407 LCD 收到任意 `TYPE=2` 子块即刻自动切到数独页实时渲染 6×6 棋盘，收齐 4/4 后主循环立即求解并绿字显示完整 6×6 答案（无需等到终点停车）；
 - 与 GAP/BYPASS/RED 冲突时，赛段限速优先（取更低速度）。
 
 如果想**第一圈也限速**：把 `CODE/Track_Fsm.h` 的 `TRACK_SUDOKU_LAP_MIN` 改成 1，

@@ -79,9 +79,12 @@ static uint32_t bt_last_ms;
 static CarParams saved_params;
 static uint8_t params_saved;
 
-/* 数独显示缓冲与求解状态。 */
+/* 数独显示缓冲与求解状态（含行进间实时子块缓存）。 */
 static uint8_t result_board[36];
 static uint8_t result_status;
+static uint8_t live_tile_mask;
+static uint8_t live_tiles_cache[4][9];
+static volatile uint8_t live_reset_pending;
 
 /* 完赛收尾：等车停稳、给最后一帧数独最多 1 s，然后求解。 */
 static uint8_t finish_tiles[4][9];
@@ -197,6 +200,29 @@ static uint8_t copy_tiles(uint8_t tiles[4][9], uint32_t now)
     }
 
     return mask;
+}
+
+/*
+ * 函数名称：merge_tiles_to_board
+ * 函数功能：把当前已收到的数独子块拼进 6×6 棋盘，未收到位置填 0。
+ * 参数说明：tiles     —— 四个 3×3 子块缓存；
+ *           tile_mask —— bit0..bit3 对应左上/右上/左下/右下；
+ *           board     —— 输出 36 格棋盘（1..6 或 0）。
+ * 返回参数：无。
+ * 备注信息：与 Sudoku_SolveDetailed() 采用完全一致的坐标展开。
+ */
+static void merge_tiles_to_board(const uint8_t tiles[4][9], uint8_t tile_mask, uint8_t board[36])
+{
+    unsigned i;
+
+    for (i = 0; i < 36U; ++i)
+    {
+        unsigned r = i / 6U;
+        unsigned c = i % 6U;
+        unsigned t = (r / 3U) * 2U + (c / 3U);
+        uint8_t d = (tile_mask & (1U << t)) ? tiles[t][(r % 3U) * 3U + (c % 3U)] : 0U;
+        board[i] = (d <= 6U) ? d : 0U;
+    }
 }
 
 /*
@@ -407,6 +433,7 @@ static void vision_handshake_snapshot(VisionHandshake *hs, uint32_t now, uint8_t
 static void poll_menu(void)
 {
     static MenuView view;
+    static uint8_t shown_board[36];
     static unsigned row = LCD_ROWS;
     static uint32_t last;
     static uint8_t shown_result;
@@ -419,15 +446,102 @@ static void poll_menu(void)
         last = now - MENU_REFRESH_MS;
     }
 
+    if (live_reset_pending)
+    {
+        mask = __get_PRIMASK();
+        __disable_irq();
+        live_reset_pending = 0U;
+        memset(result_board, 0, sizeof result_board);
+        __set_PRIMASK(mask);
+        live_tile_mask = 0U;
+        memset(live_tiles_cache, 0, sizeof live_tiles_cache);
+    }
+
+    /* 行进间/台架实时数独上屏：收到任意子块立即切到数独页并绘制已识别数字，
+     * 收齐 4/4 子块后直接在主循环求解并立即显示完整 6×6 答案（不阻塞 5 ms PIT）。 */
+    {
+        uint8_t cur_tiles[4][9];
+        uint8_t cur_mask = 0U;
+        uint8_t cur_finish_pending;
+
+        memset(cur_tiles, 0, sizeof cur_tiles);
+        mask = __get_PRIMASK();
+        __disable_irq();
+        cur_finish_pending = finish_pending;
+        if (!cur_finish_pending)
+        {
+            cur_mask = copy_tiles(cur_tiles, now);
+        }
+        __set_PRIMASK(mask);
+
+        if (!cur_finish_pending && cur_mask == 0U && live_tile_mask != 0U)
+        {
+            live_tile_mask = 0U;
+            memset(live_tiles_cache, 0, sizeof live_tiles_cache);
+        }
+        else if (!cur_finish_pending && cur_mask != 0U &&
+                 (cur_mask != live_tile_mask ||
+                  memcmp(cur_tiles, live_tiles_cache, sizeof cur_tiles) != 0))
+        {
+            live_tile_mask = cur_mask;
+            memcpy(live_tiles_cache, cur_tiles, sizeof cur_tiles);
+
+            if (cur_mask == 15U)
+            {
+                uint8_t solved_board[36];
+                SudokuStatus solved = Sudoku_SolveDetailed((const uint8_t (*)[9])cur_tiles, solved_board);
+                if (solved != SUDOKU_SOLVED)
+                {
+                    merge_tiles_to_board((const uint8_t (*)[9])cur_tiles, cur_mask, solved_board);
+                }
+                mask = __get_PRIMASK();
+                __disable_irq();
+                if (!finish_pending)
+                {
+                    memcpy(result_board, solved_board, sizeof result_board);
+                    result_status = (uint8_t)solved;
+                    finish_tile_mask = 15U;
+                    Menu_ShowResult(&menu);
+                }
+                __set_PRIMASK(mask);
+            }
+            else
+            {
+                uint8_t partial_board[36];
+                merge_tiles_to_board((const uint8_t (*)[9])cur_tiles, cur_mask, partial_board);
+                mask = __get_PRIMASK();
+                __disable_irq();
+                if (!finish_pending && result_status != SUDOKU_SOLVED)
+                {
+                    memcpy(result_board, partial_board, sizeof result_board);
+                    result_status = SUDOKU_COLLECTING;
+                    Menu_ShowResult(&menu);
+                }
+                __set_PRIMASK(mask);
+            }
+            row = LCD_ROWS;
+            last = now - MENU_REFRESH_MS;
+        }
+    }
+
     if (finish_ready && finish_pending)
     {
         /* PIT 在 finish_pending 期间禁止新车，求解时数独块是稳定的。 */
+        uint8_t solved_board[36];
         SudokuStatus solved = (finish_tile_mask == 15U) ?
-            Sudoku_SolveDetailed((const uint8_t (*)[9])finish_tiles, result_board) : SUDOKU_MISSING;
+            Sudoku_SolveDetailed((const uint8_t (*)[9])finish_tiles, solved_board) : SUDOKU_MISSING;
 
         mask = __get_PRIMASK();
         __disable_irq();
-        result_status = (uint8_t)solved;
+        if (solved == SUDOKU_SOLVED)
+        {
+            memcpy(result_board, solved_board, sizeof result_board);
+            result_status = (uint8_t)SUDOKU_SOLVED;
+        }
+        else if (result_status != SUDOKU_SOLVED)
+        {
+            result_status = (uint8_t)solved;
+        }
         Menu_ShowResult(&menu);
         finish_ready = finish_pending = 0;
         __set_PRIMASK(mask);
@@ -473,6 +587,7 @@ static void poll_menu(void)
         view.phase = (uint8_t)track.phase;
         view.degraded = (car.motion == CAR_MOTION_RACE) ? track.degraded : 0;
         view.zebra_active = (car.motion == CAR_MOTION_RACE) ? track.zebra_active : 0;
+        view.sudoku_zone_active = (car.motion == CAR_MOTION_RACE) ? track.sudoku_zone_active : 0;
         view.obs_approach = (car.motion == CAR_MOTION_RACE) ? track.obs_approach : 0;
         view.bypass_stage = (car.motion == CAR_MOTION_RACE) ? track.bypass_stage : 0;
         view.lap = track.lap;
@@ -511,6 +626,7 @@ static void poll_menu(void)
             (uint32_t)(now - bt_last_ms) <= BT_STATUS_TIMEOUT_MS);
         view.tile_mask = (result_status == SUDOKU_COLLECTING || result_status == SUDOKU_WAITING) ?
             copy_tiles(NULL, now) : finish_tile_mask;
+        memcpy(shown_board, result_board, sizeof shown_board);
         shown_result = result_status;
         __set_PRIMASK(mask);
 
@@ -523,7 +639,7 @@ static void poll_menu(void)
         row = 0;
     }
 
-    Menu_DrawRow(&view, row++, result_board, shown_result);
+    Menu_DrawRow(&view, row++, shown_board, shown_result);
 }
 
 /*
@@ -661,6 +777,8 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         display_session = o.session;
         race_session = o.session;
         result_status = SUDOKU_COLLECTING;
+        finish_tile_mask = 0U;
+        live_reset_pending = 1U;
         menu_start = START_STOP_FIRST;
     }
 
@@ -721,7 +839,10 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
             finish_pending = 1;
             finish_ready = finish_timing = 0;
             finish_started_ms = now;
-            result_status = SUDOKU_WAITING;
+            if (result_status != SUDOKU_SOLVED)
+            {
+                result_status = SUDOKU_WAITING;
+            }
             Menu_ShowResult(&menu);
             Car_LocalStop(&car);
         }
@@ -1426,6 +1547,8 @@ void Car_PIT_Handler(void)
     {
         display_session = vision.session;
         result_status = SUDOKU_COLLECTING;
+        finish_tile_mask = 0U;
+        live_reset_pending = 1U;
     }
 
     /* 用实测周期更新控制器，并把双轮输出应用到电机。 */
