@@ -110,28 +110,15 @@ F407 自己的黄障绕障默认已关闭：`CODE/Track_Fsm.h` 里
 
 ### 当前实车选择：自动曝光 + 第一圈不数独 + 285/510/130
 
-一键启动（推荐，含清理旧实例和自动曝光回调）：
+直接一条命令（不建脚本；`bash -c` 里的 trap 就是自动曝光回调）：
 
 ```bash
-cd ~/smartcar/vision
-./run_race.sh
-```
-
-`run_race.sh` 做的事：
-
-1. `sudo pkill -9 -x vision`，再检查 `/dev/video0` 是否还被占用；
-2. `v4l2-ctl -d /dev/video0 -c auto_exposure=3`；
-3. `trap ... EXIT INT TERM`：正常退出或 Ctrl-C 时执行**自动曝光回调**，
-   把驱动恢复为 `auto_exposure=3`；
-4. 启动下面这条命令（已带 `--vehicle-point 285 510 --lookahead 130`）。
-
-等价的手工命令：
-
-```bash
-sudo pkill -9 -x vision
+bash -c '
+set -e
+trap "v4l2-ctl -d /dev/video0 -c auto_exposure=3 >/dev/null 2>&1 || true" EXIT INT TERM
+sudo pkill -9 -x vision 2>/dev/null || true
 sleep 0.5
-v4l2-ctl -d /dev/video0 -c auto_exposure=3
-
+v4l2-ctl -d /dev/video0 -c auto_exposure=3 || true
 sudo nice -n -10 ./vision \
   --camera 0 --camera-mjpg --camera-fps 60 \
   --mode hsv --single-edge-trusted --single-edge-arc-extend \
@@ -140,7 +127,15 @@ sudo nice -n -10 ./vision \
   --vision-uart /dev/ttyS3 \
   --vehicle-point 285 510 --lookahead 130 \
   --status
+'
 ```
+
+- `bash -c` 是**一条命令**，不是 `.sh` 文件。
+- `trap ... EXIT INT TERM` 就是自动曝光回调：正常退出或 Ctrl-C 时恢复
+  `auto_exposure=3`。
+- `sudo pkill -9 -x vision` 终止其他所有 vision 实例；`sleep 0.5` 后再启动。
+- `v4l2-ctl ... auto_exposure=3` 设置自动曝光；程序没传 `--camera-exposure`，
+  不会再覆盖。
 
 对应行为：
 
@@ -152,8 +147,9 @@ sudo nice -n -10 ./vision \
 - 若 F407 还是旧 v2 固件（没有 `lap` 字段）：Pi 的兼容分支会允许第一圈数独；
   第一圈门控要求刷本次的 v3 控制固件。
 
-`run_race.sh` 里的自动曝光回调只恢复 `auto_exposure=3`；如果你以后改用手动曝光，
-把脚本里两处 `-c auto_exposure=3` 改成对应的 `auto_exposure=1 + exposure_time_absolute=...`。
+如果不想用 `bash -c`，可以先单独执行 `sudo pkill -9 -x vision`，再执行里面的
+`./vision` 命令；退出后手动跑一次 `v4l2-ctl -d /dev/video0 -c auto_exposure=3`
+作为回调。
 
 ### 数独限速的触发条件
 
