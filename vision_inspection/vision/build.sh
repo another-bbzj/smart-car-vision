@@ -34,7 +34,8 @@ if [ "$(uname -m)" = "aarch64" ]; then
     ARCH_FLAGS="-march=armv8-a -mtune=cortex-a53"
 fi
 
-BUILD_DIR=.build
+# 缓存目录默认放到 /tmp，既保留 PCH + LUT 极速热编译，又避免 140 MB .gch 塞满源码目录
+BUILD_DIR="${VISION_BUILD_DIR:-/tmp/smart_car_vision_build}"
 mkdir -p "$BUILD_DIR"
 
 # 1. Precompile 4.9 MB LUT tables once into .build/calibration_tables.o
