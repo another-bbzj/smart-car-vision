@@ -108,9 +108,28 @@ F407 自己的黄障绕障默认已关闭：`CODE/Track_Fsm.h` 里
 程序现在**没传 `--camera-exposure` 时不再改驱动曝光**，所以这个手动设置会保留。
 画面偏暗/偏亮就调 `exposure_time_absolute` 或 `gain`。
 
-### 当前实车选择：自动曝光 + 第一圈不数独
+### 当前实车选择：自动曝光 + 第一圈不数独 + 285/510/130
+
+一键启动（推荐，含清理旧实例和自动曝光回调）：
 
 ```bash
+cd ~/smartcar/vision
+./run_race.sh
+```
+
+`run_race.sh` 做的事：
+
+1. `sudo pkill -9 -x vision`，再检查 `/dev/video0` 是否还被占用；
+2. `v4l2-ctl -d /dev/video0 -c auto_exposure=3`；
+3. `trap ... EXIT INT TERM`：正常退出或 Ctrl-C 时执行**自动曝光回调**，
+   把驱动恢复为 `auto_exposure=3`；
+4. 启动下面这条命令（已带 `--vehicle-point 285 510 --lookahead 130`）。
+
+等价的手工命令：
+
+```bash
+sudo pkill -9 -x vision
+sleep 0.5
 v4l2-ctl -d /dev/video0 -c auto_exposure=3
 
 sudo nice -n -10 ./vision \
@@ -118,7 +137,9 @@ sudo nice -n -10 ./vision \
   --mode hsv --single-edge-trusted --single-edge-arc-extend \
   --publish-curvature --obstacle --yellow-bezier-steer \
   --sudoku --sudoku-every 2 \
-  --vision-uart /dev/ttyS3 --status
+  --vision-uart /dev/ttyS3 \
+  --vehicle-point 285 510 --lookahead 130 \
+  --status
 ```
 
 对应行为：
@@ -131,12 +152,8 @@ sudo nice -n -10 ./vision \
 - 若 F407 还是旧 v2 固件（没有 `lap` 字段）：Pi 的兼容分支会允许第一圈数独；
   第一圈门控要求刷本次的 v3 控制固件。
 
-注意这条命令没有带 `--vehicle-point` / `--lookahead`，会回到默认 `320 513` / `120`。
-你之前调的是 `285 510` / `130`；如果要用那组，加回去：
-
-```bash
---vehicle-point 285 510 --lookahead 130
-```
+`run_race.sh` 里的自动曝光回调只恢复 `auto_exposure=3`；如果你以后改用手动曝光，
+把脚本里两处 `-c auto_exposure=3` 改成对应的 `auto_exposure=1 + exposure_time_absolute=...`。
 
 ### 数独限速的触发条件
 
