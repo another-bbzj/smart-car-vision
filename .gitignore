@@ -87,25 +87,9 @@ MDK-ARM/.publish_car_comments.py
 # 本机香橙派 WiFi 登录脚本（含明文 WiFi 密码，不入库）
 Tools/pi_wifi_serial.ps1
 
-# Linux vision executables and generated replay output
+# Linux vision executables, build cache (PCH/LUT), and generated replay output
+/vision_inspection/vision/.build/
 /vision_inspection/vision/vision
 /vision_inspection/vision/main
-/vision_inspection/vision/test_frontend
-/vision_inspection/vision/test_gap
-/vision_inspection/vision/test_obstacles
-/vision_inspection/vision/test_obstacle_task
-/vision_inspection/vision/test_vision_link
-/vision_inspection/vision/test_handshake
-/vision_inspection/vision/test_serial_pty
-/vision_inspection/vision/test_sudoku
-/vision_inspection/vision/test_zebra
-/vision_inspection/vision/test_curvature
-/vision_inspection/vision/test_edge_filter
-/vision_inspection/vision/test_cross_fill
-/vision_inspection/vision/test_ring_state
-/vision_inspection/vision/test_performance
-/vision_inspection/vision/test_virtual_edge
-/vision_inspection/vision/test_live_camera
-/vision_inspection/vision/test_run
-/vision_inspection/vision/test_race_camera
+/vision_inspection/vision/test_*
 /vision_inspection/vision/test_output*/

@@ -8,8 +8,13 @@
 #include <algorithm>
 #include "track_config.hpp"
 
+#ifdef VISION_USE_EXTERN_TABLES
+extern const float UndistInverseMapH[480][640];
+extern const float UndistInverseMapW[480][640];
+#else
 #include "calibration/UndistInverseMapH.txt"
 #include "calibration/UndistInverseMapW.txt"
+#endif
 //本头文件中有一些鸟瞰图处理的函数，包括逆透视、绘制边线、平滑、重采样、寻找中线、寻找预瞄点、计算预瞄角度、计算转角度数、寻找角点和检测十字路口
 namespace bird {
 
