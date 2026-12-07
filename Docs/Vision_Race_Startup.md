@@ -80,10 +80,14 @@ sudo nice -n -10 ./vision \
 数独区限速都不会启动。加 `--sudoku` 后，异步数独 worker 才会工作（主线程仍跑 60 fps）。
 如果加 `--sudoku` 后帧率掉，先把 `--sudoku-every` 改 3 或 4。
 
-### 从 50 推到 60（按顺序试）
+### 如果还不是 60（先确认手动曝光 + governor 已生效）
 
-你 50 fps 那条命令带了 `--tcp`，先去掉；然后按下面顺序逐项加/减，每步看
-`--status` 的 `fps= / capture_ms= / processing_ms= / sudoku_async_ms=`：
+手动 10 ms + `performance` governor 通常是主因；先确认启动行是
+`auto_exp=1, exp=100, gain=6`，再看 `--status` 的
+`fps= / capture_ms= / processing_ms= / sudoku_async_ms=`。
+
+只有在 `capture_ms` 仍 >16.7 ms（相机/曝光）或 `processing_ms` 仍明显偏高时，
+再按下面顺序降配；这些功能本身通常不是主因：
 
 1. 去掉 `--tcp`（图像编码/推流最伤帧率）；
 2. `--obstacle` → `--obstacle-every 2`（黄障稳定器仍够用）；
@@ -148,9 +152,9 @@ F407 自己的黄障绕障默认已关闭：`CODE/Track_Fsm.h` 里
 程序现在**没传 `--camera-exposure` 时不再改驱动曝光**，所以这个手动设置会保留。
 画面偏暗/偏亮就调 `exposure_time_absolute` 或 `gain`。
 
-### 当前实车选择：自动曝光 + 第一圈不数独 + 285/510/130
+### 当前实车选择：手动 10 ms + performance governor + 全功能
 
-直接一条命令（不建脚本；`bash -c` 里的 trap 就是自动曝光回调）：
+直接一条命令（不建脚本；trap 是退出时的自动曝光回调）：
 
 ```bash
 bash -c '
@@ -158,7 +162,9 @@ set -e
 trap "v4l2-ctl -d /dev/video0 -c auto_exposure=3 >/dev/null 2>&1 || true" EXIT INT TERM
 sudo pkill -9 -x vision 2>/dev/null || true
 sleep 0.5
-v4l2-ctl -d /dev/video0 -c auto_exposure=3 || true
+v4l2-ctl -d /dev/video0 -c auto_exposure=1 -c exposure_dynamic_framerate=0 \
+  -c exposure_time_absolute=100 -c gain=6 || true
+echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor > /dev/null
 sudo nice -n -10 ./vision \
   --camera 0 --camera-mjpg --camera-fps 60 \
   --mode hsv --single-edge-trusted --single-edge-arc-extend \
@@ -166,16 +172,21 @@ sudo nice -n -10 ./vision \
   --sudoku --sudoku-every 2 \
   --vision-uart /dev/ttyS3 \
   --vehicle-point 285 510 --lookahead 130 \
-  --status
+  --status --tcp
 '
 ```
 
 - `bash -c` 是**一条命令**，不是 `.sh` 文件。
-- `trap ... EXIT INT TERM` 就是自动曝光回调：正常退出或 Ctrl-C 时恢复
-  `auto_exposure=3`。
+- `v4l2-ctl ... auto_exposure=1 ...` 锁定手动 10 ms + gain 6；
+  程序没传 `--camera-exposure`，不会覆盖。启动行应显示 `auto_exp=1, exp=100, gain=6`。
+- `echo performance | sudo tee .../scaling_governor` 把所有 CPU 调到 performance，
+  避免 A53 降频。
 - `sudo pkill -9 -x vision` 终止其他所有 vision 实例；`sleep 0.5` 后再启动。
-- `v4l2-ctl ... auto_exposure=3` 设置自动曝光；程序没传 `--camera-exposure`，
-  不会再覆盖。
+- `trap ... EXIT INT TERM` 是自动曝光回调：正常退出或 Ctrl-C 时恢复
+  `auto_exposure=3`。如果你希望手动 10 ms 在退出后保留，删掉 trap 那一行。
+- 所有功能保留：`--obstacle` 每帧、`--single-edge-arc-extend`、
+  `--sudoku-every 2`、`--yellow-bezier-steer`、`--status --tcp`；不额外降配。
+- `--tcp` 是远程看图；不需要就删掉，帧率会更稳。
 
 对应行为：
 
