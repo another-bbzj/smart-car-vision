@@ -43,6 +43,7 @@
 | `--publish-elements` | 开 | 环岛/十字等元素段继续发曲率（默认开） |
 | `--cross-fill` | 开 | 十字补线（默认开） |
 | `--obstacle-every 1` | 1 | 每帧做三色路障；想省 CPU 可改 2 |
+| `--yellow-bezier-steer` | 按需 | 视觉直接把贝塞尔绕障中线作为选中中线并输出曲率；不写则只显示补线、由 F407 绕障 |
 | `--sudoku-every 2` | 2 | 每 2 帧做一次数独识别；识别吃力可改 3 |
 | `--single-edge-trusted` | 开 | 单边补线按“实测曲率”发（不带 bit4）；不想让单边参与控制就去掉 |
 | `--status` | 开 | 终端打印握手、帧率、数独块状态；正式跑也建议保留 |
@@ -67,13 +68,29 @@ sudo nice -n -10 ./vision \
   --publish-curvature \
   --single-edge-trusted --single-edge-arc-extend \
   --vehicle-point 285 510 --lookahead 108 \
-  --obstacle-every 2 \
+  --obstacle-every 2 --yellow-bezier-steer \
   --sudoku --sudoku-every 2 --status
 ```
 
 **注意：你原来的 60 fps 命令没有 `--sudoku`**，所以数独识别、`element=8`、
 数独区限速都不会启动。加 `--sudoku` 后，异步数独 worker 才会工作（主线程仍跑 60 fps）。
 如果加 `--sudoku` 后帧率掉，先把 `--sudoku-every` 改 3 或 4。
+
+### 黄障补线
+
+`--yellow-bezier-steer` 让图像端**直接把三阶贝塞尔绕障中线作为选中中线**：
+
+- 用 `frenetYellowBypass` 把黄障绕障车道投影到当前可见赛道法向，生成
+  `bypassCenter / leftVirtualEdge / rightVirtualEdge`；
+- `selectedCenter`、Pure Pursuit 曲率、TYPE=1 横向/航向误差都跟着这条绕障线走；
+- 黄障滚出画面、双白边短暂出画时，用 SE(2) 虚拟车道继续推进，不会突然回直道；
+- 不加这个开关时，图像端只计算 `yellowBypass` 用于显示，实际转向仍由 F407 的
+  `TRACK_SEGMENT_BYPASS` 接管。
+
+注意：F407 现在仍会在 `element=5` 稳定后进入自己的三段式绕障（约 0.8 m 触发）。
+所以 `--yellow-bezier-steer` 主要负责**入障前的补线和早期绕障曲率**；如果想让图像端
+的绕障线成为唯一权威、彻底关掉 F407 自己的绕障，需要在 `Track_Fsm.c` 加一个
+`TRACK_YELLOW_BYPASS_ENABLE=0` 开关（我可以再加）。
 
 `v4l2-ctl` 的 `auto_exposure=1 + exposure_time_absolute=100` 是**手动 10 ms**，
 不是自动曝光；不要再加 `--camera-exposure`，避免和 v4l2 设置打架。
