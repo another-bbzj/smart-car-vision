@@ -64,24 +64,24 @@ typedef struct {
 
 enum {
     NODE_RACE_BASE    = MENU_GROUPS,             /* 9：Race 第一项 */
-    NODE_SENSORS_BASE = NODE_RACE_BASE + 4,      /* 13：Sensors 第一项 */
-    NODE_LOOP_BASE    = NODE_SENSORS_BASE + 4,   /* 17：闭环子页入口第一项 */
-    NODE_LEFT_BASE    = NODE_LOOP_BASE + 5,      /* 22：左轮速度环第一项 */
-    NODE_RIGHT_BASE   = NODE_LEFT_BASE + 4,      /* 26：右轮速度环第一项 */
+    NODE_SENSORS_BASE = NODE_RACE_BASE + 5,      /* 14：Sensors 第一项 */
+    NODE_LOOP_BASE    = NODE_SENSORS_BASE + 4,   /* 18：闭环子页入口第一项 */
+    NODE_LEFT_BASE    = NODE_LOOP_BASE + 4,      /* 22：双轮速度环第一项 */
+    NODE_RIGHT_BASE   = NODE_LEFT_BASE + 4,      /* 26：兼容保留速度环槽位 */
     NODE_YAW_BASE     = NODE_RIGHT_BASE + 4,     /* 30：角速度环第一项 */
     NODE_CURVE_BASE   = NODE_YAW_BASE + YAW_ITEM_COUNT, /* 35：转向限幅第一项 */
     NODE_NAV_BASE     = NODE_CURVE_BASE + 3,     /* 38：航向与横向环第一项 */
-    NODE_GUIDE_BASE   = NODE_NAV_BASE + NAV_ITEM_COUNT, /* 50：排错速查第一项 */
-    MENU_NODE_COUNT   = NODE_GUIDE_BASE + GUIDE_ITEM_COUNT /* 57：节点总数 */
+    NODE_GUIDE_BASE   = NODE_NAV_BASE + NAV_ITEM_COUNT, /* 54：排错速查第一项 */
+    MENU_NODE_COUNT   = NODE_GUIDE_BASE + GUIDE_ITEM_COUNT /* 61：节点总数 */
 };
 
 static MenuNode s_nodes[MENU_NODE_COUNT] = {
     /* 组节点（0..8），first/count 指向该组第一项和项数 */
-    {"比赛控制",       MENU_RACE,      0, NODE_RACE_BASE,    4, 0, 0},
+    {"比赛控制",       MENU_RACE,      0, NODE_RACE_BASE,    5, 0, 0},
     {"传感器监控",     MENU_SENSORS,   0, NODE_SENSORS_BASE, 4, 0, 0},
-    {"闭环",           MENU_LOOP,      0, NODE_LOOP_BASE,    5, 0, 0},
-    {"左轮速度环",     MENU_LEFT_PID,  0, NODE_LEFT_BASE,    4, 0, 0},
-    {"右轮速度环",     MENU_RIGHT_PID, 0, NODE_RIGHT_BASE,   4, 0, 0},
+    {"闭环",           MENU_LOOP,      0, NODE_LOOP_BASE,    4, 0, 0},
+    {"双轮速度环",     MENU_LEFT_PID,  0, NODE_LEFT_BASE,    4, 0, 0},
+    {"双轮速度环",     MENU_RIGHT_PID, 0, NODE_RIGHT_BASE,   4, 0, 0},
     {"角速度环",       MENU_YAW,       0, NODE_YAW_BASE,     YAW_ITEM_COUNT, 0, 0},
     {"转向限幅",       MENU_CURVE,     0, NODE_CURVE_BASE,   3, 0, 0},
     {"航向与横向环",   MENU_NAV,       0, NODE_NAV_BASE,     NAV_ITEM_COUNT, 0, 0},
@@ -90,18 +90,18 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"发车启动",       MENU_RACE, 0, 0, 0, 0, 0},
     {"比赛状态",       MENU_RACE, 1, 0, 0, 0, 0},
     {"数独结果",       MENU_RACE, 2, 0, 0, 0, 0},
-    {"比赛转速设置",   MENU_RACE, 3, 0, 0, 0, 0},
+    {"第一圈转速",     MENU_RACE, 3, 0, 0, 0, 0},
+    {"第二圈转速",     MENU_RACE, 4, 0, 0, 0, 0},
     /* Sensors 项 */
     {"左右轮转速",     MENU_SENSORS, 0, 0, 0, 0, 0},
     {"陀螺仪 MPU6050", MENU_SENSORS, 1, 0, 0, 0, 0},
     {"视觉数据",       MENU_SENSORS, 2, 0, 0, 0, 0},
     {"故障记录",       MENU_SENSORS, 3, 0, 0, 0, 0},
-    /* 闭环子页入口 */
-    {"左轮速度环",     MENU_LOOP, 0, 0, 0, 0, 0},
-    {"右轮速度环",     MENU_LOOP, 1, 0, 0, 0, 0},
-    {"角速度环",       MENU_LOOP, 2, 0, 0, 0, 0},
-    {"航向与横向环",   MENU_LOOP, 3, 0, 0, 0, 0},
-    {"排错速查 (OK直达)", MENU_LOOP, 4, 0, 0, 0, 0},
+    /* 闭环子页入口（左右轮速度环已合并为双轮同步） */
+    {"双轮速度环",     MENU_LOOP, 0, 0, 0, 0, 0},
+    {"角速度环",       MENU_LOOP, 1, 0, 0, 0, 0},
+    {"航向与横向环",   MENU_LOOP, 2, 0, 0, 0, 0},
+    {"排错速查 (OK直达)", MENU_LOOP, 3, 0, 0, 0, 0},
     /* 左轮速度环项 */
     {"比例 Kp",           MENU_LEFT_PID, 0, 0, 0, 0, 0},
     {"积分 Ki",           MENU_LEFT_PID, 1, 0, 0, 0, 0},
@@ -192,13 +192,12 @@ static int is_subpage_group(unsigned g)
            g == MENU_YAW || g == MENU_NAV || g == MENU_GUIDE;
 }
 
-/* 闭环页第 0..4 项分别对应左轮、右轮、角速度、航向与横向、排错速查子页。 */
+/* 闭环页第 0..3 项分别对应双轮速度环、角速度、航向与横向、排错速查子页。 */
 static uint8_t sub_group_for_item(unsigned item)
 {
     if (item == 0U) return MENU_LEFT_PID;
-    if (item == 1U) return MENU_RIGHT_PID;
-    if (item == 2U) return MENU_YAW;
-    if (item == 3U) return MENU_NAV;
+    if (item == 1U) return MENU_YAW;
+    if (item == 2U) return MENU_NAV;
     return MENU_GUIDE;
 }
 
@@ -338,6 +337,7 @@ void Menu_Init(MenuState *m)
     m->race_armed = 0U;
     m->fault_page = 0U;
     m->race_rpm = TRACK_DEFAULT_RPM;
+    m->race_rpm_lap2 = TRACK_DEFAULT_LAP2_RPM;
     m->params_status = PARAMS_DEFAULTS;
     Track_CurveDefaults(&m->curve);
     Track_NavDefaults(&m->nav);
@@ -831,11 +831,18 @@ StartCondition Menu_StartCondition(MenuRoadConfirm *confirm, const Car_Core *car
 #endif
 }
 
-/* 读取比赛转速；0 或未初始化时回退到默认值，并夹到允许范围。 */
+/* 读取第一圈比赛转速；0 或未初始化时回退到默认值，并夹到允许范围。 */
 uint16_t Menu_GetRaceRpm(const MenuState *m)
 {
     if (m == NULL || m->race_rpm == 0U) return clamp_rpm(TRACK_DEFAULT_RPM);
     return clamp_rpm(m->race_rpm);
+}
+
+/* 读取第二圈比赛转速；0 或未初始化时沿用第一圈转速，并夹到允许范围。 */
+uint16_t Menu_GetRaceRpmLap2(const MenuState *m)
+{
+    if (m == NULL || m->race_rpm_lap2 == 0U) return Menu_GetRaceRpm(m);
+    return clamp_rpm(m->race_rpm_lap2);
 }
 
 /* 取消“预备自动发车”；任何停车/故障/离开页面路径都可以调用。 */
@@ -901,10 +908,12 @@ static void load_edit_candidate(MenuState *m, const Car_Core *car)
 
     if (group == MENU_RACE && item == 3U) {
         m->candidate = Menu_GetRaceRpm(m);
+    } else if (group == MENU_RACE && item == 4U) {
+        m->candidate = Menu_GetRaceRpmLap2(m);
     } else if (group == MENU_CURVE && item < CURVE_ITEM_SAVE) {
         m->candidate = curve_value(&m->curve, item);
     } else if (is_pid_group(group) && item < 3U) {
-        const Car_PidInc_Struct *p = &car->pid_speed[group - MENU_LEFT_PID];
+        const Car_PidInc_Struct *p = &car->pid_speed[0];
         float gains[] = {p->kp, p->ki, p->kd};
         m->candidate = (unsigned)(gains[item] * 100.0f + 0.5f);
     } else if (group == MENU_YAW && item < YAW_ITEM_SAVE) {
@@ -918,7 +927,7 @@ static void load_edit_candidate(MenuState *m, const Car_Core *car)
 MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCondition start)
 {
     uint8_t item, pid, yaw, nav_page, guide_page, next;
-    int start_page, rpm_page, curve_page;
+    int start_page, rpm1_page, rpm2_page, curve_page;
 
     if (m == NULL || car == NULL || key.id >= KEY_NUM) {
         return MENU_IDLE;
@@ -936,7 +945,8 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
     nav_page = (uint8_t)(m->group == MENU_NAV);
     guide_page = (uint8_t)(m->group == MENU_GUIDE);
     start_page = (m->group == MENU_RACE && item == 0U);
-    rpm_page = (m->group == MENU_RACE && item == 3U);
+    rpm1_page = (m->group == MENU_RACE && item == 3U);
+    rpm2_page = (m->group == MENU_RACE && item == 4U);
     curve_page = (m->group == MENU_CURVE);
 
     /* 车动、故障或正在收尾时一律取消预备，避免误自动发车。 */
@@ -985,8 +995,11 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
             } else if (car->state == CAR_STOP) {
                 m->race_rpm = step_rpm(Menu_GetRaceRpm(m), key.id, key.type);
             }
-        } else if (rpm_page) {
+        } else if (rpm1_page) {
             unsigned base = m->candidate ? m->candidate : Menu_GetRaceRpm(m);
+            m->candidate = step_rpm(base, key.id, key.type);
+        } else if (rpm2_page) {
+            unsigned base = m->candidate ? m->candidate : Menu_GetRaceRpmLap2(m);
             m->candidate = step_rpm(base, key.id, key.type);
         } else if (m->group == MENU_SENSORS && item == 3U) {
             /* 故障记录页：UP 第 1 页（0..5），DOWN 第 2 页（6..8）。 */
@@ -1049,16 +1062,15 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
                 return MENU_SAVE_PARAMS;
             }
         } else if (pid) {
-            /* 第 2 级第 0..2 项：按 OK 把候选值写进速度环。wheel 由“当前组”换算：
-             * MENU_LEFT_PID -> 0、MENU_RIGHT_PID -> 1。 */
-            unsigned wheel = m->group - MENU_LEFT_PID;
-            Car_PidInc_Struct *p = &car->pid_speed[wheel];
-            float gains[] = {p->kp,p->ki,p->kd};
-            uint8_t result;
+            /* 左右轮速度环 PID 已合并：按 OK 同步写入左右两轮，确保双轮参数完全一致。 */
+            Car_PidInc_Struct *p = &car->pid_speed[0];
+            float gains[] = {p->kp, p->ki, p->kd};
+            uint8_t r0, r1;
             gains[item] = m->candidate / 100.0f;
-            /* 先组装完整增益再一次性提交；失败只影响本次，不破坏已生效参数。 */
-            result = Car_SetPid(car,wheel,gains[0],gains[1],gains[2]);
-            m->feedback = result == 0 ? FB_APPLIED : (result == 1 ? FB_STOP : FB_INVALID);
+            r0 = Car_SetPid(car, 0U, gains[0], gains[1], gains[2]);
+            r1 = (r0 == 0U) ? Car_SetPid(car, 1U, gains[0], gains[1], gains[2]) : r0;
+            m->feedback = (r0 == 0U && r1 == 0U) ? FB_APPLIED
+                        : ((r0 == 1U || r1 == 1U) ? FB_STOP : FB_INVALID);
         } else if (yaw && item < YAW_ITEM_SAVE) {
             /* 偏航率子页：停车时应用开关/Kp/Ki/Kd，立即生效。 */
             m->feedback = yaw_apply(m, car, item, m->candidate);
@@ -1073,8 +1085,8 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
             } else {
                 m->feedback = curve_apply(m, item, m->candidate) ? FB_APPLIED : FB_INVALID;
             }
-        } else if (rpm_page) {
-            /* 转速页：停车且未预备才允许应用；BACK 直接丢弃候选值。 */
+        } else if (rpm1_page) {
+            /* 第一圈转速页：停车且未预备才允许应用；BACK 直接丢弃候选值。 */
             if (car->state != CAR_STOP || m->race_armed) {
                 m->feedback = FB_STOP;
             } else {
@@ -1082,9 +1094,19 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
                 m->candidate = m->race_rpm;
                 m->feedback = FB_APPLIED;
             }
+        } else if (rpm2_page) {
+            /* 第二圈转速页：停车且未预备才允许应用；BACK 直接丢弃候选值。 */
+            if (car->state != CAR_STOP || m->race_armed) {
+                m->feedback = FB_STOP;
+            } else {
+                m->race_rpm_lap2 = clamp_rpm(m->candidate ? m->candidate : Menu_GetRaceRpmLap2(m));
+                m->candidate = m->race_rpm_lap2;
+                m->feedback = FB_APPLIED;
+            }
         } else if (start_page) {
             /* 发车页：就绪立即发车；视觉未就绪则切换“预备”，就绪后自动开跑。 */
             m->race_rpm = Menu_GetRaceRpm(m);
+            m->race_rpm_lap2 = Menu_GetRaceRpmLap2(m);
             if (!vision_compiled()) {
                 m->race_armed = 0U;
                 m->feedback = FB_INVALID;
@@ -1165,7 +1187,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
     const MenuState *m;
     UI_Style_Enum style = UI_STYLE_NORMAL;
     char s[LCD_LINE_BYTES] = "";
-    unsigned group, item, count, depth, start, status, phase_count, rpm, hs_phase;
+    unsigned group, item, count, depth, start, status, phase_count, rpm, rpm2, hs_phase;
 
     if (v == NULL || row >= LCD_ROWS) {
         return;
@@ -1193,11 +1215,16 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         hs_phase = (unsigned)VISION_HS_OFF;
     }
     rpm = v->race_rpm ? clamp_rpm(v->race_rpm) : Menu_GetRaceRpm(m);
+    rpm2 = v->race_rpm_lap2 ? clamp_rpm(v->race_rpm_lap2) : Menu_GetRaceRpmLap2(m);
 
     if (row == 0) {
         const char *title = depth == 0U ? "智能车菜单" : s_nodes[group].name;
         style = UI_STYLE_TITLE;
-        snprintf(s,sizeof s,"%s  T%07lus",title,(unsigned long)v->uptime_s);
+        if (v->lap > 0U || v->zebra_cross_count > 0U) {
+            snprintf(s,sizeof s,"%s L%u/2 过%u",title,(unsigned)v->lap,(unsigned)v->zebra_cross_count);
+        } else {
+            snprintf(s,sizeof s,"%s  T%07lus",title,(unsigned long)v->uptime_s);
+        }
     } else if (row == 9) {
         style = UI_STYLE_HINT;
         if (v->state != CAR_STOP) {
@@ -1209,10 +1236,10 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         } else if (group == MENU_SENSORS && item == 3U) {
             snprintf(s,sizeof s,"OK清空 上下翻页  返回");
         } else if (group == MENU_RACE && item == 0U) {
-            snprintf(s,sizeof s,"上下调RPM  OK发车  返回");
+            snprintf(s,sizeof s,"上下调1圈RPM OK发车 返回");
         } else if (group == MENU_GUIDE) {
             snprintf(s,sizeof s,"上下翻条  OK直达调参  返回");
-        } else if ((group == MENU_RACE && item == 3U) ||
+        } else if ((group == MENU_RACE && (item == 3U || item == 4U)) ||
                    (is_pid_group(group) && item < 3U) ||
                    (group == MENU_YAW && item < YAW_ITEM_SAVE) ||
                    (group == MENU_NAV && item < NAV_ITEM_SAVE) ||
@@ -1243,9 +1270,14 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         } else {
             style = (v->state == CAR_FAULT || v->degraded) ? UI_STYLE_WARN :
                     (v->state == CAR_RUN && v->motion == CAR_MOTION_RACE) ? UI_STYLE_GOOD : UI_STYLE_HINT;
-            snprintf(s,sizeof s,"%s%s  故障 %u%s",v->state == CAR_STOP ? "停车" :
-                     (v->state == CAR_FAULT ? "故障" : (v->motion == CAR_MOTION_RACE ? "比赛" : "手动")),
-                     v->degraded ? " 视觉丢失" : "", (unsigned)v->fault,lim);
+            if (v->state == CAR_RUN && v->motion == CAR_MOTION_RACE && !v->degraded) {
+                snprintf(s,sizeof s,"比赛 %u/2圈 过%u 故障%u%s",
+                         (unsigned)v->lap,(unsigned)v->zebra_cross_count,(unsigned)v->fault,lim);
+            } else {
+                snprintf(s,sizeof s,"%s%s  故障 %u%s",v->state == CAR_STOP ? "停车" :
+                         (v->state == CAR_FAULT ? "故障" : (v->motion == CAR_MOTION_RACE ? "比赛" : "手动")),
+                         v->degraded ? " 视觉丢失" : "", (unsigned)v->fault,lim);
+            }
         }
     } else if (depth < 2U) {
         unsigned n = row-1;
@@ -1350,7 +1382,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
     } else if (group == MENU_RACE && item == 0U) {
         if (row == 2) {
             style = (!m->race_armed && v->state == CAR_STOP) ? UI_STYLE_EDIT : UI_STYLE_NORMAL;
-            snprintf(s,sizeof s,"目标 %3u rpm (%.2f m/s)",rpm,(double)TRACK_RPM_TO_MPS(rpm));
+            snprintf(s,sizeof s,"1圈%3u  2圈%3u rpm",rpm,rpm2);
         } else if (row == 3) {
             if (!v->vision_enabled || hs_phase == (unsigned)VISION_HS_OFF) {
                 style = UI_STYLE_WARN;
@@ -1399,7 +1431,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                 snprintf(s,sizeof s,"OK/返回: 取消等待发车");
             } else if (v->vision_enabled && start == (unsigned)START_READY) {
                 style = UI_STYLE_EDIT;
-                snprintf(s,sizeof s,"OK: 立即发车 (%u rpm)",rpm);
+                snprintf(s,sizeof s,"OK: 立即发车 (%u/%u rpm)",rpm,rpm2);
             } else if (v->vision_enabled && hs_phase != (unsigned)VISION_HS_OFF &&
                        (start == (unsigned)START_NO_VISION ||
                         start == (unsigned)START_NO_SESSION ||
@@ -1428,14 +1460,16 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             }
         } else if (row == 7) {
             style = UI_STYLE_HINT;
-            snprintf(s,sizeof s,"发车页也可直接上下调速");
+            snprintf(s,sizeof s,"上下调1圈,进菜单可独立调2圈");
         }
     } else if (group == MENU_RACE && item == 1U) {
         phase_count = (unsigned)(sizeof phases / sizeof phases[0]);
         if (row == 2) {
             unsigned phase = v->phase;
             if (phase >= phase_count) phase = phase_count - 1U;
-            snprintf(s,sizeof s,"第%u圈  %s",(unsigned)v->lap,v->lap ? phases[phase] : "空闲");
+            snprintf(s,sizeof s,"第%u/2圈 过线%u %s",
+                     (unsigned)v->lap,(unsigned)v->zebra_cross_count,
+                     v->lap ? phases[phase] : "空闲");
         }
         if (row == 3) snprintf(s,sizeof s,"里程 %.2f m",v->distance);
         if (row == 4) snprintf(s,sizeof s,"航向 %.1f deg",v->yaw_deg);
@@ -1468,15 +1502,17 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             }
         }
         if (row == 7) {
+            unsigned cur_rpm = (v->lap >= 2U) ? rpm2 : rpm;
             float spd0 = isfinite(v->speed[0]) ? v->speed[0] : 0.0f;
             float spd1 = isfinite(v->speed[1]) ? v->speed[1] : 0.0f;
             spd0 = fmaxf(-999.0f, fminf(999.0f, spd0));
             spd1 = fmaxf(-999.0f, fminf(999.0f, spd1));
-            snprintf(s,sizeof s,"设%3u L%4.0f R%4.0f rpm",rpm,(double)spd0,(double)spd1);
+            snprintf(s,sizeof s,"设%3u L%4.0f R%4.0f rpm",cur_rpm,(double)spd0,(double)spd1);
         }
-    } else if (group == MENU_RACE && item == 3U) {
-        unsigned edit_rpm = clamp_rpm(m->candidate ? m->candidate : rpm);
-        if (row == 2) snprintf(s,sizeof s,"当前 %3u rpm (%.2f m/s)",rpm,(double)TRACK_RPM_TO_MPS(rpm));
+    } else if (group == MENU_RACE && (item == 3U || item == 4U)) {
+        unsigned cur_set = (item == 4U) ? rpm2 : rpm;
+        unsigned edit_rpm = clamp_rpm(m->candidate ? m->candidate : cur_set);
+        if (row == 2) snprintf(s,sizeof s,"当前 %3u rpm (%.2f m/s)",cur_set,(double)TRACK_RPM_TO_MPS(cur_set));
         if (row == 3) {
             style = UI_STYLE_EDIT;
             snprintf(s,sizeof s,"编辑 %3u rpm (%.2f m/s)",edit_rpm,(double)TRACK_RPM_TO_MPS(edit_rpm));
@@ -1486,7 +1522,8 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         if (row == 6) snprintf(s,sizeof s,"%s", m->feedback == FB_APPLIED ? "已生效" :
                                (v->state != CAR_STOP || m->feedback == FB_STOP ? "请先停车再应用" :
                                 "按返回键放弃修改"));
-        if (row == 7) snprintf(s,sizeof s,"发车页也可直接上下调速");
+        if (row == 7) snprintf(s,sizeof s,"%s", item == 4U ?
+                               "第二圈巡航(数独区仍限100rpm)" : "第一圈巡航(发车页也可调)");
     } else if (group == MENU_RACE) {
         int live_grid = (result == SUDOKU_COLLECTING && v->tile_mask != 0U);
         if (row == 2 && result != SUDOKU_SOLVED && !live_grid) {
@@ -1669,7 +1706,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
     } else if (is_pid_group(group)) {
         if (row == 2) snprintf(s,sizeof s,"当前 %.2f",v->gains[item]);
         if (row == 3) { style = UI_STYLE_EDIT; snprintf(s,sizeof s,"编辑 %.2f",m->candidate/100.0); }
-        if (row == 4) snprintf(s,sizeof s,"上下+-  OK应用到内存");
+        if (row == 4) snprintf(s,sizeof s,"左右轮同步  OK应用到内存");
         if (row == 6) snprintf(s,sizeof s,"%s",m->feedback == FB_APPLIED ? "已生效" :
                                (v->state != CAR_STOP || m->feedback == FB_STOP ? "请先停车再应用" :
                                (m->feedback == FB_INVALID ? "参数无效" : "按返回键放弃修改")));

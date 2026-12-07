@@ -129,7 +129,8 @@
 /* ---------------------------------------------------------------------------
  * 比赛巡航转速（单位换算与菜单步进）
  * ------------------------------------------------------------------------- */
-#define TRACK_DEFAULT_RPM           300U     /* 默认巡航转速，rpm */
+#define TRACK_DEFAULT_RPM           300U     /* 第一圈默认巡航转速，rpm */
+#define TRACK_DEFAULT_LAP2_RPM      300U     /* 第二圈默认巡航转速，rpm（菜单可独立调节） */
 #define TRACK_MIN_RPM               20U      /* 菜单可设最低转速，rpm */
 #define TRACK_MAX_RPM               900U     /* 菜单可设最高转速，rpm */
 #define TRACK_RPM_STEP_FINE         5U       /* 单按 UP/DOWN 步进，rpm */
@@ -334,7 +335,8 @@ typedef struct {
     float straight_m;
     float last_curve;           /* 最后一次接受的曲率，1/m（允许单边估计） */
     float last_measured_curve;  /* 最后一次实测曲率，1/m（不含单边估计） */
-    float target_rpm;           /* 菜单设定的巡航转速，rpm；<=0 时回退到 0.55 m/s */
+    float target_rpm;           /* 第一圈巡航转速，rpm；<=0 时回退到 0.55 m/s */
+    float target_rpm_lap2;      /* 第二圈巡航转速，rpm；<=0 时沿用 target_rpm */
     uint32_t entered_ms, still_ms, last_road_ms, last_curve_ms;
     uint32_t last_yellow_ms, last_red_ms;
     uint32_t last_zebra_ms, zebra_last_active_ms;
@@ -410,6 +412,7 @@ typedef struct {
 void Track_Start(TrackState *r);
 void Track_StartWithRpm(TrackState *r, float target_rpm);
 void Track_StartAtLap(TrackState *r, float target_rpm, uint8_t start_lap);
+void Track_SetLapRpms(TrackState *r, float lap1_rpm, float lap2_rpm);
 
 static inline void Track_CurveDefaults(TrackCurveParams *p)
 {

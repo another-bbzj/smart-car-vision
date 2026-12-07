@@ -576,6 +576,7 @@ static void poll_menu(void)
         view.start = menu_start;
         view.launch_road_count = launch_road.count;
         view.race_rpm = Menu_GetRaceRpm(&menu);
+        view.race_rpm_lap2 = Menu_GetRaceRpmLap2(&menu);
         view.state = car.state;
         view.motion = car.motion;
         view.fault = car.fault;
@@ -591,6 +592,7 @@ static void poll_menu(void)
         view.obs_approach = (car.motion == CAR_MOTION_RACE) ? track.obs_approach : 0;
         view.bypass_stage = (car.motion == CAR_MOTION_RACE) ? track.bypass_stage : 0;
         view.lap = track.lap;
+        view.zebra_cross_count = track.zebra_cross_count;
         view.distance = track.distance;
         view.yaw_deg = track.yaw * 57.29578f;
         for (i = 0; i < 2; ++i)
@@ -599,7 +601,7 @@ static void poll_menu(void)
             view.reference[i] = car.reference[i];
             view.pwm[i] = car.output[i] / 100.0f;
         }
-        pid = &car.pid_speed[menu.group == MENU_RIGHT_PID];
+        pid = &car.pid_speed[0]; /* 左右轮速度环 PID 已合并同步，取统一增益 */
         view.gains[0] = pid->kp;
         view.gains[1] = pid->ki;
         view.gains[2] = pid->kd;
@@ -772,6 +774,8 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         /* 新比赛从空数独缓存开始；Pi 会在 STATUS 进入自主 RUN 时同步 reset。 */
         CarVision_ClearTiles(&vision);
         Track_StartWithRpm(&track, (float)Menu_GetRaceRpm(&menu));
+        Track_SetLapRpms(&track, (float)Menu_GetRaceRpm(&menu),
+                         (float)Menu_GetRaceRpmLap2(&menu));
         Track_SetCurveParams(&track, &menu.curve);   /* 发车时把菜单转向限幅拷进巡线状态 */
         Track_SetNavParams(&track, &menu.nav);       /* 发车时把菜单角速度Kd与航向/横向参数拷进巡线状态 */
         display_session = o.session;

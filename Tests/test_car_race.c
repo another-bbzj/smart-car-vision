@@ -1185,6 +1185,54 @@ static void sudoku_zone_lap2_100rpm(void)
     assert(fabsf(cmd.target_rpm - 100.0f) < 1.5f);
 }
 
+/* 第一圈与第二圈独立转速设置：第 1 圈 320 rpm，切入第 2 圈降为 200 rpm，数独区 100 rpm 后恢复 200 rpm。 */
+static void lap1_and_lap2_independent_rpm(void)
+{
+    TrackState r;
+    CarVisionObservation o = {0};
+    TrackDrive cmd;
+    unsigned i;
+
+    Track_StartWithRpm(&r, 320.0f);
+    Track_SetLapRpms(&r, 320.0f, 200.0f);
+    o.valid_mask = VISION_CURVATURE_VALID;
+    o.confidence = 0.9f;
+    o.element = VISION_ELEMENT_NONE;
+    o.sequence = 1U;
+    for (i = 0U; i < 40U; ++i)
+    {
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, i * 10U);
+    }
+    assert(r.lap == 1U && fabsf(cmd.target_rpm - 320.0f) < 1.5f);
+
+    /* 切入第 2 圈后平滑切换至第二圈设定转速 200 rpm。 */
+    r.lap = 2U;
+    r.lap2_start_m = r.distance;
+    for (i = 0U; i < 120U; ++i)
+    {
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, 0.0f, 1, 0, 500U + i * 5U);
+    }
+    assert(r.lap == 2U && fabsf(cmd.target_rpm - 200.0f) < 1.5f);
+
+    /* 第二圈进数独区降到 100 rpm，离区后恢复到第二圈设定转速 200 rpm（而非第一圈 320 rpm）。 */
+    o.element = VISION_ELEMENT_TAG;
+    for (i = 0U; i < 120U; ++i)
+    {
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1, 0, 1200U + i * 5U);
+    }
+    assert(r.sudoku_zone_active == 1U && fabsf(cmd.target_rpm - 100.0f) < 1.5f);
+    o.element = VISION_ELEMENT_NONE;
+    for (i = 0U; i < 200U; ++i)
+    {
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, 0.010f, 0.010f, 0.005f, 0.0f, 1, 0, 2000U + i * 5U);
+    }
+    assert(r.sudoku_zone_active == 0U && fabsf(cmd.target_rpm - 200.0f) < 1.5f);
+}
+
 int main(void)
 {
     TrackState r;
@@ -1214,6 +1262,7 @@ int main(void)
     hairpin_transition_no_counter_steer();
     lap2_no_odometer_slowdown();
     sudoku_zone_lap2_100rpm();
+    lap1_and_lap2_independent_rpm();
     zebra_signal_deceleration_and_lap_count();
     precise_yellow_and_red_obstacles();
     gap_requires_full_distance_and_consecutive_road_frames();

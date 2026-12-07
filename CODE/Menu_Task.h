@@ -171,7 +171,8 @@ typedef struct {
     uint8_t race_armed;                                /* 1=已预备，视觉就绪后自动发车 */
     uint8_t fault_page;                                /* 故障记录页：0=0..5，1=6..8 */
     unsigned candidate;                                /* 正在编辑的增益(×100)/转速/曲率参数 */
-    uint16_t race_rpm;                                 /* 菜单设定的比赛转速，rpm */
+    uint16_t race_rpm;                                 /* 菜单设定的第一圈比赛转速，rpm */
+    uint16_t race_rpm_lap2;                            /* 菜单设定的第二圈比赛转速，rpm */
     TrackCurveParams curve;                            /* 转向限幅参数，发车时拷进 TrackState */
     TrackNavParams nav;                                /* 角速度Kd与航向/横向参数，运行时拷进 TrackState */
     uint8_t curve_enable;                              /* 曲率滤波开关，发车时拷进 TrackState */
@@ -183,6 +184,7 @@ typedef struct {
     MenuState menu;
     StartCondition start;
     uint8_t state, fault, motion, lap, phase, fresh, degraded; /* 整车/赛段/视觉状态 */
+    uint8_t zebra_cross_count;                                 /* 斑马线完全过线计数 */
     uint8_t zebra_active, sudoku_zone_active, obs_approach, bypass_stage; /* 斑马线/数独区限速/路障预减速/绕障子阶段 */
     uint8_t fault_derate;                                      /* 1=当前处于故障降额（参考轮速 90%） */
     uint8_t imu_present, gyro_ok;                              /* 陀螺在位/数据新鲜 */
@@ -197,7 +199,8 @@ typedef struct {
     uint8_t session_valid;                                     /* 是否已绑定视觉会话 */
     uint8_t vision_phase;                                      /* VisionHandshakePhase 快照 */
     uint8_t vision_reject;                                     /* 最近一次业务拒绝原因 */
-    uint16_t race_rpm;                                         /* 当前比赛转速，rpm */
+    uint16_t race_rpm;                                         /* 第一圈比赛转速，rpm */
+    uint16_t race_rpm_lap2;                                    /* 第二圈比赛转速，rpm */
     uint32_t uptime_s;                                         /* 上电运行时间，秒 */
     uint32_t timing_fault_us;                                  /* 首次故障 5 的控制周期 */
     TrackFaultReason race_fault_reason;                        /* 故障 7 的赛段原因 */
@@ -257,6 +260,7 @@ StartCondition Menu_StartCondition(MenuRoadConfirm *confirm, const Car_Core *car
  * 返回参数：Menu_GetRaceRpm 返回夹紧后的转速，rpm。
  */
 uint16_t Menu_GetRaceRpm(const MenuState *m);
+uint16_t Menu_GetRaceRpmLap2(const MenuState *m);
 void Menu_Disarm(MenuState *m);
 
 /*

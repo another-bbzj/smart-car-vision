@@ -160,10 +160,20 @@ int main(void)
     assert(menu.feedback != 0U);
 #endif
 
-    /* Race RPM (4th item): fine/coarse edit, BACK discards, OK applies. */
+    /* Race RPM: item 4 = 第二圈转速 (wrap via KEY_UP from 0), item 3 = 第一圈转速. */
     Menu_Init(&menu);
     press(&menu,&car,KEY_OK,START_READY);          /* 进入比赛控制组 */
-    press(&menu,&car,KEY_UP,START_READY);          /* 环形链表上一项 = 比赛转速 */
+    press(&menu,&car,KEY_UP,START_READY);          /* 环形链表上一项 = 第二圈转速 */
+    assert(menu.item[MENU_RACE] == 4);
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 2);
+    assert(menu.candidate == TRACK_DEFAULT_LAP2_RPM);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.candidate == TRACK_DEFAULT_LAP2_RPM - TRACK_RPM_STEP_FINE);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(Menu_GetRaceRpmLap2(&menu) == TRACK_DEFAULT_LAP2_RPM - TRACK_RPM_STEP_FINE);
+    assert(Menu_GetRaceRpm(&menu) == TRACK_DEFAULT_RPM); /* 第一圈转速不受第二圈影响 */
+    press(&menu,&car,KEY_BACK,START_READY);
+    press(&menu,&car,KEY_UP,START_READY);          /* 上一项 = 第一圈转速 */
     assert(menu.item[MENU_RACE] == 3);
     assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 2);
     assert(menu.candidate == TRACK_DEFAULT_RPM);
@@ -275,7 +285,9 @@ int main(void)
     press(&menu,&car,KEY_OK,START_READY);
     press(&menu,&car,KEY_UP,START_READY);
     press(&menu,&car,KEY_OK,START_READY);
+    /* 左右轮速度环 PID 已合并：修改 Kp 必须同时同步写入左右两轮。 */
     assert(fabsf(car.pid_speed[0].kp-before-0.10f) < 0.0001f);
+    assert(fabsf(car.pid_speed[1].kp-car.pid_speed[0].kp) < 0.0001f);
     before = car.pid_speed[0].kp;
     assert(Car_StartRace(&car));
     press(&menu,&car,KEY_UP,START_STOP_FIRST);
@@ -305,9 +317,10 @@ int main(void)
         press(&menu,&car,KEY_UP,START_READY);
         press(&menu,&car,KEY_OK,START_READY);
         assert(fabsf(car.pid_speed[0].ki-ki_before-0.01f) < 0.0001f);
+        assert(fabsf(car.pid_speed[1].ki-car.pid_speed[0].ki) < 0.0001f);
     }
 
-    /* 子页 BACK 链：左轮 -> 闭环 -> 顶层。 */
+    /* 子页 BACK 链：双轮速度环 -> 闭环 -> 顶层。 */
     press(&menu,&car,KEY_BACK,START_READY);
     assert(menu.depth == 1 && menu.group == MENU_LEFT_PID);
     press(&menu,&car,KEY_BACK,START_READY);
@@ -315,20 +328,10 @@ int main(void)
     press(&menu,&car,KEY_BACK,START_READY);
     assert(menu.depth == 0 && menu.group == MENU_LOOP);
 
-    /* 闭环 -> 右轮速度环。 */
+    /* 闭环 -> 偏航率外环（合并左右轮速度环后位于第 1 项）：开关、Kp、Ki 都能写进 Car_Core。 */
     press(&menu,&car,KEY_OK,START_READY);
     press(&menu,&car,KEY_DOWN,START_READY);
     assert(menu.item[MENU_LOOP] == 1);
-    press(&menu,&car,KEY_OK,START_READY);
-    assert(menu.group == MENU_RIGHT_PID && menu.depth == 1 && menu.parent == MENU_LOOP);
-    press(&menu,&car,KEY_BACK,START_READY);
-    press(&menu,&car,KEY_BACK,START_READY);
-    assert(menu.depth == 0 && menu.group == MENU_LOOP);
-
-    /* 闭环 -> 偏航率外环：开关、Kp、Ki 都能写进 Car_Core。 */
-    press(&menu,&car,KEY_OK,START_READY);
-    press(&menu,&car,KEY_DOWN,START_READY);
-    assert(menu.item[MENU_LOOP] == 2);
     press(&menu,&car,KEY_OK,START_READY);
     assert(menu.group == MENU_YAW && menu.depth == 1 && menu.parent == MENU_LOOP);
     assert(menu.item[MENU_YAW] == YAW_ITEM_ENABLE);
@@ -394,9 +397,9 @@ int main(void)
         press(&menu,&car,KEY_BACK,START_READY);
         assert(menu.depth == 1 && menu.group == MENU_YAW);
         press(&menu,&car,KEY_BACK,START_READY);
-        assert(menu.depth == 1 && menu.group == MENU_LOOP && menu.item[MENU_LOOP] == 2);
+        assert(menu.depth == 1 && menu.group == MENU_LOOP && menu.item[MENU_LOOP] == 1);
         press(&menu,&car,KEY_DOWN,START_READY);
-        assert(menu.item[MENU_LOOP] == 3);
+        assert(menu.item[MENU_LOOP] == 2);
         press(&menu,&car,KEY_OK,START_READY);
         assert(menu.group == MENU_NAV && menu.depth == 1 && menu.parent == MENU_LOOP);
         assert(menu.item[MENU_NAV] == NAV_ITEM_ENABLE);
@@ -478,11 +481,11 @@ int main(void)
     assert(menu.candidate == 200U);
     press(&menu,&car,KEY_BACK,START_READY);
     press(&menu,&car,KEY_BACK,START_READY);
-    assert(menu.depth == 1 && menu.group == MENU_LOOP && menu.item[MENU_LOOP] == 3);
+    assert(menu.depth == 1 && menu.group == MENU_LOOP && menu.item[MENU_LOOP] == 2);
 
     /* 闭环 -> 排错速查：UP/DOWN 翻 7 类卡片，OK 一键直达对应参数编辑页。 */
     press(&menu,&car,KEY_DOWN,START_READY);
-    assert(menu.item[MENU_LOOP] == 4);
+    assert(menu.item[MENU_LOOP] == 3);
     press(&menu,&car,KEY_OK,START_READY);
     assert(menu.group == MENU_GUIDE && menu.depth == 1 && menu.parent == MENU_LOOP);
     assert(menu.item[MENU_GUIDE] == GUIDE_ITEM_HF_SHAKE);
@@ -591,7 +594,7 @@ int main(void)
     menu.group = MENU_RACE;
     menu.item[MENU_RACE] = 99;
     press(&menu,&car,KEY_UP,START_READY);
-    assert(menu.group == MENU_RACE && menu.item[MENU_RACE] < 4);
+    assert(menu.group == MENU_RACE && menu.item[MENU_RACE] < 5);
 
     /* Invalid key ids and NULL objects are ignored instead of being dereferenced. */
     {
@@ -618,7 +621,8 @@ int main(void)
         unsigned item_limit = (group == MENU_NAV) ? NAV_ITEM_COUNT
                             : (group == MENU_YAW ? YAW_ITEM_COUNT
                             : (group == MENU_GUIDE ? GUIDE_ITEM_COUNT
-                            : (group == MENU_LOOP ? 5U : CURVE_ITEM_COUNT)));
+                            : (group == MENU_RACE ? 5U
+                            : (group == MENU_LOOP ? 4U : CURVE_ITEM_COUNT))));
         view.menu.group = (uint8_t)group;
         for (item=0; item<item_limit; ++item) {
             view.menu.item[group] = (uint8_t)item;
@@ -862,17 +866,37 @@ int main(void)
     Menu_DrawRow(&view,9,board,0);
     assert(strstr(rows[9],"OK清空"));
 
-    /* 闭环页列出三个子页；角速度环页显示开关与有效增益。 */
+    /* 闭环页列出合并后的 4 个子页；角速度环页显示开关与有效增益。 */
     memset(&view,0,sizeof view);
     view.menu.depth = 1;
     view.menu.group = MENU_LOOP;
-    view.menu.item[MENU_LOOP] = 2;
+    view.menu.item[MENU_LOOP] = 1;
     Menu_DrawRow(&view,1,board,0);
-    assert(strstr(rows[1],"左轮速度环"));
+    assert(strstr(rows[1],"双轮速度环"));
     Menu_DrawRow(&view,2,board,0);
-    assert(strstr(rows[2],"右轮速度环"));
+    assert(strstr(rows[2],"角速度环"));
     Menu_DrawRow(&view,3,board,0);
-    assert(strstr(rows[3],"角速度环"));
+    assert(strstr(rows[3],"航向与横向环"));
+
+    /* 圈数计数与第一/二圈转速渲染校验。 */
+    memset(&view,0,sizeof view);
+    view.menu.depth = 2;
+    view.menu.group = MENU_RACE;
+    view.menu.item[MENU_RACE] = 1;
+    view.state = CAR_RUN;
+    view.motion = CAR_MOTION_RACE;
+    view.lap = 2;
+    view.zebra_cross_count = 2;
+    view.race_rpm = 320;
+    view.race_rpm_lap2 = 200;
+    Menu_DrawRow(&view,0,board,0);
+    assert(strstr(rows[0],"L2/2") && strstr(rows[0],"过2"));
+    Menu_DrawRow(&view,2,board,0);
+    assert(strstr(rows[2],"第2/2圈") && strstr(rows[2],"过线2"));
+    Menu_DrawRow(&view,7,board,0);
+    assert(strstr(rows[7],"设200"));
+    Menu_DrawRow(&view,8,board,0);
+    assert(strstr(rows[8],"2/2圈") && strstr(rows[8],"过2"));
 
     view.menu.depth = 2;
     view.menu.group = MENU_YAW;

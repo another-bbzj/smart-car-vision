@@ -213,6 +213,14 @@ void Track_StartWithRpm(TrackState *r, float target_rpm)
 {
     Track_Start(r);
     r->target_rpm = Track_ClampRpm(target_rpm);
+    r->target_rpm_lap2 = r->target_rpm;
+}
+
+void Track_SetLapRpms(TrackState *r, float lap1_rpm, float lap2_rpm)
+{
+    if (!r) return;
+    r->target_rpm = Track_ClampRpm(lap1_rpm);
+    r->target_rpm_lap2 = Track_ClampRpm(lap2_rpm);
 }
 
 void Track_StartAtLap(TrackState *r, float target_rpm, uint8_t start_lap)
@@ -1019,8 +1027,10 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         else
         {
             int tight_entry = (r->bypass_stage == TRACK_BYPASS_OUT && r->obstacle_m < 0.35f);
-            float bypass_v = (isfinite(r->target_rpm) && r->target_rpm > 0.0f)
-                           ? TRACK_RPM_TO_MPS(Track_ClampRpm(r->target_rpm)) : 0.55f;
+            float active_rpm = (r->lap >= 2U && isfinite(r->target_rpm_lap2) && r->target_rpm_lap2 > 0.0f)
+                             ? r->target_rpm_lap2 : r->target_rpm;
+            float bypass_v = (isfinite(active_rpm) && active_rpm > 0.0f)
+                           ? TRACK_RPM_TO_MPS(Track_ClampRpm(active_rpm)) : 0.55f;
             float k_hdg, omega_cap;
             if (TRACK_BYPASS_SPEED_MPS > 0.0f && TRACK_BYPASS_SPEED_MPS < bypass_v)
             {
@@ -1062,8 +1072,12 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         r->straight_m = fabsf(r->last_measured_curve) < 1.75f ? r->straight_m + fmaxf(0.0f, ds) : 0.0f;
     }
 
-    v_target = (isfinite(r->target_rpm) && r->target_rpm > 0.0f)
-             ? TRACK_RPM_TO_MPS(Track_ClampRpm(r->target_rpm)) : 0.55f;
+    {
+        float active_rpm = (r->lap >= 2U && isfinite(r->target_rpm_lap2) && r->target_rpm_lap2 > 0.0f)
+                         ? r->target_rpm_lap2 : r->target_rpm;
+        v_target = (isfinite(active_rpm) && active_rpm > 0.0f)
+                 ? TRACK_RPM_TO_MPS(Track_ClampRpm(active_rpm)) : 0.55f;
+    }
     base_v = v_target;
 
 #if TRACK_ZEBRA_SLOW_ENABLE
