@@ -644,7 +644,13 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                  * 旧版在这里直接改 lap 的逻辑已删除：圈数只由物理过线事件或里程兜底决定。 */
                 if (o->valid_mask & VISION_DISTANCE_VALID)
                 {
-                    r->zebra_seen_odom = r->distance;
+                    /* 距离是拍照时刻测的：把里程回退到同一时刻，避免把处理/传输
+                     * 延迟算成“车已经多走了几厘米”，否则过线事件会系统性偏晚。 */
+                    const float lag_s = ((float)o->processing_age_ms +
+                                         (float)(uint32_t)(now - o->received_ms) +
+                                         (float)r->nav.vision_lag_ms) * 0.001f;
+                    const float lag_m = fmaxf(0.0f, r->v_meas_mps) * lag_s;
+                    r->zebra_seen_odom = r->distance - lag_m;
                     r->zebra_seen_far_m = o->distance_m;
                     r->zebra_seen_valid = 1U;
                 }
