@@ -67,6 +67,7 @@ echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governo
 
 sudo nice -n -10 ./vision \
   --camera 0 --camera-mjpg --camera-fps 60 \
+  --camera-exposure 100 --camera-gain 6 \
   --vision-uart /dev/ttyS5 \
   --publish-curvature \
   --single-edge-trusted --single-edge-arc-extend \
@@ -153,18 +154,19 @@ v4l2-ctl -d /dev/video0 -c auto_exposure=1 -c exposure_dynamic_framerate=0 \
 echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor > /dev/null
 sudo nice -n -10 ./vision \
   --camera 0 --camera-mjpg --camera-fps 60 \
+  --camera-exposure 100 --camera-gain 6 \
   --mode hsv --single-edge-trusted --single-edge-arc-extend \
   --publish-curvature --obstacle \
   --sudoku --sudoku-every 2 \
   --vision-uart /dev/ttyS5 \
-  --vehicle-point 285 510 --lookahead 130 \
+  --vehicle-point 285 510 --lookahead 130 --ring-lookahead 95 \
   --status --tcp
 '
 ```
 
 - `bash -c` 是**一条命令**，不是 `.sh` 文件。
-- `v4l2-ctl ... auto_exposure=1 ...` 锁定手动 10 ms + gain 6；
-  程序没传 `--camera-exposure`，不会覆盖。启动行应显示 `auto_exp=1, exp=100, gain=6`。
+- `v4l2-ctl ... auto_exposure=1 ...` 叠加 `--camera-exposure 100 --camera-gain 6` 双保险锁定手动 10 ms + gain 6 + `exposure_dynamic_framerate=0`；
+  程序在首次打开相机时还会自动快照 V4L2 寄存器，若行车途中 USB 瞬断（`errno=19 No such device`）重连，会自动通过 `VIDIOC_S_CTRL` 恢复手动曝光/增益并强制关闭动态降帧（日志打印 `dyn_fps=0, v4l2_restored=1`），不会再被相机重置成 `auto_exp=3` 跌到 8 fps。启动行应显示 `auto_exp=1, exp=100, gain=6, dyn_fps=0`。
 - `echo performance | sudo tee .../scaling_governor` 把所有 CPU 调到 performance，
   避免 A53 降频。
 - `sudo pkill -9 -x vision` 终止其他所有 vision 实例；`sleep 0.5` 后再启动。

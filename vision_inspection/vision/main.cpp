@@ -16,12 +16,120 @@
 #include <cstdlib>
 #include <optional>
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <mutex>
 #include <thread>
+#ifdef __linux__
+#include <fcntl.h>
+#include <linux/videodev2.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
+
+#ifdef __linux__
+namespace {
+
+struct V4l2ControlSnapshot {
+    bool captured = false;
+    bool hasAutoExposure = false;
+    int autoExposure = 0;
+    bool hasDynamicFramerate = false;
+    int dynamicFramerate = 0;
+    bool hasExposureAbs = false;
+    int exposureAbs = 0;
+    bool hasGain = false;
+    int gain = 0;
+};
+
+bool v4l2GetCtrl(int fd, std::uint32_t id, int& value) {
+    v4l2_control ctrl{};
+    ctrl.id = id;
+    if (::ioctl(fd, VIDIOC_G_CTRL, &ctrl) != 0) return false;
+    value = ctrl.value;
+    return true;
+}
+
+bool v4l2SetCtrl(int fd, std::uint32_t id, int value) {
+    v4l2_control ctrl{};
+    ctrl.id = id;
+    ctrl.value = value;
+    if (::ioctl(fd, VIDIOC_S_CTRL, &ctrl) == 0) return true;
+    if (errno == EAGAIN || errno == EBUSY || errno == EIO) {
+        // 部分 UVC 摄像头刚重新枚举或刚切手动曝光时需要短暂稳定窗口。
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return ::ioctl(fd, VIDIOC_S_CTRL, &ctrl) == 0;
+    }
+    return false;
+}
+
+V4l2ControlSnapshot readV4l2Controls(int cameraIndex) {
+    V4l2ControlSnapshot snap;
+    const std::string dev = "/dev/video" + std::to_string(cameraIndex);
+    const int fd = ::open(dev.c_str(), O_RDWR | O_NONBLOCK);
+    if (fd < 0) return snap;
+#ifdef V4L2_CID_EXPOSURE_AUTO
+    snap.hasAutoExposure = v4l2GetCtrl(fd, V4L2_CID_EXPOSURE_AUTO, snap.autoExposure);
+#endif
+#ifdef V4L2_CID_EXPOSURE_AUTO_PRIORITY
+    snap.hasDynamicFramerate = v4l2GetCtrl(fd, V4L2_CID_EXPOSURE_AUTO_PRIORITY, snap.dynamicFramerate);
+#endif
+#ifdef V4L2_CID_EXPOSURE_ABSOLUTE
+    snap.hasExposureAbs = v4l2GetCtrl(fd, V4L2_CID_EXPOSURE_ABSOLUTE, snap.exposureAbs);
+#endif
+#ifdef V4L2_CID_GAIN
+    snap.hasGain = v4l2GetCtrl(fd, V4L2_CID_GAIN, snap.gain);
+#endif
+    ::close(fd);
+    snap.captured = snap.hasAutoExposure || snap.hasDynamicFramerate ||
+                    snap.hasExposureAbs || snap.hasGain;
+    return snap;
+}
+
+void applyV4l2Controls(int cameraIndex, const V4l2ControlSnapshot& snap) {
+    if (!snap.captured) return;
+    const std::string dev = "/dev/video" + std::to_string(cameraIndex);
+    const int fd = ::open(dev.c_str(), O_RDWR | O_NONBLOCK);
+    if (fd < 0) return;
+    // 先在当前模式（USB 重枚举后默认为自动曝光）尝试关掉动态降帧，再切手动曝光并写快门与增益；
+    // 若切回自动曝光则再补写一次 exposure_dynamic_framerate，防止 60fps 被 UVC 拖成 8fps。
+#ifdef V4L2_CID_EXPOSURE_AUTO_PRIORITY
+    if (snap.hasDynamicFramerate) {
+        v4l2SetCtrl(fd, V4L2_CID_EXPOSURE_AUTO_PRIORITY, snap.dynamicFramerate);
+    }
+#endif
+#ifdef V4L2_CID_EXPOSURE_AUTO
+    if (snap.hasAutoExposure) {
+        v4l2SetCtrl(fd, V4L2_CID_EXPOSURE_AUTO, snap.autoExposure);
+    }
+#endif
+#ifdef V4L2_CID_EXPOSURE_ABSOLUTE
+    const bool manualMode = !snap.hasAutoExposure ||
+        snap.autoExposure == static_cast<int>(V4L2_EXPOSURE_MANUAL);
+    if (snap.hasExposureAbs && manualMode) {
+        v4l2SetCtrl(fd, V4L2_CID_EXPOSURE_ABSOLUTE, snap.exposureAbs);
+    }
+#endif
+#ifdef V4L2_CID_GAIN
+    if (snap.hasGain) {
+        v4l2SetCtrl(fd, V4L2_CID_GAIN, snap.gain);
+    }
+#endif
+#ifdef V4L2_CID_EXPOSURE_AUTO_PRIORITY
+    if (snap.hasDynamicFramerate && snap.hasAutoExposure &&
+        snap.autoExposure != static_cast<int>(V4L2_EXPOSURE_MANUAL)) {
+        v4l2SetCtrl(fd, V4L2_CID_EXPOSURE_AUTO_PRIORITY, snap.dynamicFramerate);
+    }
+#endif
+    ::close(fd);
+}
+
+} // namespace
+#endif
 
 // 命令行参数：选择图像/视频/摄像头输入、前端模式、日志目录和显示方式。
 struct Arguments {
@@ -313,7 +421,14 @@ int main(int argc, char** argv) {
         // 相机打开/配置抽成可重复调用的函数：启动失败也要保活并退避重试，
         // 否则拔了相机的车会表现为"香橙派不在线"而不是"相机无法确认"。
         const int cameraIndex = args.source == "--camera" ? integer(args.path, "--camera", 0) : -1;
-        const auto openCamera = [&]() -> bool {
+#ifdef __linux__
+        // 首次成功打开相机时自动快照当前 V4L2 曝光/增益/动态降帧参数；
+        // 若运行中发生 USB 瞬断（errno=19 No such device）重连，即使外部通过 v4l2-ctl 配置
+        // 且未传 --camera-exposure，也会在重开时自动恢复手动曝光与 dynamic_framerate=0，
+        // 彻底避免重枚举复位成 auto_exp=3 + 动态降帧后帧率永久锁死在 8 fps。
+        V4l2ControlSnapshot savedV4l2;
+#endif
+        const auto openCamera = [&](bool isReopen) -> bool {
             capture.release();
             if (!capture.open(cameraIndex, cv::CAP_V4L2)) return false;
             // 仅按需请求 MJPG；它不能修复 USB 降速或驱动本身不出帧的问题。
@@ -324,8 +439,8 @@ int main(int argc, char** argv) {
             capture.set(cv::CAP_PROP_FRAME_WIDTH, config::kInputWidth);
             capture.set(cv::CAP_PROP_FRAME_HEIGHT, config::kInputHeight);
             // 帧率与曝光控制：
-            // 未传 --camera-exposure 时不再改驱动曝光，保留 v4l2-ctl 设置（例如手动 10 ms + gain）。
-            // 显式传 --camera-exposure 0 才恢复自动曝光；>0 锁定手动快门（单位 0.1ms）。
+            // 未传 --camera-exposure 时保留首次打开前的 v4l2-ctl 设置，并在热重连时自动恢复快照；
+            // 显式传 --camera-exposure 0 恢复自动曝光，>0 锁定手动快门（单位 0.1ms）。
             if (args.cameraFps > 0) capture.set(cv::CAP_PROP_FPS, args.cameraFps);
             if (args.cameraExposureSpecified) {
                 if (args.cameraExposure > 0) {
@@ -342,6 +457,54 @@ int main(int argc, char** argv) {
             // uvcvideo 必定丢弃下一帧导致 60fps 被硬砍半成 30fps；双缓冲配合独立采集线程
             // 既让驱动永不断流（真 60fps），又通过覆盖最新帧槽把排队延迟压在 1 帧以内。
             const bool bufferAccepted = capture.set(cv::CAP_PROP_BUFFERSIZE, 2);
+            int dynFpsReported = -1;
+            bool restoredAfterReopen = false;
+#ifdef __linux__
+            {
+                V4l2ControlSnapshot toApply;
+                if (isReopen && savedV4l2.captured) {
+                    toApply = savedV4l2;
+                    restoredAfterReopen = true;
+                }
+                if (args.cameraExposureSpecified) {
+                    toApply.hasAutoExposure = true;
+                    toApply.autoExposure = (args.cameraExposure > 0)
+                        ? static_cast<int>(V4L2_EXPOSURE_MANUAL)
+                        : static_cast<int>(V4L2_EXPOSURE_APERTURE_PRIORITY);
+                    if (args.cameraExposure > 0) {
+                        toApply.hasExposureAbs = true;
+                        toApply.exposureAbs = args.cameraExposure;
+                        toApply.hasDynamicFramerate = true;
+                        toApply.dynamicFramerate = 0;
+                    }
+                    toApply.captured = true;
+                }
+                if (args.cameraGain >= 0) {
+                    toApply.hasGain = true;
+                    toApply.gain = args.cameraGain;
+                    toApply.captured = true;
+                }
+                if (args.cameraFps >= 30) {
+                    toApply.hasDynamicFramerate = true;
+                    toApply.dynamicFramerate = 0;
+                    toApply.captured = true;
+                }
+                if (toApply.captured) {
+                    applyV4l2Controls(cameraIndex, toApply);
+                }
+                const auto currentV4l2 = readV4l2Controls(cameraIndex);
+                if (currentV4l2.hasDynamicFramerate) dynFpsReported = currentV4l2.dynamicFramerate;
+                if (!savedV4l2.captured && currentV4l2.captured) {
+                    savedV4l2 = currentV4l2;
+                    if (args.cameraFps >= 30) {
+                        savedV4l2.hasDynamicFramerate = true;
+                        savedV4l2.dynamicFramerate = 0;
+                    }
+                }
+            }
+#else
+            (void)isReopen;
+#endif
             const auto format = static_cast<unsigned>(capture.get(cv::CAP_PROP_FOURCC));
             const char fourcc[] = {static_cast<char>(format & 0xff),
                 static_cast<char>((format >> 8) & 0xff), static_cast<char>((format >> 16) & 0xff),
@@ -353,7 +516,9 @@ int main(int argc, char** argv) {
                       << ", auto_exp=" << capture.get(cv::CAP_PROP_AUTO_EXPOSURE)
                       << ", exp=" << capture.get(cv::CAP_PROP_EXPOSURE)
                       << ", gain=" << capture.get(cv::CAP_PROP_GAIN)
-                      << ", buffer_size_2_accepted=" << bufferAccepted << '\n';
+                      << ", dyn_fps=" << dynFpsReported
+                      << ", buffer_size_2_accepted=" << bufferAccepted
+                      << (restoredAfterReopen ? ", v4l2_restored=1" : "") << '\n';
             return true;
         };
         if (args.source == "--image") {
@@ -361,7 +526,7 @@ int main(int argc, char** argv) {
             if (image.empty()) throw std::runtime_error("Cannot read image: " + args.path);
         } else if (args.source == "--video") {
             if (!capture.open(args.path)) throw std::runtime_error("Cannot open video: " + args.path);
-        } else if (!openCamera()) {
+        } else if (!openCamera(false)) {
             // 相机暂时不可用不退进程：主循环会继续发 CAMERA_STATUS=0 并周期重试。
             std::cerr << "[camera] cannot open camera " << cameraIndex
                       << " at startup; staying alive and retrying. Check v4l2-ctl --list-devices.\n";
@@ -486,7 +651,7 @@ int main(int argc, char** argv) {
                         const auto nowMs = linkMs();
                         if (nowMs >= nextRetryMs) {
                             nextRetryMs = nowMs + 500;
-                            const bool reopened = openCamera();
+                            const bool reopened = openCamera(true);
                             std::cerr << "[camera] frame read failed; reopen "
                                       << (reopened ? "succeeded" : "failed") << '\n';
                         }
