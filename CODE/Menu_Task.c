@@ -1854,7 +1854,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                 snprintf(s,sizeof s,"环岛%u圈:%urpm %upx",ring_lap,ring_rpm_cur,ring_la_cur);
             } else if (v->zebra_active) {
                 style = UI_STYLE_EDIT;
-                snprintf(s,sizeof s,"斑马线减速中");
+                snprintf(s,sizeof s,"斑马线过线中");
             } else if (v->degraded) {
                 style = UI_STYLE_WARN;
                 snprintf(s,sizeof s,"视觉丢失: 保持上次曲率");

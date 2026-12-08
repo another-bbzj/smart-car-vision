@@ -314,6 +314,7 @@ void Track_StartAtLap(TrackState *r, float target_rpm, uint8_t start_lap)
 {
     Track_StartWithRpm(r, target_rpm);
     r->lap = (start_lap >= 2U) ? 2U : 1U;
+    r->zebra_cross_count = (r->lap >= 2U) ? (uint8_t)TRACK_ZEBRA_LAP2_COUNT : 0U;
     r->lap2_start_m = 0.0f;
 }
 
@@ -495,10 +496,12 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     r->yaw += dyaw;
     r->distance += ds;
 
-    /* ---- 车体完全越过斑马线：5 ms 编码器里程判定 ----
-     * 视觉只给“最后一次可靠远边距离”；这里用当天线/参考点走过的里程
-     * 判断车尾是否越过远边。判定放 F407 的原因：里程每 5 ms 更新，
-     * 而 STATUS 每 100 ms 才回一次，Pi 侧最多滞后 25 cm。 */
+    /* ---- 车尾完全越过斑马线最前端：纯斑马线计圈与完赛（无任何里程阈值强制切圈/完赛） ----
+     * 摄像头首次确认斑马线即记录参考点到斑马线最前端的距离并锁存目标里程；
+     * 5 ms 编码器递推直至车尾完全越过最前端（seen_far + 车尾 + 余量）：
+     *   - 第 1 次过斑马线（起跑线）：保持第 1 圈速度与预瞄；
+     *   - 第 2 次过斑马线：该拍切入第 2 圈，启用第 2 圈速度与预瞄（过线前绝不提前切速、不减速）；
+     *   - 第 3 次过斑马线：该拍立即判定完赛停车！ */
     if (r->zebra_seen_valid)
     {
         const float need = r->zebra_seen_far_m + TRACK_ZEBRA_REAR_M + TRACK_ZEBRA_CROSS_MARGIN_M;
@@ -507,23 +510,25 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
              (r->distance - r->zebra_cross_odom) >= TRACK_ZEBRA_CROSS_COOLDOWN_M))
         {
             r->zebra_seen_valid = 0U;
+            r->zebra_active = 0U;
+            r->zebra_frames = 0U;
             if (r->zebra_cross_count < 0xFFU) r->zebra_cross_count++;
             r->zebra_cross_odom = r->distance;
 #if TRACK_LAP_EVENT_ENABLE
-            if (r->lap < 2U && r->distance >= TRACK_ZEBRA_LAP2_RATIO * TRACK_LAP_M)
+            if (r->zebra_cross_count >= TRACK_ZEBRA_FINISH_COUNT)
             {
-                r->lap = 2U;
-                r->lap2_start_m = r->distance;
-            }
-            else if (r->lap >= 2U &&
-                     (r->distance - r->lap2_start_m) >= TRACK_ZEBRA_LAP2_RATIO * TRACK_LAP_M)
-            {
-                /* 第 3 次完全过线且距第二圈起点足够：终点候选成立，立即停车。 */
+                /* 第 3 次车尾越过斑马线最前端：正式完赛，立即停车。 */
                 r->phase = TRACK_SEGMENT_FINISHED;
                 r->bypass_stage = TRACK_BYPASS_NONE;
                 r->obs_approach = TRACK_APPROACH_NONE;
                 reset_gyro_loop(r);
                 return stop;
+            }
+            if (r->lap < 2U && r->zebra_cross_count >= TRACK_ZEBRA_LAP2_COUNT)
+            {
+                /* 第 2 次车尾越过斑马线最前端：正式切入第二圈并开始使用第二圈速度与预瞄。 */
+                r->lap = 2U;
+                r->lap2_start_m = r->distance;
             }
 #endif
         }
@@ -556,22 +561,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         r->est_lateral_m = limit(r->est_lateral_m + ds * sinf(0.5f * (prev_hdg + r->est_heading_rad)), 1.0f);
     }
 
-    /* 圈次里程兜底：斑马线事件丢失时仍能进第二圈/完赛。
-     * TRACK_LAP2_FALLBACK_M 已包含起步点到斑马线的偏移 d0，并比事件晚约 1 m，
-     * 避免兜底先于事件触发而提前停车。 */
-    if (r->lap < 2U && r->distance >= TRACK_LAP2_FALLBACK_M)
-    {
-        r->lap = 2U;
-        r->lap2_start_m = r->distance;
-    }
-    if (r->lap >= 2U && (r->distance - r->lap2_start_m) >= TRACK_LAP_M)
-    {
-        r->phase = TRACK_SEGMENT_FINISHED;
-        r->bypass_stage = TRACK_BYPASS_NONE;
-        r->obs_approach = TRACK_APPROACH_NONE;
-        reset_gyro_loop(r);
-        return stop;
-    }
+    /* 已彻底删除按里程判定第二圈与按里程判定完赛：仅以过斑马线次数（2 进二圈 / 3 完赛）为准。 */
 
     /* ---- 视觉观测解析：硬限幅直通，无曲率低通延迟 ---- */
     if (!r->have_step_time)
@@ -759,22 +749,55 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             if (r->zebra_frames < 0xFFU) r->zebra_frames++;
             if (r->zebra_frames >= TRACK_ZEBRA_CONFIRM_FRAMES)
             {
+                int cooldown_ok = (r->zebra_cross_count == 0U ||
+                                   (r->distance - r->zebra_cross_odom) >= TRACK_ZEBRA_CROSS_COOLDOWN_M);
                 r->zebra_active = 1U;
                 r->zebra_last_dist = r->distance;
                 r->zebra_last_active_ms = now;
-                /* 记录最后一次可靠远边距离；完全过线由函数开头的 5 ms 里程判定。
-                 * 旧版在这里直接改 lap 的逻辑已删除：圈数只由物理过线事件或里程兜底决定。 */
-                if (o->valid_mask & VISION_DISTANCE_VALID)
+                /* 首次确认即锁存车体到斑马线最前端（远边）的距离与世界里程坐标；
+                 * 仅在斑马线仍完整处于视野中距（0.32..1.35 m）时做温和融合精修，
+                 * 近距裁切（<0.32 m）或进入车底盲区后锁定目标里程不再覆盖，由 200Hz 编码器精准过线！ */
+                if (cooldown_ok)
                 {
-                    /* 距离是拍照时刻测的：把里程回退到同一时刻，避免把处理/传输
-                     * 延迟算成“车已经多走了几厘米”，否则过线事件会系统性偏晚。 */
-                    const float lag_s = ((float)o->processing_age_ms +
-                                         (float)(uint32_t)(now - o->received_ms) +
-                                         (float)r->nav.vision_lag_ms) * 0.001f;
-                    const float lag_m = fmaxf(0.0f, r->v_meas_mps) * lag_s;
-                    r->zebra_seen_odom = r->distance - lag_m;
-                    r->zebra_seen_far_m = o->distance_m;
-                    r->zebra_seen_valid = 1U;
+                    if (o->valid_mask & VISION_DISTANCE_VALID)
+                    {
+                        uint32_t rx_age_ms = 0U;
+                        if (o->received_ms != 0U)
+                        {
+                            uint32_t dt_rx = (uint32_t)(now - o->received_ms);
+                            if (dt_rx <= VIS_MAX_AGE_MS) rx_age_ms = dt_rx;
+                        }
+                        const float lag_s = fminf(0.250f,
+                            ((float)o->processing_age_ms +
+                             (float)rx_age_ms +
+                             (float)r->nav.vision_lag_ms) * 0.001f);
+                        const float lag_m = fmaxf(0.0f, r->v_meas_mps) * lag_s;
+                        const float obs_odom = r->distance - lag_m;
+                        const float new_far_odom = obs_odom + o->distance_m;
+                        if (!r->zebra_seen_valid)
+                        {
+                            r->zebra_seen_odom = obs_odom;
+                            r->zebra_seen_far_m = o->distance_m;
+                            r->zebra_seen_valid = 1U;
+                        }
+                        else if (o->distance_m >= TRACK_ZEBRA_REFINE_MIN_M &&
+                                 o->distance_m <= TRACK_ZEBRA_REFINE_MAX_M)
+                        {
+                            const float old_far_odom = r->zebra_seen_odom + r->zebra_seen_far_m;
+                            if (fabsf(new_far_odom - old_far_odom) <= 0.45f)
+                            {
+                                const float fused_far_odom = 0.65f * old_far_odom + 0.35f * new_far_odom;
+                                r->zebra_seen_odom = obs_odom;
+                                r->zebra_seen_far_m = fmaxf(0.0f, fused_far_odom - obs_odom);
+                            }
+                        }
+                    }
+                    else if (!r->zebra_seen_valid)
+                    {
+                        r->zebra_seen_odom = r->distance;
+                        r->zebra_seen_far_m = TRACK_ZEBRA_DEFAULT_FAR_M;
+                        r->zebra_seen_valid = 1U;
+                    }
                 }
             }
         }

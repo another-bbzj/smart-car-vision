@@ -3254,9 +3254,6 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
                                result.obstacles.primary.forwardDistanceMm < 1050.f)) {
         recV = std::min(recV, 1.50f);
     }
-    if (result.zebra.earlyDecel || result.zebra.confirmed) {
-        recV = std::min(recV, 1.05f);
-    }
     if (driftRecoveryActive || result.singleEdge) {
         recV = std::min(recV, 1.45f);
     }

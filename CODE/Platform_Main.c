@@ -104,6 +104,7 @@ static uint8_t status_valid;
 static uint8_t status_prev_state;
 static uint8_t status_prev_flags;
 static uint32_t status_prev_session;
+static uint8_t status_prev_lap;
 static uint8_t status_prev_active;
 static uint8_t status_prev_la[5];
 #endif
@@ -358,6 +359,7 @@ static void vision_status_tick(uint32_t now)
     changed = (uint8_t)(!status_valid || state != status_prev_state ||
                         flags != status_prev_flags ||
                         session != status_prev_session ||
+                        track.lap != status_prev_lap ||
                         active_flags != status_prev_active ||
                         memcmp(cur_la, status_prev_la, sizeof cur_la) != 0);
     if (!changed && (uint32_t)(now - status_last_ms) < VISION_STATUS_PERIOD_MS)
@@ -420,6 +422,7 @@ static void vision_status_tick(uint32_t now)
     status_prev_state = state;
     status_prev_flags = flags;
     status_prev_session = session;
+    status_prev_lap = track.lap;
     status_prev_active = active_flags;
     memcpy(status_prev_la, cur_la, sizeof cur_la);
     status_valid = 1U;

@@ -98,43 +98,48 @@
 #define TRACK_RED_REARM_DIST_M          1.20f    /* 红障 5 s 起步后防二次误触最小里程，米 */
 
 /* ---------------------------------------------------------------------------
- * 斑马线视觉信号减速与视觉计圈（已删除第二圈里程强制减速）
+ * 斑马线视觉信号确认与纯斑马线计圈/完赛（已彻底删除里程计圈、里程完赛与斑马线减速）
  * 说明：
  *   - 兼容 VISION_ELEMENT_ZEBRA (9) 与 VISION_ELEMENT_FINISH (7)；
  *   - 采用漏桶多帧防抖，压线干扰边线时不受 measured_road 限制；
- *   - 触发后按平滑斜坡降至目标低速，离开斑马线并走完保持距离/时间后平滑恢复；
- *   - 第一圈跑完 ≥65% 圈长后过斑马线可同步切入第二圈（替代纯里程漂移计圈）。
+ *   - 识别到斑马线全程绝不减速（TRACK_ZEBRA_SLOW_ENABLE = 0U）；
+ *   - 第 1/2/3 次过斑马线完全按“车尾越过斑马线最前端”触发（无里程门槛与里程兜底）。
  * ------------------------------------------------------------------------- */
 #define TRACK_ZEBRA_CONFIRM_FRAMES      2U       /* 斑马线确认帧数（漏桶计数） */
 #define TRACK_ZEBRA_CONFIRM_TIMEOUT_MS  400U     /* 斑马线确认窗口超时，毫秒 */
 #define TRACK_ZEBRA_MIN_CONF            0.40f    /* 斑马线最低置信度 */
-#define TRACK_ZEBRA_TRIGGER_DIST_M      1.80f    /* 有距离位时的最大接受距离，米（视觉发远边，比近边远一个带宽） */
-#define TRACK_ZEBRA_SPEED_RATIO         0.50f    /* 旧斑马线减速倍率；仅 TRACK_ZEBRA_SLOW_ENABLE=1 时使用 */
-#define TRACK_ZEBRA_MIN_SPEED_MPS       0.28f    /* 旧斑马线减速保底线速度，m/s */
-#define TRACK_ZEBRA_MAX_SPEED_MPS       0.45f    /* 旧斑马线减速上限线速度，m/s */
-#define TRACK_ZEBRA_DECEL_MPS2          5.0f     /* 旧斑马线平滑刹车减速度下限，m/s² */
-#define TRACK_ZEBRA_HOLD_DIST_M         1.20f    /* 旧斑马线低速保持里程，米 */
-#define TRACK_ZEBRA_HOLD_MS             3500U    /* 旧斑马线低速保持时间上限，毫秒 */
-#define TRACK_ZEBRA_LAP_MIN_M           (0.65f * TRACK_LAP_M) /* 旧视觉计圈最小里程，保留兼容 */
-#define TRACK_ZEBRA_LATCH_LAP2          0U       /* 旧宏，保留兼容 */
-#define TRACK_ZEBRA_SLOW_ENABLE         0U       /* 1=保留旧的斑马线减速；0=斑马线只计圈，不改变速度 */
+#define TRACK_ZEBRA_TRIGGER_DIST_M      2.20f    /* 有距离位时的最大接受距离，米（视觉发远边，即斑马线最前端） */
+#define TRACK_ZEBRA_DEFAULT_FAR_M       0.65f    /* 无距离位时的斑马线最前端默认距离兜底，米 */
+#define TRACK_ZEBRA_REFINE_MIN_M        0.32f    /* 中距精修下限：近于该值说明斑马线已贴近下沿裁切，锁定首次测距不覆盖 */
+#define TRACK_ZEBRA_REFINE_MAX_M        1.35f    /* 中距精修上限：处于标定最准区间时可平滑融合微调 */
+#define TRACK_ZEBRA_SPEED_RATIO         0.50f    /* 保留兼容宏（斑马线全程不减速） */
+#define TRACK_ZEBRA_MIN_SPEED_MPS       0.28f    /* 保留兼容宏 */
+#define TRACK_ZEBRA_MAX_SPEED_MPS       0.45f    /* 保留兼容宏 */
+#define TRACK_ZEBRA_DECEL_MPS2          5.0f     /* 红障接近减速斜率下限，m/s² */
+#define TRACK_ZEBRA_HOLD_DIST_M         1.20f    /* 斑马线防断路误触发保护里程，米 */
+#define TRACK_ZEBRA_HOLD_MS             3500U    /* 斑马线防断路误触发保护时间，毫秒 */
+#define TRACK_ZEBRA_LAP_MIN_M           (0.65f * TRACK_LAP_M) /* 保留兼容宏，不再参与里程计圈 */
+#define TRACK_ZEBRA_LATCH_LAP2          0U       /* 保留兼容宏 */
+#define TRACK_ZEBRA_SLOW_ENABLE         0U       /* 固定 0：识别到斑马线绝不减速 */
 
 /* ---------------------------------------------------------------------------
- * 车体完全越过斑马线：F407 用 5 ms 编码器里程判定，视觉只提供远边距离。
- *   最后一次可靠看到远边时记下 (seen_odom, seen_far)；
- *   当 distance - seen_odom >= seen_far + 车尾 + 余量 时算车尾越过远边。
- * 第 2 次过线进第二圈，第 3 次过线进入终点候选；里程兜底包含起步点偏移。
+ * 纯斑马线计圈与完赛判定（已彻底删除里程计圈与里程完赛！）：
+ *   1) 摄像头刚识别并确认斑马线时，立即记录车体参考点到“斑马线最前端（远边）”
+ *      的距离（扣除视觉延迟回退到拍照时刻里程），并锁存目标过线里程：
+ *        target_odom = zebra_far_edge_odom + TRACK_ZEBRA_REAR_M + TRACK_ZEBRA_CROSS_MARGIN_M
+ *   2) 识别到斑马线期间全程不减速；
+ *   3) 第 1 次车尾过斑马线最前端（起跑线）：保持第 1 圈速度与预瞄；
+ *   4) 第 2 次车尾过斑马线最前端：该拍立即切入第 2 圈，启用第 2 圈速度与预瞄；
+ *   5) 第 3 次车尾过斑马线最前端：该拍立即判定完赛（TRACK_SEGMENT_FINISHED）停车。
  * ------------------------------------------------------------------------- */
-#define TRACK_ZEBRA_REAR_M              0.20f    /* 参考点到车尾最外沿，米（现场标定） */
-#define TRACK_ZEBRA_CROSS_MARGIN_M      0.05f    /* 完全过线余量，米 */
-#define TRACK_ZEBRA_CROSS_COOLDOWN_M    5.0f     /* 两次过线最小里程间隔，米，防同一斑马线重复触发 */
-#define TRACK_ZEBRA_LAP2_RATIO          0.75f    /* 第二/第三圈事件的最小圈长比例（41.3 m，兼顾弯道内切与里程误差且防误触） */
-#define TRACK_LAP_EVENT_ENABLE          1U       /* 1=启用完全过线事件；0=只记录不改变圈数/终点（dry-run） */
-/* 起步点到起跑斑马线的距离，米。车停在斑马线后方 d0 米时填 d0；现场用卷尺量。 */
-#define TRACK_START_LINE_OFFSET_M       0.0f
-/* 里程兜底：事件丢失时，第二圈在 L+d0+1m 切换；终点在第二圈基准 + L 停止。
- * 比事件晚约 1 m，保证不会因为兜底先触发而提前停车。 */
-#define TRACK_LAP2_FALLBACK_M          (TRACK_LAP_M + TRACK_START_LINE_OFFSET_M + 1.0f)
+#define TRACK_ZEBRA_REAR_M              0.20f    /* 参考点到车尾最外沿，米（现场用卷尺标定） */
+#define TRACK_ZEBRA_CROSS_MARGIN_M      0.05f    /* 车尾越过斑马线最前端余量，米 */
+#define TRACK_ZEBRA_CROSS_COOLDOWN_M    3.0f     /* 两次斑马线过线最小冷却里程，米（仅防同一条斑马线重复计数） */
+#define TRACK_ZEBRA_LAP2_COUNT          2U       /* 第 2 次过斑马线最前端切入第 2 圈 */
+#define TRACK_ZEBRA_FINISH_COUNT        3U       /* 第 3 次过斑马线最前端判定完赛停车 */
+#define TRACK_LAP_EVENT_ENABLE          1U       /* 1=启用斑马线完全过线计圈与完赛 */
+#define TRACK_START_LINE_OFFSET_M       0.0f     /* 保留兼容宏 */
+#define TRACK_LAP2_FALLBACK_M           (TRACK_LAP_M + TRACK_START_LINE_OFFSET_M + 1.0f) /* 保留兼容宏，已停用里程兜底 */
 
 /* ---------------------------------------------------------------------------
  * 第二圈数独区预降速：视觉在 Tag 可见时发 element=8 + 距离。

@@ -352,10 +352,19 @@ static void two_laps(void)
         if (ticks % 8 == 0)
         {
             ++o.sequence;
+            o.received_ms = ticks * 5U;
             o.confidence = 0.9f;
             o.element = VISION_ELEMENT_NONE;
             o.valid_mask = VISION_CURVATURE_VALID;
             o.curvature_inv_m = 0;
+            /* 3 次斑马线（起跑线 0.8 m / 第一圈末 55.86 m / 第二圈末 110.92 m）：
+             * 仅由第 2 次车尾过线进第二圈、第 3 次车尾过线完赛停车（不再用里程判定）。 */
+            if (position >= 0.05f && position < 0.75f)
+            {
+                o.element = VISION_ELEMENT_FINISH;
+                o.distance_m = 0.80f - position;
+                o.valid_mask |= VISION_DISTANCE_VALID;
+            }
             if (position >= 5 && position < 6.60f) { o.valid_mask = 0; o.element = VISION_ELEMENT_GAP; }
             if (position >= 12 && position < 12.6f)
             {
@@ -379,7 +388,7 @@ static void two_laps(void)
         dl = wheels.rpm[0] * 0.005f * 6.2831853f * TRACK_RADIUS_M / 60.0f;
         dr = wheels.rpm[1] * 0.005f * 6.2831853f * TRACK_RADIUS_M / 60.0f;
     }
-    assert(r.phase == TRACK_SEGMENT_FINISHED && gaps == 2 && bypasses == 2 && stops == 1);
+    assert(r.phase == TRACK_SEGMENT_FINISHED && r.zebra_cross_count == 3U && gaps == 2 && bypasses == 2 && stops == 1);
     assert(clearance > 0.12f && wheels.rpm[0] == 0 && wheels.rpm[1] == 0 && wheels.turn_pwm == 0);
 }
 
@@ -940,13 +949,13 @@ static void hairpin_transition_no_counter_steer(void)
     assert(r.est_pose_valid == 1U && r.omega_ref > 1.5f && cmd.turn_pwm > 500.0f);
 }
 
-/* 第二圈不再因里程达到 TRACK_LAP_M 自动减速；Track_StartAtLap 支持直接第二圈起步。 */
+/* 彻底删除里程计圈与里程完赛：哪怕跑满 200 m 不见斑马线也绝不切第二圈、绝不完赛停车。 */
 static void lap2_no_odometer_slowdown(void)
 {
     TrackState r;
     CarVisionObservation o = {0};
     unsigned i;
-    float v_lap1, v_lap2;
+    float v_lap1;
 
     Track_StartWithRpm(&r, 300.0f);
     o.valid_mask = VISION_CURVATURE_VALID;
@@ -958,87 +967,150 @@ static void lap2_no_odometer_slowdown(void)
     v_lap1 = r.speed_cmd;
     assert(r.lap == 1U && v_lap1 > 1.00f);
 
-    /* 里程超过单圈 TRACK_LAP_M 进入第 2 圈，但巡航速度保持与第 1 圈一致，绝不因里程打折。 */
-    r.distance = TRACK_LAP_M + 1.0f;
+    /* 累计里程超过 3.6 圈（200 m）未见斑马线：仍停在第 1 圈、绝不误完赛停车。 */
+    r.distance = 200.0f;
     for (i = 0U; i < 20U; ++i)
     {
         ++o.sequence;
         (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 5U + i * 5U);
     }
-    v_lap2 = r.speed_cmd;
-    assert(r.lap == 2U);
-    assert(fabsf(v_lap2 - v_lap1) < 0.01f);
+    assert(r.lap == 1U && r.phase == TRACK_SEGMENT_TRACK);
+    assert(fabsf(r.speed_cmd - v_lap1) < 0.01f);
 
-    /* Track_StartAtLap 直接第 2 圈起步：全速巡航且立即可响应第二圈红障。 */
+    /* Track_StartAtLap 直接第 2 圈起步：即使跑满 200 m 同样不按里程完赛，仍全速巡航。 */
     Track_StartAtLap(&r, 300.0f, 2U);
+    r.distance = 200.0f;
     ++o.sequence;
     (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 0U);
-    assert(r.lap == 2U && fabsf(r.speed_cmd - v_lap1) < 0.01f);
+    assert(r.lap == 2U && r.phase == TRACK_SEGMENT_TRACK && fabsf(r.speed_cmd - v_lap1) < 0.01f);
 }
 
-/* 斑马线信号（element=9 或兼容 element=7）平滑减速、压线抑制断路误判、离区恢复及视觉计圈。 */
+/* 纯斑马线计圈与完赛：首次确认锁存最前端距离、全程不减速、过第 2 条车尾切二圈速、过第 3 条车尾完赛停车。 */
 static void zebra_signal_deceleration_and_lap_count(void)
 {
     TrackState r;
     CarVisionObservation o = {0};
-    float v_normal;
+    TrackDrive cmd;
+    float v_lap1;
+    unsigned i;
 
-    Track_StartWithRpm(&r, 300.0f);
+    Track_StartWithRpm(&r, 340.0f);
+    Track_SetLapRpms(&r, 340.0f, 220.0f);
     o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
     o.confidence = 0.9f;
     o.element = VISION_ELEMENT_NONE;
     o.curvature_inv_m = 0.0f;
     o.distance_m = 0.0f;
     o.sequence = 1U;
-    (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 0U);
-    v_normal = r.speed_cmd;
-    assert(v_normal > 1.00f && !r.zebra_active);
+    cmd = Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 0U);
+    v_lap1 = r.speed_cmd;
+    assert(v_lap1 > 1.10f && !r.zebra_active && fabsf(cmd.target_rpm - 340.0f) < 1.5f);
 
-    /* 仅 1 帧斑马线信号不确认。 */
+    /* 第 1 条斑马线（起跑线）：仅 1 帧不确认。 */
     o.element = VISION_ELEMENT_FINISH;
     o.distance_m = 0.50f;
+    o.received_ms = 40U;
     ++o.sequence;
     (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 40U);
     assert(r.zebra_frames == 1U && !r.zebra_active);
 
-    /* 第 2 帧确认：斑马线只置 active，不改变速度（TRACK_ZEBRA_SLOW_ENABLE=0）。 */
+    /* 第 2 帧确认：锁存到斑马线最前端距离 0.50 m，绝不减速。 */
+    o.received_ms = 80U;
     ++o.sequence;
-    (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 80U);
+    cmd = Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 80U);
     assert(r.zebra_active == 1U);
-    assert(fabsf(r.speed_cmd - v_normal) < 0.02f);
+    assert(fabsf(cmd.target_rpm - 340.0f) < 1.5f);
     assert(r.zebra_seen_valid == 1U && fabsf(r.zebra_seen_far_m - 0.50f) < 1e-4f);
+
+    /* 近距画面裁切误报（<0.32 m）绝不覆盖已锁存的最前端坐标。 */
+    o.distance_m = 0.12f;
+    o.received_ms = 100U;
+    ++o.sequence;
+    (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 100U);
+    assert(fabsf(r.zebra_seen_far_m - 0.50f) < 1e-4f);
 
     /* 斑马线期间短暂误报 GAP 绝不误切入断路盲走。 */
     r.straight_m = 0.50f;
-    o.valid_mask = VISION_CURVATURE_VALID; /* GAP 帧没有距离位 */
+    o.valid_mask = VISION_CURVATURE_VALID;
     o.element = VISION_ELEMENT_GAP;
+    o.received_ms = 120U;
     ++o.sequence;
     (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, 120U);
     assert(r.phase == TRACK_SEGMENT_TRACK);
 
-    /* 车尾越过远边：0.50 + 车尾 0.20 + 余量 0.05 = 0.75 m，再走 0.80 m 记一次过线。 */
+    /* 车尾越过第 1 条斑马线最前端（0.50 + 车尾 0.20 + 余量 0.05 = 0.75 m）：过线计数=1，保持第 1 圈与 340 rpm。 */
     r.distance += 0.80f;
     o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
     o.element = VISION_ELEMENT_NONE;
+    o.received_ms = 160U;
     ++o.sequence;
-    (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, 160U);
-    assert(r.zebra_cross_count == 1U && r.lap == 1U);
+    cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, 160U);
+    assert(r.zebra_cross_count == 1U && r.lap == 1U && fabsf(cmd.target_rpm - 340.0f) < 1.5f);
 
-    /* 第二圈：里程到 0.9 圈后，再次远边观测 + 越过，lap 切 2。 */
-    r.distance = TRACK_ZEBRA_LAP2_RATIO * TRACK_LAP_M + 0.50f;
+    /* 第 2 条斑马线（任意短跑道 10 m 处，不受 41.3 m 里程门槛限制）：
+     * 刚识别时锁存最前端距离 0.80 m；车尾未过最前端前必须保持第 1 圈 340 rpm 且绝不减速！ */
+    r.distance = 10.0f;
     o.element = VISION_ELEMENT_FINISH;
-    o.distance_m = 0.60f;
+    o.distance_m = 0.80f;
+    o.received_ms = 600U;
     ++o.sequence;
-    (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 200U);
+    (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 600U);
+    o.received_ms = 640U;
     ++o.sequence;
-    (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 240U);
-    assert(r.zebra_seen_valid == 1U);
+    cmd = Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 640U);
+    assert(r.zebra_seen_valid == 1U && r.lap == 1U && fabsf(cmd.target_rpm - 340.0f) < 1.5f);
+
+    /* 走了 0.90 m（< 0.80 + 0.25 = 1.05 m，车尾还没完全越过最前端）：仍保持第 1 圈 340 rpm，绝不提前切速。 */
     r.distance += 0.90f;
     o.element = VISION_ELEMENT_NONE;
+    o.received_ms = 700U;
     ++o.sequence;
-    (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, 280U);
-    assert(r.zebra_cross_count == 2U && r.lap == 2U);
+    cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, 700U);
+    assert(r.zebra_cross_count == 1U && r.lap == 1U && fabsf(cmd.target_rpm - 340.0f) < 1.5f);
+
+    /* 再走 0.20 m（累计 1.10 m >= 1.05 m，车尾完全越过第 2 条斑马线最前端）：立即切第 2 圈并平滑切入 220 rpm！ */
+    r.distance += 0.20f;
+    o.received_ms = 720U;
+    ++o.sequence;
+    cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, 720U);
+    assert(r.zebra_cross_count == 2U && r.lap == 2U && r.phase == TRACK_SEGMENT_TRACK);
     assert(fabsf(r.lap2_start_m - r.distance) < 1e-3f);
+    for (i = 0U; i < 120U; ++i)
+    {
+        o.received_ms = 725U + i * 5U;
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, 0.0f, 1, 0, 725U + i * 5U);
+    }
+    assert(r.lap == 2U && fabsf(cmd.target_rpm - 220.0f) < 1.5f);
+
+    /* 第 3 条斑马线（任意短跑道 20 m 处）：刚识别到即锁存最前端距离 0.70 m；
+     * 车尾未过前保持 220 rpm 不减速；车尾刚过最前端（>= 0.70 + 0.25 = 0.95 m）立刻完赛停车！ */
+    r.distance = 20.0f;
+    o.element = VISION_ELEMENT_ZEBRA;
+    o.distance_m = 0.70f;
+    o.received_ms = 1800U;
+    ++o.sequence;
+    (void)Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, 0.0f, 1, 0, 1800U);
+    o.received_ms = 1840U;
+    ++o.sequence;
+    cmd = Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, 0.0f, 1, 0, 1840U);
+    assert(r.zebra_seen_valid == 1U && r.phase == TRACK_SEGMENT_TRACK && fabsf(cmd.target_rpm - 220.0f) < 1.5f);
+
+    /* 走 0.85 m（车尾尚未越过最前端）：仍继续跑 220 rpm，不提前停在斑马线上。 */
+    r.distance += 0.85f;
+    o.element = VISION_ELEMENT_NONE;
+    o.received_ms = 1900U;
+    ++o.sequence;
+    cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, 1900U);
+    assert(r.phase == TRACK_SEGMENT_TRACK && r.zebra_cross_count == 2U && fabsf(cmd.target_rpm - 220.0f) < 1.5f);
+
+    /* 再走 0.15 m（累计 1.00 m >= 0.95 m，车尾完全越过第 3 条斑马线最前端）：立即完赛停车！ */
+    r.distance += 0.15f;
+    o.received_ms = 1920U;
+    ++o.sequence;
+    cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, 1920U);
+    assert(r.zebra_cross_count == 3U && r.phase == TRACK_SEGMENT_FINISHED);
+    assert(cmd.target_rpm == 0.0f && cmd.turn_pwm == 0.0f && cmd.rpm[0] == 0.0f && cmd.rpm[1] == 0.0f);
 }
 
 /* 黄/红路障精确识别：无距离位/单边遮挡识别、预减速、三段式绕障与视觉接管、红障多帧防抖与防重触发锁。 */
