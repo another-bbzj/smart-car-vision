@@ -879,17 +879,12 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                  (!r->have_curve || fabsf(r->last_curve) < TRACK_BYPASS_MAX_ENTRY_CURVE) &&
                  (!gyro_ok || !isfinite(gyro) || fabsf(gyro) < TRACK_BYPASS_MAX_ENTRY_GYRO))
         {
-            float obs_d = fmaxf(0.08f, r->yellow_dist_m);
-            float road_hdg = r->est_pose_valid ? limit(r->est_heading_rad, 0.45f) : 0.0f;
-            float road_lat = r->est_pose_valid ? limit(r->est_lateral_m, 0.15f) : 0.0f;
-            /* 若黄障紧接弯道出口（如 H21 90° 左弯后 30cm 即黄障），用前向弯道曲率积分把陀螺零位
-             * 从“弯尾切向”直接旋正到“黄障直道轴线”，并同步换算弯尾相对直道中线的真实初始横偏！ */
-            float bend_ahead = r->track_curve_valid
-                             ? limit(0.82f * r->curve_track * fminf(obs_d, 0.45f), 0.85f)
-                             : 0.0f;
+            float obs_d = fmaxf(0.25f, fminf(r->yellow_dist_m, 0.80f));
+            /* 严格使用入障瞬间的纯陀螺直道航向与零横向偏移（彻底删除 bend_ahead，
+             * 杜绝残留弯道曲率把陀螺基准歪向左 40° 导致直碾黄盘后再猛左拐冲进环岛！）。 */
             enter(r, TRACK_SEGMENT_BYPASS, now);
-            r->entry_yaw = r->yaw - road_hdg + bend_ahead;
-            r->offset = limit(road_lat + 0.50f * obs_d * sinf(bend_ahead), 0.22f);
+            r->entry_yaw = r->yaw;
+            r->offset = 0.0f;
             r->obstacle_m = obs_d;
             r->goal_m = obs_d + TRACK_BYPASS_AFTER_M;
             r->bypass_stage = TRACK_BYPASS_OUT;
@@ -1066,29 +1061,30 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
 
             if (r->bypass_stage == TRACK_BYPASS_OUT)
             {
-                /* 阶段 1：固定外切偏航角（右绕 -50°），逼近目标偏移 -0.27 m 时线性收平。 */
+                /* 阶段 1：纯固定外切偏航角（右绕 -30°，近距自动加大至 -37°），逼近目标偏移 -0.25 m 平滑收平。 */
                 float lat_err = peak_y - r->offset;
-                theta_des = limit(5.0f * lat_err, TRACK_BYPASS_OUT_ANGLE_RAD);
+                float out_ang = (r->obstacle_m < 0.48f) ? 0.65f : TRACK_BYPASS_OUT_ANGLE_RAD;
+                theta_des = limit(4.5f * lat_err, out_ang);
             }
             else if (r->bypass_stage == TRACK_BYPASS_PASS)
             {
-                /* 阶段 2：陀螺航向锁 0° 平行越障清尾，绝不看视觉。 */
+                /* 阶段 2：陀螺航向锁 0° 平行越障清尾，完全无视镜头中任何邻道/十字。 */
                 float lat_err = peak_y - r->offset;
-                theta_des = limit(2.8f * lat_err, 0.25f);
+                theta_des = limit(2.2f * lat_err, 0.18f);
             }
             else
             {
-                /* 阶段 3：固定回切偏航角（向左 +24°）精准回到原赛道中线与原航向。 */
+                /* 阶段 3：固定回切偏航角（向左 +25°）回到原中线 offset=0；一旦归零立刻压平 0°，绝不左冲过头！ */
                 float lat_err = 0.0f - r->offset;
-                theta_des = limit(3.4f * lat_err, TRACK_BYPASS_RET_ANGLE_RAD);
+                theta_des = limit(3.2f * lat_err, TRACK_BYPASS_RET_ANGLE_RAD);
 
                 if (new_frame)
                 {
                     int vis_near = (!o || !(o->valid_mask & VISION_LATERAL_VALID))
-                                 ? (fabsf(r->offset) < 0.075f)
-                                 : (fabsf(o->lateral_m) < 0.09f);
-                    if (along >= s_pass + 0.14f &&
-                        fabsf(r->offset) < 0.08f && fabsf(heading) < 0.22f &&
+                                 ? (fabsf(r->offset) < 0.055f)
+                                 : (fabsf(o->lateral_m) < 0.075f);
+                    if (along >= s_pass + 0.16f &&
+                        fabsf(r->offset) < 0.06f && fabsf(heading) < 0.16f &&
                         measured_road && o && o->element != VISION_ELEMENT_YELLOW && vis_near)
                     {
                         if (r->clear_frames < 0xFFU) r->clear_frames++;
@@ -1099,9 +1095,9 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                     }
                 }
 
-                if ((r->goal_m <= 0.04f && fabsf(r->offset) < 0.07f && fabsf(heading) < 0.20f) ||
-                    (r->clear_frames >= 3U && fabsf(r->offset) < 0.08f) ||
-                    (r->goal_m <= -0.15f))
+                if ((r->goal_m <= 0.04f && fabsf(r->offset) < 0.05f && fabsf(heading) < 0.16f) ||
+                    (r->clear_frames >= 3U && fabsf(r->offset) < 0.06f) ||
+                    (r->goal_m <= -0.12f))
                 {
                     rejoin = 1;
                 }

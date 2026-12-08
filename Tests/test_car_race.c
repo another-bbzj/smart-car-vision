@@ -1065,11 +1065,12 @@ static void precise_yellow_and_red_obstacles(void)
     assert(r.phase == TRACK_SEGMENT_BYPASS && r.bypass_stage == TRACK_BYPASS_OUT);
     assert(fabsf(r.obstacle_m - TRACK_YELLOW_DEFAULT_DIST_M) < 1e-4f);
 
-    /* 2. 黄障接近压稳速度 + 200Hz 陀螺固定角度三段右绕（OUT -> PASS -> RETURN 精准回到中线且绝不锁故障）。 */
+    /* 2. 黄障不降速 + 纯陀螺固定角度三段右绕（即使入障前残留正赛道曲率也绝不左甩，OUT->PASS->RETURN 精准回中）。 */
     Track_StartWithRpm(&r, 300.0f);
-    o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID | VISION_TRACK_CURVATURE_VALID;
     o.confidence = 0.85f;
     o.element = VISION_ELEMENT_YELLOW;
+    o.track_curvature_inv_m = 2.2f; /* 模拟刚出 90° 左弯残留的赛道曲率，验证绝不扭歪 entry_yaw 导致左甩！ */
     o.distance_m = 1.10f;
     o.sequence = 1U;
     (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 0U);
@@ -1080,10 +1081,11 @@ static void precise_yellow_and_red_obstacles(void)
         (void)Track_Step(&r, (i % 8U == 0U) ? &o : NULL, 0.004f, 0.004f, 0.005f, 0.0f, 1, 0, 5U + i * 5U);
     }
     assert(r.phase == TRACK_SEGMENT_TRACK && r.obs_approach == TRACK_APPROACH_YELLOW);
-    assert(r.speed_cmd <= TRACK_YELLOW_APPROACH_SPEED_MPS + 0.05f);
+    /* 不降速：接近黄障保持全速 300 rpm 巡航。 */
+    assert(r.speed_cmd >= TRACK_RPM_TO_MPS(300.0f) - 0.05f);
 
-    /* 逼近至 0.55 m 连续 2 帧触发固定角度右绕，验证经历 OUT -> PASS -> RETURN、向右偏移 >=0.18 m 并回到中线。 */
-    o.distance_m = 0.55f;
+    /* 逼近至 0.65 m 连续 2 帧触发纯陀螺右绕，验证全程保持 300 rpm 不降速、向右偏移 >=0.22 m、绝不左甩且精准回中。 */
+    o.distance_m = 0.65f;
     for (i = 0U; i < 2U; ++i)
     {
         ++o.sequence;
@@ -1092,7 +1094,7 @@ static void precise_yellow_and_red_obstacles(void)
     assert(r.phase == TRACK_SEGMENT_BYPASS && r.bypass_stage == TRACK_BYPASS_OUT);
     {
         int saw_pass = 0, saw_return = 0;
-        float dl = 0.0f, dr = 0.0f, min_signed_offset = 0.0f;
+        float dl = 0.0f, dr = 0.0f, min_signed_offset = 0.0f, max_left_offset = 0.0f;
         o.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID;
         o.element = VISION_ELEMENT_NONE;
         o.lateral_m = 0.02f;
@@ -1101,15 +1103,17 @@ static void precise_yellow_and_red_obstacles(void)
             const CarVisionObservation *frame = NULL;
             if (i % 8U == 0U) { ++o.sequence; frame = &o; }
             cmd = Track_Step(&r, frame, dl, dr, 0.005f, 0.0f, 0, 0, 360U + i * 5U);
+            assert(cmd.target_rpm >= 295.0f); /* 绕障全程不降速 */
             if (r.bypass_stage == TRACK_BYPASS_PASS) saw_pass = 1;
             if (r.bypass_stage == TRACK_BYPASS_RETURN) saw_return = 1;
             if (r.offset < min_signed_offset) min_signed_offset = r.offset;
+            if (r.offset > max_left_offset) max_left_offset = r.offset;
             dl = cmd.rpm[0] * 0.005f * 6.2831853f * TRACK_RADIUS_M / 60.0f;
             dr = cmd.rpm[1] * 0.005f * 6.2831853f * TRACK_RADIUS_M / 60.0f;
         }
-        /* 右绕验证：r.offset 为负（右偏 >= 0.18 m），全程完成 OUT->PASS->RETURN 且未触发故障。 */
+        /* 右绕验证：右偏 >= 0.22 m、绝不向左甩出 (> +0.03 m)、全程完成 OUT->PASS->RETURN 且无故障。 */
         assert(r.phase == TRACK_SEGMENT_TRACK && saw_pass && saw_return &&
-               min_signed_offset <= -0.18f);
+               min_signed_offset <= -0.22f && max_left_offset <= 0.03f);
     }
 
     /* 3. 红障规则：第 1 圈严格忽略；第 2 圈拒单帧误检 -> 预减速 -> 停 5 s -> 冷却防二次重触发。 */
