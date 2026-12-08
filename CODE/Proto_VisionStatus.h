@@ -25,15 +25,21 @@
 
 #include "Proto_Vision.h"
 
-/* STATUS v3（当前发送）：在 v2 之后追加 lap / tile_mask / odom_mm。
- * 载荷从偏移 8 开始，v3 载荷 34 B（8..41），CRC 在 42..43，整帧 44 B。
- * v2 常量保留，供旧黄金向量和台架对照。 */
-#define VISION_STATUS_FRAME_SIZE        44U   /* STATUS v3 整帧长度，字节 */
-#define VISION_STATUS_PAYLOAD_SIZE      34U   /* STATUS v3 负载长度，字节 */
+/* STATUS v4（当前发送）：在 v3 之后追加分圈/环岛/数独预瞄点与活跃状态标志。
+ * 载荷从偏移 8 开始，v4 载荷 40 B（8..47），CRC 在 48..49，整帧 50 B。
+ * v2/v3 常量保留，供旧黄金向量和台架对照。 */
+#define VISION_STATUS_FRAME_SIZE        50U   /* STATUS v4 整帧长度，字节 */
+#define VISION_STATUS_PAYLOAD_SIZE      40U   /* STATUS v4 负载长度，字节 */
+#define VISION_STATUS_V3_FRAME_SIZE     44U   /* STATUS v3 整帧长度，字节 */
+#define VISION_STATUS_V3_PAYLOAD_SIZE   34U   /* STATUS v3 负载长度，字节 */
 #define VISION_STATUS_V2_FRAME_SIZE     38U   /* STATUS v2 整帧长度，字节 */
 #define VISION_STATUS_V2_PAYLOAD_SIZE   28U   /* STATUS v2 负载长度，字节 */
 #define VISION_STATUS_PERIOD_MS         100U  /* 周期发送间隔，毫秒 */
 #define VISION_STATUS_MIN_GAP_MS        20U   /* 变化立即发送的最小间隔，毫秒 */
+
+/* v4 active_flags 位定义（偏移 47），与图像端逐位一致。 */
+#define VISION_STATUS_ACTIVE_SUDOKU     (1U << 0) /* F407 处于第二圈数独区限速状态 */
+#define VISION_STATUS_ACTIVE_RING       (1U << 1) /* F407 处于环岛状态 */
 
 /* flags 位定义，与图像端逐位一致。 */
 #define VISION_STATUS_FLAG_ALLOW_HELLO      (1U << 0)
@@ -62,6 +68,13 @@ typedef struct
     uint8_t lap;              /* 当前圈数：1/2；0 表示尚未起步 */
     uint8_t tile_mask;        /* bit0..3：左上/右上/左下/右下数独块已收到 */
     int32_t odom_mm;          /* 编码器累计前进里程，mm，前进为正 */
+    /* v4 追加字段：第一/二圈普通预瞄、环岛预瞄、数独预瞄（鸟瞰 px）与活跃区位图。 */
+    uint8_t lap1_lookahead_px;      /* 第一圈普通赛道预瞄点，px (0=使用上位机默认) */
+    uint8_t lap1_ring_lookahead_px; /* 第一圈环岛预瞄点，px */
+    uint8_t lap2_lookahead_px;      /* 第二圈普通赛道预瞄点，px */
+    uint8_t lap2_ring_lookahead_px; /* 第二圈环岛预瞄点，px */
+    uint8_t sudoku_lookahead_px;    /* 数独区预瞄点，px */
+    uint8_t active_flags;           /* VISION_STATUS_ACTIVE_* */
     uint16_t seq;             /* 每帧递增，允许回绕 */
 } VisionStatus;
 

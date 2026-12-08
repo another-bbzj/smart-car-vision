@@ -95,10 +95,25 @@ int main() {
             0x00,0x00,0x00,0x01,0x00,0x14,0x12,0x34,0x56,0x78,0x04,0xd2,
             0x02,0x05,0x00,0x00,0xd4,0x31,0xd1,0x7d
         };
-        check(decodeStatus(statusV3.data(), statusV3.size(), s) && s.hasV3 && s.hasSpeed &&
+        check(decodeStatus(statusV3.data(), statusV3.size(), s) && s.hasV3 && s.hasSpeed && !s.hasV4 &&
               s.lap == 2 && s.tileMask == 5 && s.odomMm == 54321 && s.speedMmps == 1234,
               "STATUS v3 (44 bytes) carries lap/tile_mask/odom");
         check(decodeStatus(statusV3.data(), 43, s) == false, "v3 frame truncated to 43 bytes is rejected");
+        // STATUS v4：50 字节、version=4、载荷 40；一/二圈普通预瞄、环岛预瞄、数独预瞄与活跃区位图在 42..47。
+        const std::array<std::uint8_t, 50> statusV4 = {
+            0x5A,0xA5,0x04,0x01,0x00,0x28,0x00,0x01,0x01,0x00,0x20,0x03,
+            0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x07,
+            0x00,0x00,0x00,0x00,0xFF,0xFF,0x00,0x00,0x00,0x10,0xFF,0x06,
+            0x02,0x05,0x00,0x00,0xD4,0x31,0x87,0x5F,0x73,0x55,0x5A,0x01,
+            0x44,0x89
+        };
+        check(decodeStatus(statusV4.data(), statusV4.size(), s) && s.hasV4 && s.hasV3 && s.hasSpeed &&
+              s.lap == 2 && s.tileMask == 5 && s.odomMm == 54321 && s.speedMmps == -250 &&
+              s.lap1LookaheadPx == 135 && s.lap1RingLookaheadPx == 95 &&
+              s.lap2LookaheadPx == 115 && s.lap2RingLookaheadPx == 85 &&
+              s.sudokuLookaheadPx == 90 && s.activeFlags == ActiveSudokuZone,
+              "STATUS v4 (50 bytes) carries lap1/lap2/ring/sudoku lookaheads and active flags");
+        check(decodeStatus(statusV4.data(), 49, s) == false, "v4 frame truncated to 49 bytes is rejected");
         for (bool streaming : {false, true}) {
             const auto camera = encodeCameraStatus(0x11223344, streaming);
             check(camera.size() == 17 && camera[0] == 0xa5 && camera[1] == 0x5a && camera[2] == 1 &&

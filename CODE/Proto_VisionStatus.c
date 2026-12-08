@@ -72,7 +72,7 @@ uint16_t VisionStatus_Encode(const VisionStatus *s, uint8_t out[VISION_STATUS_FR
 
     out[0] = 0x5AU;               /* 方向帧头：F407 -> Pi */
     out[1] = 0xA5U;
-    out[2] = 3U;                  /* version = 3 */
+    out[2] = 4U;                  /* version = 4 */
     out[3] = 0x01U;               /* type = STATUS */
     put_u16(out + 4, VISION_STATUS_PAYLOAD_SIZE);
     put_u16(out + 6, s->seq);
@@ -93,6 +93,13 @@ uint16_t VisionStatus_Encode(const VisionStatus *s, uint8_t out[VISION_STATUS_FR
     out[36] = s->lap;                   /* v3：当前圈数 */
     out[37] = s->tile_mask;             /* v3：已收到数独块位图 */
     put_u32(out + 38, (uint32_t)s->odom_mm); /* v3：累计前进里程，mm */
+
+    out[42] = s->lap1_lookahead_px;     /* v4：一圈普通预瞄，px */
+    out[43] = s->lap1_ring_lookahead_px;/* v4：一圈环岛预瞄，px */
+    out[44] = s->lap2_lookahead_px;     /* v4：二圈普通预瞄，px */
+    out[45] = s->lap2_ring_lookahead_px;/* v4：二圈环岛预瞄，px */
+    out[46] = s->sudoku_lookahead_px;   /* v4：数独区预瞄，px */
+    out[47] = s->active_flags;          /* v4：活跃赛段位图 */
 
     crc = 0xFFFFU;
     for (i = 2U; i < (VISION_STATUS_FRAME_SIZE - 2U); i++)

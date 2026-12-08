@@ -44,6 +44,18 @@ static void ensure_ring_init(TrackState *r)
     {
         Track_RingDefaults(&r->ring);
     }
+    if (r->ring.rpm_lap2 == 0U)
+    {
+        r->ring.rpm_lap2 = TRACK_RING_LAP2_DEFAULT_RPM;
+    }
+}
+
+static void ensure_profile_init(TrackState *r)
+{
+    if (r->profile.lap1_lookahead_px == 0U || r->profile.sudoku_rpm == 0U)
+    {
+        Track_LapDefaults(&r->profile);
+    }
 }
 
 static float active_lap_speed_mps(const TrackState *r)
@@ -52,6 +64,27 @@ static float active_lap_speed_mps(const TrackState *r)
                      ? r->target_rpm_lap2 : r->target_rpm;
     return (isfinite(active_rpm) && active_rpm > 0.0f)
          ? TRACK_RPM_TO_MPS(Track_ClampRpm(active_rpm)) : 0.55f;
+}
+
+static float active_ring_speed_mps(const TrackState *r)
+{
+    uint16_t ring_rpm;
+    if (r->lap >= 2U)
+    {
+        ring_rpm = (r->profile.lap2_ring_rpm > 0U) ? r->profile.lap2_ring_rpm
+                 : (r->ring.rpm_lap2 > 0U ? r->ring.rpm_lap2 : r->ring.rpm);
+    }
+    else
+    {
+        ring_rpm = (r->ring.rpm > 0U) ? r->ring.rpm : r->profile.lap1_ring_rpm;
+    }
+    return (ring_rpm > 0U) ? TRACK_RPM_TO_MPS(Track_ClampRpm((float)ring_rpm)) : active_lap_speed_mps(r);
+}
+
+static float active_sudoku_speed_mps(const TrackState *r)
+{
+    uint16_t sud_rpm = (r->profile.sudoku_rpm > 0U) ? r->profile.sudoku_rpm : (uint16_t)TRACK_SUDOKU_SPEED_RPM;
+    return TRACK_RPM_TO_MPS(Track_ClampRpm((float)sud_rpm));
 }
 
 static float curve_limit_inv_m(const TrackState *r)
@@ -142,6 +175,7 @@ void Track_Start(TrackState *r)
     Track_CurveDefaults(&r->curve);
     Track_NavDefaults(&r->nav);
     Track_RingDefaults(&r->ring);
+    Track_LapDefaults(&r->profile);
     r->yaw_kp = TRACK_YAW_KP;
     r->yaw_ki = TRACK_YAW_KI;
     r->yaw_enable = 1U;
@@ -192,6 +226,48 @@ void Track_SetRingParams(TrackState *r, const TrackRingParams *p)
     r->ring.gyro_kd_x100 = clamp_u16(p->gyro_kd_x100, 0U, 10000U);
     r->ring.k_psi_x100   = clamp_u16(p->k_psi_x100, 0U, 2000U);
     r->ring.k_y_x100     = clamp_u16(p->k_y_x100, 0U, 1500U);
+    r->ring.rpm_lap2     = (p->rpm_lap2 > 0U)
+                         ? clamp_u16(p->rpm_lap2, (uint16_t)TRACK_MIN_RPM, rpm_hi)
+                         : (uint16_t)TRACK_RING_LAP2_DEFAULT_RPM;
+    ensure_profile_init(r);
+    r->profile.lap1_ring_rpm = r->ring.rpm;
+    r->profile.lap2_ring_rpm = r->ring.rpm_lap2;
+}
+
+uint16_t Track_ClampLookaheadPx(uint16_t px, uint16_t max_px)
+{
+    uint16_t hi = (max_px >= TRACK_LOOKAHEAD_MIN_PX && max_px <= TRACK_LOOKAHEAD_MAX_PX)
+                ? max_px : (uint16_t)TRACK_LOOKAHEAD_MAX_PX;
+    if (px < TRACK_LOOKAHEAD_MIN_PX) return (uint16_t)TRACK_LOOKAHEAD_MIN_PX;
+    if (px > hi) return hi;
+    return px;
+}
+
+void Track_SetLapProfile(TrackState *r, const TrackLapProfile *p)
+{
+    uint16_t rpm_hi;
+    if (!r || !p) return;
+    if (p->lap1_rpm == 0U || p->lap1_lookahead_px == 0U)
+    {
+        Track_LapDefaults(&r->profile);
+        return;
+    }
+    rpm_hi = (uint16_t)fminf((float)TRACK_MAX_RPM, BOARD_RPM_LIMIT);
+    r->profile.lap1_rpm               = clamp_u16(p->lap1_rpm, (uint16_t)TRACK_MIN_RPM, rpm_hi);
+    r->profile.lap1_lookahead_px      = Track_ClampLookaheadPx(p->lap1_lookahead_px, TRACK_LOOKAHEAD_MAX_PX);
+    r->profile.lap1_ring_rpm          = clamp_u16(p->lap1_ring_rpm, (uint16_t)TRACK_MIN_RPM, rpm_hi);
+    r->profile.lap1_ring_lookahead_px = Track_ClampLookaheadPx(p->lap1_ring_lookahead_px, TRACK_RING_LOOKAHEAD_MAX_PX);
+    r->profile.lap2_rpm               = clamp_u16(p->lap2_rpm, (uint16_t)TRACK_MIN_RPM, rpm_hi);
+    r->profile.lap2_lookahead_px      = Track_ClampLookaheadPx(p->lap2_lookahead_px, TRACK_LOOKAHEAD_MAX_PX);
+    r->profile.lap2_ring_rpm          = clamp_u16(p->lap2_ring_rpm, (uint16_t)TRACK_MIN_RPM, rpm_hi);
+    r->profile.lap2_ring_lookahead_px = Track_ClampLookaheadPx(p->lap2_ring_lookahead_px, TRACK_RING_LOOKAHEAD_MAX_PX);
+    r->profile.sudoku_rpm             = clamp_u16(p->sudoku_rpm, (uint16_t)TRACK_MIN_RPM, rpm_hi);
+    r->profile.sudoku_lookahead_px    = Track_ClampLookaheadPx(p->sudoku_lookahead_px, TRACK_LOOKAHEAD_MAX_PX);
+    r->target_rpm = (float)r->profile.lap1_rpm;
+    r->target_rpm_lap2 = (float)r->profile.lap2_rpm;
+    ensure_ring_init(r);
+    r->ring.rpm = r->profile.lap1_ring_rpm;
+    r->ring.rpm_lap2 = r->profile.lap2_ring_rpm;
 }
 
 void Track_SetCurveParams(TrackState *r, const TrackCurveParams *p)
@@ -411,6 +487,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     if (dt > 0.025f) dt = 0.025f;
     ensure_nav_init(r);
     ensure_ring_init(r);
+    ensure_profile_init(r);
     pure_stanley = r->nav.pure_stanley_enable ? 1 : 0;
 
     /* 航向融合：陀螺短时更可信（85%），轮速差在丢陀螺时兜底（15%）。 */
@@ -1156,9 +1233,9 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     }
 
     v_target = active_lap_speed_mps(r);
-    if (r->ring_active && r->ring.rpm > 0U)
+    if (r->ring_active)
     {
-        v_target = TRACK_RPM_TO_MPS(Track_ClampRpm((float)r->ring.rpm));
+        v_target = active_ring_speed_mps(r);
     }
     base_v = v_target;
 
@@ -1195,11 +1272,12 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     }
 
 #if TRACK_SUDOKU_ZONE_ENABLE
-    /* 第二圈数独区：在红/黄预减速之后取更低的限速。
+    /* 第二圈数独区：在红/黄预减速之后取更低的限速（屏幕可独立调节数独区转速）。
      * GAP/BYPASS/RED 赛段在到达本段之前已经返回，赛段优先。 */
-    if (r->sudoku_zone_active && base_v > TRACK_SUDOKU_SPEED_MPS)
+    if (r->sudoku_zone_active)
     {
-        base_v = TRACK_SUDOKU_SPEED_MPS;
+        float v_sudoku = active_sudoku_speed_mps(r);
+        if (base_v > v_sudoku) base_v = v_sudoku;
     }
 #endif
 

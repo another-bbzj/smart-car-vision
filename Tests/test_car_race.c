@@ -1375,6 +1375,71 @@ static void lap1_and_lap2_independent_rpm(void)
     assert(r.sudoku_zone_active == 0U && fabsf(cmd.target_rpm - 200.0f) < 1.5f);
 }
 
+static void lap_separated_ring_and_sudoku_speeds(void)
+{
+    TrackState r;
+    TrackLapProfile lp;
+    CarVisionObservation o = {0};
+    TrackDrive cmd;
+    unsigned i;
+
+    Track_Start(&r);
+    Track_LapDefaults(&lp);
+    lp.lap1_rpm = 340U;
+    lp.lap1_ring_rpm = 240U;
+    lp.lap2_rpm = 270U;
+    lp.lap2_ring_rpm = 185U;
+    lp.sudoku_rpm = 125U;
+    Track_SetLapProfile(&r, &lp);
+
+    o.valid_mask = VISION_CURVATURE_VALID;
+    o.confidence = 1.0f;
+    o.curvature_inv_m = 0.0f;
+    o.element = VISION_ELEMENT_NONE;
+    o.sequence = 1U;
+    cmd = Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 0U);
+    assert(r.lap == 1U && fabsf(cmd.target_rpm - 340.0f) < 1.5f);
+
+    /* 第一圈进入环岛 -> 自动切到 lap1_ring_rpm = 240 rpm。 */
+    o.element = VISION_ELEMENT_RING;
+    for (i = 0U; i < 60U; ++i)
+    {
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, 0.0f, 1, 0, 5U + i * 5U);
+    }
+    assert(r.ring_active == 1U && fabsf(cmd.target_rpm - 240.0f) < 2.0f);
+
+    /* 切到第二圈并进入环岛 -> 自动切到 lap2_ring_rpm = 185 rpm。 */
+    r.lap = 2U;
+    r.lap2_start_m = r.distance;
+    for (i = 0U; i < 80U; ++i)
+    {
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, 0.003f, 0.003f, 0.005f, 0.0f, 1, 0, 310U + i * 5U);
+    }
+    assert(r.ring_active == 1U && fabsf(cmd.target_rpm - 185.0f) < 2.0f);
+
+    /* 离开环岛回到第二圈直道 -> 恢复 lap2_rpm = 270 rpm。 */
+    o.element = VISION_ELEMENT_NONE;
+    for (i = 0U; i < 120U; ++i)
+    {
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, 0.0f, 1, 0, 800U + i * 5U);
+    }
+    assert(r.ring_active == 0U && fabsf(cmd.target_rpm - 270.0f) < 2.0f);
+
+    /* 第二圈识别数独 Tag -> 按屏幕设定的 sudoku_rpm = 125 rpm 限速（非硬编码 100 rpm）。 */
+    o.element = VISION_ELEMENT_TAG;
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
+    o.distance_m = 1.2f;
+    for (i = 0U; i < 100U; ++i)
+    {
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1, 0, 1500U + i * 5U);
+    }
+    assert(r.sudoku_zone_active == 1U && fabsf(cmd.target_rpm - 125.0f) < 2.0f);
+}
+
 int main(void)
 {
     TrackState r;
@@ -1393,6 +1458,7 @@ int main(void)
     memset(tiles, 0, sizeof(tiles));
     assert(!Sudoku_Solve(tiles, answer));
 
+    lap_separated_ring_and_sudoku_speeds();
     estimated_curvature_hold();
     curve_direct_and_lost_decay();
     gyro_direct_pwm_loop();

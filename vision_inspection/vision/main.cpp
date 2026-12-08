@@ -916,6 +916,8 @@ int main(int argc, char** argv) {
             options.ringSpeedMps = 0.f;
             options.ringSpeedKnown = false;
             options.lap = 0;
+            float activeLookahead = args.lookaheadPx;
+            float activeRingLookahead = args.ringLookaheadPx;
             if (handshake && handshake->status()) {
                 const auto& st = *handshake->status();
                 if (st.hasSpeed && linkMs() - lastSpeedAtMs <= 2 * vision_link::kStatusPeriodMs) {
@@ -923,7 +925,23 @@ int main(int argc, char** argv) {
                     options.ringSpeedKnown = true;
                 }
                 if (st.hasV3) options.lap = st.lap;
+                if (st.hasV4) {
+                    const bool isLap2 = (st.lap >= 2);
+                    const std::uint8_t basePx = isLap2 ? st.lap2LookaheadPx : st.lap1LookaheadPx;
+                    const std::uint8_t ringPx = isLap2 ? st.lap2RingLookaheadPx : st.lap1RingLookaheadPx;
+                    if (basePx >= 50 && basePx <= 220) activeLookahead = static_cast<float>(basePx);
+                    if (ringPx >= 50 && ringPx <= 220) activeRingLookahead = static_cast<float>(ringPx);
+                    const bool localSudokuVisible = (st.lap >= 2 && st.tileMask != 0x0FU &&
+                        lastTagZone.visible && linkMs() - lastTagZoneMs <= 350);
+                    const bool f407SudokuActive = (st.activeFlags & vision_link::ActiveSudokuZone) != 0;
+                    if ((f407SudokuActive || localSudokuVisible) &&
+                        st.sudokuLookaheadPx >= 50 && st.sudokuLookaheadPx <= 220) {
+                        activeLookahead = static_cast<float>(st.sudokuLookaheadPx);
+                    }
+                }
             }
+            options.lookaheadPx = activeLookahead;
+            options.ringLookaheadPx = activeRingLookahead;
             /* 数独门控：
              * - 没有 --vision-uart（离线回放）：允许，便于台架测试；
              * - 接了 UART 但 F407 还没发 STATUS：不跑。Zero 3 上 ArUco+MLP 很吃 CPU，
@@ -1294,7 +1312,10 @@ int main(int argc, char** argv) {
                           << " uart_sent=" << uartSent << " uart_stale_dropped=" << uartStale
                           << (asyncSudokuEnabled ? " sudoku_async_ms=" : " sudoku_ms=")
                           << (reportSudokuRuns > 0 ? reportSudokuMs / reportSudokuRuns : 0.0)
-                          << " sudoku_runs=" << reportSudokuRuns;
+                          << " sudoku_runs=" << reportSudokuRuns
+                          << " lap=" << static_cast<int>(options.lap)
+                          << " la=" << static_cast<int>(std::lround(options.lookaheadPx))
+                          << '/' << static_cast<int>(std::lround(options.ringLookaheadPx));
                 if (handshake) std::cout << " link=" << handshake->phase(linkMs());
                 std::cout << std::endl;
                 reportFrames = reportValid = uartSent = uartStale = reportSudokuRuns = 0;

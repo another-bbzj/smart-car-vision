@@ -140,11 +140,12 @@ public:
             const auto* p = rx_.data() + pos;
             if (p[0] != kStatusSync0 || p[1] != kStatusSync1) { ++pos; continue; }
             if (rx_.size() - pos < 6) break;
-            // 帧长随版本不同：v1=36、v2=38，必须先按 version 定长再判断完整。
+            // 帧长随版本不同：v1=36、v2=38、v3=44、v4=50，必须先按 version 定长再判断完整。
             std::size_t frameSize = 0, payloadSize = 0;
             if (p[2] == kStatusVersionV1) { frameSize = kStatusFrameSize; payloadSize = kStatusPayloadSize; }
             else if (p[2] == kStatusVersionV2) { frameSize = kStatusV2FrameSize; payloadSize = kStatusV2PayloadSize; }
             else if (p[2] == kStatusVersionV3) { frameSize = kStatusV3FrameSize; payloadSize = kStatusV3PayloadSize; }
+            else if (p[2] == kStatusVersionV4) { frameSize = kStatusV4FrameSize; payloadSize = kStatusV4PayloadSize; }
             else { ++pos; continue; }
             if (p[3] != kTypeStatus || readU16(p + 4) != payloadSize) { ++pos; continue; }
             if (rx_.size() - pos < frameSize) break;

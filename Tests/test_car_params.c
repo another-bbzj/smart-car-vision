@@ -45,10 +45,11 @@ int main(void) {
     CarParamsIO io={&f,128,rd,erase,prog};
     CarParams a={{{1.25f,0.12f,0.03f},{2.5f,0.23f,0.04f}},
                  {80U,40U,20U,500U,1500U,30000U,TRACK_CURVE_LIMIT_MILLI,TRACK_YAW_COMMAND_LIMIT_MILLI},
-                 1U, 1U, TRACK_YAW_KP, TRACK_YAW_KI, {0}}, b, got;
+                 1U, 1U, TRACK_YAW_KP, TRACK_YAW_KI, {0}, {0}}, b, got;
     Car_Core car;
     int writes, erases, cut;
     Track_NavDefaults(&a.nav);
+    Track_LapDefaults(&a.lap);
     b=a; got=a;
     reset(&f);
     assert(CarParams_Load(&io,&got)==0 && CarParams_Equal(&got,&a));
@@ -104,7 +105,7 @@ int main(void) {
     f.read_fail=1; assert(CarParams_Load(&io,&got)==-1);
     assert(CarParams_Save(&io,&a)==PARAMS_ERROR);
 
-    /* v4 记录必须完整往返角速度Kp/Ki/Kd、转向限幅、开关与全部 TrackNavParams。 */
+    /* v5 记录必须完整往返角速度Kp/Ki/Kd、转向限幅、开关、全部 TrackNavParams 与分圈/数独配置。 */
     reset(&f);
     a.curve.curve_limit_milli=12500U; a.curve.omega_limit_milli=6500U;
     a.curve_enable=0U; a.yaw_enable=0U;
@@ -115,6 +116,11 @@ int main(void) {
     a.nav.heading_kp_x100=400U; a.nav.decel_x100=550U; a.nav.accel_x100=150U;
     a.nav.curve_slow_enable=0U; a.nav.err_slow_pct=30U; a.nav.curve_min_v_x100=45U;
     a.nav.pure_stanley_enable=1U;
+    a.lap.lap1_rpm=360U; a.lap.lap1_lookahead_px=145U;
+    a.lap.lap1_ring_rpm=240U; a.lap.lap1_ring_lookahead_px=90U;
+    a.lap.lap2_rpm=280U; a.lap.lap2_lookahead_px=115U;
+    a.lap.lap2_ring_rpm=195U; a.lap.lap2_ring_lookahead_px=85U;
+    a.lap.sudoku_rpm=110U; a.lap.sudoku_lookahead_px=95U;
     assert(CarParams_Save(&io,&a)==PARAMS_SAVED);
     assert(CarParams_Save(&io,&a)==PARAMS_UNCHANGED);
     assert(CarParams_Load(&io,&got)==1 && CarParams_Equal(&got,&a));
@@ -124,6 +130,7 @@ int main(void) {
     assert(got.nav.curve_slow_enable==0U && got.nav.err_slow_pct==30U && got.nav.curve_min_v_x100==45U);
     assert(got.nav.pure_stanley_enable==1U);
     assert(memcmp(&got.nav,&a.nav,sizeof a.nav)==0);
+    assert(memcmp(&got.lap,&a.lap,sizeof a.lap)==0);
     Car_Init(&car);
     assert(CarParams_Apply(&car,&got));
     assert(car.yaw_configured==1U && car.yaw_enable==0U &&
@@ -135,10 +142,13 @@ int main(void) {
         bad=a; bad.nav.err_slow_pct=50U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
         bad=a; bad.nav.curve_min_v_x100=15U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
         bad=a; bad.nav.pure_stanley_enable=2U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
+        bad=a; bad.lap.lap1_lookahead_px=30U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
+        bad=a; bad.lap.sudoku_rpm=10U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
     }
     a.curve_enable=1U; a.yaw_enable=1U;
     a.yaw_kp=TRACK_YAW_KP; a.yaw_ki=TRACK_YAW_KI;
     Track_NavDefaults(&a.nav);
+    Track_LapDefaults(&a.lap);
 
     /* v3 记录（count=10）仍可加载：旧开关/限幅生效，新增角速度与导航字段回退默认。 */
     {

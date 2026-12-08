@@ -23,10 +23,12 @@ constexpr std::size_t kCameraPayloadSize = 1, kCameraFrameSize = 17;
 constexpr std::size_t kStatusPayloadSize = 26, kStatusFrameSize = 36;
 // STATUS v2：载荷追加 speed_mmps（偏移 34），整帧 38 字节，CRC 覆盖 2..35。
 // STATUS v3：再追加 lap(36) / tile_mask(37) / odom_mm(38..41)，整帧 44 字节。
-// F407 当前实机发出的是 v3；v1/v2 常量保留供台架对照。
-constexpr std::uint8_t kStatusVersionV1 = 1, kStatusVersionV2 = 2, kStatusVersionV3 = 3;
+// STATUS v4：再追加 1/2圈普通预瞄、1/2圈环岛预瞄、数独预瞄与活跃区位图(42..47)，整帧 50 字节。
+// F407 当前实机发出的是 v4；v1/v2/v3 常量保留供台架与旧固件兼容。
+constexpr std::uint8_t kStatusVersionV1 = 1, kStatusVersionV2 = 2, kStatusVersionV3 = 3, kStatusVersionV4 = 4;
 constexpr std::size_t kStatusV2PayloadSize = 28, kStatusV2FrameSize = 38;
 constexpr std::size_t kStatusV3PayloadSize = 34, kStatusV3FrameSize = 44;
+constexpr std::size_t kStatusV4PayloadSize = 40, kStatusV4FrameSize = 50;
 constexpr unsigned kStatusPeriodMs = 100, kStatusChangeMinMs = 20;
 constexpr unsigned kHelloRetryMs = 300, kCameraStatusPeriodMs = 250;
 constexpr unsigned kLinkTimeoutMs = 1500, kStatusOfflineMs = 1000, kMaxObservationAgeMs = 200;
@@ -36,6 +38,9 @@ enum class F407State : std::uint8_t { Stop = 0, Run = 1, Fault = 2 };
 enum StatusFlag : std::uint8_t {
     AllowHello = 1, SessionValid = 2, FinishPending = 4, UartFault = 8,
     ObsFresh = 16, Autonomous = 32, VisionLinkAlive = 64
+};
+enum StatusActiveFlag : std::uint8_t {
+    ActiveSudokuZone = 1, ActiveRing = 2
 };
 enum class Reject : std::uint8_t {
     None = 0, VersionOrSession = 1, HelloDenied = 2, SessionMismatch = 3,
@@ -56,6 +61,14 @@ struct F407Status {
     std::uint8_t tileMask = 0;
     std::int32_t odomMm = 0;
     bool hasV3 = false;
+    // v4 才有：F407 屏幕可调的一/二圈普通预瞄、环岛预瞄、数独预瞄（px）及活跃区位图。
+    std::uint8_t lap1LookaheadPx = 0;
+    std::uint8_t lap1RingLookaheadPx = 0;
+    std::uint8_t lap2LookaheadPx = 0;
+    std::uint8_t lap2RingLookaheadPx = 0;
+    std::uint8_t sudokuLookaheadPx = 0;
+    std::uint8_t activeFlags = 0;
+    bool hasV4 = false;
 };
 constexpr std::size_t kTrackPayloadSize = 16;
 constexpr std::size_t kTilePayloadSize = 10;
@@ -127,7 +140,7 @@ inline std::uint32_t readU32(const std::uint8_t* p) {
 }
 
 // 必须先验证整帧，再发布新状态；失败不修改调用方的上一份快照。
-// 同时接受 v1（36 B）、v2（38 B）和 v3（44 B）；公共字段偏移相同。
+// 同时接受 v1（36 B）、v2（38 B）、v3（44 B）和 v4（50 B）；公共字段偏移相同。
 inline bool decodeStatus(const std::uint8_t* data, std::size_t size, F407Status& out) {
     if (!data || size < 6 || data[0] != kStatusSync0 || data[1] != kStatusSync1 ||
         data[3] != kTypeStatus) return false;
@@ -135,16 +148,18 @@ inline bool decodeStatus(const std::uint8_t* data, std::size_t size, F407Status&
     if (data[2] == kStatusVersionV1) { frameSize = kStatusFrameSize; payloadSize = kStatusPayloadSize; crcAt = 34; }
     else if (data[2] == kStatusVersionV2) { frameSize = kStatusV2FrameSize; payloadSize = kStatusV2PayloadSize; crcAt = 36; }
     else if (data[2] == kStatusVersionV3) { frameSize = kStatusV3FrameSize; payloadSize = kStatusV3PayloadSize; crcAt = 42; }
+    else if (data[2] == kStatusVersionV4) { frameSize = kStatusV4FrameSize; payloadSize = kStatusV4PayloadSize; crcAt = 48; }
     else return false;
     if (size != frameSize || readU16(data + 4) != payloadSize ||
         crc16(data + 2, crcAt - 2) != readU16(data + crcAt) || data[8] > 2 || data[11] > 8 ||
         (data[10] & 0x80u) || (!(data[10] & SessionValid) && readU32(data + 12) != 0)) return false;
-    const bool v2 = (size >= kStatusV2FrameSize && (data[2] == kStatusVersionV2 || data[2] == kStatusVersionV3));
-    const bool v3 = (size >= kStatusV3FrameSize && data[2] == kStatusVersionV3);
+    const bool v2 = (size >= kStatusV2FrameSize && data[2] >= kStatusVersionV2);
+    const bool v3 = (size >= kStatusV3FrameSize && data[2] >= kStatusVersionV3);
+    const bool v4 = (size >= kStatusV4FrameSize && data[2] >= kStatusVersionV4);
     out = {readU16(data + 6), static_cast<F407State>(data[8]), data[9], data[10],
            static_cast<Reject>(data[11]), readU32(data + 12), readU32(data + 16),
            readU32(data + 20), readU32(data + 24), readU16(data + 28), readU32(data + 30),
-           0, v2, 0, 0, 0, v3};
+           0, v2, 0, 0, 0, v3, 0, 0, 0, 0, 0, 0, v4};
     if (v2) {
         out.speedMmps = static_cast<std::int16_t>(readU16(data + 34));
     }
@@ -152,6 +167,14 @@ inline bool decodeStatus(const std::uint8_t* data, std::size_t size, F407Status&
         out.lap = data[36];
         out.tileMask = data[37];
         out.odomMm = static_cast<std::int32_t>(readU32(data + 38));
+    }
+    if (v4) {
+        out.lap1LookaheadPx = data[42];
+        out.lap1RingLookaheadPx = data[43];
+        out.lap2LookaheadPx = data[44];
+        out.lap2RingLookaheadPx = data[45];
+        out.sudokuLookaheadPx = data[46];
+        out.activeFlags = data[47];
     }
     return true;
 }

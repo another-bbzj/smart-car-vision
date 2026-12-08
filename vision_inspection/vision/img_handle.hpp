@@ -1592,9 +1592,9 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
             : std::vector<ring_geo::SpurroadVertex>{};
 
     // 环岛专用近预瞄：用户直道默认 135 px 过大容易在 R≈0.50m 环岛发生弦割内切（进不去/出不来）；
-    // 环岛进/跑/出全阶段自动收紧到 ringLookaheadBase（默认 95 px，不超过 options.lookaheadPx）。
+    // 环岛进/跑/出全阶段独立采用 ringLookaheadBase（支持 F407 屏幕分圈实时调节，与普通预瞄完全解耦）。
     const float ringLookaheadBase = (options.ringLookaheadPx > 0.f)
-        ? std::min(options.lookaheadPx, options.ringLookaheadPx)
+        ? options.ringLookaheadPx
         : options.lookaheadPx;
     // 铁律：圆岛下方仍有首缺口且圆岛近端下沿仍在预瞄前方较远处（如图3/图4）时，
     // 绝不允许提前从 BEGIN 切入 IN 拐撞圆岛！

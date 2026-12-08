@@ -37,8 +37,19 @@
 #define TRACK_GAP_MAX_ENTRY_CURVE       0.90f    /* 触发断路时允许的最大当前曲率，1/m */
 #define TRACK_GAP_MAX_ENTRY_GYRO        0.85f    /* 触发断路时允许的最大陀螺角速度，rad/s */
 #define TRACK_GAP_SPEED_MPS             0.0f     /* 断路限速上限，m/s；0=不减速，按当前圈巡航转速直行 */
-#define TRACK_RING_DEFAULT_RPM          220U     /* 环岛 RUNNING->OUT 默认目标转速，rpm */
+#define TRACK_RING_DEFAULT_RPM          220U     /* 第一圈环岛 RUNNING->OUT 默认目标转速，rpm */
+#define TRACK_RING_LAP2_DEFAULT_RPM     200U     /* 第二圈环岛 RUNNING->OUT 默认目标转速，rpm */
 #define TRACK_RING_HOLD_MS              220U     /* 环岛标志短时丢帧保持时间，毫秒 */
+#define TRACK_LOOKAHEAD_MIN_PX          50U      /* 屏幕可调预瞄点下限，鸟瞰像素 */
+#define TRACK_LOOKAHEAD_MAX_PX          220U     /* 屏幕可调预瞄点上限，鸟瞰像素 */
+#define TRACK_RING_LOOKAHEAD_MAX_PX     200U     /* 环岛预瞄点上限，鸟瞰像素 */
+#define TRACK_LOOKAHEAD_STEP_FINE       5U       /* 单按 UP/DOWN 预瞄步进，px */
+#define TRACK_LOOKAHEAD_STEP_COARSE     10U      /* 长按连发预瞄步进，px */
+#define TRACK_LAP1_LOOKAHEAD_DEFAULT_PX 130U     /* 第一圈普通赛道默认预瞄点，px */
+#define TRACK_LAP2_LOOKAHEAD_DEFAULT_PX 120U     /* 第二圈普通赛道默认预瞄点，px */
+#define TRACK_LAP1_RING_LOOKAHEAD_PX    95U      /* 第一圈环岛默认预瞄点，px */
+#define TRACK_LAP2_RING_LOOKAHEAD_PX    90U      /* 第二圈环岛默认预瞄点，px */
+#define TRACK_SUDOKU_LOOKAHEAD_PX       100U     /* 第二圈数独区默认预瞄点，px */
 #define TRACK_FINISH_M                  (2.0f * TRACK_LAP_M) /* 终点里程：两圈 */
 #define TRACK_START_LAP                 1U       /* 默认起步圈数：1=正常两圈；2=直接调试第二圈 */
 
@@ -302,13 +313,29 @@ typedef struct {
 
 /* 环岛专用 PID 与目标转速参数（视觉进入 RUNNING 到出环 OUT 期间自动生效，菜单可在线调节）。 */
 typedef struct {
-    uint16_t rpm;          /* 环岛目标转速，rpm (TRACK_MIN_RPM..TRACK_MAX_RPM) */
+    uint16_t rpm;          /* 第一圈环岛目标转速，rpm (TRACK_MIN_RPM..TRACK_MAX_RPM) */
     uint16_t yaw_kp_x100;  /* 环岛角速度环比例 Kp ×100 (0..2000 -> 0..20.00) */
     uint16_t yaw_ki_x100;  /* 环岛角速度环积分 Ki ×100 (0..50000 -> 0..500.00) */
     uint16_t gyro_kd_x100; /* 环岛陀螺微分阻尼 Kd ×100 (0..10000 -> 0..100.00) */
     uint16_t k_psi_x100;   /* 环岛航向增益 Kpsi ×100 (0..2000 -> 0..20.00) */
     uint16_t k_y_x100;     /* 环岛横向增益 Ky ×100 (0..1500 -> 0..15.00) */
+    uint16_t rpm_lap2;     /* 第二圈环岛目标转速，rpm（0=沿用第二圈默认值） */
 } TrackRingParams;
+
+/* 分圈与数独区独立参数（第一圈 / 第二圈 / 数独区状态完全分开，屏幕可调、可掉电保存，
+ * 预瞄点通过 STATUS v4 实时同步至香橙派视觉端）。 */
+typedef struct {
+    uint16_t lap1_rpm;               /* 第一圈巡航转速，rpm */
+    uint16_t lap1_lookahead_px;      /* 第一圈普通赛道预瞄点，px */
+    uint16_t lap1_ring_rpm;          /* 第一圈环岛目标转速，rpm */
+    uint16_t lap1_ring_lookahead_px; /* 第一圈环岛预瞄点，px */
+    uint16_t lap2_rpm;               /* 第二圈巡航转速，rpm */
+    uint16_t lap2_lookahead_px;      /* 第二圈普通赛道预瞄点，px */
+    uint16_t lap2_ring_rpm;          /* 第二圈环岛目标转速，rpm */
+    uint16_t lap2_ring_lookahead_px; /* 第二圈环岛预瞄点，px */
+    uint16_t sudoku_rpm;             /* 第二圈数独区限速转速，rpm */
+    uint16_t sudoku_lookahead_px;    /* 第二圈数独区预瞄点，px */
+} TrackLapProfile;
 
 /* 赛段枚举，顺序参与菜单显示与遥测，不可随意改。 */
 typedef enum {
@@ -390,6 +417,7 @@ typedef struct {
     TrackCurveParams curve;     /* 仅使用 curve_limit_milli / omega_limit_milli */
     TrackNavParams nav;         /* 陀螺阻尼 Kd + 航向与横向环运行时可调参数 */
     TrackRingParams ring;       /* 环岛 RUNNING->OUT 专用 PID 与目标转速参数 */
+    TrackLapProfile profile;    /* 第一圈 / 第二圈 / 数独区独立转速与预瞄配置 */
     float curve_pp;             /* 视觉纯跟踪曲率原值，1/m（遥测） */
     float curve_target;         /* 硬限幅后的直通曲率，1/m */
     float curve_cmd;            /* 与 curve_target 一致（无滤波延迟） */
@@ -487,9 +515,27 @@ static inline void Track_RingDefaults(TrackRingParams *p)
     p->gyro_kd_x100 = (uint16_t)(TRACK_GYRO_KD_PWM * 100.0f + 0.5f);
     p->k_psi_x100 = (uint16_t)(TRACK_STANLEY_K_PSI * 100.0f + 0.5f);
     p->k_y_x100 = (uint16_t)(TRACK_STANLEY_K_Y * 100.0f + 0.5f);
+    p->rpm_lap2 = TRACK_RING_LAP2_DEFAULT_RPM;
+}
+
+static inline void Track_LapDefaults(TrackLapProfile *p)
+{
+    if (!p) return;
+    p->lap1_rpm = TRACK_DEFAULT_RPM;
+    p->lap1_lookahead_px = TRACK_LAP1_LOOKAHEAD_DEFAULT_PX;
+    p->lap1_ring_rpm = TRACK_RING_DEFAULT_RPM;
+    p->lap1_ring_lookahead_px = TRACK_LAP1_RING_LOOKAHEAD_PX;
+    p->lap2_rpm = TRACK_DEFAULT_LAP2_RPM;
+    p->lap2_lookahead_px = TRACK_LAP2_LOOKAHEAD_DEFAULT_PX;
+    p->lap2_ring_rpm = TRACK_RING_LAP2_DEFAULT_RPM;
+    p->lap2_ring_lookahead_px = TRACK_LAP2_RING_LOOKAHEAD_PX;
+    p->sudoku_rpm = TRACK_SUDOKU_SPEED_RPM;
+    p->sudoku_lookahead_px = TRACK_SUDOKU_LOOKAHEAD_PX;
 }
 
 void Track_SetRingParams(TrackState *r, const TrackRingParams *p);
+void Track_SetLapProfile(TrackState *r, const TrackLapProfile *p);
+uint16_t Track_ClampLookaheadPx(uint16_t px, uint16_t max_px);
 float Track_ClampRpm(float target_rpm);
 
 TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o, float left_m, float right_m, float dt, float gyro, uint8_t gyro_ok, uint8_t stationary, uint32_t now_ms);

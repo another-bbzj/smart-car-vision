@@ -36,7 +36,7 @@
 #define PID_FLASH_BASE           0x08040000U  /* 参数区起始地址 */
 #define PID_FLASH_SECTOR_BYTES   0x20000U     /* 单扇区大小，字节 */
 
-/* 掉电参数：左右轮内环 6 个增益 + 转向限幅 + 角速度 Kp/Ki/Kd + 航向与横向环全部参数。 */
+/* 掉电参数：左右轮内环 6 个增益 + 转向限幅 + 角速度 Kp/Ki/Kd + 航向与横向环 + 分圈/数独配置。 */
 typedef struct {
     float gain[2][3];
     TrackCurveParams curve;
@@ -45,6 +45,7 @@ typedef struct {
     float yaw_kp;           /* 角速度环比例增益 (0..20.00) */
     float yaw_ki;           /* 角速度环积分增益 (0..500.00) */
     TrackNavParams nav;     /* 陀螺微分阻尼 Kd + 航向与横向环全部 11 项参数 */
+    TrackLapProfile lap;    /* 第一圈 / 第二圈 / 数独区转速与预瞄配置（v5 掉电保存） */
 } CarParams;
 
 /* 读写回调：把 Flash 访问与算法解耦，便于在 PC 上跑单元测试。 */

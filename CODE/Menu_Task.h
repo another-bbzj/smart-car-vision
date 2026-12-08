@@ -73,6 +73,9 @@ typedef enum {
     MENU_NAV,         /* 闭环子页：航向与横向环 */
     MENU_RING,        /* 闭环子页：环岛PID与转速 */
     MENU_GUIDE,       /* 闭环子页：排错速查 (OK直达对应参数) */
+    MENU_LAP1,        /* 比赛控制子页：第一圈转速与预瞄 */
+    MENU_LAP2,        /* 比赛控制子页：第二圈转速与预瞄 */
+    MENU_SUDOKU_CFG,  /* 比赛控制子页：数独区转速与预瞄 */
     MENU_GROUPS
 } MenuGroup;
 
@@ -109,13 +112,32 @@ enum {
 
 /* 环岛专用 PID 与目标转速子页（RUNNING 开始到出环 OUT 期间自动生效）。 */
 enum {
-    RING_ITEM_RPM = 0,        /* 环岛目标转速 (20..900 rpm) */
+    RING_ITEM_RPM = 0,        /* 第一圈环岛目标转速 (20..900 rpm) */
     RING_ITEM_YAW_KP,         /* 环岛角速度 Kp (0.00..20.00) */
     RING_ITEM_YAW_KI,         /* 环岛角速度 Ki (0.00..500.00) */
     RING_ITEM_YAW_KD,         /* 环岛陀螺阻尼 Kd (0.00..100.00) */
     RING_ITEM_K_PSI,          /* 环岛航向增益 Kpsi (0.00..20.00) */
     RING_ITEM_K_Y,            /* 环岛横向增益 Ky (0.00..15.00) */
+    RING_ITEM_RPM_LAP2,       /* 第二圈环岛目标转速 (20..900 rpm) */
     RING_ITEM_COUNT
+};
+
+/* 第一圈 / 第二圈独立参数子页（比赛控制 -> 第一圈参数 / 第二圈参数）。 */
+enum {
+    LAP_ITEM_RPM = 0,          /* 本圈巡航转速 (20..900 rpm) */
+    LAP_ITEM_LOOKAHEAD,        /* 本圈普通赛道预瞄点 (50..220 px) */
+    LAP_ITEM_RING_RPM,         /* 本圈环岛目标转速 (20..900 rpm) */
+    LAP_ITEM_RING_LOOKAHEAD,   /* 本圈环岛预瞄点 (50..200 px) */
+    LAP_ITEM_SAVE,             /* 保存参数到Flash */
+    LAP_ITEM_COUNT
+};
+
+/* 数独区参数子页（比赛控制 -> 数独区参数，第二圈识别到数独自动切换）。 */
+enum {
+    SUDOKU_ITEM_RPM = 0,       /* 数独区目标转速 (20..900 rpm) */
+    SUDOKU_ITEM_LOOKAHEAD,     /* 数独区预瞄点 (50..220 px) */
+    SUDOKU_ITEM_SAVE,          /* 保存参数到Flash */
+    SUDOKU_ITEM_COUNT
 };
 
 /* 排错速查页的项号：7 类高频实车现象，按 OK 直达对应调节项。 */
@@ -188,6 +210,7 @@ typedef struct {
     TrackCurveParams curve;                            /* 转向限幅参数，发车时拷进 TrackState */
     TrackNavParams nav;                                /* 角速度Kd与航向/横向参数，运行时拷进 TrackState */
     TrackRingParams ring;                              /* 环岛 RUNNING->OUT 专用 PID 与目标转速 */
+    TrackLapProfile lap;                               /* 第一圈 / 第二圈 / 数独区独立转速与预瞄配置 */
     uint8_t curve_enable;                              /* 曲率滤波开关，发车时拷进 TrackState */
     CarParamsStatus params_status;                     /* 最近一次保存结果 */
 } MenuState;
@@ -274,6 +297,7 @@ StartCondition Menu_StartCondition(MenuRoadConfirm *confirm, const Car_Core *car
  */
 uint16_t Menu_GetRaceRpm(const MenuState *m);
 uint16_t Menu_GetRaceRpmLap2(const MenuState *m);
+void Menu_GetLapProfile(const MenuState *m, TrackLapProfile *out);
 void Menu_Disarm(MenuState *m);
 
 /*

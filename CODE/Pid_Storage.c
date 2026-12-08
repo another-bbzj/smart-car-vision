@@ -129,6 +129,29 @@ static int valid_nav(const TrackNavParams *n) {
            n->pure_stanley_enable <= 1U;
 }
 
+static int valid_lap(const TrackLapProfile *l) {
+    return l->lap1_rpm >= TRACK_MIN_RPM && l->lap1_rpm <= TRACK_MAX_RPM &&
+           l->lap1_lookahead_px >= TRACK_LOOKAHEAD_MIN_PX && l->lap1_lookahead_px <= TRACK_LOOKAHEAD_MAX_PX &&
+           l->lap1_ring_rpm >= TRACK_MIN_RPM && l->lap1_ring_rpm <= TRACK_MAX_RPM &&
+           l->lap1_ring_lookahead_px >= TRACK_LOOKAHEAD_MIN_PX && l->lap1_ring_lookahead_px <= TRACK_RING_LOOKAHEAD_MAX_PX &&
+           l->lap2_rpm >= TRACK_MIN_RPM && l->lap2_rpm <= TRACK_MAX_RPM &&
+           l->lap2_lookahead_px >= TRACK_LOOKAHEAD_MIN_PX && l->lap2_lookahead_px <= TRACK_LOOKAHEAD_MAX_PX &&
+           l->lap2_ring_rpm >= TRACK_MIN_RPM && l->lap2_ring_rpm <= TRACK_MAX_RPM &&
+           l->lap2_ring_lookahead_px >= TRACK_LOOKAHEAD_MIN_PX && l->lap2_ring_lookahead_px <= TRACK_RING_LOOKAHEAD_MAX_PX &&
+           l->sudoku_rpm >= TRACK_MIN_RPM && l->sudoku_rpm <= TRACK_MAX_RPM &&
+           l->sudoku_lookahead_px >= TRACK_LOOKAHEAD_MIN_PX && l->sudoku_lookahead_px <= TRACK_LOOKAHEAD_MAX_PX;
+}
+
+static uint8_t rpm_encode_step5(uint16_t rpm) {
+    if (rpm < TRACK_MIN_RPM) rpm = TRACK_MIN_RPM;
+    if (rpm > TRACK_MAX_RPM) rpm = TRACK_MAX_RPM;
+    return (uint8_t)quantize_step((uint16_t)(rpm - TRACK_MIN_RPM), 5U);
+}
+
+static uint16_t rpm_decode_step5(uint32_t code) {
+    return (uint16_t)(TRACK_MIN_RPM + (code & 0xFFU) * 5U);
+}
+
 static int valid(const CarParams *p) {
     unsigned w,k;
     for(w=0;w<2;w++) for(k=0;k<3;k++)
@@ -136,13 +159,13 @@ static int valid(const CarParams *p) {
     if(!isfinite(p->yaw_kp) || p->yaw_kp<0.0f || p->yaw_kp>20.0f) return 0;
     if(!isfinite(p->yaw_ki) || p->yaw_ki<0.0f || p->yaw_ki>500.0f) return 0;
     return p->curve_enable <= 1U && p->yaw_enable <= 1U &&
-           valid_curve(&p->curve) && valid_nav(&p->nav);
+           valid_curve(&p->curve) && valid_nav(&p->nav) && valid_lap(&p->lap);
 }
 
 void CarParams_Capture(const Car_Core *c, CarParams *p) {
     unsigned w;
     for(w=0;w<2;w++) { p->gain[w][0]=c->pid_speed[w].kp; p->gain[w][1]=c->pid_speed[w].ki; p->gain[w][2]=c->pid_speed[w].kd; }
-    /* 曲率限幅与导航参数由平台层从 MenuState 覆盖；这里填编译默认值。 */
+    /* 曲率限幅、导航参数与分圈配置由平台层从 MenuState 覆盖；这里填编译默认值。 */
     Track_CurveDefaults(&p->curve);
     p->curve_enable = 1U;
     /* 偏航率增益与开关在 Car_Core 里；从未写过命令 9/菜单时按编译默认值。 */
@@ -150,6 +173,7 @@ void CarParams_Capture(const Car_Core *c, CarParams *p) {
     p->yaw_kp = c->yaw_configured ? c->yaw_kp : TRACK_YAW_KP;
     p->yaw_ki = c->yaw_configured ? c->yaw_ki : TRACK_YAW_KI;
     Track_NavDefaults(&p->nav);
+    Track_LapDefaults(&p->lap);
 }
 
 int CarParams_Apply(Car_Core *c,const CarParams *p) {
@@ -164,12 +188,22 @@ int CarParams_Apply(Car_Core *c,const CarParams *p) {
 
 int CarParams_Equal(const CarParams *a,const CarParams *b) {
     unsigned w,k;
-    for(w=0;w<2;w++) for(k=0;k<3;k++) if(a->gain[w][k]!=b->gain[w][k]) return 0;
+    for(w=0;w<2;w++) for(k=0;k<3;k++) if(u16_round100(a->gain[w][k])!=u16_round100(b->gain[w][k])) return 0;
     return a->curve_enable==b->curve_enable && a->yaw_enable==b->yaw_enable &&
            u16_round100(a->yaw_kp)==u16_round100(b->yaw_kp) &&
            u16_round100(a->yaw_ki)==u16_round100(b->yaw_ki) &&
            memcmp(&a->curve,&b->curve,sizeof a->curve)==0 &&
-           memcmp(&a->nav,&b->nav,sizeof a->nav)==0;
+           memcmp(&a->nav,&b->nav,sizeof a->nav)==0 &&
+           rpm_encode_step5(a->lap.lap1_rpm)==rpm_encode_step5(b->lap.lap1_rpm) &&
+           a->lap.lap1_lookahead_px==b->lap.lap1_lookahead_px &&
+           rpm_encode_step5(a->lap.lap1_ring_rpm)==rpm_encode_step5(b->lap.lap1_ring_rpm) &&
+           a->lap.lap1_ring_lookahead_px==b->lap.lap1_ring_lookahead_px &&
+           rpm_encode_step5(a->lap.lap2_rpm)==rpm_encode_step5(b->lap.lap2_rpm) &&
+           a->lap.lap2_lookahead_px==b->lap.lap2_lookahead_px &&
+           rpm_encode_step5(a->lap.lap2_ring_rpm)==rpm_encode_step5(b->lap.lap2_ring_rpm) &&
+           a->lap.lap2_ring_lookahead_px==b->lap.lap2_ring_lookahead_px &&
+           rpm_encode_step5(a->lap.sudoku_rpm)==rpm_encode_step5(b->lap.sudoku_rpm) &&
+           a->lap.sudoku_lookahead_px==b->lap.sudoku_lookahead_px;
 }
 
 /*
@@ -203,9 +237,12 @@ static uint32_t crc(const uint32_t *words) {
 static int decode(const uint32_t *r,CarParams *p) {
     uint32_t w;
     if(r[0]!=PID_PARAM_MAGIC || r[15]!=PID_PARAM_COMMIT || r[14]!=crc(r)) return 0;
-    memcpy(p->gain,r+4,sizeof p->gain);
+    Track_LapDefaults(&p->lap);
+    if(r[1]<=4U) {
+        memcpy(p->gain,r+4,sizeof p->gain);
+    }
     if(r[1]==1U && r[3]==6U) {
-        /* v1：只有 6 个增益，曲率/角速度/导航参数取默认。 */
+        /* v1：只有 6 个增益，曲率/角速度/导航/分圈参数取默认。 */
         Track_CurveDefaults(&p->curve);
         p->curve_enable=1U; p->yaw_enable=1U;
         p->yaw_kp=TRACK_YAW_KP; p->yaw_ki=TRACK_YAW_KI;
@@ -239,8 +276,28 @@ static int decode(const uint32_t *r,CarParams *p) {
         p->curve.omega_limit_milli=(uint16_t)(((w>>16)&0xFFU)*100U);
         p->yaw_kp=TRACK_YAW_KP; p->yaw_ki=TRACK_YAW_KI;
         Track_NavDefaults(&p->nav);
-    } else if(r[1]==4U && r[3]==10U) {
-        /* v4：r[10..13] 紧凑打包角速度Kp/Ki/Kd、转向限幅、开关与全部 TrackNavParams。 */
+    } else if((r[1]==4U || r[1]==5U) && r[3]==10U) {
+        /* v4/v5：r[10..13] 紧凑打包角速度Kp/Ki/Kd、转向限幅、开关与全部 TrackNavParams；
+         * v5 额外把 6 个速度环增益按 ×100 打包进 r[4..6]，并用 r[7..9] 掉电保存分圈与数独配置。 */
+        if(r[1]==5U) {
+            p->gain[0][0]=(float)(r[4]&0xFFFFU)/100.0f;
+            p->gain[0][1]=(float)(r[4]>>16)/100.0f;
+            p->gain[0][2]=(float)(r[5]&0xFFFFU)/100.0f;
+            p->gain[1][0]=(float)(r[5]>>16)/100.0f;
+            p->gain[1][1]=(float)(r[6]&0xFFFFU)/100.0f;
+            p->gain[1][2]=(float)(r[6]>>16)/100.0f;
+            p->lap.lap1_rpm=rpm_decode_step5(r[7]);
+            p->lap.lap1_lookahead_px=(uint16_t)((r[7]>>8)&0xFFU);
+            p->lap.lap1_ring_rpm=rpm_decode_step5(r[7]>>16);
+            p->lap.lap1_ring_lookahead_px=(uint16_t)((r[7]>>24)&0xFFU);
+            p->lap.lap2_rpm=rpm_decode_step5(r[8]);
+            p->lap.lap2_lookahead_px=(uint16_t)((r[8]>>8)&0xFFU);
+            p->lap.lap2_ring_rpm=rpm_decode_step5(r[8]>>16);
+            p->lap.lap2_ring_lookahead_px=(uint16_t)((r[8]>>24)&0xFFU);
+            p->lap.sudoku_rpm=rpm_decode_step5(r[9]);
+            p->lap.sudoku_lookahead_px=(uint16_t)((r[9]>>8)&0xFFU);
+            if((r[9]>>16)!=0U) return 0;
+        }
         Track_CurveDefaults(&p->curve);
         Track_NavDefaults(&p->nav);
         p->yaw_kp=(float)(r[10]&0x7FFU)/100.0f;
@@ -344,8 +401,20 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
         if(s.used[bank] && !io->erase(io->ctx,bank)) return PARAMS_ERROR;
     }
     memset(r,0xff,sizeof r);
-    r[0]=PID_PARAM_MAGIC; r[1]=4; r[2]=s.found?s.sequence+1U:1U; r[3]=10;
-    memcpy(r+4,p->gain,sizeof p->gain);
+    r[0]=PID_PARAM_MAGIC; r[1]=5U; r[2]=s.found?s.sequence+1U:1U; r[3]=10U;
+    r[4]=(uint32_t)u16_round100(p->gain[0][0]) | ((uint32_t)u16_round100(p->gain[0][1]) << 16);
+    r[5]=(uint32_t)u16_round100(p->gain[0][2]) | ((uint32_t)u16_round100(p->gain[1][0]) << 16);
+    r[6]=(uint32_t)u16_round100(p->gain[1][1]) | ((uint32_t)u16_round100(p->gain[1][2]) << 16);
+    r[7]=(uint32_t)rpm_encode_step5(p->lap.lap1_rpm) |
+         (((uint32_t)p->lap.lap1_lookahead_px & 0xFFU) << 8) |
+         ((uint32_t)rpm_encode_step5(p->lap.lap1_ring_rpm) << 16) |
+         (((uint32_t)p->lap.lap1_ring_lookahead_px & 0xFFU) << 24);
+    r[8]=(uint32_t)rpm_encode_step5(p->lap.lap2_rpm) |
+         (((uint32_t)p->lap.lap2_lookahead_px & 0xFFU) << 8) |
+         ((uint32_t)rpm_encode_step5(p->lap.lap2_ring_rpm) << 16) |
+         (((uint32_t)p->lap.lap2_ring_lookahead_px & 0xFFU) << 24);
+    r[9]=(uint32_t)rpm_encode_step5(p->lap.sudoku_rpm) |
+         (((uint32_t)p->lap.sudoku_lookahead_px & 0xFFU) << 8);
     r[10]=((uint32_t)u16_round100(p->yaw_kp) & 0x7FFU) |
           (((uint32_t)u16_round100(p->yaw_ki) & 0xFFFFU) << 11) |
           (((uint32_t)quantize_step(p->nav.vis_alpha_x100, 5U) & 0x1FU) << 27);

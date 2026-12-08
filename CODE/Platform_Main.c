@@ -104,6 +104,8 @@ static uint8_t status_valid;
 static uint8_t status_prev_state;
 static uint8_t status_prev_flags;
 static uint32_t status_prev_session;
+static uint8_t status_prev_active;
+static uint8_t status_prev_la[5];
 #endif
 
 /* 平台层请求标志：写参数、时基重挂、菜单整屏重画。 */
@@ -304,7 +306,25 @@ static void vision_status_tick(uint32_t now)
     uint8_t flags = 0U;
     uint8_t state = car.state;
     uint32_t session = vision.session_valid ? vision.session : 0U;
+    uint8_t active_flags = 0U;
+    TrackLapProfile lp;
+    uint8_t cur_la[5];
     uint8_t changed;
+
+    Menu_GetLapProfile(&menu, &lp);
+    cur_la[0] = (uint8_t)lp.lap1_lookahead_px;
+    cur_la[1] = (uint8_t)lp.lap1_ring_lookahead_px;
+    cur_la[2] = (uint8_t)lp.lap2_lookahead_px;
+    cur_la[3] = (uint8_t)lp.lap2_ring_lookahead_px;
+    cur_la[4] = (uint8_t)lp.sudoku_lookahead_px;
+    if (car.motion == CAR_MOTION_RACE && track.sudoku_zone_active)
+    {
+        active_flags |= VISION_STATUS_ACTIVE_SUDOKU;
+    }
+    if (car.motion == CAR_MOTION_RACE && track.ring_active)
+    {
+        active_flags |= VISION_STATUS_ACTIVE_RING;
+    }
 
     if (state == CAR_STOP && !finish_pending)
     {
@@ -337,7 +357,9 @@ static void vision_status_tick(uint32_t now)
 
     changed = (uint8_t)(!status_valid || state != status_prev_state ||
                         flags != status_prev_flags ||
-                        session != status_prev_session);
+                        session != status_prev_session ||
+                        active_flags != status_prev_active ||
+                        memcmp(cur_la, status_prev_la, sizeof cur_la) != 0);
     if (!changed && (uint32_t)(now - status_last_ms) < VISION_STATUS_PERIOD_MS)
     {
         return;
@@ -381,6 +403,12 @@ static void vision_status_tick(uint32_t now)
         if (odom < -2147483000.0f) odom = -2147483000.0f;
         s.odom_mm = (int32_t)(odom >= 0.0f ? (odom + 0.5f) : (odom - 0.5f));
     }
+    s.lap1_lookahead_px = cur_la[0];
+    s.lap1_ring_lookahead_px = cur_la[1];
+    s.lap2_lookahead_px = cur_la[2];
+    s.lap2_ring_lookahead_px = cur_la[3];
+    s.sudoku_lookahead_px = cur_la[4];
+    s.active_flags = active_flags;
 
     if (VisionStatus_Encode(&s, frame) == VISION_STATUS_FRAME_SIZE &&
         Uart_SendVisionStatus(frame, VISION_STATUS_FRAME_SIZE))
@@ -392,6 +420,8 @@ static void vision_status_tick(uint32_t now)
     status_prev_state = state;
     status_prev_flags = flags;
     status_prev_session = session;
+    status_prev_active = active_flags;
+    memcpy(status_prev_la, cur_la, sizeof cur_la);
     status_valid = 1U;
 }
 #endif
@@ -567,9 +597,10 @@ static void poll_menu(void)
         {
             CarParams current;
             CarParams_Capture(&car, &current);
-            current.curve = menu.curve;   /* 与保存时一致：曲率/导航参数来自菜单 */
+            current.curve = menu.curve;   /* 与保存时一致：曲率/导航/分圈参数来自菜单 */
             current.curve_enable = menu.curve_enable;
             current.nav = menu.nav;
+            Menu_GetLapProfile(&menu, &current.lap);
             view.params_saved = params_saved;
             view.params_dirty = !params_saved || !CarParams_Equal(&current, &saved_params);
         }
@@ -772,14 +803,15 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
 
     if (launch && Car_StartRace(&car))
     {
+        TrackLapProfile lp_launch;
+        Menu_GetLapProfile(&menu, &lp_launch);
         /* 新比赛从空数独缓存开始；Pi 会在 STATUS 进入自主 RUN 时同步 reset。 */
         CarVision_ClearTiles(&vision);
-        Track_StartWithRpm(&track, (float)Menu_GetRaceRpm(&menu));
-        Track_SetLapRpms(&track, (float)Menu_GetRaceRpm(&menu),
-                         (float)Menu_GetRaceRpmLap2(&menu));
+        Track_StartWithRpm(&track, (float)lp_launch.lap1_rpm);
         Track_SetCurveParams(&track, &menu.curve);   /* 发车时把菜单转向限幅拷进巡线状态 */
         Track_SetNavParams(&track, &menu.nav);       /* 发车时把菜单角速度Kd与航向/横向参数拷进巡线状态 */
         Track_SetRingParams(&track, &menu.ring);     /* 发车时把菜单环岛专用 PID 与转速拷进巡线状态 */
+        Track_SetLapProfile(&track, &lp_launch);     /* 发车时把一/二圈/环岛/数独配置拷进巡线状态 */
         display_session = o.session;
         race_session = o.session;
         result_status = SUDOKU_COLLECTING;
@@ -822,9 +854,12 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
     if (car.motion == CAR_MOTION_RACE)
     {
         float metres = 6.2831853f * TRACK_RADIUS_M / ENCODER_CPR;
+        TrackLapProfile lp_run;
+        Menu_GetLapProfile(&menu, &lp_run);
         /* 命令 9 与菜单可在比赛/暂停期间修改参数；每拍同步进巡线状态。 */
         Track_SetNavParams(&track, &menu.nav);
         Track_SetRingParams(&track, &menu.ring);
+        Track_SetLapProfile(&track, &lp_run);
         if (car.yaw_configured)
         {
             track.yaw_kp = car.yaw_kp;
@@ -897,9 +932,10 @@ static void poll_params(void)
         return;
     }
     CarParams_Capture(&car, &current);
-    current.curve = menu.curve;   /* 曲率与导航参数不在 Car_Core 里，从菜单取当前值 */
+    current.curve = menu.curve;   /* 曲率/导航/分圈参数不在 Car_Core 里，从菜单取当前值 */
     current.curve_enable = menu.curve_enable;
     current.nav = menu.nav;
+    Menu_GetLapProfile(&menu, &current.lap);
     Motor_Apply(0, 0);
     Motor_Apply(1, 0);
     __set_PRIMASK(mask);
@@ -1725,6 +1761,11 @@ void Car_Main(void)
         menu.curve = saved_params.curve;
         menu.curve_enable = saved_params.curve_enable;
         menu.nav = saved_params.nav;
+        menu.lap = saved_params.lap;
+        menu.race_rpm = saved_params.lap.lap1_rpm;
+        menu.race_rpm_lap2 = saved_params.lap.lap2_rpm;
+        menu.ring.rpm = saved_params.lap.lap1_ring_rpm;
+        menu.ring.rpm_lap2 = saved_params.lap.lap2_ring_rpm;
     }
     menu.params_status = params_saved ? PARAMS_LOADED :
                          (loaded == 0 ? PARAMS_DEFAULTS : PARAMS_ERROR);
