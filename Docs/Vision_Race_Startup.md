@@ -114,7 +114,7 @@ sudo nice -n -10 ./vision \
   --mode hsv --single-edge-trusted \
   --publish-curvature --obstacle-every 2 \
   --sudoku --sudoku-every 4 \
-  --vision-uart /dev/ttyS3 \
+  --vision-uart /dev/ttyS5 \
   --vehicle-point 285 510 --lookahead 130 \
   --opencv-threads 1 --status
 '
@@ -156,7 +156,7 @@ sudo nice -n -10 ./vision \
   --mode hsv --single-edge-trusted --single-edge-arc-extend \
   --publish-curvature --obstacle \
   --sudoku --sudoku-every 2 \
-  --vision-uart /dev/ttyS3 \
+  --vision-uart /dev/ttyS5 \
   --vehicle-point 285 510 --lookahead 130 \
   --status --tcp
 '

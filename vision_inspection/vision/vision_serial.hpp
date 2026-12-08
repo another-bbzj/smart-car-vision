@@ -92,7 +92,12 @@ public:
         fd_ = ::open(device.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
         if (fd_ < 0) throw std::runtime_error("Cannot open vision UART: " + std::string(std::strerror(errno)));
         termios tty{};
-        if (tcgetattr(fd_, &tty) != 0) { close(); throw std::runtime_error("tcgetattr failed"); }
+        if (tcgetattr(fd_, &tty) != 0) {
+            const int err = errno;
+            close();
+            throw std::runtime_error("tcgetattr failed on " + device + ": " + std::strerror(err) +
+                " (UART not enabled or wrong device; check active ports via 'dmesg | grep tty' or 'ls /dev/ttyS* /dev/ttyUSB*')");
+        }
         cfmakeraw(&tty);
         cfsetispeed(&tty, B115200);
         cfsetospeed(&tty, B115200);
