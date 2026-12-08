@@ -32,7 +32,8 @@ struct Arguments {
     float ringLookaheadPx = 95.f; // --ring-lookahead 覆盖；环岛进/跑/出专用近预瞄，防弦割内切。
     int obstacleEvery = 1; // --obstacle-every：路障检测帧间隔，>1 时按跳帧省算力。
     bool enableObstacle = false; // 路障检测默认关闭；--obstacle 打开。
-    bool yellowBezierSteer = false; // --yellow-bezier-steer：视觉直接用三阶贝塞尔绕障中线输出曲率。
+    bool yellowBezierSteer = false; // --yellow-bezier-steer：视觉直接用三阶贝塞尔绕障中线输出曲率（离线/回放用）。
+    bool forceYellowBezierSteer = false; // --force-yellow-bezier-steer：实车 UART 模式强制视觉绕障（仅当 F407 关闭绕障时使用）。
     bool tcp = false, show = false, sendHello = false, status = false;
     bool publishCurvature = false; // 显式开启曲率观测，默认关闭。
     bool publishPose = true; // 开启曲率上报时，默认同时发道路横偏 (bit0)、航向 (bit1) 与赛道曲率 (bit5, TYPE=1 v2)。
@@ -77,7 +78,8 @@ void usage() {
         "  --obstacle-every N    run colour obstacle detection every Nth frame (default off)\n"
         "  --obstacle           enable colour obstacle detection (default OFF)\n"
         "  --no-obstacle        keep colour obstacle detection off\n"
-        "  --yellow-bezier-steer  steer Pure Pursuit along cubic-Bezier yellow bypass path (default OFF: F407 handles bypass)\n"
+        "  --yellow-bezier-steer        offline/replay cubic-Bezier yellow bypass (ignored in live --vision-uart where F407 IMU+odom bypass owns avoidance)\n"
+        "  --force-yellow-bezier-steer  force visual yellow bypass even with --vision-uart (only if F407 built with -DTRACK_YELLOW_BYPASS_ENABLE=0)\n"
         "  --output NEW_DIR      CSV and diagnostic PNGs; directory must not exist\n"
         "  --save-every N        save every Nth frame, default 1 (CSV keeps all)\n"
         "  --max-frames N        stop after N frames, 0 means unlimited\n"
@@ -166,6 +168,7 @@ Arguments parse(int argc, char** argv) {
         else if (key == "--obstacle") a.enableObstacle = true;
         else if (key == "--no-obstacle") a.enableObstacle = false;
         else if (key == "--yellow-bezier-steer") { a.enableObstacle = true; a.yellowBezierSteer = true; }
+        else if (key == "--force-yellow-bezier-steer") { a.enableObstacle = true; a.yellowBezierSteer = true; a.forceYellowBezierSteer = true; }
         else if (key == "--output") a.output = value();
         else if (key == "--max-frames") a.maxFrames = integer(value(), "--max-frames", 0);
         else if (key == "--save-every") a.saveEvery = integer(value(), "--save-every", 1);
@@ -267,11 +270,17 @@ int main(int argc, char** argv) {
         options.ringLookaheadPx = args.ringLookaheadPx;
         options.obstacleEvery = args.obstacleEvery;
         options.enableObstacle = args.enableObstacle;
-        options.yellowBezierSteer = args.yellowBezierSteer;
+        const bool liveUartBypassOwnedByF407 = !args.visionUart.empty() && !args.forceYellowBezierSteer;
+        options.yellowBezierSteer = args.yellowBezierSteer && !liveUartBypassOwnedByF407;
+        if (args.yellowBezierSteer && liveUartBypassOwnedByF407) {
+            std::cerr << "[yellow] Live --vision-uart mode uses F407 200Hz IMU+encoder fixed-angle RIGHT bypass; "
+                         "ignoring --yellow-bezier-steer to keep clean entry_yaw "
+                         "(pass --force-yellow-bezier-steer only if F407 bypass is disabled).\n";
+        }
         if (args.status)
             std::cerr << "[vision] obstacle_detection=" << (args.enableObstacle ? "on" : "off")
                       << " every=" << args.obstacleEvery
-                      << " yellow_bezier_steer=" << (args.yellowBezierSteer ? "on" : "off") << '\n';
+                      << " yellow_bezier_steer=" << (options.yellowBezierSteer ? "on" : "off") << '\n';
         if (args.status)
             std::cout << "[vision] vehicle_point_px=" << args.vehiclePoint.x << ',' << args.vehiclePoint.y
                       << " lookahead_px=" << args.lookaheadPx

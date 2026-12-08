@@ -245,17 +245,27 @@ struct RingStateMachine {
     int oppositeBendFrames = 0;   // 入环/环内检测到反向弯道（如 S 弯误入）的连续帧数。
     int outerStraightFrames = 0;  // 环内/出环阶段外侧边线持续呈直道的连续帧数。
     int normalRoadFrames = 0;     // END 阶段双边恢复正常宽度的连续帧数（兼容出环后紧接弯道）。
+    float accumYawDeg = 0.f;      // 自入环 IN 起沿环岛同向累计转角（度），大小环岛统一按角度门禁防早出/反出！
     RingState update(bool leftBegin, bool rightBegin, bool leftCornerFound, bool rightCornerFound,
     const std::vector<cv::Point2f>& leftLine, const std::vector<cv::Point2f>& rightLine,
     bool upperGuideVisible = false, bool upperGuideNear = false,
     bool measuredInnerArc = false, bool measuredExit = false, bool measuredInTurn = true,
-    bool rememberedMouth = false, bool entryCornerStillVisible = false, float dtSec = 1.f / 30.f)
+    bool rememberedMouth = false, bool entryCornerStillVisible = false, float dtSec = 1.f / 30.f,
+    float dYawDeg = 0.f, bool yawTracked = false)
     {
         (void)rememberedMouth;
         const float dt = (dtSec > 0.004f && dtSec < 0.2f) ? dtSec : (1.f / 30.f);
         const RingState prevState = state;
         const std::size_t leftCount = leftLine.size(), rightCount = rightLine.size();
         const bool leftLost = leftCount < 20, rightLost = rightCount < 20;
+        if (yawTracked &&
+            (state == RingState::LeftIn || state == RingState::RightIn ||
+             state == RingState::LeftRunning || state == RingState::RightRunning ||
+             state == RingState::LeftOut || state == RingState::RightOut)) {
+            if (std::isfinite(dYawDeg)) {
+                accumYawDeg = std::clamp(accumYawDeg + std::clamp(dYawDeg, -15.f, 25.f), -30.f, 540.f);
+            }
+        }
 
         // 入口角点消失并恢复双边长直时撤销入口误判。
         const bool atEntrance = state == RingState::LeftBegin || state == RingState::RightBegin;
@@ -379,12 +389,13 @@ struct RingStateMachine {
             const bool left = state == RingState::LeftRunning;
             const auto& innerLine = left ? leftLine : rightLine;
             const auto& outerLine = left ? rightLine : leftLine;
-            // 环内直道恢复必须同时满足双边平行且真实笔直（isShortStraight 校验 45 点弦偏 <=10px 且端切角 <=20°），
-            // 避免 R=0.7m 环岛圆弧（32 点弓高仅 ~10.8px < 17.3px）被 straightApproach 误判为直道而提前退环！
-            const bool onStraight = straightApproach(leftLine, rightLine) &&
-                isShortStraight(leftLine) && isShortStraight(rightLine);
-            recoveredFrames = onStraight ? recoveredFrames + 1 : 0;
-            recoveredTimeSec = onStraight ? (recoveredTimeSec + dt) : 0.f;
+            // 大小环岛通用直道恢复判定：大环岛(R=0.60..0.95m)圆弧短弦弓高 <10px 会骗过 isShortStraight，
+            // 因此在已接入速度/陀螺累计转角(yawTracked)时，必须累计转角 >= 245° 且双边均呈长直才允许跳过 OUT 直接进 END！
+            const bool bothStraight = yawTracked
+                ? (straightApproach(leftLine, rightLine) && isLongStraight(leftLine) && isLongStraight(rightLine) && accumYawDeg >= 245.f)
+                : (straightApproach(leftLine, rightLine) && isShortStraight(leftLine) && isShortStraight(rightLine));
+            recoveredFrames = bothStraight ? recoveredFrames + 1 : 0;
+            recoveredTimeSec = bothStraight ? (recoveredTimeSec + dt) : 0.f;
             lostFrames = leftLost && rightLost ? lostFrames + 1 : 0;
             lostTimeSec = (leftLost && rightLost) ? (lostTimeSec + dt) : 0.f;
             const bool oppositeBend = left
@@ -394,17 +405,24 @@ struct RingStateMachine {
                                        (rightLost && leftBendsLeftStrong)));
             oppositeBendFrames = oppositeBend ? oppositeBendFrames + 1 : 0;
             oppositeBendTimeSec = oppositeBend ? (oppositeBendTimeSec + dt) : 0.f;
-            // 内侧完全丢失而外侧持续呈长直道（非环内圆弧）时累计计时，避免卡死在环内。
-            const bool outerStr = (innerLine.size() < 12 && isLongStraight(outerLine));
+            // 内侧完全丢失而外侧持续呈长直道时累计计时；大环岛内圈未转满 220° 前加宽容忍窗口防中途退环。
+            // 关键：当累计转角已满 >=300° 且外侧墙重新拉直为长直（如 250rpm 大环岛已绕完一整圈驶回出口直道，
+            // 即使内侧圆岛仍有 30+ 点可见），也必须立即切入 END 封口，绝不允许二次入环死循环！
+            const bool fullCircleExitStraight = yawTracked && accumYawDeg >= 300.f && isLongStraight(outerLine);
+            const bool outerStr = (innerLine.size() < 12 && isLongStraight(outerLine)) || fullCircleExitStraight;
             outerStraightFrames = outerStr ? outerStraightFrames + 1 : 0;
             outerStraightTimeSec = outerStr ? (outerStraightTimeSec + dt) : 0.f;
-            if (measuredExit) {
+            const bool yawReadyForExit = !yawTracked || accumYawDeg >= 190.f;
+            const bool missedExitOpening = yawTracked && accumYawDeg >= 255.f && outerLine.size() < 20 && innerLine.size() >= 12;
+            const float outerStrLimit = (yawTracked && accumYawDeg < 220.f) ? 1.25f : 0.665f;
+            const float lostLimit = yawTracked ? 0.65f : 0.399f;
+            if ((measuredExit && yawReadyForExit) || missedExitOpening) {
                 state = left ? RingState::LeftOut : RingState::RightOut;
-            } else if (recoveredTimeSec >= 0.199f) {
-                // 已恢复完整直道（持续 >= 0.20s，30fps=6帧 / 60fps=12帧），但出口角点已出画。
+            } else if (recoveredTimeSec >= 0.199f || (fullCircleExitStraight && outerStraightTimeSec >= 0.065f)) {
+                // 已恢复完整直道（持续 >= 0.20s），或转满 >=300° 后外侧墙拉直为长直，立即切入 END 封口直出。
                 state = left ? RingState::LeftEnd : RingState::RightEnd;
-            } else if (oppositeBendTimeSec >= 0.199f || outerStraightTimeSec >= 0.665f || lostTimeSec >= 0.399f) {
-                // S 弯反向转弯（0.20s）、持续直道误卡（0.67s）或长期双边丢线（0.40s）时立即解锁回普通巡线。
+            } else if (oppositeBendTimeSec >= 0.199f || outerStraightTimeSec >= outerStrLimit || lostTimeSec >= lostLimit) {
+                // S 弯反向转弯、持续直道误卡或长期双边丢线时解锁回普通巡线。
                 *this = RingStateMachine{};
             }
             break;
@@ -414,23 +432,24 @@ struct RingStateMachine {
         case RingState::RightOut: {
             const bool left = state == RingState::LeftOut;
             const auto& outerLine = left ? rightLine : leftLine;
-            // 出环段同样要求真实双边笔直（isShortStraight），防止仍在圆弧上（航向偏 60°~110°）就被 straightApproach
-            // 仅用 4 帧误切入 END 封口，导致偏航车/歪相机出环反向冲回直道！
+            // 防反向出环核心门禁（图2）：
+            // 右环岛转到 ~250..270° 接近入环口时，外侧左边线 sampleL 朝左弯回原入口直道；
+            // 未转满 ~290° 前严禁仅凭 outerStraight 就切进 END 封口，杜绝被入口直道拉着反向出环！
+            const bool yawReadyForEnd = !yawTracked || accumYawDeg >= 290.f;
             const bool onStraight = straightApproach(leftLine, rightLine) &&
-                isShortStraight(leftLine) && isShortStraight(rightLine);
+                isShortStraight(leftLine) && isShortStraight(rightLine) &&
+                (!yawTracked || accumYawDeg >= 275.f);
             recoveredFrames = onStraight ? recoveredFrames + 1 : 0;
             recoveredTimeSec = onStraight ? (recoveredTimeSec + dt) : 0.f;
-            // 出环阶段连续 0.40s（30fps 12 帧 / 60fps 24 帧）没有任何有效出环桥接，立即解锁回 RING_NONE。
             lostFrames = !measuredExit ? lostFrames + 1 : 0;
             lostTimeSec = !measuredExit ? (lostTimeSec + dt) : 0.f;
-            // 出环回主直道经过第二个缺口（图2左侧封口位置）时，外侧边线已拉直而内侧仍有缺口；
-            // 外侧连续 0.166s（30fps 5 帧 / 60fps 10 帧）长直即可切入 END 执行封口拉直，防止一直卡在 OUT。
-            const bool outerStr = (!measuredExit && isLongStraight(outerLine));
+            const bool outerStr = (!measuredExit && isLongStraight(outerLine) && yawReadyForEnd);
             outerStraightFrames = outerStr ? outerStraightFrames + 1 : 0;
             outerStraightTimeSec = outerStr ? (outerStraightTimeSec + dt) : 0.f;
+            const float outLostLimit = (yawTracked && accumYawDeg < 310.f) ? 0.85f : 0.399f;
             if (recoveredTimeSec >= 0.065f || outerStraightTimeSec >= 0.165f) {
                 state = left ? RingState::LeftEnd : RingState::RightEnd;
-            } else if (lostTimeSec >= 0.399f) {
+            } else if (lostTimeSec >= outLostLimit) {
                 *this = RingStateMachine{};
             }
             break;
@@ -480,15 +499,19 @@ struct RingStateMachine {
             outerStraightFrames = 0;
             normalRoadFrames = 0;
             lostFrames = recoveredFrames = straightFrames = 0;
+            if (state == RingState::None || state == RingState::LeftBegin || state == RingState::RightBegin) {
+                accumYawDeg = 0.f;
+            }
         } else if (state != RingState::None) {
             ++stateFrames;
             stateTimeSec += dt;
-            // 按物理秒数标定（与 30fps 下 65 / 55 / 180 / 60 / 50 帧完全等价，60fps 自动翻倍帧数）：
+            // 适配大小环岛（大环 R=0.60..1.00m 周长 3.8..6.3m，低速 180rpm 需 8~11s）：
+            // Running 上限扩至 16s，Out 上限扩至 3.67s，彻底避免大环岛半路超时复位！
             float maxSec = 65.f / 30.f;
-            if (state == RingState::LeftIn || state == RingState::RightIn) maxSec = 55.f / 30.f;
-            else if (state == RingState::LeftRunning || state == RingState::RightRunning) maxSec = 180.f / 30.f;
-            else if (state == RingState::LeftOut || state == RingState::RightOut) maxSec = 60.f / 30.f;
-            else if (state == RingState::LeftEnd || state == RingState::RightEnd) maxSec = 50.f / 30.f;
+            if (state == RingState::LeftIn || state == RingState::RightIn) maxSec = 70.f / 30.f;
+            else if (state == RingState::LeftRunning || state == RingState::RightRunning) maxSec = 480.f / 30.f;
+            else if (state == RingState::LeftOut || state == RingState::RightOut) maxSec = 110.f / 30.f;
+            else if (state == RingState::LeftEnd || state == RingState::RightEnd) maxSec = 65.f / 30.f;
             if (stateTimeSec >= maxSec - 1e-4f) {
                 *this = RingStateMachine{};
                 return state;
@@ -503,6 +526,7 @@ struct RingStateMachine {
             normalRoadTimeSec = 0.f;
             straightTimeSec = 0.f;
             curvedOuterTimeSec = 0.f;
+            accumYawDeg = 0.f;
         }
 
         return state;

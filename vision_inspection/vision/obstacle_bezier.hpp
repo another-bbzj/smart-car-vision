@@ -292,13 +292,13 @@ inline int chooseSafestBypassSide(const obstacle::Detection& target,
     struct SideProbe { int valid = 0; int adjWhite = 0; int blue = 0; };
     auto probeSide = [&](int sideSign) {
         SideProbe sp;
-        for (float ds : {-60.f, -20.f, 20.f, 60.f, 100.f, 140.f, 180.f, 220.f}) {
+        for (float ds : {-40.f, 0.f, 40.f, 90.f, 140.f, 195.f, 255.f, 320.f, 385.f}) {
             const cv::Point centerImg = bird::transformBirdPointToImage(basePt + tang * ds);
             const bool hasCenterImg = centerImg.x >= 2 && centerImg.x < roadMask->cols - 2 &&
                                       centerImg.y >= 2 && centerImg.y < roadMask->rows - 2;
-            // 沿外侧扫描：仅当外侧白路与本道中心连线在原图上真正跨越 >=2 个蓝底像素（拓扑独立邻道！）时，
-            // 才计为相邻并行赛道；绝不把单一连通的宽直道/透视展宽白边误判为邻道！
-            for (float dOut : {30.f, 52.f, 75.f, 100.f, 125.f, 152.f, 180.f, 210.f}) {
+            // 仅扫描距本道白边 6..32 cm（25..136 px）内的真正紧邻危险区（如 H21 左侧 15 cm 紧邻环岛），
+            // 不把 55 cm 外的远侧平行直道误判成紧邻障碍而把车逼向近侧环岛！
+            for (float dOut : {25.f, 45.f, 65.f, 88.f, 112.f, 136.f}) {
                 const cv::Point2f pBird = basePt + tang * ds + rightN * (static_cast<float>(sideSign) * (roadHalfWidthPx + dOut));
                 const cv::Point pImg = bird::transformBirdPointToImage(pBird);
                 if (pImg.x < 4 || pImg.x >= roadMask->cols - 4 || pImg.y < 4 || pImg.y >= roadMask->rows - 4) continue;

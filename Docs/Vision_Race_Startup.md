@@ -42,7 +42,7 @@
 | `--publish-elements` | 开 | 环岛/十字等元素段继续发曲率（默认开） |
 | `--no-cross-fill` | 不传 | 十字补线默认开启；仅排查时传 `--no-cross-fill` 关闭（无 `--cross-fill` 开关） |
 | `--obstacle-every 1` | 1 | 每帧做三色路障；想省 CPU 可改 2 |
-| `--yellow-bezier-steer` | 按需 | 视觉直接把贝塞尔绕障中线作为选中中线并输出曲率；不写则只显示补线、由 F407 绕障 |
+| `--yellow-bezier-steer` | 不传（实车关闭） | 实车 UART 模式默认由 F407 200Hz 陀螺仪固定角度 + 编码器里程三段式闭环右绕接管；视觉保持直道巡线并只上报 `element=5` + 距离，防止提前扭头破坏入障航向基准或被邻道/十字劫持 |
 | `--sudoku-every 2` | 2 | 每 2 帧做一次数独识别；识别吃力可改 3 |
 | `--single-edge-trusted` | 开 | 单边补线按“实测曲率”发（不带 bit4）；不想让单边参与控制就去掉 |
 | `--status` | 开 | 终端打印握手、帧率、数独块状态；正式跑也建议保留 |
@@ -71,7 +71,7 @@ sudo nice -n -10 ./vision \
   --publish-curvature \
   --single-edge-trusted --single-edge-arc-extend \
   --vehicle-point 285 510 --lookahead 108 \
-  --obstacle-every 2 --yellow-bezier-steer \
+  --obstacle-every 2 \
   --sudoku --sudoku-every 2 --status
 ```
 
@@ -112,7 +112,7 @@ sleep 0.5
 sudo nice -n -10 ./vision \
   --camera 0 --camera-mjpg --camera-fps 60 \
   --mode hsv --single-edge-trusted \
-  --publish-curvature --obstacle-every 2 --yellow-bezier-steer \
+  --publish-curvature --obstacle-every 2 \
   --sudoku --sudoku-every 4 \
   --vision-uart /dev/ttyS3 \
   --vehicle-point 285 510 --lookahead 130 \
@@ -123,29 +123,16 @@ sudo nice -n -10 ./vision \
 确认稳定 60 后，正式跑可以把 `--status` 去掉（它每秒打印一次，开销很小，但比赛不需要）。
 `--opencv-threads 1` 需要重新编译后的二进制；它默认 0（OpenCV 自己决定），不影响旧命令。
 
-### 黄障补线
+### 黄障避障（F407 200Hz 陀螺仪固定角度 + 编码器里程三段式闭环右绕）
 
-`--yellow-bezier-steer` 让图像端**直接把三阶贝塞尔绕障中线作为选中中线**：
+为彻底根除视觉绕障在离开赛道后被左侧相邻环岛/十字劫持以及顶灯反光漏检碾盘的问题，实车正式采用 **F407 硬件惯导+编码器固定角度右绕**（`CODE/Track_Fsm.h` 默认 `TRACK_YELLOW_BYPASS_ENABLE=1U`、`TRACK_BYPASS_SIDE=-1.0f`）：
 
-- 用 `frenetYellowBypass` 把黄障绕障车道投影到当前可见赛道法向，生成
-  `bypassCenter / leftVirtualEdge / rightVirtualEdge`；
-- `selectedCenter`、Pure Pursuit 曲率、TYPE=1 横向/航向误差都跟着这条绕障线走；
-- 黄障滚出画面、双白边短暂出画时，用 SE(2) 虚拟车道继续推进，不会突然回直道；
-- 不加这个开关时，图像端只计算 `yellowBypass` 用于显示，实际转向仍由 F407 的
-  `TRACK_SEGMENT_BYPASS` 接管。
-
-F407 自己的黄障绕障默认已关闭：`CODE/Track_Fsm.h` 里
-`TRACK_YELLOW_BYPASS_ENABLE=0`，黄障预减速和 `TRACK_SEGMENT_BYPASS` 都不再触发，
-车直接跟随 `--yellow-bezier-steer` 输出的绕障中线/曲率。
-
-要恢复 F407 自己绕障，编译时加：
-
-```bash
--DTRACK_YELLOW_BYPASS_ENABLE=1
-```
-
-或把 `Track_Fsm.h` 的默认值改成 1。注意：恢复后 F407 会在 `element=5` 稳定后
-（约 0.8 m）接管，图像端绕障线只覆盖入障前。
+- 视觉端（只需传 `--obstacle` 或 `--obstacle-every 2`，**不要传** `--yellow-bezier-steer`）全程只做高抗反光黄色圆盘识别与逆透视距离标定，保持正常巡线零干扰，连续稳定上报 `element=5` + 距离；
+- F407 在距黄障 `<= 0.72 m` 连续确认 2 帧后，以 200 Hz 陀螺锁死入障直道零偏航基准，依次执行：
+  1. **OUT**：固定右偏航 `-26°` 精准切出至右侧 `-0.21 m`（彻底远离左侧仅 15 cm 的紧邻环岛）；
+  2. **PASS**：陀螺锁 `0°` 平行清尾越障 `+0.18 m`，**完全无视视觉**，绝不会被任何邻道或十字拐跑；
+  3. **RETURN**：固定左偏航 `+24°` 精准回正至原赛道中线与 `0°` 航向后再交回视觉巡线。
+- 即使老启动脚本里残留了 `--yellow-bezier-steer`，实车 `--vision-uart` 模式也会自动忽略它以防入障前提前扭头；仅当你手动用 `-DTRACK_YELLOW_BYPASS_ENABLE=0` 编译 F407 且确实要用纯视觉绕障时，才传 `--force-yellow-bezier-steer`。
 
 `v4l2-ctl` 的 `auto_exposure=1 + exposure_time_absolute=100` 是**手动 10 ms**。
 程序现在**没传 `--camera-exposure` 时不再改驱动曝光**，所以这个手动设置会保留。
@@ -167,7 +154,7 @@ echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governo
 sudo nice -n -10 ./vision \
   --camera 0 --camera-mjpg --camera-fps 60 \
   --mode hsv --single-edge-trusted --single-edge-arc-extend \
-  --publish-curvature --obstacle --yellow-bezier-steer \
+  --publish-curvature --obstacle \
   --sudoku --sudoku-every 2 \
   --vision-uart /dev/ttyS3 \
   --vehicle-point 285 510 --lookahead 130 \

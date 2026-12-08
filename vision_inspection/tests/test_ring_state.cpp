@@ -209,16 +209,16 @@ int main() {
                 stuck.update(false, false, true, true, left, right);
             check(stuck.state == bird::RingState::None, "LEFT_BEGIN unlocks by frame timeout");
 
-            // IN 与 RUNNING 同样必须有防锁死机制：超时（按 30fps 标定）或反向急弯（S弯误入）自动退出。
+            // IN 与 RUNNING 同样必须有防锁死机制：超时（按 30fps 标定，适配大小环岛）或反向急弯（S弯误入）自动退出。
             bird::RingStateMachine stuckIn;
             stuckIn.state = bird::RingState::RightIn;
-            for (int i = 0; i < 65 && stuckIn.state != bird::RingState::None; ++i)
+            for (int i = 0; i < 75 && stuckIn.state != bird::RingState::None; ++i)
                 stuckIn.update(false, false, false, false, left, right, false, false, false, false, false);
             check(stuckIn.state == bird::RingState::None, "RIGHT_IN unlocks by frame timeout");
 
             bird::RingStateMachine stuckRun;
             stuckRun.state = bird::RingState::LeftRunning;
-            for (int i = 0; i < 200 && stuckRun.state != bird::RingState::None; ++i)
+            for (int i = 0; i < 490 && stuckRun.state != bird::RingState::None; ++i)
                 stuckRun.update(false, false, true, true, left, right);
             check(stuckRun.state == bird::RingState::None, "LEFT_RUNNING unlocks by frame timeout");
 
@@ -265,6 +265,49 @@ int main() {
             deadZone.update(false, false, false, false, empty, wedge, false, false, false, false);
             check(deadZone.state == bird::RingState::None,
                   "LEFT_OUT with visible but unusable edges releases after 12 frames instead of a dead zone");
+            // 大小环岛航向积分角门禁回归（修复图2大环岛早出/反向出环 + >6s 不超时）：
+            // 1) 大环岛低速运行 9.0 秒（270 帧 @ 30fps）且仅转过 170° 时，绝不超时退环，也绝不因单次假出口或直边弦提前切出；
+            // 2) 转至 220° 切入 RIGHT_OUT 后，在 ~260°（未满 290°）即使外侧直边短暂变直（入口墙），也绝不跳入 RIGHT_END 反向出环；
+            // 3) 转满 >=295° 后外侧回直，平滑切入 RIGHT_END 完成正常出环。
+            bird::RingStateMachine largeRing;
+            largeRing.state = bird::RingState::RightRunning;
+            std::vector<cv::Point2f> rightArcL, rightArcR;
+            for (int i = 0; i < 40; ++i) {
+                const float th = i * 0.025f;
+                rightArcL.emplace_back(150.f + 160.f * (1.f - std::cos(th)), 460.f - 160.f * std::sin(th));
+                rightArcR.emplace_back(342.f + 100.f * (1.f - std::cos(th)), 460.f - 100.f * std::sin(th));
+            }
+            for (int i = 0; i < 270; ++i) {
+                largeRing.update(false, false, false, false, rightArcL, rightArcR,
+                                 false, false, true, false, true, false, false,
+                                 1.f / 30.f, 170.f / 270.f, true);
+            }
+            check(largeRing.state == bird::RingState::RightRunning && largeRing.accumYawDeg >= 165.f,
+                  "large roundabout (>9s duration, 170 deg yaw) stays in RIGHT_RUNNING without timing out");
+            // 170° < 190° 时即使闪出假出口也不允许早出；推进至 210° 后允许进 RIGHT_OUT。
+            largeRing.update(false, false, true, false, rightArcL, rightArcR,
+                             false, false, false, true, true, false, false, 1.f / 30.f, 0.f, true);
+            check(largeRing.state == bird::RingState::RightRunning,
+                  "false outlet before 190 deg yaw cannot trigger premature RIGHT_OUT");
+            for (int i = 0; i < 10; ++i)
+                largeRing.update(false, false, false, false, rightArcL, rightArcR,
+                                 false, false, true, false, true, false, false, 1.f / 30.f, 4.5f, true);
+            largeRing.update(false, false, true, false, rightArcL, rightArcR,
+                             false, false, false, true, true, false, false, 1.f / 30.f, 2.f, true);
+            check(largeRing.state == bird::RingState::RightOut,
+                  "measured outlet past 190 deg yaw advances large roundabout to RIGHT_OUT");
+            // 累计 260° 时外侧左边线出现长直（图2误抓入口直道），未满 290° 严禁切入 RIGHT_END！
+            for (int i = 0; i < 8; ++i)
+                largeRing.update(false, false, false, false, left, empty,
+                                 false, false, false, false, true, false, false, 1.f / 30.f, 5.f, true);
+            check(largeRing.state == bird::RingState::RightOut,
+                  "outer straight at ~255 deg yaw cannot prematurely trigger RIGHT_END into wrong-way entry");
+            // 累计越过 295° 后外侧回直，顺利进入 RIGHT_END！
+            for (int i = 0; i < 12; ++i)
+                largeRing.update(false, false, false, false, left, empty,
+                                 false, false, false, false, true, false, false, 1.f / 30.f, 5.f, true);
+            check(largeRing.state == bird::RingState::RightEnd,
+                  "outer straight past 295 deg yaw cleanly advances RIGHT_OUT to RIGHT_END");
         }
 
         // 环岛选线回退：内侧中线过短时改用外侧中线，而不是完全丢失。

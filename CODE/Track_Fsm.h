@@ -52,35 +52,38 @@
  *       发现跟踪 -> 三阶贝塞尔外切 -> 平行越障清尾 -> 三阶贝塞尔回切 + 视觉接管；
  *   - 第二圈红障采用“多帧防抖 -> 接近预减速 -> 到点刹停 5 s -> 冷却重布防”。
  * ------------------------------------------------------------------------- */
-#define TRACK_BYPASS_SIDE               1.0f     /* 绕障方向：+1 左、-1 右 */
-#define TRACK_BYPASS_OFFSET_M           0.22f    /* 绕障安全横向偏移，米 */
-#define TRACK_BYPASS_AFTER_M            0.42f    /* 越过路障中心后到回正目标的纵向总距离，米 */
-#define TRACK_BYPASS_CLEAR_M            0.14f    /* 平行段越过路障中心后的清尾距离，米 */
-#define TRACK_BYPASS_SPEED_MPS          0.0f     /* 绕障限速上限，m/s；0=不限速，按当前设定巡航转速全速绕障 */
-#define TRACK_BYPASS_TIMEOUT_MS         12000U   /* 绕障超时故障门限，毫秒 */
+#define TRACK_BYPASS_SIDE               (-1.0f)  /* 绕障方向：-1 右绕（避开 H21 左侧 15cm 紧邻环岛）、+1 左绕 */
+#define TRACK_BYPASS_OFFSET_M           0.28f    /* 绕障安全横向偏移，米（清障余量 >=13cm 且距右侧邻道仍有 39cm） */
+#define TRACK_BYPASS_AFTER_M            0.64f    /* 越过路障中心后到回正目标的纵向总距离，米（在 U 型弯前 40cm 完成回正） */
+#define TRACK_BYPASS_CLEAR_M            0.18f    /* 平行段越过路障中心后的清尾距离，米 */
+#define TRACK_BYPASS_SPEED_MPS          0.65f    /* 绕障稳态限速上限，m/s（~191 rpm，保证陀螺定角度绕障零打滑零冲偏） */
+#define TRACK_BYPASS_OUT_ANGLE_RAD      0.88f    /* 外切段最大固定偏航角（约 50°），确保 20cm 车宽不擦碰黄盘 */
+#define TRACK_BYPASS_RET_ANGLE_RAD      0.50f    /* 回切段最大固定偏航角（约 29°），rad */
+#define TRACK_BYPASS_MAX_ENTRY_CURVE    2.40f    /* 触发绕障前允许的最大赛道曲率（弯尾由 est_heading_rad 对齐真直道航向），1/m */
+#define TRACK_BYPASS_MAX_ENTRY_GYRO     2.20f    /* 触发绕障前允许的最大角速度，rad/s */
+#define TRACK_BYPASS_TIMEOUT_MS         8000U    /* 绕障保护超时（超时平滑回巡线，绝不锁故障停车），毫秒 */
 /* 控制端黄障绕障总开关：
- *   1 = F407 自己按三段式三阶贝塞尔绕障（旧行为）；
- *   0 = 关闭 F407 自己的绕障与黄障预减速，改用图像端 --yellow-bezier-steer
- *       输出的绕障中线和曲率。默认 0：图像端负责黄障补线/绕障。
- * 可用编译期 -DTRACK_YELLOW_BYPASS_ENABLE=1 覆盖。 */
+ *   1 = F407 200Hz 陀螺仪固定角度 + 编码器里程三段闭环右绕（默认开启，完全屏蔽绕障期间视觉邻道/十字干扰）；
+ *   0 = 关闭 F407 绕障，退回图像端绕障。
+ * 可用编译期 -DTRACK_YELLOW_BYPASS_ENABLE=0 覆盖。 */
 #ifndef TRACK_YELLOW_BYPASS_ENABLE
-#define TRACK_YELLOW_BYPASS_ENABLE      0U
+#define TRACK_YELLOW_BYPASS_ENABLE      1U
 #endif
-#define TRACK_YELLOW_CONFIRM_FRAMES     3U       /* 黄障连续确认帧数，防单帧误检 */
-#define TRACK_YELLOW_APPROACH_DIST_M    1.25f    /* 黄障提前跟踪距离上限，米（用于里程递推，不限速） */
-#define TRACK_YELLOW_TRIGGER_DIST_M     0.80f    /* 黄障触发绕障距离上限，米 */
+#define TRACK_YELLOW_CONFIRM_FRAMES     2U       /* 黄障连续确认帧数（视觉端已 3 帧稳定，控制端 2 帧防漏检碾压） */
+#define TRACK_YELLOW_APPROACH_DIST_M    1.25f    /* 黄障提前跟踪距离上限，米 */
+#define TRACK_YELLOW_TRIGGER_DIST_M     0.58f    /* 黄障触发固定角度绕障距离上限（入直道拉正后再精准切出），米 */
 #define TRACK_YELLOW_DEFAULT_DIST_M     0.45f    /* 无距离位时黄障默认触发距离，米 */
-#define TRACK_YELLOW_APPROACH_SPEED_MPS 0.0f     /* 黄障接近限速上限，m/s；0=不限速，保持巡航转速 */
+#define TRACK_YELLOW_APPROACH_SPEED_MPS 0.65f    /* 靠近黄障提前压稳速度，避免高速过冲 */
 #define TRACK_RED_CONFIRM_FRAMES        3U       /* 红障多帧防抖确认数，防单帧误停 5 s */
 #define TRACK_RED_APPROACH_DIST_M       0.95f    /* 第二圈红障预减速距离上限，米 */
 #define TRACK_RED_STOP_DIST_M           0.28f    /* 第二圈红障刹停距离上限，米 */
 #define TRACK_RED_APPROACH_SPEED_MPS    0.24f    /* 第二圈红障接近预减速目标线速度，m/s */
 #define TRACK_RED_DWELL_MS              5000U    /* 红障静止停留时间，毫秒 */
-#define TRACK_RED_TIMEOUT_MS            12000U   /* 红障停留超时判故障，毫秒 */
-#define TRACK_OBS_MIN_CONF              0.45f    /* 有距离位时黄/红路障最低置信度 */
-#define TRACK_OBS_NODIST_MIN_CONF       0.55f    /* 无距离位时黄/红路障最低置信度 */
+#define TRACK_RED_TIMEOUT_MS            12000U   /* 红障停留超时上限（超时放行回巡线，不锁故障） */
+#define TRACK_OBS_MIN_CONF              0.35f    /* 有距离位时黄/红路障最低置信度（反光黄盘稳触发） */
+#define TRACK_OBS_NODIST_MIN_CONF       0.45f    /* 无距离位时黄/红路障最低置信度 */
 #define TRACK_OBS_APPROACH_FRAMES       2U       /* 进入黄/红预减速所需连续帧数 */
-#define TRACK_OBS_REARM_DIST_M          1.00f    /* 普通路障离开后重新布防最小里程，米 */
+#define TRACK_OBS_REARM_DIST_M          1.50f    /* 普通路障离开后重新布防最小里程，米 */
 #define TRACK_RED_REARM_DIST_M          1.20f    /* 红障 5 s 起步后防二次误触最小里程，米 */
 
 /* ---------------------------------------------------------------------------

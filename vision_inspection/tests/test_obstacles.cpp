@@ -295,6 +295,31 @@ int main() {
                 check(!droppedNoSpeed,
                       "standalone yellow obstacle memory (no speed telemetry) persists >1.26s after yellow drops out");
             }
+
+            // 8. 跑飞后全图视觉寻回回归（修复“跑着跑着跑飞了就一点赛道都不识别”）：
+            //    车体完全冲入蓝区，仅在画面上半区右上方 (y=60..190, x=410..620) 露出白路（远高于 seedTopRatio=0.55），
+            //    即使不开启 singleEdgeTrusted，也必须立即输出向右回正的 DRIFT_RECOVER 曲率而非盲飞 BLOCKED！
+            {
+                cv::Mat offTrack(480, 640, CV_8UC3, cv::Scalar(180, 50, 20)); // 纯蓝底
+                cv::rectangle(offTrack, cv::Rect(420, 60, 190, 125), cv::Scalar(225, 225, 225), cv::FILLED);
+                ProcessOptions recOpt;
+                recOpt.mode = TrackMode::Hsv;
+                recOpt.renderDiagnostics = false;
+                recOpt.curvature.enabled = true;
+                recOpt.singleEdgeTrusted = false;
+                recOpt.vehiclePoint = {285.f, 510.f};
+                recOpt.lookaheadPx = 108.f;
+                resetVisionState();
+                // 先喂 1 帧正常道路模拟已发车运行中，再切入跑飞画面。
+                const auto goodRoad = makeTrackFrame({0, 0}, 0, cv::Scalar(225, 225, 225));
+                (void)img_handle(goodRoad, false, recOpt);
+                const auto recRes = img_handle(offTrack, false, recOpt);
+                check(recRes.pursuit.valid && recRes.pursuit.curvature > 0.3f &&
+                      (recRes.wireObservation.validMask & vision_link::CurvatureValid) != 0 &&
+                      (recRes.wireObservation.validMask & vision_link::EstimatedCurvature) == 0 &&
+                      recRes.selectedSide.rfind("DRIFT_RECOVER", 0) == 0,
+                      "off-track frame with white road only in upper-right quadrant recovers rightward steering instead of going blind");
+            }
         }
         std::cout << "All obstacle tests passed. Color thresholds need venue calibration.\n";
         return 0;

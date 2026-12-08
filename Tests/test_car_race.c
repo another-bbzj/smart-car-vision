@@ -373,7 +373,7 @@ static void two_laps(void)
         assert(r.phase != TRACK_SEGMENT_FAULT);
         if (r.phase != before && r.phase == TRACK_SEGMENT_GAP) ++gaps;
         if (r.phase != before && r.phase == TRACK_SEGMENT_BYPASS) ++bypasses;
-        if (r.phase == TRACK_SEGMENT_BYPASS && fabsf(r.goal_m - 0.42f) < 0.005f) clearance = fabsf(r.offset);
+        if (r.phase == TRACK_SEGMENT_BYPASS && fabsf(r.goal_m - TRACK_BYPASS_AFTER_M) < 0.01f) clearance = fabsf(r.offset);
         if (r.phase != before && r.phase == TRACK_SEGMENT_RED) { ++stops; stop_ms = ticks * 5; }
         if (before == TRACK_SEGMENT_RED && r.phase != before) assert(ticks * 5 - stop_ms >= 5000);
         dl = wheels.rpm[0] * 0.005f * 6.2831853f * TRACK_RADIUS_M / 60.0f;
@@ -576,22 +576,19 @@ static void yellow_confirmation(void)
     cmd = Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 1, 100);
     assert(r.phase == TRACK_SEGMENT_TRACK && r.yellow_frames == 1);
     assert(cmd.target_rpm > 0.0f);
+    /* 单帧黄障被打断后清零，防单帧误触发。 */
+    o.element = VISION_ELEMENT_NONE;
     ++o.sequence; o.received_ms = 140;
     (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 1, 140);
-    assert(r.phase == TRACK_SEGMENT_TRACK && r.yellow_frames == 2);
-
-    o.element = VISION_ELEMENT_NONE;
-    ++o.sequence; o.received_ms = 180;
-    (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 1, 180);
     assert(r.phase == TRACK_SEGMENT_TRACK && r.yellow_frames == 0);
 
+    /* 连续 2 帧确认黄障立即切入 F407 200Hz 陀螺固定角度右绕。 */
     o.element = VISION_ELEMENT_YELLOW;
+    ++o.sequence; o.received_ms = 180;
+    (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 1, 180);
+    assert(r.phase == TRACK_SEGMENT_TRACK && r.yellow_frames == 1);
     ++o.sequence; o.received_ms = 220;
     (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 1, 220);
-    ++o.sequence; o.received_ms = 260;
-    (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 1, 260);
-    ++o.sequence; o.received_ms = 300;
-    (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 1, 300);
     assert(r.phase == TRACK_SEGMENT_BYPASS);
 }
 
@@ -602,6 +599,49 @@ static void fault_reason_period(void)
     (void)Track_Step(&r, NULL, 0, 0, 0.0f, 0, 0, 1, 0);
     assert(r.phase == TRACK_SEGMENT_FAULT);
     assert(r.fault_reason == TRACK_FAULT_PERIOD);
+}
+
+/* 去除莫名其妙的故障锁死：dt 抖动 (20ms)、GAP 超时/超距、BYPASS 超时、RED 超时均平滑放行回巡线。 */
+static void no_spurious_fault_traps(void)
+{
+    TrackState r;
+    CarVisionObservation o = {0};
+    TrackDrive cmd;
+
+    /* 1. 控制周期短暂卡顿 20 ms (> 15.1 ms) 不应锁故障，只限幅 dt 继续循线。 */
+    Track_StartWithRpm(&r, 260.0f);
+    o.valid_mask = VISION_CURVATURE_VALID;
+    o.confidence = 0.9f;
+    o.curvature_inv_m = 0.5f;
+    o.sequence = 1U;
+    cmd = Track_Step(&r, &o, 0.01f, 0.01f, 0.020f, 0.0f, 1, 0, 20U);
+    assert(r.phase == TRACK_SEGMENT_TRACK && cmd.target_rpm > 0.0f);
+
+    /* 2. GAP 超距 (> 2.2 m) 平滑返回正常巡线重新抓线，绝不进 TRACK_SEGMENT_FAULT。 */
+    Track_StartWithRpm(&r, 260.0f);
+    r.phase = TRACK_SEGMENT_GAP;
+    r.entry = 0.0f;
+    r.distance = 2.30f;
+    r.entered_ms = 0U;
+    cmd = Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, 0.0f, 1, 0, 500U);
+    assert(r.phase == TRACK_SEGMENT_TRACK && cmd.target_rpm > 0.0f);
+
+    /* 3. BYPASS 超时 (> TRACK_BYPASS_TIMEOUT_MS) 平滑交回视觉巡线，绝不锁故障停车。 */
+    Track_StartWithRpm(&r, 260.0f);
+    r.phase = TRACK_SEGMENT_BYPASS;
+    r.bypass_stage = TRACK_BYPASS_PASS;
+    r.entered_ms = 0U;
+    r.obstacle_m = 0.50f;
+    r.goal_m = 0.80f;
+    cmd = Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, 0.0f, 1, 0, TRACK_BYPASS_TIMEOUT_MS + 100U);
+    assert(r.phase == TRACK_SEGMENT_TRACK && r.bypass_stage == TRACK_BYPASS_NONE && cmd.target_rpm > 0.0f);
+
+    /* 4. RED 停车超时自动放行回巡线，绝不锁故障。 */
+    Track_StartWithRpm(&r, 260.0f);
+    r.phase = TRACK_SEGMENT_RED;
+    r.entered_ms = 0U;
+    (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, TRACK_RED_TIMEOUT_MS + 100U);
+    assert(r.phase == TRACK_SEGMENT_TRACK);
 }
 
 /* 复合导航（赛道曲率前馈 + 偏航角/横向角与惯导增量融合 + 四维速度协同 + 混控抗饱和）。 */
@@ -1009,7 +1049,7 @@ static void precise_yellow_and_red_obstacles(void)
     TrackDrive cmd;
     unsigned i;
 
-    /* 1. 黄障无距离位 + 单边补线遮挡（bit4）：连续 3 帧照常确认并切入三段式绕障 OUT 阶段。 */
+    /* 1. 黄障无距离位 + 单边补线遮挡（bit4）：连续 2 帧确认并切入 200Hz 陀螺固定角度右绕 OUT 阶段。 */
     Track_StartWithRpm(&r, 300.0f);
     o.valid_mask = VISION_CURVATURE_VALID | VISION_CURVATURE_ESTIMATED;
     o.confidence = 0.70f;
@@ -1022,12 +1062,10 @@ static void precise_yellow_and_red_obstacles(void)
     assert(r.yellow_frames == 1U);
     ++o.sequence;
     (void)Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, 0.0f, 1, 0, 140U);
-    ++o.sequence;
-    (void)Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, 0.0f, 1, 0, 180U);
     assert(r.phase == TRACK_SEGMENT_BYPASS && r.bypass_stage == TRACK_BYPASS_OUT);
     assert(fabsf(r.obstacle_m - TRACK_YELLOW_DEFAULT_DIST_M) < 1e-4f);
 
-    /* 2. 黄障接近与三段式三阶贝塞尔绕障全程不限速：保持 300 rpm 巡航转速完成 OUT -> PASS -> RETURN 并由视觉接管。 */
+    /* 2. 黄障接近压稳速度 + 200Hz 陀螺固定角度三段右绕（OUT -> PASS -> RETURN 精准回到中线且绝不锁故障）。 */
     Track_StartWithRpm(&r, 300.0f);
     o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
     o.confidence = 0.85f;
@@ -1042,11 +1080,11 @@ static void precise_yellow_and_red_obstacles(void)
         (void)Track_Step(&r, (i % 8U == 0U) ? &o : NULL, 0.004f, 0.004f, 0.005f, 0.0f, 1, 0, 5U + i * 5U);
     }
     assert(r.phase == TRACK_SEGMENT_TRACK && r.obs_approach == TRACK_APPROACH_YELLOW);
-    assert(r.speed_cmd >= TRACK_RPM_TO_MPS(300.0f) - 0.02f);
+    assert(r.speed_cmd <= TRACK_YELLOW_APPROACH_SPEED_MPS + 0.05f);
 
-    /* 逼近至 0.50 m 连续 3 帧触发绕障，验证全速（不限速）经历 OUT -> PASS -> RETURN 并于偏移漂移时由视觉接管。 */
-    o.distance_m = 0.50f;
-    for (i = 0U; i < 3U; ++i)
+    /* 逼近至 0.55 m 连续 2 帧触发固定角度右绕，验证经历 OUT -> PASS -> RETURN、向右偏移 >=0.18 m 并回到中线。 */
+    o.distance_m = 0.55f;
+    for (i = 0U; i < 2U; ++i)
     {
         ++o.sequence;
         (void)Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1, 0, 240U + i * 40U);
@@ -1054,7 +1092,7 @@ static void precise_yellow_and_red_obstacles(void)
     assert(r.phase == TRACK_SEGMENT_BYPASS && r.bypass_stage == TRACK_BYPASS_OUT);
     {
         int saw_pass = 0, saw_return = 0;
-        float dl = 0.0f, dr = 0.0f, max_offset = 0.0f, min_bypass_rpm = 9999.0f;
+        float dl = 0.0f, dr = 0.0f, min_signed_offset = 0.0f;
         o.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID;
         o.element = VISION_ELEMENT_NONE;
         o.lateral_m = 0.02f;
@@ -1063,17 +1101,15 @@ static void precise_yellow_and_red_obstacles(void)
             const CarVisionObservation *frame = NULL;
             if (i % 8U == 0U) { ++o.sequence; frame = &o; }
             cmd = Track_Step(&r, frame, dl, dr, 0.005f, 0.0f, 0, 0, 360U + i * 5U);
-            if (r.phase == TRACK_SEGMENT_BYPASS && cmd.target_rpm < min_bypass_rpm)
-                min_bypass_rpm = cmd.target_rpm;
             if (r.bypass_stage == TRACK_BYPASS_PASS) saw_pass = 1;
             if (r.bypass_stage == TRACK_BYPASS_RETURN) saw_return = 1;
-            if (fabsf(r.offset) > max_offset) max_offset = fabsf(r.offset);
+            if (r.offset < min_signed_offset) min_signed_offset = r.offset;
             dl = cmd.rpm[0] * 0.005f * 6.2831853f * TRACK_RADIUS_M / 60.0f;
             dr = cmd.rpm[1] * 0.005f * 6.2831853f * TRACK_RADIUS_M / 60.0f;
         }
-        /* 全速三阶贝塞尔绕障：全程保持 300 rpm 不限速，且峰值横向余量 >= 0.19 m。 */
+        /* 右绕验证：r.offset 为负（右偏 >= 0.18 m），全程完成 OUT->PASS->RETURN 且未触发故障。 */
         assert(r.phase == TRACK_SEGMENT_TRACK && saw_pass && saw_return &&
-               max_offset >= 0.19f && min_bypass_rpm >= 299.0f);
+               min_signed_offset <= -0.18f);
     }
 
     /* 3. 红障规则：第 1 圈严格忽略；第 2 圈拒单帧误检 -> 预减速 -> 停 5 s -> 冷却防二次重触发。 */
@@ -1372,6 +1408,7 @@ int main(void)
     pure_stanley_without_curvature();
     yellow_confirmation();
     fault_reason_period();
+    no_spurious_fault_traps();
 
     /* 端到端串联：Track_Step -> Car_RaceDirect -> Car_Tick 解耦混控。 */
     Track_StartWithRpm(&r, 300.0f);
