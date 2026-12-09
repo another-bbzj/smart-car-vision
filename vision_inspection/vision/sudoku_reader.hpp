@@ -180,7 +180,7 @@ public:
                             else if (w > secondW) { secondW = w; }
                         }
                         const bool hitOk = (bestH >= confirmationFrames_ && bestW >= 0.70);
-                        const bool strongSingle = (bestH >= 1 && bestW >= 0.88 && secondW < 0.15 && voteFrames_[slotIdx] >= std::max(2, confirmationFrames_));
+                        const bool strongSingle = (bestH >= 1 && bestW >= 0.92 && secondW < 0.10 && voteFrames_[slotIdx] >= std::max(4, confirmationFrames_ + 2));
                         if (bestD < 0 || (!hitOk && !strongSingle) || bestW < secondW * marginRatio) {
                             allSolid = false;
                             break;
@@ -351,34 +351,28 @@ private:
             workImg = tile.rectified;
             haveGrid = detectGridRect(workImg, grid);
             hasLines = haveGrid;
-            // 无格线的板子：用整块墨迹的外接框当九格范围。
-            if (!haveGrid) {
-                const cv::Mat probe = tileInkMask(workImg, c, false);
-                if (!probe.empty()) {
-                    std::vector<cv::Point> inkPoints;
-                    cv::findNonZero(probe, inkPoints);
-                    if (inkPoints.size() > 20) {
-                        const cv::Rect box = cv::boundingRect(inkPoints);
-                        const double area = static_cast<double>(box.area()) /
-                                            static_cast<double>(workImg.total());
-                        if (area >= 0.35 && area <= 0.98) { grid = box; haveGrid = true; }
-                    }
-                }
-            }
+            // 无贯穿黑格线的立体卡纸数独板：严禁用“整块墨迹外接框”缩格（一旦某行/列全空会把 3×3 切偏），
+            // 直接沿两张对角 AprilTag 内角重建的精确 300×300 四边形做严格三等分！
         }
         tile.gridFound = haveGrid;
         tile.gridRect = grid;
         Config cropCfg = c;
-        if (hasLines && grid.width >= 210) cropCfg.cellMargin = std::max(c.cellMargin, 11);
-        const cv::Mat ink = tileInkMask(workImg, cropCfg, hasLines);
+        if (workImg.cols >= 210) cropCfg.cellMargin = std::max(c.cellMargin, 12);
+        double dynRange = 0.0;
+        cv::Mat workGray;
+        if (workImg.channels() == 3) cv::cvtColor(workImg, workGray, cv::COLOR_BGR2GRAY);
+        else workGray = workImg;
+        const cv::Mat ink = tileInkMask(workImg, cropCfg, hasLines, &dynRange);
         if (ink.empty()) return false;
         for (int r = 0; r < 3; ++r) for (int col = 0; col < 3; ++col) {
             const int slot = r * 3 + col;
             const auto cellMask = haveGrid ? cropCellIn(ink, grid, r, col, cropCfg)
                                            : cropCell(ink, r, col, cropCfg);
+            const auto cellGray = haveGrid ? cropCellIn(workGray, grid, r, col, cropCfg)
+                                           : cropCell(workGray, r, col, cropCfg);
             double score = 0, softConf = 0;
             std::uint8_t softD = 0;
-            const auto value = recognizeCellMask(cellMask, cropCfg, templates_, score, &softD, &softConf);
+            const auto value = recognizeCellMask(cellMask, cropCfg, templates_, score, &softD, &softConf, cellGray, dynRange);
             tile.cells[slot] = value <= 6 ? value : 0;
             tile.recognized[slot] = value != 255;
             tile.cellConfidence[slot] = score;
