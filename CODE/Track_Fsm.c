@@ -1400,7 +1400,10 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     {
         float k_track = limit(r->curve_track, curve_limit_inv_m(r));
         float k_ff = k_track;
-        if (fabsf(r->curve_cmd) > fabsf(k_track) + 0.8f && fabsf(r->curve_cmd) > 1.8f)
+        /* 环内（ring_active）与已入弯段（|k_track| >= 0.5）严格采用圆拟合真实轨道曲率 k_track，
+         * 杜绝前瞻 Pure Pursuit 过大曲率覆写导致稳态内切；仅直道刚入发卡弯时保留提前预判。 */
+        if (!r->ring_active && fabsf(k_track) < 0.5f &&
+            fabsf(r->curve_cmd) > fabsf(k_track) + 0.8f && fabsf(r->curve_cmd) > 1.8f)
         {
             k_ff = limit(r->curve_cmd, curve_limit_inv_m(r));
         }
@@ -1413,10 +1416,9 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         float decel_down = (float)r->nav.decel_x100 * 0.01f;
         float err_scale = (float)r->nav.err_slow_pct * 0.01f;
         float k_y = (float)(r->ring_active ? r->ring.k_y_x100 : r->nav.k_y_x100) * 0.01f;
-        float v0 = (float)r->nav.v0_x100 * 0.01f;
         float ff_gain = (float)r->nav.ff_gain_x100 * 0.01f;
         float k_psi = (float)(r->ring_active ? r->ring.k_psi_x100 : r->nav.k_psi_x100) * 0.01f;
-        float v_for_ctrl, theta_lat, angle_err, omega_target;
+        float v_for_ctrl, denom, cos_psi, omega_ff, lqr_k1, lqr_k2, lat_clamped, psi_clamped, omega_target;
 
 #if TRACK_ZEBRA_SLOW_ENABLE
         if (r->zebra_active)
@@ -1465,13 +1467,20 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         }
         speed = r->speed_cmd;
 
+        /* Step 1 零内切 Frenet 精确前馈 + 闭式二阶 LQR：
+         *   - 当 (e_y, ψ_e) = (0, 0) 时，ω_target = ff_gain * v * k_ff，对任意大小环岛半径与车速
+         *     均严格零稳态内切；
+         *   - K2 = sqrt(K_psi^2 + 2 * v * K1) 数学保证阻尼比 ζ > 0.707，全速域无震荡画龙。 */
         v_for_ctrl = (r->v_meas_mps > 0.15f) ? r->v_meas_mps : fmaxf(0.15f, speed);
-        theta_lat = limit(
-            atanf((k_y * r->est_lateral_m) / (v_for_ctrl + v0)),
-            TRACK_STANLEY_LAT_ANG_MAX);
-        angle_err = limit(r->est_heading_rad + theta_lat, TRACK_HEADING_ERR_LIMIT_RAD);
-        omega_target = ff_gain * v_for_ctrl * k_ff - k_psi * angle_err;
-        r->heading_err = -angle_err;
+        lat_clamped = limit(r->est_lateral_m, TRACK_LQR_LAT_LIMIT_M);
+        psi_clamped = limit(r->est_heading_rad, TRACK_HEADING_ERR_LIMIT_RAD);
+        denom = fmaxf(TRACK_LQR_DENOM_MIN, 1.0f - k_ff * lat_clamped);
+        cos_psi = fmaxf(TRACK_LQR_COS_MIN, cosf(psi_clamped));
+        omega_ff = ff_gain * (v_for_ctrl * k_ff * cos_psi) / denom;
+        lqr_k1 = TRACK_LQR_K1_GAIN_SCALE * k_y;
+        lqr_k2 = sqrtf(0.5f * k_psi * k_psi + 2.0f * v_for_ctrl * lqr_k1);
+        omega_target = omega_ff - lqr_k1 * lat_clamped - lqr_k2 * psi_clamped;
+        r->heading_err = -psi_clamped;
         return make_drive(r, speed, omega_target, gyro, gyro_ok, dt);
     }
     {
@@ -1518,9 +1527,15 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             else r->speed_cmd = v_des;
         }
         speed = r->speed_cmd;
-        omega_v = r->nav.curve_slow_enable
-                ? (TRACK_CURVE_OMEGA_KEEP_RATIO * base_v + (1.0f - TRACK_CURVE_OMEGA_KEEP_RATIO) * speed)
-                : speed;
+        {
+            /* 退化 Pure Pursuit 分支防打滑掉速内切：正常跑起来后（>=0.15 m）若实测车速低于指令速度，
+             * 按实测线速度计算 ω = v_meas * κ，防止 κ_real = (v_cmd / v_meas) * κ 被放大内切。 */
+            float v_eff = (r->distance >= 0.15f && r->v_meas_mps > 0.15f && r->v_meas_mps < speed)
+                        ? r->v_meas_mps : speed;
+            omega_v = r->nav.curve_slow_enable
+                    ? (TRACK_CURVE_OMEGA_KEEP_RATIO * base_v + (1.0f - TRACK_CURVE_OMEGA_KEEP_RATIO) * v_eff)
+                    : v_eff;
+        }
         omega_target = omega_v * r->curve_cmd;
 #if TRACK_HEADING_LOCK_ENABLE
         if (curve_lost ||

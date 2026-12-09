@@ -6,6 +6,7 @@
 #include <limits>
 #include <iostream>
 #include <algorithm>
+#include "axle_frenet.hpp"
 #include "track_config.hpp"
 
 #ifdef VISION_USE_EXTERN_TABLES
@@ -485,6 +486,14 @@ namespace bird {
         if (count == 0) return 0.f;
         if (validOut) *validOut = true;
         return 0.5f * (sumKappa / static_cast<float>(count)) + 0.5f * signedPeak;
+    }
+
+    // Step 1 零盲区后轴反推位姿与精确圆拟合曲率封装（彻底消除车底盲区 -κ·d_blind 虚假航向与 50% 峰噪曲率高估）。
+    inline axle_frenet::Pose calculateAxleProjectedPose(const std::vector<cv::Point2f>& center,
+                                                        const cv::Point2f& vehiclePoint,
+                                                        float metersPerPixel,
+                                                        std::size_t maxPoints = 24) {
+        return axle_frenet::estimatePose(center, vehiclePoint.x, vehiclePoint.y, metersPerPixel, maxPoints);
     }
 
 } // namespace bird

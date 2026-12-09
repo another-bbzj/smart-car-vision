@@ -3112,14 +3112,23 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         hasPreview || ringEstimated || yellowBypassActive || driftRecoveryActive, publishRoute,
         options.curvature, result.wireObservation, estimated);
     if (selectedCenter != nullptr && selectedCenter->size() >= 4) {
-        result.roadPose = bird::calculateRoadPoseError(*selectedCenter, vehiclePoint, config::kMetersPerPixel);
-        bool trackKappaOk = false;
-        const float signedTrackKappaPx = bird::estimateSignedPathCurvaturePx(*selectedCenter, 0, 6, 20, &trackKappaOk);
-        if (trackKappaOk && config::kMetersPerPixel > 0.f) {
-            const float invM = signedTrackKappaPx / config::kMetersPerPixel;
-            if (std::isfinite(invM)) {
-                result.trackCurvatureInvM = invM;
-                result.trackCurvatureValid = true;
+        const auto axlePose = bird::calculateAxleProjectedPose(*selectedCenter, vehiclePoint, config::kMetersPerPixel);
+        if (axlePose.valid) {
+            result.roadPose.valid = true;
+            result.roadPose.lateralMeters = axlePose.lateralMeters;
+            result.roadPose.headingRad = axlePose.headingRad;
+            result.trackCurvatureInvM = axlePose.curvatureInvM;
+            result.trackCurvatureValid = true;
+        } else {
+            result.roadPose = bird::calculateRoadPoseError(*selectedCenter, vehiclePoint, config::kMetersPerPixel);
+            bool trackKappaOk = false;
+            const float signedTrackKappaPx = bird::estimateSignedPathCurvaturePx(*selectedCenter, 0, 6, 20, &trackKappaOk);
+            if (trackKappaOk && config::kMetersPerPixel > 0.f) {
+                const float invM = signedTrackKappaPx / config::kMetersPerPixel;
+                if (std::isfinite(invM)) {
+                    result.trackCurvatureInvM = invM;
+                    result.trackCurvatureValid = true;
+                }
             }
         }
     }

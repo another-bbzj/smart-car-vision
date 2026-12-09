@@ -1512,6 +1512,90 @@ static void lap_separated_ring_and_sudoku_speeds(void)
     assert(r.sudoku_zone_active == 1U && fabsf(cmd.target_rpm - 125.0f) < 2.0f);
 }
 
+/* Step 1 零内切 Frenet LQR：大小双环岛同一套参数零稳态内切 + 环内防噪曲率覆写 + 掉速防内切。 */
+static void step1_ring_zero_inner_cut_lqr(void)
+{
+    TrackState r;
+    TrackNavParams np;
+    CarVisionObservation o = {0};
+    unsigned i;
+
+    /* 1. 同一套默认参数跑小左环岛 (R=0.45 m, k=+2.222/m) 与大右环岛 (R=0.90 m, k=-1.111/m)：
+     *    各自从内切 5 cm 起步，闭环稳态横偏严格收敛至 < 3 mm（彻底无稳态内切）。 */
+    const float radii[2] = { 0.45f, -0.90f };
+    const float speeds[2] = { 0.85f, 1.15f };
+    for (unsigned case_idx = 0U; case_idx < 2U; ++case_idx)
+    {
+        const float k_ring = 1.0f / radii[case_idx];
+        const float v = speeds[case_idx];
+        float lat = (k_ring > 0.0f) ? 0.05f : -0.05f;
+        float hdg = 0.0f;
+        float omega = v * k_ring;
+
+        Track_StartWithRpm(&r, TRACK_MPS_TO_RPM(v));
+        Track_NavDefaults(&np);
+        np.curve_slow_enable = 0U;
+        Track_SetNavParams(&r, &np);
+
+        o.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
+                       VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID;
+        o.element = VISION_ELEMENT_RING;
+        o.confidence = 1.0f;
+        o.track_curvature_inv_m = k_ring;
+        /* 故意给一个偏大 40% 的前瞻 PP 曲率，验证环内绝不用它覆写 k_ff！ */
+        o.curvature_inv_m = k_ring * 1.40f;
+        o.processing_age_ms = 0U;
+
+        for (i = 0U; i < 400U; ++i)
+        {
+            const float dl = (v - 0.5f * TRACK_WIDTH_M * omega) * 0.005f;
+            const float dr = (v + 0.5f * TRACK_WIDTH_M * omega) * 0.005f;
+            const CarVisionObservation *frame = NULL;
+            if (i % 4U == 0U)
+            {
+                ++o.sequence;
+                o.received_ms = i * 5U;
+                o.lateral_m = lat;
+                o.heading_rad = hdg;
+                frame = &o;
+            }
+            (void)Track_Step(&r, frame, dl, dr, 0.005f, omega, 1, 0, i * 5U);
+            omega = r.omega_ref;
+            {
+                float denom = fmaxf(0.45f, 1.0f - k_ring * lat);
+                float dpsi = omega - (v * k_ring * cosf(hdg)) / denom;
+                hdg += dpsi * 0.005f;
+                lat += v * sinf(hdg) * 0.005f;
+            }
+        }
+        assert(r.ring_active == 1U && r.est_pose_valid == 1U);
+        assert(fabsf(lat) < 0.003f && fabsf(hdg) < 0.006f);
+        assert(fabsf(r.omega_ref - v * k_ring) < 0.05f);
+    }
+
+    /* 2. 退化纯跟踪模式（stanley=0, heading_kp=0）过弯打滑掉速：实际车速 0.50 m/s < 指令 1.02 m/s，
+     *    角速度必须按实测车速 v_meas=0.50 缩放，防止实际曲率翻倍内切。 */
+    Track_StartWithRpm(&r, 300.0f);
+    Track_NavDefaults(&np);
+    np.stanley_enable = 0U;
+    np.heading_kp_x100 = 0U;
+    np.curve_slow_enable = 0U;
+    Track_SetNavParams(&r, &np);
+    r.distance = 0.50f;
+    o.valid_mask = VISION_CURVATURE_VALID;
+    o.element = VISION_ELEMENT_RING;
+    o.curvature_inv_m = 2.0f;
+    o.confidence = 1.0f;
+    for (i = 0U; i < 40U; ++i)
+    {
+        ++o.sequence;
+        o.received_ms = i * 5U;
+        (void)Track_Step(&r, &o, 0.0025f, 0.0025f, 0.005f, 1.0f, 1, 0, i * 5U);
+    }
+    assert(fabsf(r.v_meas_mps - 0.50f) < 0.03f);
+    assert(fabsf(r.omega_ref - 0.50f * 2.0f) < 0.08f);
+}
+
 int main(void)
 {
     TrackState r;
@@ -1529,6 +1613,8 @@ int main(void)
     assert(!Sudoku_Solve(tiles, answer));
     memset(tiles, 0, sizeof(tiles));
     assert(!Sudoku_Solve(tiles, answer));
+
+    step1_ring_zero_inner_cut_lqr();
 
     lap_separated_ring_and_sudoku_speeds();
     estimated_curvature_hold();

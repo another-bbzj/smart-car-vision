@@ -245,9 +245,18 @@
 #define TRACK_HEADING_ERR_LIMIT_RAD 0.70f    /* 航向偏差限幅（±40°），防异常跳变甩头 */
 
 /* ---------------------------------------------------------------------------
- * 赛道曲率前馈 + 偏航角/横向角与惯导融合 + 四维协同速度规划（默认启用）
+ * Step 1 零内切复合导航：圆弧后轴反推无偏曲率前馈 + 闭式二阶 Frenet LQR + 四维协同速度规划
+ *   - 精确非线性弧长前馈：ω_ff = ff_gain * v * k * cos(ψ_e) / max(0.45, 1 - k * e_y)
+ *   - 闭式最优阻尼 LQR 反馈（复用菜单 K_y / K_psi，实时随速度自适应阻尼 ζ ∈ [0.75, 0.94]）：
+ *       K1 = TRACK_LQR_K1_GAIN_SCALE * K_y
+ *       K2 = sqrt(0.5 * K_psi^2 + 2 * v * K1)
+ *       ω_ref = ω_ff - K1 * e_y - K2 * ψ_e
  * ------------------------------------------------------------------------- */
-#define TRACK_STANLEY_NAV_ENABLE        1U       /* 1=启用复合导航（有 bit0|bit1 时自动生效） */
+#define TRACK_STANLEY_NAV_ENABLE        1U       /* 1=启用零内切 Frenet LQR 复合导航，0=回退纯跟踪+航向锁 */
+#define TRACK_LQR_K1_GAIN_SCALE         3.0f     /* 菜单 K_y -> LQR 横向增益 K1 的映射倍率（默认 2.8 -> 8.4 (rad/s)/m） */
+#define TRACK_LQR_DENOM_MIN             0.45f    /* 弧长分母 (1 - k * e_y) 安全下限 */
+#define TRACK_LQR_COS_MIN               0.25f    /* 前馈 cos(ψ_e) 安全下限 */
+#define TRACK_LQR_LAT_LIMIT_M           0.50f    /* 参与 LQR 横向反馈的误差硬限幅，米 */
 #define TRACK_PURE_STANLEY_ENABLE       0U       /* 1=纯斯坦利模式（屏蔽视觉曲率，仅用横偏+航向角） */
 #define TRACK_PURE_STANLEY_LAT_MAX      0.85f    /* 纯斯坦利横向角限幅（±48.7°），rad */
 #define TRACK_PURE_STANLEY_STEER_MAX    1.15f    /* 纯斯坦利虚拟前轮转角限幅（±65.9°，防 tan 发散），rad */
