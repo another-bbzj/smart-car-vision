@@ -68,6 +68,29 @@ inline bool fitCircleKasa(const std::vector<Vec2>& rel, std::size_t n,
     return std::isfinite(rmsPx);
 }
 
+// 计算点列到最佳拟合直线的均方根垂直残差（用于圆弧 vs 直线模型选择，杜绝噪点直道误拟合成假圆）。
+inline double lineFitRmsPx(const std::vector<Vec2>& rel, std::size_t n) {
+    if (n < 3) return 0.0;
+    double mx = 0.0, my = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        mx += rel[i].x;
+        my += rel[i].y;
+    }
+    const double dn = static_cast<double>(n);
+    mx /= dn;
+    my /= dn;
+    double sxx = 0.0, sxy = 0.0, syy = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double dx = rel[i].x - mx;
+        const double dy = rel[i].y - my;
+        sxx += dx * dx;
+        sxy += dx * dy;
+        syy += dy * dy;
+    }
+    const double lambdaMin = 0.5 * (sxx + syy - std::hypot(sxx - syy, 2.0 * sxy));
+    return (lambdaMin > 0.0) ? std::sqrt(lambdaMin / dn) : 0.0;
+}
+
 // 计算折线转向方向：右转返回 +1，左转返回 -1（鸟瞰系 x 向右、y 向下，沿点序前行）。
 inline double polylineTurnSign(const std::vector<Vec2>& rel, std::size_t n) {
     if (n < 5) return 0.0;
@@ -166,7 +189,7 @@ template <typename PointT>
 inline Pose estimatePose(const std::vector<PointT>& center,
                          float vehicleX, float vehicleY,
                          float metersPerPixel,
-                         std::size_t maxPoints = 24) {
+                         std::size_t maxPoints = 36) {
     Pose out;
     if (center.size() < 4 || !std::isfinite(metersPerPixel) || metersPerPixel <= 0.f ||
         !std::isfinite(vehicleX) || !std::isfinite(vehicleY)) {
@@ -187,13 +210,18 @@ inline Pose estimatePose(const std::vector<PointT>& center,
 
     auto tryCircleWindow = [&](std::size_t win, double maxRmsPx, Pose& dst) -> bool {
         if (rel.size() < win || win < 6) return false;
+        const double lineRms = detail::lineFitRmsPx(rel, win);
+        if (lineRms < 0.35) return false;
         double xc = 0.0, yc = 0.0, Rpx = 0.0, rmsPx = 0.0;
         if (!detail::fitCircleKasa(rel, win, xc, yc, Rpx, rmsPx)) return false;
         if (rmsPx > maxRmsPx) return false;
+        // 圆弧模型必须显著优于直线拟合（防噪点直道误拟合假圆，同时放行所有真实缓/中/急弯）
+        if (rmsPx > 0.78 * lineRms) return false;
+        if (lineRms < 1.35 && rmsPx > 0.25 * lineRms) return false;
 
-        // 曲率极小（半径 > 4.5 m）说明基本为直道，交给直线反推更稳
+        // 曲率极小（半径 > 5.5 m）说明基本为直道，交给直线反推更稳
         const double radiusM = Rpx * static_cast<double>(metersPerPixel);
-        if (radiusM > 4.5) return false;
+        if (radiusM > 5.5) return false;
 
         const double distToCenter = std::hypot(xc, yc);
         if (distToCenter < 0.25 * Rpx || distToCenter > 2.5 * Rpx) return false;
@@ -234,9 +262,11 @@ inline Pose estimatePose(const std::vector<PointT>& center,
         return dst.valid;
     };
 
-    // 先在全近中窗拟合（环岛与长弯道精度最高），残差偏大时缩窗至近端 12 点避开直弯跳变
-    if (tryCircleWindow(rel.size(), 6.0, out)) return out;
-    if (rel.size() > 12 && tryCircleWindow(12, 4.5, out)) return out;
+    // 三级渐进拟合窗：优先 36 点（~42 cm，弓高翻倍、中缓弯曲率噪方差降 6~8 倍），
+    // 直弯过渡段依次缩窗至 22 / 14 点，避免过早退回直线导致弯道曲率归零。
+    if (tryCircleWindow(rel.size(), 7.0, out)) return out;
+    if (rel.size() > 22 && tryCircleWindow(22, 5.0, out)) return out;
+    if (rel.size() > 14 && tryCircleWindow(14, 3.8, out)) return out;
 
     // 直线反推至驱动轴（近端最多 16 点，避免远处入弯提前扭歪直道切线）
     return detail::fitLineToAxle(rel, std::min<std::size_t>(rel.size(), 16), metersPerPixel);
