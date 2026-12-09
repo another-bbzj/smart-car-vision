@@ -204,6 +204,17 @@ static void test_status_golden(void)
     s.active_flags = VISION_STATUS_ACTIVE_SUDOKU;
     assert(VisionStatus_Encode(&s, out) == VISION_STATUS_FRAME_SIZE);
     assert(memcmp(out, golden2, sizeof golden2) == 0);
+
+    /* 去限幅 9 位编码验证：>255 px 的预瞄将 bit8 打包进 out[47] 的 bit2..6，整帧仍为 50 B。 */
+    s.lap1_lookahead_px = 320U;      /* 256 + 64 (0x40), bit2=1 */
+    s.lap1_ring_lookahead_px = 20U;  /* 0x14, bit3=0 */
+    s.lap2_lookahead_px = 450U;      /* 256 + 194 (0xC2), bit4=1 */
+    s.lap2_ring_lookahead_px = 500U; /* 256 + 244 (0xF4), bit5=1 */
+    s.sudoku_lookahead_px = 300U;    /* 256 + 44 (0x2C), bit6=1 */
+    s.active_flags = VISION_STATUS_ACTIVE_SUDOKU | VISION_STATUS_ACTIVE_RING;
+    assert(VisionStatus_Encode(&s, out) == VISION_STATUS_FRAME_SIZE);
+    assert(out[42] == 64U && out[43] == 20U && out[44] == 194U && out[45] == 244U && out[46] == 44U);
+    assert(out[47] == (uint8_t)(0x03U | (1U << 2) | (1U << 4) | (1U << 5) | (1U << 6)));
 }
 
 /* TYPE=1 v2：bit5=TrackCurvatureValid，trackCurvature 占用原 v1 保留的偏移 14。 */

@@ -184,7 +184,7 @@ void usage() {
         "  --config FILE         HSV thresholds (otherwise built-in defaults)\n"
         "  --vehicle-point X Y   vehicle reference in bird-view pixels (default 320 513)\n"
         "  --lookahead PX        preview distance in bird-view pixels (default 120)\n"
-        "  --ring-lookahead PX   closer preview distance inside roundabouts (default 95, clamped <= --lookahead)\n"
+        "  --ring-lookahead PX   independent preview distance inside roundabouts (default 95)\n"
         "  --obstacle-every N    run colour obstacle detection every Nth frame (default off)\n"
         "  --obstacle           enable colour obstacle detection (default OFF)\n"
         "  --no-obstacle        keep colour obstacle detection off\n"
@@ -266,14 +266,14 @@ Arguments parse(int argc, char** argv) {
         }
         else if (key == "--lookahead") {
             const float px = vehicleCoordinate(value());
-            if (!(px > 10.f && px < 460.f))
-                throw std::invalid_argument("--lookahead must be within (10, 460) bird-view pixels");
+            if (!(px > 0.f && px <= 1000.f))
+                throw std::invalid_argument("--lookahead must be within (0, 1000] bird-view pixels");
             a.lookaheadPx = px;
         }
         else if (key == "--ring-lookahead") {
             const float px = vehicleCoordinate(value());
-            if (!(px > 10.f && px < 460.f))
-                throw std::invalid_argument("--ring-lookahead must be within (10, 460) bird-view pixels");
+            if (!(px > 0.f && px <= 1000.f))
+                throw std::invalid_argument("--ring-lookahead must be within (0, 1000] bird-view pixels");
             a.ringLookaheadPx = px;
         }
         else if (key == "--obstacle-every") { a.enableObstacle = true; a.obstacleEvery = integer(value(), "--obstacle-every", 1); }
@@ -946,15 +946,14 @@ int main(int argc, char** argv) {
                 if (st.hasV3) options.lap = st.lap;
                 if (st.hasV4) {
                     const bool isLap2 = (st.lap >= 2);
-                    const std::uint8_t basePx = isLap2 ? st.lap2LookaheadPx : st.lap1LookaheadPx;
-                    const std::uint8_t ringPx = isLap2 ? st.lap2RingLookaheadPx : st.lap1RingLookaheadPx;
-                    if (basePx >= 50 && basePx <= 220) activeLookahead = static_cast<float>(basePx);
-                    if (ringPx >= 50 && ringPx <= 220) activeRingLookahead = static_cast<float>(ringPx);
+                    const std::uint16_t basePx = isLap2 ? st.lap2LookaheadPx : st.lap1LookaheadPx;
+                    const std::uint16_t ringPx = isLap2 ? st.lap2RingLookaheadPx : st.lap1RingLookaheadPx;
+                    if (basePx > 0) activeLookahead = static_cast<float>(basePx);
+                    if (ringPx > 0) activeRingLookahead = static_cast<float>(ringPx);
                     const bool localSudokuVisible = (st.lap >= 2 && st.tileMask != 0x0FU &&
                         lastTagZone.visible && linkMs() - lastTagZoneMs <= 350);
                     const bool f407SudokuActive = (st.activeFlags & vision_link::ActiveSudokuZone) != 0;
-                    if ((f407SudokuActive || localSudokuVisible) &&
-                        st.sudokuLookaheadPx >= 50 && st.sudokuLookaheadPx <= 220) {
+                    if ((f407SudokuActive || localSudokuVisible) && st.sudokuLookaheadPx > 0) {
                         activeLookahead = static_cast<float>(st.sudokuLookaheadPx);
                     }
                 }

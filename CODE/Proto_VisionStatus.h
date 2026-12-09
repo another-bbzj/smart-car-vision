@@ -68,13 +68,13 @@ typedef struct
     uint8_t lap;              /* 当前圈数：1/2；0 表示尚未起步 */
     uint8_t tile_mask;        /* bit0..3：左上/右上/左下/右下数独块已收到 */
     int32_t odom_mm;          /* 编码器累计前进里程，mm，前进为正 */
-    /* v4 追加字段：第一/二圈普通预瞄、环岛预瞄、数独预瞄（鸟瞰 px）与活跃区位图。 */
-    uint8_t lap1_lookahead_px;      /* 第一圈普通赛道预瞄点，px (0=使用上位机默认) */
-    uint8_t lap1_ring_lookahead_px; /* 第一圈环岛预瞄点，px */
-    uint8_t lap2_lookahead_px;      /* 第二圈普通赛道预瞄点，px */
-    uint8_t lap2_ring_lookahead_px; /* 第二圈环岛预瞄点，px */
-    uint8_t sudoku_lookahead_px;    /* 数独区预瞄点，px */
-    uint8_t active_flags;           /* VISION_STATUS_ACTIVE_* */
+    /* v4 追加字段：第一/二圈普通预瞄、环岛预瞄、数独预瞄（鸟瞰 px，9 位 0..511，高位存于 active_flags bit2..6）与活跃区位图。 */
+    uint16_t lap1_lookahead_px;      /* 第一圈普通赛道预瞄点，px (0=使用上位机默认) */
+    uint16_t lap1_ring_lookahead_px; /* 第一圈环岛预瞄点，px */
+    uint16_t lap2_lookahead_px;      /* 第二圈普通赛道预瞄点，px */
+    uint16_t lap2_ring_lookahead_px; /* 第二圈环岛预瞄点，px */
+    uint16_t sudoku_lookahead_px;    /* 数独区预瞄点，px */
+    uint8_t active_flags;            /* VISION_STATUS_ACTIVE_* (bit0..1)；bit2..6 打包 5 个预瞄的 bit8 */
     uint16_t seq;             /* 每帧递增，允许回绕 */
 } VisionStatus;
 

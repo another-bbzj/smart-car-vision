@@ -255,6 +255,31 @@ int main(void)
         assert(lp.sudoku_rpm == TRACK_SUDOKU_SPEED_RPM + TRACK_RPM_STEP_FINE);
         assert(lp.sudoku_lookahead_px == TRACK_SUDOKU_LOOKAHEAD_PX - TRACK_LOOKAHEAD_STEP_FINE);
     }
+    /* 屏幕预瞄去掉 50..220 限幅：可向下直调到 <50 (直至 1 px)，向上直调到 >220 (直至 500 px)。 */
+    {
+        int step_i;
+        TrackLapProfile lp;
+        Key_Event_Struct rep_dn = {KEY_DOWN, KEY_EVENT_REPEAT};
+        Key_Event_Struct rep_up = {KEY_UP, KEY_EVENT_REPEAT};
+        for (step_i = 0; step_i < 12; step_i++) {
+            assert(Menu_Key(&menu, rep_dn, &car, START_READY) == MENU_IDLE);
+        }
+        press(&menu, &car, KEY_OK, START_READY);
+        Menu_GetLapProfile(&menu, &lp);
+        assert(lp.sudoku_lookahead_px == TRACK_LOOKAHEAD_MIN_PX);
+        assert(lp.sudoku_lookahead_px < 50U);
+        press(&menu, &car, KEY_UP, START_READY);
+        press(&menu, &car, KEY_OK, START_READY);
+        Menu_GetLapProfile(&menu, &lp);
+        assert(lp.sudoku_lookahead_px == TRACK_LOOKAHEAD_STEP_FINE);
+        for (step_i = 0; step_i < 35; step_i++) {
+            assert(Menu_Key(&menu, rep_up, &car, START_READY) == MENU_IDLE);
+        }
+        press(&menu, &car, KEY_OK, START_READY);
+        Menu_GetLapProfile(&menu, &lp);
+        assert(lp.sudoku_lookahead_px > 220U);
+        assert(lp.sudoku_lookahead_px <= TRACK_LOOKAHEAD_MAX_PX);
+    }
     press(&menu,&car,KEY_BACK,START_READY);
     press(&menu,&car,KEY_BACK,START_READY);        /* 返回第二圈 */
     assert(menu.group == MENU_TUNE_LAP2 && menu.item[MENU_TUNE_LAP2] == TUNE_LAP2_ITEM_SUDOKU);

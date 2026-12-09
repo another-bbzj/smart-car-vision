@@ -1802,7 +1802,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
                 roadHalfWidth, result.seedFound, allowForcedExit, effectiveIsland);
         }
     }
-    const float exitLookahead = std::min(options.lookaheadPx, std::max(ringLookaheadBase, 108.f));
+    const float exitLookahead = ringLookaheadBase;
     cv::Point2f exitPreview;
     control::PurePursuitResult exitPursuit;
     if (gapFree && !ringExit.center.empty()) {
@@ -2345,8 +2345,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         ? std::clamp((options.ringSpeedMps - 1.10f) * 85.f, 0.f, 115.f)
         : 0.f;
     const float lookahead = inTightRing
-        ? std::min(ringLookaheadBase + speedExtraLookahead * 0.15f,
-                   std::max(ringLookaheadBase + 15.f, 110.f))
+        ? (ringLookaheadBase + std::min(speedExtraLookahead * 0.15f, 15.f))
         : (options.lookaheadPx + speedExtraLookahead);
     bool hasPreview = false;
 
