@@ -106,7 +106,7 @@ static uint8_t status_prev_flags;
 static uint32_t status_prev_session;
 static uint8_t status_prev_lap;
 static uint8_t status_prev_active;
-static uint8_t status_prev_la[5];
+static uint16_t status_prev_la[5];
 #endif
 
 /* 平台层请求标志：写参数、时基重挂、菜单整屏重画。 */
@@ -309,15 +309,15 @@ static void vision_status_tick(uint32_t now)
     uint32_t session = vision.session_valid ? vision.session : 0U;
     uint8_t active_flags = 0U;
     TrackLapProfile lp;
-    uint8_t cur_la[5];
+    uint16_t cur_la[5];
     uint8_t changed;
 
     Menu_GetLapProfile(&menu, &lp);
-    cur_la[0] = (uint8_t)lp.lap1_lookahead_px;
-    cur_la[1] = (uint8_t)lp.lap1_ring_lookahead_px;
-    cur_la[2] = (uint8_t)lp.lap2_lookahead_px;
-    cur_la[3] = (uint8_t)lp.lap2_ring_lookahead_px;
-    cur_la[4] = (uint8_t)lp.sudoku_lookahead_px;
+    cur_la[0] = lp.lap1_lookahead_px;
+    cur_la[1] = lp.lap1_ring_lookahead_px;
+    cur_la[2] = lp.lap2_lookahead_px;
+    cur_la[3] = lp.lap2_ring_lookahead_px;
+    cur_la[4] = lp.sudoku_lookahead_px;
     if (car.motion == CAR_MOTION_RACE && track.sudoku_zone_active)
     {
         active_flags |= VISION_STATUS_ACTIVE_SUDOKU;

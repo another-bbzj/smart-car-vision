@@ -61,12 +61,12 @@ struct F407Status {
     std::uint8_t tileMask = 0;
     std::int32_t odomMm = 0;
     bool hasV3 = false;
-    // v4 才有：F407 屏幕可调的一/二圈普通预瞄、环岛预瞄、数独预瞄（px）及活跃区位图。
-    std::uint8_t lap1LookaheadPx = 0;
-    std::uint8_t lap1RingLookaheadPx = 0;
-    std::uint8_t lap2LookaheadPx = 0;
-    std::uint8_t lap2RingLookaheadPx = 0;
-    std::uint8_t sudokuLookaheadPx = 0;
+    // v4 才有：F407 屏幕可调的一/二圈普通预瞄、环岛预瞄、数独预瞄（px，9 位 0..511）及活跃区位图。
+    std::uint16_t lap1LookaheadPx = 0;
+    std::uint16_t lap1RingLookaheadPx = 0;
+    std::uint16_t lap2LookaheadPx = 0;
+    std::uint16_t lap2RingLookaheadPx = 0;
+    std::uint16_t sudokuLookaheadPx = 0;
     std::uint8_t activeFlags = 0;
     bool hasV4 = false;
 };
@@ -169,12 +169,13 @@ inline bool decodeStatus(const std::uint8_t* data, std::size_t size, F407Status&
         out.odomMm = static_cast<std::int32_t>(readU32(data + 38));
     }
     if (v4) {
-        out.lap1LookaheadPx = data[42];
-        out.lap1RingLookaheadPx = data[43];
-        out.lap2LookaheadPx = data[44];
-        out.lap2RingLookaheadPx = data[45];
-        out.sudokuLookaheadPx = data[46];
-        out.activeFlags = data[47];
+        const std::uint8_t af = data[47];
+        out.lap1LookaheadPx = static_cast<std::uint16_t>(data[42] | (((af >> 2) & 1u) << 8));
+        out.lap1RingLookaheadPx = static_cast<std::uint16_t>(data[43] | (((af >> 3) & 1u) << 8));
+        out.lap2LookaheadPx = static_cast<std::uint16_t>(data[44] | (((af >> 4) & 1u) << 8));
+        out.lap2RingLookaheadPx = static_cast<std::uint16_t>(data[45] | (((af >> 5) & 1u) << 8));
+        out.sudokuLookaheadPx = static_cast<std::uint16_t>(data[46] | (((af >> 6) & 1u) << 8));
+        out.activeFlags = static_cast<std::uint8_t>(af & 0x03u);
     }
     return true;
 }

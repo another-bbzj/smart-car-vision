@@ -567,6 +567,7 @@ static uint16_t step_lookahead(unsigned current, unsigned max_px, uint8_t key_id
 
     current = clamp_lookahead(current, hi);
     if (key_id == KEY_UP) {
+        if (current < step && step <= hi) return (uint16_t)step;
         return (uint16_t)(current + step > hi ? hi : current + step);
     }
     return (uint16_t)(current < TRACK_LOOKAHEAD_MIN_PX + step ? TRACK_LOOKAHEAD_MIN_PX : current - step);

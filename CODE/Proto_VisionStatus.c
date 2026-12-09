@@ -94,12 +94,17 @@ uint16_t VisionStatus_Encode(const VisionStatus *s, uint8_t out[VISION_STATUS_FR
     out[37] = s->tile_mask;             /* v3：已收到数独块位图 */
     put_u32(out + 38, (uint32_t)s->odom_mm); /* v3：累计前进里程，mm */
 
-    out[42] = s->lap1_lookahead_px;     /* v4：一圈普通预瞄，px */
-    out[43] = s->lap1_ring_lookahead_px;/* v4：一圈环岛预瞄，px */
-    out[44] = s->lap2_lookahead_px;     /* v4：二圈普通预瞄，px */
-    out[45] = s->lap2_ring_lookahead_px;/* v4：二圈环岛预瞄，px */
-    out[46] = s->sudoku_lookahead_px;   /* v4：数独区预瞄，px */
-    out[47] = s->active_flags;          /* v4：活跃赛段位图 */
+    out[42] = (uint8_t)(s->lap1_lookahead_px & 0xFFU);      /* v4：一圈普通预瞄低 8 位，px */
+    out[43] = (uint8_t)(s->lap1_ring_lookahead_px & 0xFFU); /* v4：一圈环岛预瞄低 8 位，px */
+    out[44] = (uint8_t)(s->lap2_lookahead_px & 0xFFU);      /* v4：二圈普通预瞄低 8 位，px */
+    out[45] = (uint8_t)(s->lap2_ring_lookahead_px & 0xFFU); /* v4：二圈环岛预瞄低 8 位，px */
+    out[46] = (uint8_t)(s->sudoku_lookahead_px & 0xFFU);    /* v4：数独区预瞄低 8 位，px */
+    out[47] = (uint8_t)((s->active_flags & 0x03U) |
+                        (((s->lap1_lookahead_px >> 8) & 1U) << 2) |
+                        (((s->lap1_ring_lookahead_px >> 8) & 1U) << 3) |
+                        (((s->lap2_lookahead_px >> 8) & 1U) << 4) |
+                        (((s->lap2_ring_lookahead_px >> 8) & 1U) << 5) |
+                        (((s->sudoku_lookahead_px >> 8) & 1U) << 6)); /* v4：bit0..1 活跃区，bit2..6 预瞄 bit8 (支持 0..511px) */
 
     crc = 0xFFFFU;
     for (i = 2U; i < (VISION_STATUS_FRAME_SIZE - 2U); i++)

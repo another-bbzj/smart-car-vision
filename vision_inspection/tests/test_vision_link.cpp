@@ -113,6 +113,24 @@ int main() {
               s.lap2LookaheadPx == 115 && s.lap2RingLookaheadPx == 85 &&
               s.sudokuLookaheadPx == 90 && s.activeFlags == ActiveSudokuZone,
               "STATUS v4 (50 bytes) carries lap1/lap2/ring/sudoku lookaheads and active flags");
+        // STATUS v4 9 位去限幅编码（支持 0..511 px，高位打包在偏移 47 bit2..6，不改变 50 B 帧长）
+        {
+            auto wideV4 = statusV4;
+            wideV4[42] = 64;   // 320 & 0xFF
+            wideV4[43] = 20;   // 20
+            wideV4[44] = 194;  // 450 & 0xFF
+            wideV4[45] = 244;  // 500 & 0xFF
+            wideV4[46] = 44;   // 300 & 0xFF
+            wideV4[47] = static_cast<std::uint8_t>(0x03u | (1u << 2) | (1u << 4) | (1u << 5) | (1u << 6));
+            const std::uint16_t wideCrc = crc16(wideV4.data() + 2, 46);
+            wideV4[48] = static_cast<std::uint8_t>(wideCrc >> 8);
+            wideV4[49] = static_cast<std::uint8_t>(wideCrc & 0xff);
+            check(decodeStatus(wideV4.data(), wideV4.size(), s) && s.hasV4 &&
+                  s.lap1LookaheadPx == 320 && s.lap1RingLookaheadPx == 20 &&
+                  s.lap2LookaheadPx == 450 && s.lap2RingLookaheadPx == 500 &&
+                  s.sudokuLookaheadPx == 300 && s.activeFlags == (ActiveSudokuZone | ActiveRing),
+                  "STATUS v4 9-bit unclamped lookaheads (>255 px and <50 px) decode losslessly");
+        }
         check(decodeStatus(statusV4.data(), 49, s) == false, "v4 frame truncated to 49 bytes is rejected");
         for (bool streaming : {false, true}) {
             const auto camera = encodeCameraStatus(0x11223344, streaming);
