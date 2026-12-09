@@ -240,6 +240,50 @@ int main() {
                 }
                 check(ok && t.cells == kv.second, kv.first);
             }
+            // 纵向 5px 运动模糊 + 贴 Tag 向下偏移 7px 回归：验证 4/6 不被振铃斩断，靠边 3 不被裁切。
+            {
+                cv::Mat sharp = makeFoamTile({0,6,4, 3,0,2, 0,4,0});
+                cv::Mat blurK = cv::Mat::zeros(5, 1, CV_32F);
+                blurK.setTo(1.0f / 5.0f);
+                cv::Mat blurred;
+                cv::filter2D(sharp, blurred, -1, blurK);
+                sudoku::TileObservation t;
+                t.tileIndex = 2;
+                t.localized = true;
+                t.rectified = blurred;
+                const sudoku::Grid3 exp = {0,6,4, 3,0,2, 0,4,0};
+                check(sudoku::recognizeGrid(t) && t.cells == exp,
+                      "blurred foamboard T2 [.,6,4 / 3,.,2 / .,4,.] preserves unbroken 4 and 6");
+            }
+        }
+        // 6×6 2×3 宫格唯一性校验回归：拦截宫内重复，同时放行跨宫合法重复（如 T1 双 5 / T2 双 4 / T3 双 3）。
+        {
+            check(sudoku::validTileRowsCols({0,5,0, 1,0,3, 5,0,4}, 1), "T1 cross-box repeat of 5 is legal");
+            check(sudoku::validTileRowsCols({0,6,4, 3,0,2, 0,4,0}, 2), "T2 cross-box repeat of 4 is legal");
+            check(sudoku::validTileRowsCols({0,3,0, 0,4,5, 3,0,2}, 3), "T3 cross-box repeat of 3 is legal");
+            check(!sudoku::validTileRowsCols({2,0,0, 0,0,2, 0,0,0}, 0), "T0 duplicate inside upper 2x3 box is rejected");
+            check(!sudoku::validTileRowsCols({0,0,0, 4,0,0, 0,4,0}, 2), "T2 duplicate inside lower 2x3 box is rejected");
+            check(!sudoku::validTileRowsCols({0,0,0, 0,3,0, 3,0,0}, 3), "T3 duplicate inside lower 2x3 box is rejected");
+        }
+        // 近距自愈升级回归：远距小 Tag(<22px)需 4 帧才首次锁存，且驶近后高置信大图可自动覆写升级旧锁存，反向不降级。
+        {
+            sudoku::TileReader up(2);
+            const sudoku::Grid3 farWrong = {0,2,0, 3,0,2, 0,4,0};
+            const sudoku::Grid3 nearTrue = {0,6,4, 3,0,2, 0,4,0};
+            check(!up.observe(2, true, farWrong, 18.f, 0.80), "far tag (18px) frame 1 does not latch");
+            check(!up.observe(2, true, farWrong, 18.f, 0.80), "far tag (18px) frame 2 does not latch yet");
+            check(!up.observe(2, true, farWrong, 18.f, 0.80), "far tag (18px) frame 3 does not latch yet");
+            const auto first = up.observe(2, true, farWrong, 18.f, 0.80);
+            check(first.has_value() && first->cells == farWrong, "far tag (18px) latches on 4th consistent frame");
+            check(!up.observe(2, true, nearTrue, 46.f, 0.99), "close-up upgrade needs 2 consistent frames");
+            const auto upgraded = up.observe(2, true, nearTrue, 46.f, 0.99);
+            check(upgraded.has_value() && upgraded->cells == nearTrue && up.latchedCells(2) == nearTrue,
+                  "close-up sharp read (46px) upgrades latched tile and emits updated ConfirmedTile");
+            // 已经近距清晰锁存后，远距低质帧绝不能覆盖降级
+            for (int k = 0; k < 5; ++k) {
+                check(!up.observe(2, true, farWrong, 20.f, 0.99), "far tag never downgrades sharper close-up latch");
+            }
+            check(up.latchedCells(2) == nearTrue, "latched cells stay upgraded after distant noisy frames");
         }
         std::cout << "All Sudoku tests passed. AprilTag and real-font OCR still need fixture/field calibration.\n";
         return 0;

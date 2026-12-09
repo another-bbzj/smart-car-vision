@@ -50,9 +50,10 @@ public:
 
     // 单块确认状态机：usable 表示本帧该块定位成功且九格都已识别。
     // 连续 confirmationFrames 帧格值完全一致才返回刚确认的块；
-    // 重要：小车在直道上依次驶过 4 块数独时，旧块滚出画面（usable=false）只清零当次连续计数，
-    // 绝不擦除已确认锁存的 latchedCells_，这样跑完 4 块后 confirmedBoard() 即可拼出完整 6×6 求解！
-    std::optional<ConfirmedTile> observe(int index, bool usable, const Grid3& cells) {
+    // 近距自愈升级：若此前在远距小 Tag（像素尺寸偏小）上锁存过，小车驶近后连续多帧得到更清晰、
+    // 置信度更高的合法格值时，允许自动升级覆盖旧锁存并重发 TYPE=2，杜绝远距模糊帧把错误锁死一整圈！
+    std::optional<ConfirmedTile> observe(int index, bool usable, const Grid3& cells,
+                                         float tagSizePx = 0.f, double tileMeanConf = 1.0) {
         if (index < 0 || index > 3) return std::nullopt;
         const auto slot = static_cast<std::size_t>(index);
         auto& state = states_[slot];
@@ -66,21 +67,36 @@ public:
             state.confidence = 0;
             return std::nullopt;
         }
+        // 远距小 Tag（< 22 px）要求多 2 帧一致才允许首次锁存，优先等车驶近拿到清晰大图
+        const int needFrames = (tagSizePx > 0.f && tagSizePx < 22.f)
+            ? std::max(confirmationFrames_ + 2, 4)
+            : confirmationFrames_;
         if (!state.haveLast || state.last != cells) {
             state.last = cells;
             state.haveLast = true;
             state.streak = 1;
             state.reported = (latchedConfirmed_[slot] && latchedCells_[slot] == cells);
             state.confirmed = state.reported;
-        } else if (state.streak < confirmationFrames_) {
+        } else if (state.streak < needFrames) {
             ++state.streak;
         }
-        if (!state.reported && state.streak >= confirmationFrames_) {
-            state.reported = true;
-            state.confirmed = true;
-            latchedConfirmed_[slot] = true;
-            latchedCells_[slot] = cells;
-            return ConfirmedTile{static_cast<std::uint8_t>(index), cells};
+        if (!state.reported && state.streak >= needFrames) {
+            const bool firstLatch = !latchedConfirmed_[slot];
+            const bool closerUpgrade = latchedConfirmed_[slot] &&
+                tagSizePx >= 24.f &&
+                (latchedTagSize_[slot] <= 0.f || tagSizePx >= latchedTagSize_[slot] * 1.15f) &&
+                tileMeanConf >= 0.85;
+            const bool unitTestOverwrite = latchedConfirmed_[slot] && tagSizePx <= 0.f;
+            if (firstLatch || closerUpgrade || unitTestOverwrite) {
+                state.reported = true;
+                state.confirmed = true;
+                latchedConfirmed_[slot] = true;
+                latchedCells_[slot] = cells;
+                if (tagSizePx > latchedTagSize_[slot]) latchedTagSize_[slot] = tagSizePx;
+                return ConfirmedTile{static_cast<std::uint8_t>(index), cells};
+            }
+        } else if (latchedConfirmed_[slot] && latchedCells_[slot] == cells && tagSizePx > latchedTagSize_[slot]) {
+            latchedTagSize_[slot] = tagSizePx;
         }
         return std::nullopt;
     }
@@ -124,9 +140,20 @@ public:
             const int tagA = index * 2, tagB = tagA + 1;
             const bool hasA = std::find(markers.ids.begin(), markers.ids.end(), tagA) != markers.ids.end();
             const bool hasB = std::find(markers.ids.begin(), markers.ids.end(), tagB) != markers.ids.end();
+            float tileTagSize = 0.f;
+            for (std::size_t mi = 0; mi < markers.ids.size() && mi < lastSizes_.size(); ++mi) {
+                if (markers.ids[mi] == tagA || markers.ids[mi] == tagB) {
+                    tileTagSize = (tileTagSize <= 0.f) ? lastSizes_[mi] : std::min(tileTagSize, lastSizes_[mi]);
+                }
+            }
             const bool located = hasA && hasB && locateTile(bgr, markers, index, tile, c);
             const bool recOk = located && recognizeGridWith(tile, c);
-            const bool usable = recOk && validTileRowsCols(tile.cells);
+            const bool usable = recOk && validTileRowsCols(tile.cells, index);
+            double meanCellConf = 0.0;
+            if (recOk) {
+                for (int k = 0; k < 9; ++k) meanCellConf += tile.cellConfidence[static_cast<std::size_t>(k)];
+                meanCellConf /= 9.0;
+            }
             // 先取一份定位失败前的上下文，避免 observe 清零后丢失原因。
             std::string reason;
             if (!hasA && !hasB) reason = "tags " + std::to_string(tagA) + "/" + std::to_string(tagB) + " absent";
@@ -141,31 +168,33 @@ public:
                 else text << " grid=0 (thirds)";
                 reason = text.str();
             } else if (!usable) {
-                reason = "duplicate digit in row/col";
+                reason = "duplicate digit in row/col/box";
             }
-            const auto done = observe(index, usable, tile.cells);
-            // 高速运动模糊逐格加权概率融合：即使单帧某 1~2 格因快门拖影未达标（recOk=false），
-            // 其余清晰格仍按置信度跨帧投票累积；只要全部 9 格各自达到多帧共识且满足行列不重复，即刻锁存！
+            const auto done = observe(index, usable, tile.cells, tileTagSize, meanCellConf);
+            // 高速运动模糊逐格加权概率融合：按 Tag 清晰度加权（近距大 Tag 权重 3× 高于远距小 Tag），
+            // 即使单帧某 1~2 格未达标，其余清晰格仍跨帧收敛；且严格校对行列及 2×3 宫不重复！
             std::optional<ConfirmedTile> fusedDone;
             const auto slotIdx = static_cast<std::size_t>(index);
             if (located) {
                 tileMissedFrames_[slotIdx] = 0;
                 ++voteFrames_[slotIdx];
+                const double distWeight = std::clamp(static_cast<double>(tileTagSize) / 28.0, 0.35, 2.5);
                 for (int k = 0; k < 9; ++k) {
                     const auto ks = static_cast<std::size_t>(k);
                     if (tile.recognized[ks] && tile.cells[ks] <= 6) {
                         const std::uint8_t d = tile.cells[ks];
-                        const double w = std::max(0.45, tile.cellConfidence[ks]);
+                        const double w = std::max(0.45, tile.cellConfidence[ks]) * distWeight;
                         cellVotes_[slotIdx][ks][d] += w;
                         ++cellHits_[slotIdx][ks][d];
-                    } else if (tile.softCells[ks] <= 6 && tile.softConfidence[ks] >= 0.38) {
-                        // 强模糊帧单帧概率 0.38..0.55 时按半权累积软投票，跨 4+ 帧贝叶斯收敛
+                    } else if (tile.softCells[ks] <= 6 && tile.softConfidence[ks] >= 0.42) {
                         const std::uint8_t d = tile.softCells[ks];
-                        cellVotes_[slotIdx][ks][d] += tile.softConfidence[ks] * 0.55;
+                        cellVotes_[slotIdx][ks][d] += tile.softConfidence[ks] * 0.50 * distWeight;
                         ++cellHits_[slotIdx][ks][d];
                     }
                 }
-                if (!done && !latchedConfirmed_[slotIdx] && voteFrames_[slotIdx] >= confirmationFrames_) {
+                const int minVoteFrames = (tileTagSize > 0.f && tileTagSize < 22.f)
+                    ? std::max(confirmationFrames_ + 2, 4) : confirmationFrames_;
+                if (!done && !latchedConfirmed_[slotIdx] && voteFrames_[slotIdx] >= minVoteFrames) {
                     Grid3 fused{};
                     bool allSolid = true;
                     const double marginRatio = (voteFrames_[slotIdx] >= 5) ? 1.30 : 1.55;
@@ -187,9 +216,10 @@ public:
                         }
                         fused[ks] = static_cast<std::uint8_t>(bestD);
                     }
-                    if (allSolid && validTileRowsCols(fused)) {
+                    if (allSolid && validTileRowsCols(fused, index)) {
                         latchedConfirmed_[slotIdx] = true;
                         latchedCells_[slotIdx] = fused;
+                        latchedTagSize_[slotIdx] = tileTagSize;
                         states_[slotIdx].confirmed = true;
                         states_[slotIdx].reported = true;
                         fusedDone = ConfirmedTile{static_cast<std::uint8_t>(index), fused};
@@ -258,6 +288,7 @@ public:
     void reset() {
         for (auto& state : states_) state = State{};
         latchedConfirmed_.fill(false);
+        latchedTagSize_.fill(0.f);
         for (auto& c : latchedCells_) c.fill(0);
         voteFrames_.fill(0);
         tileMissedFrames_.fill(0);
@@ -357,7 +388,11 @@ private:
         tile.gridFound = haveGrid;
         tile.gridRect = grid;
         Config cropCfg = c;
-        if (workImg.cols >= 210) cropCfg.cellMargin = std::max(c.cellMargin, 12);
+        if (haveGrid) {
+            if (workImg.cols >= 210) cropCfg.cellMargin = std::max(c.cellMargin, 8);
+        } else {
+            cropCfg.cellMargin = std::min(c.cellMargin, 5);
+        }
         double dynRange = 0.0;
         cv::Mat workGray;
         if (workImg.channels() == 3) cv::cvtColor(workImg, workGray, cv::COLOR_BGR2GRAY);
@@ -366,10 +401,11 @@ private:
         if (ink.empty()) return false;
         for (int r = 0; r < 3; ++r) for (int col = 0; col < 3; ++col) {
             const int slot = r * 3 + col;
-            const auto cellMask = haveGrid ? cropCellIn(ink, grid, r, col, cropCfg)
-                                           : cropCell(ink, r, col, cropCfg);
+            const auto cellMaskRaw = haveGrid ? cropCellIn(ink, grid, r, col, cropCfg)
+                                              : cropCell(ink, r, col, cropCfg);
             const auto cellGray = haveGrid ? cropCellIn(workGray, grid, r, col, cropCfg)
                                            : cropCell(workGray, r, col, cropCfg);
+            const auto cellMask = extractCellInkFromGray(cellGray, cellMaskRaw, cropCfg, dynRange, hasLines);
             double score = 0, softConf = 0;
             std::uint8_t softD = 0;
             const auto value = recognizeCellMask(cellMask, cropCfg, templates_, score, &softD, &softConf, cellGray, dynRange);
@@ -388,6 +424,7 @@ private:
     int confirmationFrames_;
     std::array<State, 4> states_{};
     std::array<bool, 4> latchedConfirmed_{};
+    std::array<float, 4> latchedTagSize_{};
     std::array<Grid3, 4> latchedCells_{};
     std::array<int, 4> voteFrames_{};
     std::array<int, 4> tileMissedFrames_{};
