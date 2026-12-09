@@ -592,14 +592,16 @@ int main(int argc, char** argv) {
         }
         std::array<std::string, 4> lastSudokuSignature; // 终端只在状态变化时打印
         std::string lastTagText;                         // 上次打印的 Tag 编号集合
-        bool sudokuPrinted = false;                      // 完整题面与答案只打印一次
+        bool sudokuPrinted = false;                      // 完整题面与答案（含近距升级变更）打印标记
+        sudoku::Grid6 lastPrintedBoard{};                // 最近一次打印的 6×6 题面，升级覆盖时重新打印
         // TYPE=2 重发、第二圈数独区与异步数独线程安全状态。
         std::array<std::uint32_t, 4> tileNextResendMs{};
         std::array<std::uint8_t, 4> tileResendCount{};
+        std::array<std::uint8_t, 4> tileUpgradeResends{}; // 近距升级覆写后额外补发 2 次，防单帧串口丢包
         std::array<bool, 4> tileLatchedFlag{};
         std::array<bool, 4> tileLocalizedFlag{};
         std::array<sudoku::Grid3, 4> tileLatchedCopy{};
-        sudoku::Grid6 dashPuzzle{}, dashPreview{}, dashSolution{};
+        sudoku::Grid6 dashPuzzle{}, dashPreview{}, dashSolution{}, dashSolvedBoard{};
         bool dashHasSolution = false;
         std::vector<int> dashTagIds;
         std::vector<std::vector<cv::Point2f>> dashTagCorners;
@@ -804,16 +806,19 @@ int main(int argc, char** argv) {
             lastSudokuSignature.fill(std::string{});
             lastTagText.clear();
             sudokuPrinted = false;
+            lastPrintedBoard.fill(0);
             lastTagZone = {};
             lastTagZoneMs = 0;
             tileNextResendMs.fill(0U);
             tileResendCount.fill(0U);
+            tileUpgradeResends.fill(0U);
             tileLatchedFlag.fill(false);
             tileLocalizedFlag.fill(false);
             for (auto& c : tileLatchedCopy) c.fill(0);
             dashPuzzle.fill(0);
             dashPreview.fill(0);
             dashSolution.fill(0);
+            dashSolvedBoard.fill(0);
             dashHasSolution = false;
             dashTagIds.clear();
             dashTagCorners.clear();
@@ -1044,12 +1049,16 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (batch.hasConfirmedBoard && !dashHasSolution) {
+                if (batch.hasConfirmedBoard && (!dashHasSolution || batch.confirmedBoard != dashSolvedBoard)) {
                     dashPuzzle = batch.confirmedBoard;
+                    dashSolvedBoard = batch.confirmedBoard;
                     auto solved = batch.confirmedBoard;
                     if (sudoku::solve(solved)) {
                         dashSolution = solved;
                         dashHasSolution = true;
+                    } else {
+                        dashSolution.fill(0);
+                        dashHasSolution = false;
                     }
                 }
                 dashTagIds = batch.ids;
@@ -1069,7 +1078,8 @@ int main(int argc, char** argv) {
                                                tile.index, tile.cells);
                         const auto slot = static_cast<std::size_t>(tile.index);
                         tileResendCount[slot] = 1U;
-                        tileNextResendMs[slot] = static_cast<std::uint32_t>(linkMs()) + 500U;
+                        tileUpgradeResends[slot] = 2U;
+                        tileNextResendMs[slot] = static_cast<std::uint32_t>(linkMs()) + 250U;
                     }
                     if (args.status) {
                         std::cout << "[sudoku] tile=" << int(tile.index) << " cells=";
@@ -1123,8 +1133,9 @@ int main(int argc, char** argv) {
                                   << (s.confirmed ? " confirmed" : "")
                                   << " [" << s.reason << "]" << std::endl;
                     }
-                    if (!sudokuPrinted && batch.hasConfirmedBoard) {
+                    if (batch.hasConfirmedBoard && (!sudokuPrinted || batch.confirmedBoard != lastPrintedBoard)) {
                         sudokuPrinted = true;
+                        lastPrintedBoard = batch.confirmedBoard;
                         std::cout << "[sudoku] puzzle:" << std::endl;
                         for (int r = 0; r < 6; ++r) {
                             std::cout << "  ";
@@ -1196,13 +1207,15 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < 4; ++i) {
                     const auto slot = static_cast<std::size_t>(i);
                     if (!tileLatchedFlag[slot]) continue;
-                    if (acked & (1U << i)) { tileNextResendMs[slot] = 0U; continue; }
+                    const bool isAcked = (acked & (1U << i)) != 0U;
+                    if (isAcked && tileUpgradeResends[slot] == 0U) { tileNextResendMs[slot] = 0U; continue; }
                     /* ack 丢失/对端重开后 tile_mask 会掉回 0；next=0 表示“立即补发”。 */
                     if (tileNextResendMs[slot] == 0U) tileNextResendMs[slot] = nowMs;
-                    if (nowMs >= tileNextResendMs[slot] && tileResendCount[slot] < 10U) {
+                    if (nowMs >= tileNextResendMs[slot] && (tileUpgradeResends[slot] > 0U || tileResendCount[slot] < 10U)) {
                         visionSender->sendTile(0U, static_cast<std::uint8_t>(i), tileLatchedCopy[slot]);
-                        ++tileResendCount[slot];
-                        tileNextResendMs[slot] = nowMs + 500U;
+                        if (tileUpgradeResends[slot] > 0U) --tileUpgradeResends[slot];
+                        if (!isAcked) ++tileResendCount[slot];
+                        tileNextResendMs[slot] = nowMs + (tileUpgradeResends[slot] > 0U ? 250U : 500U);
                     }
                 }
             }

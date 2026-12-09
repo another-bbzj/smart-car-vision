@@ -160,10 +160,28 @@ inline DetectedMarkers detectTags(const cv::Mat& bgr, bool enableZeroTagRescue =
     }();
     cv::aruco::detectMarkers(gray, dictionary, found.corners, found.ids, params);
 
-    // 高速纵向运动模糊救援通道：
-    // - 检出 1 个 Tag（确认已进入数独板）时无条件启动 5-tap + 7-tap 纵向锐化反卷积救回模糊的另一半；
-    // - 检出 0 个 Tag 时仅在 enableZeroTagRescue=true（热区/探针帧/离线单帧）触发，避免空赛道每帧白耗双倍算力！
-    const bool runPass2 = (found.ids.size() == 1) || (found.ids.empty() && enableZeroTagRescue);
+    // 高速纵向运动模糊与破损边救援通道：
+    // - 只要画面中存在“落单 Tag”（某块 0..7 只检出半边、缺配对 id^1），即确认处于数独板上，
+    //   依次启用 5-tap 纵向反卷积、7-tap 强反卷积与 AprilTag 梯度线段角点检测（可跨过撕裂/折痕黑边救回受损 Tag）；
+    // - 检出 0 个 Tag 时仅在 enableZeroTagRescue=true（热区/探针帧/离线单帧）触发 5-tap，空赛道零额外开销！
+    auto hasUnpairedTag = [](const std::vector<int>& ids) {
+        for (int id : ids) {
+            if (id >= 0 && id <= 7 &&
+                std::find(ids.begin(), ids.end(), id ^ 1) == ids.end()) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto mergeDet = [&](const std::vector<int>& ids2, const std::vector<std::vector<cv::Point2f>>& corners2) {
+        for (std::size_t i = 0; i < ids2.size(); ++i) {
+            if (std::find(found.ids.begin(), found.ids.end(), ids2[i]) == found.ids.end()) {
+                found.ids.push_back(ids2[i]);
+                found.corners.push_back(corners2[i]);
+            }
+        }
+    };
+    const bool runPass2 = hasUnpairedTag(found.ids) || (found.ids.empty() && enableZeroTagRescue);
     if (runPass2) {
         cv::Mat sharp;
         const cv::Mat kVert = (cv::Mat_<float>(5, 1) << -0.45f, -0.75f, 3.40f, -0.75f, -0.45f);
@@ -171,26 +189,33 @@ inline DetectedMarkers detectTags(const cv::Mat& bgr, bool enableZeroTagRescue =
         std::vector<int> ids2;
         std::vector<std::vector<cv::Point2f>> corners2;
         cv::aruco::detectMarkers(sharp, dictionary, corners2, ids2, params);
-        for (std::size_t i = 0; i < ids2.size(); ++i) {
-            if (std::find(found.ids.begin(), found.ids.end(), ids2[i]) == found.ids.end()) {
-                found.ids.push_back(ids2[i]);
-                found.corners.push_back(std::move(corners2[i]));
-            }
-        }
-        // 二级强锐化救援：仅当已发现 1 个 Tag（确认正处于数独板上方，亟需救回模糊的另一半）时触发。
-        if (found.ids.size() == 1) {
+        mergeDet(ids2, corners2);
+        // 二级救援：仍有落单 Tag 时先试 7-tap 强锐化，仍缺配对则启用 AprilTag 梯度线段检测器救回折痕/撕裂黑边。
+        if (hasUnpairedTag(found.ids)) {
             cv::Mat sharp2;
             const cv::Mat kVert7 = (cv::Mat_<float>(7, 1) << -0.35f, -0.60f, -0.90f, 4.70f, -0.90f, -0.60f, -0.35f);
             cv::filter2D(gray, sharp2, CV_8U, kVert7, cv::Point(-1, -1), 0.0, cv::BORDER_REPLICATE);
             ids2.clear();
             corners2.clear();
             cv::aruco::detectMarkers(sharp2, dictionary, corners2, ids2, params);
-            for (std::size_t i = 0; i < ids2.size(); ++i) {
-                if (std::find(found.ids.begin(), found.ids.end(), ids2[i]) == found.ids.end()) {
-                    found.ids.push_back(ids2[i]);
-                    found.corners.push_back(std::move(corners2[i]));
-                }
-            }
+            mergeDet(ids2, corners2);
+        }
+        if (hasUnpairedTag(found.ids)) {
+            static const auto aprilParams = [] {
+                auto p = cv::aruco::DetectorParameters::create();
+                p->adaptiveThreshWinSizeMin = 5;
+                p->adaptiveThreshWinSizeMax = 25;
+                p->adaptiveThreshWinSizeStep = 10;
+                p->minMarkerPerimeterRate = 0.020;
+                p->polygonalApproxAccuracyRate = 0.045;
+                p->cornerRefinementMethod = cv::aruco::CORNER_REFINE_APRILTAG;
+                p->errorCorrectionRate = 0.8;
+                return p;
+            }();
+            ids2.clear();
+            corners2.clear();
+            cv::aruco::detectMarkers(gray, dictionary, corners2, ids2, aprilParams);
+            mergeDet(ids2, corners2);
         }
     }
     return found;
@@ -478,8 +503,10 @@ inline bool refineGridMeshQuad(const cv::Mat& rectified, cv::Mat& snapped) {
     return true;
 }
 
-// 合法 3×3 子块局部校验：任意一行或一列均不能出现重复的 1..6 数字。
-inline bool validTileRowsCols(const Grid3& cells) {
+// 合法 3×3 子块局部校验：任意一行、一列，以及子块内包含的完整 2×3 宫均不能出现重复 1..6 数字。
+// 6×6 宫布局：T0/T1 覆盖全局行 0..2，局部行 0..1 是完整 2×3 宫；
+//             T2/T3 覆盖全局行 3..5，局部行 1..2 是完整 2×3 宫。
+inline bool validTileRowsCols(const Grid3& cells, int tileIndex = -1) {
     for (int r = 0; r < 3; ++r) {
         std::uint8_t seen = 0;
         for (int c = 0; c < 3; ++c) {
@@ -502,24 +529,99 @@ inline bool validTileRowsCols(const Grid3& cells) {
             }
         }
     }
+    if (tileIndex >= 0 && tileIndex <= 3) {
+        const int rStart = (tileIndex < 2) ? 0 : 1;
+        std::uint8_t seen = 0;
+        for (int r = rStart; r < rStart + 2; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                const std::uint8_t v = cells[static_cast<std::size_t>(r * 3 + c)];
+                if (v >= 1 && v <= 6) {
+                    const std::uint8_t bit = static_cast<std::uint8_t>(1u << v);
+                    if (seen & bit) return false;
+                    seen |= bit;
+                }
+            }
+        }
+    }
     return true;
 }
 
-// 若矫正图出现明显纵向运动模糊（纵向梯度能量显著低于横向），做轻量 1D 纵向反卷积锐化恢复横笔画。
+// 保留接口签名兼容；已彻底停用破坏性 1D 纵向高通锐化（旧核 [-0.35,-0.55,2.80,-0.55,-0.35] 会在横笔画
+// 上下产生 255 振铃白缝，把 4 的竖笔斩断成 3 个碎点/误判成 2，并把模糊帧的 5 削成三条横杠）。
 inline cv::Mat compensateMotionBlurGray(const cv::Mat& gray) {
-    if (gray.empty() || gray.cols < 40 || gray.rows < 40) return gray;
-    cv::Mat gx, gy;
-    cv::Sobel(gray, gx, CV_32F, 1, 0, 3);
-    cv::Sobel(gray, gy, CV_32F, 0, 1, 3);
-    const double ex = cv::mean(cv::abs(gx))[0];
-    const double ey = cv::mean(cv::abs(gy))[0];
-    if (ex > 2.0 && ey < ex * 0.78) {
-        cv::Mat sharp;
-        const cv::Mat kVert = (cv::Mat_<float>(5, 1) << -0.35f, -0.55f, 2.80f, -0.55f, -0.35f);
-        cv::filter2D(gray, sharp, CV_8U, kVert, cv::Point(-1, -1), 0.0, cv::BORDER_REPLICATE);
-        return sharp;
-    }
     return gray;
+}
+
+// 单格双阶段自校准提取：
+//   阶段 A（严格判空门控）：在避开四周卡纸拼缝的内芯区统计局部纸白 p80 与墨心 p2，
+//     若核心灰度跌落不足（空白格卡纸灰影仅 5..25），直接返回全零判空，绝不进 MLP；
+//   阶段 B（单格自适应二值化）：一旦确认本格含真实印刷黑字，按本格自身纸白与墨心折中阈值提取完整连续笔画，
+//     避免邻格更黑的数字把本帧较细/轻微模糊的 "4" 或 "6" 阈值拉高切断。
+inline cv::Mat extractCellInkFromGray(const cv::Mat& cellGray, const cv::Mat& preMask,
+                                      const Config& c, double tileDynRange, bool hasLines) {
+    if (cellGray.empty() || cellGray.type() != CV_8UC1) return preMask;
+    if (!c.adaptiveThreshold) return preMask;
+    const int W = cellGray.cols, H = cellGray.rows;
+    if (W < 16 || H < 16) return preMask;
+
+    // 1. 统计整格纸白 p80，以及避开外圈 6px 拼缝带的内芯最暗墨迹 p2
+    int fullHist[256] = {};
+    for (int y = 0; y < H; ++y) {
+        const uchar* row = cellGray.ptr<uchar>(y);
+        for (int x = 0; x < W; ++x) ++fullHist[row[x]];
+    }
+    const int fullN = W * H;
+    int acc = 0, cellBg = 200;
+    const int bgIdx = fullN * 80 / 100;
+    for (int v = 0; v < 256; ++v) {
+        acc += fullHist[v];
+        if (acc > bgIdx) { cellBg = v; break; }
+    }
+
+    // 避开外圈卡纸拼缝/凹槽带（~16% 边距，300×300 下对应原格 [20,80] 中心区），
+    // 真数字核心笔画必落在此区域，而卡纸拼缝/阴影全部被排除在判空采样之外！
+    const int padX = std::clamp(W / 6, 6, 15);
+    const int padY = std::clamp(H / 6, 6, 15);
+    int coreHist[256] = {};
+    int coreN = 0;
+    for (int y = padY; y < H - padY; ++y) {
+        const uchar* row = cellGray.ptr<uchar>(y);
+        for (int x = padX; x < W - padX; ++x) {
+            ++coreHist[row[x]];
+            ++coreN;
+        }
+    }
+    if (coreN < 16) return cv::Mat::zeros(cellGray.size(), CV_8UC1);
+    const int inkIdx = std::max(0, coreN * 15 / 1000); // 内芯第 1.5% 最暗像素（细 1 仍有 ~20+ 墨心像素）
+    acc = 0;
+    int coreInk = cellBg;
+    for (int v = 0; v < 256; ++v) {
+        acc += coreHist[v];
+        if (acc > inkIdx) { coreInk = v; break; }
+    }
+    const double coreDrop = static_cast<double>(cellBg - coreInk);
+    // 严格判空门控：实测卡纸空位内芯跌落 5..24，真印刷数字（含远距/5px 运动模糊）内芯跌落 50..135
+    const double minCoreDrop = std::max(36.0, 0.30 * tileDynRange);
+    if (coreDrop < minCoreDrop || coreInk * 100 > cellBg * 74) {
+        return cv::Mat::zeros(cellGray.size(), CV_8UC1);
+    }
+
+    // 2. 对确认非空的格子，按本格自身纸白与墨心动态设阈值（兼顾防灰影下限 36 与连续笔画完整性）
+    const double localDrop = std::max(36.0, std::min(0.46 * coreDrop, 0.44 * std::max(tileDynRange, coreDrop)));
+    const int thresh = static_cast<int>(std::lround(static_cast<double>(cellBg) - localDrop));
+    cv::Mat out = cv::Mat::zeros(cellGray.size(), CV_8UC1);
+    for (int y = 0; y < H; ++y) {
+        const uchar* gRow = cellGray.ptr<uchar>(y);
+        uchar* oRow = out.ptr<uchar>(y);
+        for (int x = 0; x < W; ++x) {
+            if (gRow[x] <= thresh && gRow[x] * 100 <= cellBg * 74) oRow[x] = 255;
+        }
+    }
+    if (hasLines && !preMask.empty() && preMask.size() == out.size()) {
+        // 有贯穿黑格线的纸板：保留去线后的掩膜交集，防止格线残边漏入
+        cv::bitwise_and(out, preMask, out);
+    }
+    return out;
 }
 
 // 把一整块矫正图转成"墨迹为 255"的二值图。
@@ -642,8 +744,8 @@ inline cv::Mat normalizeGlyphFromMask(const cv::Mat& binary,
         const double meanInk = inkSum / static_cast<double>(inkCount);
         const double meanDrop = static_cast<double>(cellBg) - meanInk;
         const double peakDrop = static_cast<double>(cellBg) - static_cast<double>(inkMin);
-        const double reqMeanDrop = std::max(38.0, 0.28 * tileDynRange);
-        const double reqPeakDrop = std::max(50.0, 0.40 * tileDynRange);
+        const double reqMeanDrop = std::max(34.0, 0.25 * tileDynRange);
+        const double reqPeakDrop = std::max(46.0, 0.36 * tileDynRange);
         if (meanDrop < reqMeanDrop || peakDrop < reqPeakDrop) {
             return cv::Mat::zeros(32, 24, CV_8UC1);
         }
@@ -828,7 +930,13 @@ inline bool recognizeGrid(TileObservation& tile, const Config& c = {},
     tile.gridFound = haveGrid;
     tile.gridRect = grid;
     Config cropCfg = c;
-    if (workImg.cols >= 210) cropCfg.cellMargin = std::max(c.cellMargin, 12);
+    // 无贯穿粗黑格线的立体卡纸板：禁止用 12px 大边距裁格（手工贴 Tag 偏移 ~8px 时会直接切掉靠边数字 3/4/6 的底弧！）；
+    // 6px 均衡边距既避开最外层拼缝黑沟，又完整保留靠边笔画（剩余内圈灰影由 padX=W/6 判空门控与 isBorderOrSeamArtifact 彻底过滤）。
+    if (haveGrid) {
+        if (workImg.cols >= 210) cropCfg.cellMargin = std::max(c.cellMargin, 8);
+    } else {
+        cropCfg.cellMargin = std::min(c.cellMargin, 5);
+    }
     double dynRange = 0.0;
     cv::Mat workGray;
     if (!recognizer) {
@@ -846,10 +954,11 @@ inline bool recognizeGrid(TileObservation& tile, const Config& c = {},
                                        : cropCell(workImg, r, col, cropCfg);
             value = recognizer(cell, r, col);
         } else if (useMask) {
-            const auto cellMask = haveGrid ? cropCellIn(ink, grid, r, col, cropCfg)
-                                           : cropCell(ink, r, col, cropCfg);
+            const auto cellMaskRaw = haveGrid ? cropCellIn(ink, grid, r, col, cropCfg)
+                                              : cropCell(ink, r, col, cropCfg);
             const auto cellGray = haveGrid ? cropCellIn(workGray, grid, r, col, cropCfg)
                                            : cropCell(workGray, r, col, cropCfg);
+            const auto cellMask = extractCellInkFromGray(cellGray, cellMaskRaw, cropCfg, dynRange, haveGrid);
             value = recognizeCellMask(cellMask, cropCfg, templates, score, nullptr, nullptr, cellGray, dynRange);
         } else {
             const auto cell = haveGrid ? cropCellIn(workImg, grid, r, col, cropCfg)
