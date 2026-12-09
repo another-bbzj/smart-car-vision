@@ -1400,10 +1400,11 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     {
         float k_track = limit(r->curve_track, curve_limit_inv_m(r));
         float k_ff = k_track;
-        /* 环内（ring_active）与已入弯段（|k_track| >= 0.5）严格采用圆拟合真实轨道曲率 k_track，
-         * 杜绝前瞻 Pure Pursuit 过大曲率覆写导致稳态内切；仅直道刚入发卡弯时保留提前预判。 */
-        if (!r->ring_active && fabsf(k_track) < 0.5f &&
-            fabsf(r->curve_cmd) > fabsf(k_track) + 0.8f && fabsf(r->curve_cmd) > 1.8f)
+        /* 环内（ring_active）与已稳定入弯段（|k_track| >= 0.35）严格采用圆拟合真实轨道曲率 k_track，
+         * 杜绝前瞻 Pure Pursuit 过大曲率覆写导致稳态内切；仅非环岛直道入弯过渡段（近端退回直线拟合
+         * k_track≈0 但前瞻 Pure Pursuit 已明确看到弯道 |k_cmd|>0.85）保留提前曲率前馈，避免入弯迟钝。 */
+        if (!r->ring_active && fabsf(k_track) < 0.35f &&
+            fabsf(r->curve_cmd) > fabsf(k_track) + 0.50f && fabsf(r->curve_cmd) > 0.85f)
         {
             k_ff = limit(r->curve_cmd, curve_limit_inv_m(r));
         }

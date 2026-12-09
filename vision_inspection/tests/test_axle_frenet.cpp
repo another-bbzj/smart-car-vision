@@ -101,6 +101,50 @@ int main() {
             check(std::abs(pose.curvatureInvM) < 0.01f, "straight road curvature is zero");
         }
 
+        // 5. 带 ±1.5 px 抖动噪点的直道：圆弧 vs 直线模型选择必须稳定拒绝伪圆，曲率归零
+        {
+            std::vector<axle_frenet::Vec2> noisyLine;
+            for (int i = 0; i < 36; ++i) {
+                const float jitter = 1.4f * std::sin(static_cast<float>(i) * 0.65f);
+                noisyLine.push_back({kVx + jitter, kVy - 70.f - i * 5.f});
+            }
+            const auto pose = axle_frenet::estimatePose(noisyLine, kVx, kVy, kMpp);
+            check(pose.valid && !pose.circleFit, "noisy straight rejects false circle fit");
+            check(std::abs(pose.curvatureInvM) < 0.01f, "noisy straight keeps zero curvature");
+        }
+
+        // 6. 中弯 R=1.20m（k=+0.833/m）带 ±1.2 px 边缘噪声：36 点窗口必须稳定拟合出真实曲率而非归零
+        {
+            auto arc = makeRingArc(1.20f, +1.f, 0.0f, 0.0f, 0.18f, 36);
+            for (std::size_t i = 0; i < arc.size(); ++i) {
+                arc[i].x += 1.2f * std::sin(static_cast<float>(i) * 0.5f);
+            }
+            const auto pose = axle_frenet::estimatePose(arc, kVx, kVy, kMpp);
+            check(pose.valid && pose.circleFit, "noisy medium bend R=1.2m fits circle via 36-pt window");
+            check(std::abs(pose.curvatureInvM - (1.f / 1.20f)) < 0.12f, "noisy medium bend keeps accurate curvature");
+        }
+
+        // 7. 直入弯过渡（前 10 cm 直道接 R=0.50m 右弯）：36 点窗口能提前感知入弯曲率而非返回 0
+        {
+            std::vector<axle_frenet::Vec2> entry;
+            const float Rpx = 0.50f / kMpp;
+            const float blindPx = 70.f;
+            const float straightPx = 42.f; // 10 cm
+            for (int i = 0; i < 36; ++i) {
+                const float s = i * 5.f;
+                if (s <= straightPx) {
+                    entry.push_back({kVx, kVy - blindPx - s});
+                } else {
+                    const float phi = (s - straightPx) / Rpx;
+                    entry.push_back({kVx + Rpx * (1.f - std::cos(phi)),
+                                     kVy - blindPx - straightPx - Rpx * std::sin(phi)});
+                }
+            }
+            const auto pose = axle_frenet::estimatePose(entry, kVx, kVy, kMpp);
+            check(pose.valid && pose.circleFit && pose.curvatureInvM > 1.0f,
+                  "straight-to-bend entry captures bend curvature early");
+        }
+
         std::cout << "ALL Step 1 axle_frenet tests PASSED!\n";
         return 0;
     } catch (const std::exception& e) {

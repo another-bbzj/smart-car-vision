@@ -492,7 +492,7 @@ namespace bird {
     inline axle_frenet::Pose calculateAxleProjectedPose(const std::vector<cv::Point2f>& center,
                                                         const cv::Point2f& vehiclePoint,
                                                         float metersPerPixel,
-                                                        std::size_t maxPoints = 24) {
+                                                        std::size_t maxPoints = 36) {
         return axle_frenet::estimatePose(center, vehiclePoint.x, vehiclePoint.y, metersPerPixel, maxPoints);
     }
 
