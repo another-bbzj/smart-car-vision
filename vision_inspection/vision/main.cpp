@@ -145,6 +145,8 @@ struct Arguments {
     bool tcp = false, show = false, sendHello = false, status = false;
     bool publishCurvature = false; // 显式开启曲率观测，默认关闭。
     bool publishPose = true; // 开启曲率上报时，默认同时发道路横偏 (bit0)、航向 (bit1) 与赛道曲率 (bit5, TYPE=1 v2)。
+    bool enableMpc = true; // Step 2 默认开启 10 步盲区记忆约束 LTV-MPC（--no-mpc 可切回 Step 1 Frenet LQR）。
+    float mpcInnerCorridorM = 0.06f; // --mpc-inner-corridor M：环岛内侧安全走廊硬上限（米）。
     bool singleEdgePreview = false; // 显式允许普通赛道单边内推，仅作本地预瞄。
     // 单边推算曲率按“实测”发布（不带 bit4）。控制端将不再对它做 200 ms 衰减兜底，
     // 属于安全语义变更，默认关闭，需与 F407 侧一起确认后再开。
@@ -209,6 +211,8 @@ void usage() {
         "  --publish-elements   publish curvature during ring/cross elements (default ON)\n"
         "  --no-publish-elements  block curvature in ring/cross elements (bench only)\n"
         "  --no-pose            disable TYPE=1 v2 road pose (bit0/bit1) and track curvature (bit5)\n"
+        "  --mpc / --no-mpc     enable (default on Step 2) or disable 10-step constrained LTV-MPC\n"
+        "  --mpc-inner-corridor M  roundabout inner-side hard corridor bound in meters (default 0.06)\n"
         "No actuator commands are transmitted. Inputs must be 640x480.\n";
 }
 
@@ -306,6 +310,14 @@ Arguments parse(int argc, char** argv) {
         else if (key == "--publish-elements") { a.publishElements = true; a.publishCurvature = true; }
         else if (key == "--no-publish-elements") a.publishElements = false;
         else if (key == "--no-pose") a.publishPose = false;
+        else if (key == "--mpc") a.enableMpc = true;
+        else if (key == "--no-mpc") a.enableMpc = false;
+        else if (key == "--mpc-inner-corridor") {
+            const float m = vehicleCoordinate(value());
+            if (!(m >= 0.02f && m <= 0.20f))
+                throw std::invalid_argument("--mpc-inner-corridor must be within [0.02, 0.20] meters");
+            a.mpcInnerCorridorM = m;
+        }
         else throw std::invalid_argument("Unknown argument: " + key);
     }
     if (a.source.empty()) throw std::invalid_argument("An input source is required; use --help");
@@ -346,6 +358,8 @@ void printVisionStatus(int frame, const FrameResult& result, const ProcessOption
               << " stable=" << (obstacles.hasPrimary && obstacles.primary.stable)
               << " task=" << (options.obstacleTaskInputProvided ? obstacle_task::phaseName(result.obstacleEvent.phase) : "NOT_CONNECTED")
               << " pp_valid=" << result.pursuit.valid
+              << " mpc=" << result.mpcActive
+              << (result.mpcCorridorClamped ? "(CLAMP)" : "")
               << " zebra=" << result.zebra.lapCount << (result.zebra.earlyDecel ? "(DECEL)" : "")
               << " rec_v=" << result.recommendedSpeedMps
               << " wire_mask=" << wire.validMask;
@@ -403,6 +417,11 @@ int main(int argc, char** argv) {
         options.curvature.publishSingleEdge = args.singleEdgeSend;
         options.curvature.publishElements = args.publishElements;
         options.curvature.publishPose = args.publishPose;
+        options.enableMpc = args.enableMpc;
+        options.mpcConfig.ringInnerCorridorM = args.mpcInnerCorridorM;
+        if (args.status)
+            std::cout << "[vision] mpc=" << (options.enableMpc ? "on" : "off")
+                      << " inner_corridor_m=" << options.mpcConfig.ringInnerCorridorM << '\n';
         if (args.singleEdgeSend)
             std::cerr << "Single-edge estimates will be published as TYPE=1 bit4 with confidence 450; "
                          "F407 treats them as degraded (0.18 m/s, no restart, no gap recovery).\n";

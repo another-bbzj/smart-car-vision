@@ -18,6 +18,7 @@
 #include "track_config.hpp"
 #include "debug_draw.hpp"
 #include "pure_pursuit.hpp"
+#include "mpc_controller.hpp"
 #include "ring_state.hpp"
 #include "ring_geometry.hpp"
 #include "gap_state.hpp"
@@ -1158,6 +1159,7 @@ static float ringMeasuredIslandRadiusPx = 0.f;
 static int offTrackRingLostFrames = 0;
 static obstacle_task::Machine obstacleTaskMachine;
 static zebra::Stabilizer zebraStabilizer;
+static mpc::LinearTimeVaryingMpc ltvMpc;
 // 图像处理入口可选择原灰度算法或新增 HSV 前端，便于同一数据集对比。
 enum class TrackMode { Gray, Hsv };
 struct ProcessOptions {
@@ -1190,6 +1192,8 @@ struct ProcessOptions {
     // true：单边可见长度不足时，沿末端圆弧延长出模拟边线再推中线/预瞄。
     bool singleEdgeArcExtend = false;
     bool crossFill = true; // 十字路口按拐点前走向延长左右边线再推算中线。
+    bool enableMpc = false; // Step 2：启用 10 步盲区记忆约束 LTV-MPC（含内岛走廊硬约束）；main.cpp 默认开启，--no-mpc 回退 Step 1 LQR。
+    mpc::Config mpcConfig;
     vision_link::CurvatureOptions curvature; // 默认关闭；确认几何标定后才允许曲率进入通信观测。
     task::GapInput gapInput; // 由路线/编码器/IMU/控制接口提供的断路输入。
     bool gapInputProvided = false; // 测试或实际集成层已提供本帧断路数据时设为 true。
@@ -1211,6 +1215,8 @@ struct FrameResult {
     bird::RingState ring = bird::RingState::None;
     std::string selectedSide = "NONE";
     control::PurePursuitResult pursuit;
+    bool mpcActive = false;          // true=本帧输出曲率由 Step 2 10 步约束 LTV-MPC 直接给出
+    bool mpcCorridorClamped = false; // true=本帧触发了环岛内侧安全走廊硬约束
     bird::RoadPoseError roadPose;    // 道路 Frenet 位姿误差（供 TYPE=1 v2 bit0/bit1 Stanley 前馈）
     float trackCurvatureInvM = 0.f;  // 赛道本体局部曲率（右转为正，供 TYPE=1 v2 bit5）
     bool trackCurvatureValid = false;
@@ -1248,6 +1254,7 @@ inline void resetVisionState() {
     obstacleStabilizer.reset();
     obstacleTaskMachine.reset();
     zebraStabilizer.reset();
+    ltvMpc.reset();
     lastObstacleObservation = obstacle::Observation{};
     obstacleFrameCounter = 0;
     framesSinceMeasuredTrack = 1000;
@@ -3106,13 +3113,9 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     const bool estimated = ringEstimated ||
         (result.singleEdge && !options.singleEdgeTrusted && !yellowBypassActive) ||
         (driftRecoveryActive && framesSinceMeasuredTrack > 300);
-    lastRingTurnKappa = pp.valid ? pp.curvature : 0.f;
-    const bool publishedCurvature = vision_link::mapCurvature(
-        pp, result.seedFound || ringEstimated || crossFarBridged || yellowBypassActive || driftRecoveryActive,
-        hasPreview || ringEstimated || yellowBypassActive || driftRecoveryActive, publishRoute,
-        options.curvature, result.wireObservation, estimated);
+    axle_frenet::Pose axlePose;
     if (selectedCenter != nullptr && selectedCenter->size() >= 4) {
-        const auto axlePose = bird::calculateAxleProjectedPose(*selectedCenter, vehiclePoint, config::kMetersPerPixel);
+        axlePose = bird::calculateAxleProjectedPose(*selectedCenter, vehiclePoint, config::kMetersPerPixel);
         if (axlePose.valid) {
             result.roadPose.valid = true;
             result.roadPose.lateralMeters = axlePose.lateralMeters;
@@ -3132,10 +3135,48 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
             }
         }
     }
+    // Step 2：启用 10 步盲区记忆约束 LTV-MPC（含执行器滞后前瞻与内岛走廊硬约束）。
+    // 当 MPC 产出有效最优曲率时，覆盖 pp.curvature 并经 TYPE=1 直接发给 F407 200Hz 陀螺+航向锁执行；
+    // 若丢失中线或关闭 --no-mpc，则自动清空 MPC 历史并无缝回退 Step 1 后轴反推 LQR。
+    if (options.enableMpc && selectedCenter != nullptr && selectedCenter->size() >= 6 &&
+        axlePose.valid && !yellowBypassActive && !driftRecoveryActive && !ringEstimated) {
+        const float mpcSpeedMps = options.ringSpeedKnown
+            ? std::clamp(options.ringSpeedMps, 0.35f, 3.0f)
+            : 1.0f;
+        const bool inRingMpc = (ringState != bird::RingState::None);
+        const auto mpcRes = ltvMpc.solveFromCenterline(
+            *selectedCenter, vehiclePoint.x, vehiclePoint.y, config::kMetersPerPixel,
+            axlePose, mpcSpeedMps, inRingMpc, options.mpcConfig, stateDt);
+        if (mpcRes.valid) {
+            const float kCap = inRingMpc ? options.mpcConfig.ringMaxCurvature : 6.5f;
+            pp.curvature = std::clamp(mpcRes.curvatureRightPos, -kCap, kCap);
+            pp.steeringDegrees = std::atan(config::kWheelBaseMeters * pp.curvature) * 180.f /
+                                 static_cast<float>(CV_PI);
+            pp.targetDistance = std::max(pp.targetDistance, 0.25f);
+            pp.valid = true;
+            hasPreview = true;
+            result.mpcActive = true;
+            result.mpcCorridorClamped = mpcRes.corridorActive;
+        }
+    } else if (!options.enableMpc || selectedCenter == nullptr || !result.seedFound) {
+        ltvMpc.reset();
+    }
+    lastRingTurnKappa = pp.valid ? pp.curvature : 0.f;
+    const bool publishedCurvature = vision_link::mapCurvature(
+        pp, result.seedFound || ringEstimated || crossFarBridged || yellowBypassActive || driftRecoveryActive,
+        hasPreview || ringEstimated || yellowBypassActive || driftRecoveryActive, publishRoute,
+        options.curvature, result.wireObservation, estimated);
+    // MPC 生效帧不发 bit0|bit1|bit5，确保 F407（哪怕片内 Flash v5 残留 stanley_enable=1）
+    // 自动走“200 Hz 实测车速 × MPC 最优曲率 + 延迟对齐航向锁”直通执行，绝不与单步 LQR 二次叠加冲突；
+    // 传 --no-mpc 或非 MPC 帧则照常发 bit0|bit1|bit5，无缝回退 Step 1 Frenet LQR。
+    vision_link::CurvatureOptions poseMapOpts = options.curvature;
+    if (result.mpcActive) {
+        poseMapOpts.publishPose = false;
+    }
     vision_link::mapRoadPose(
         result.roadPose.valid, result.roadPose.lateralMeters, result.roadPose.headingRad,
         result.trackCurvatureInvM, result.trackCurvatureValid,
-        publishedCurvature, estimated, options.curvature, result.wireObservation);
+        publishedCurvature, estimated, poseMapOpts, result.wireObservation);
     // 环岛专用 PID 与转速触发区间：严格从 RUNNING（LeftRunning/RightRunning）开始到出环 OUT 结束。
     if ((runningRing || leftOut || rightOut) &&
         result.wireObservation.element == vision_link::Element::None) {

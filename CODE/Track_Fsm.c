@@ -1491,6 +1491,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         float accel_up = (float)r->nav.accel_x100 * 0.01f;
         float decel_down = (float)r->nav.decel_x100 * 0.01f;
         float omega_v;
+        float v_eff;
         float omega_target;
 
 #if TRACK_ZEBRA_SLOW_ENABLE
@@ -1527,15 +1528,13 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             else r->speed_cmd = v_des;
         }
         speed = r->speed_cmd;
-        {
-            /* 退化 Pure Pursuit 分支防打滑掉速内切：正常跑起来后（>=0.15 m）若实测车速低于指令速度，
-             * 按实测线速度计算 ω = v_meas * κ，防止 κ_real = (v_cmd / v_meas) * κ 被放大内切。 */
-            float v_eff = (r->distance >= 0.15f && r->v_meas_mps > 0.15f && r->v_meas_mps < speed)
-                        ? r->v_meas_mps : speed;
-            omega_v = r->nav.curve_slow_enable
-                    ? (TRACK_CURVE_OMEGA_KEEP_RATIO * base_v + (1.0f - TRACK_CURVE_OMEGA_KEEP_RATIO) * v_eff)
-                    : v_eff;
-        }
+        /* Step 2 MPC 直通 / 退化纯跟踪防打滑掉速内切：正常跑起来后（>=0.15 m）若实测车速低于指令速度，
+         * 按实测线速度计算 ω = v_meas * κ，且航向锁参考曲率同步对齐 v_eff，防止 κ_real 被放大内切。 */
+        v_eff = (r->distance >= 0.15f && r->v_meas_mps > 0.15f && r->v_meas_mps < speed)
+              ? r->v_meas_mps : speed;
+        omega_v = r->nav.curve_slow_enable
+                ? (TRACK_CURVE_OMEGA_KEEP_RATIO * base_v + (1.0f - TRACK_CURVE_OMEGA_KEEP_RATIO) * v_eff)
+                : v_eff;
         omega_target = omega_v * r->curve_cmd;
 #if TRACK_HEADING_LOCK_ENABLE
         if (curve_lost ||
@@ -1547,7 +1546,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         else if (r->anchor_valid && r->yaw_enable && gyro_ok &&
                  isfinite(gyro) && speed >= TRACK_YAW_MIN_SPEED_MPS)
         {
-            float k_eff = (speed > 0.05f) ? (omega_v / speed) * r->curve_cmd : r->curve_cmd;
+            float k_eff = (v_eff > 0.05f) ? (omega_v / v_eff) * r->curve_cmd : r->curve_cmd;
             float ds_since = fmaxf(0.0f, r->distance - r->anchor_dist);
             float ideal_dyaw = k_eff * ds_since;
             float actual_dyaw = r->yaw - r->anchor_yaw;

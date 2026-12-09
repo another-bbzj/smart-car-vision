@@ -245,13 +245,16 @@
 #define TRACK_HEADING_ERR_LIMIT_RAD 0.70f    /* 航向偏差限幅（±40°），防异常跳变甩头 */
 
 /* ---------------------------------------------------------------------------
- * Step 1 零内切复合导航：圆弧后轴反推无偏曲率前馈 + 闭式二阶 Frenet LQR + 四维协同速度规划
- *   - 精确非线性弧长前馈：ω_ff = ff_gain * v * k * cos(ψ_e) / max(0.45, 1 - k * e_y)
- *   - 闭式最优阻尼 LQR 反馈（复用菜单 K_y / K_psi，实时随速度自适应阻尼 ζ ∈ [0.75, 0.94]）：
+ * Step 2 约束 LTV-MPC 直通执行 + Step 1 零内切 Frenet LQR 自动双模：
+ *   - 视觉侧启用 10 步盲区记忆 LTV-MPC（含内岛走廊硬约束）时，TYPE=1 仅下发最优曲率 κ_mpc
+ *     （清 bit0|bit1|bit5），F407 自动走 200 Hz 实测车速 × κ_mpc + 延迟对齐航向锁直通执行；
+ *   - 若视觉侧传 --no-mpc 或回退发 bit0|bit1|bit5，F407 自动运行 Step 1 闭式 Frenet LQR：
+ *       ω_ff = ff_gain * v * k * cos(ψ_e) / max(0.45, 1 - k * e_y)
  *       K1 = TRACK_LQR_K1_GAIN_SCALE * K_y
  *       K2 = sqrt(0.5 * K_psi^2 + 2 * v * K1)
  *       ω_ref = ω_ff - K1 * e_y - K2 * ψ_e
  * ------------------------------------------------------------------------- */
+#define TRACK_MPC_STEP2_SUPPORT         1U       /* 1=Step 2 MPC 直通曲率 + 实测车速航向锁对齐 */
 #define TRACK_STANLEY_NAV_ENABLE        1U       /* 1=启用零内切 Frenet LQR 复合导航，0=回退纯跟踪+航向锁 */
 #define TRACK_LQR_K1_GAIN_SCALE         3.0f     /* 菜单 K_y -> LQR 横向增益 K1 的映射倍率（默认 2.8 -> 8.4 (rad/s)/m） */
 #define TRACK_LQR_DENOM_MIN             0.45f    /* 弧长分母 (1 - k * e_y) 安全下限 */

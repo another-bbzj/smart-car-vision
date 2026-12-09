@@ -1596,6 +1596,51 @@ static void step1_ring_zero_inner_cut_lqr(void)
     assert(fabsf(r.omega_ref - 0.50f * 2.0f) < 0.08f);
 }
 
+/* Step 2 MPC 直通执行：即便 Flash v5 默认保留 stanley_enable=1，收到视觉 MPC 仅含曲率的 TYPE=1 帧时
+ * 自动走 200 Hz 实测车速 × κ_mpc + 延迟对齐航向锁，且打滑掉速时航向锁与前馈曲率保持 100% 运动学一致。 */
+static void step2_mpc_direct_tracking_and_heading_lock(void)
+{
+    TrackState r;
+    TrackNavParams np;
+    CarVisionObservation o = {0};
+    unsigned i;
+
+    Track_StartWithRpm(&r, 320.0f);
+    Track_NavDefaults(&np);
+    np.stanley_enable = 1U;      /* 模拟旧 Flash v5 残留开启状态 */
+    np.curve_slow_enable = 0U;
+    Track_SetNavParams(&r, &np);
+    r.distance = 0.50f;
+
+    /* 模拟 Step 2 香橙派发出的 MPC 帧：只置 VISION_CURVATURE_VALID（不含 bit0|bit1|bit5） */
+    o.valid_mask = VISION_CURVATURE_VALID;
+    o.element = VISION_ELEMENT_RING;
+    o.curvature_inv_m = 2.0f; /* 左环岛 R=0.50 m 最优 MPC 曲率 */
+    o.confidence = 1.0f;
+
+    /* 实测轮速掉到 0.60 m/s（低于 320 rpm ≈ 1.09 m/s），按真实圆周角速度 0.60 * 2.0 = 1.20 rad/s 运动 */
+    for (i = 0U; i < 60U; ++i)
+    {
+        const float v_real = 0.60f;
+        const float omega_real = v_real * 2.0f;
+        const float dl = (v_real - 0.5f * TRACK_WIDTH_M * omega_real) * 0.005f;
+        const float dr = (v_real + 0.5f * TRACK_WIDTH_M * omega_real) * 0.005f;
+        const CarVisionObservation *frame = NULL;
+        if (i % 4U == 0U)
+        {
+            ++o.sequence;
+            o.received_ms = i * 5U;
+            frame = &o;
+        }
+        (void)Track_Step(&r, frame, dl, dr, 0.005f, omega_real, 1, 0, i * 5U);
+    }
+    /* 1. 未被旧 Stanley 劫持（est_pose_valid=0, track_curve_valid=0） */
+    assert(r.track_curve_valid == 0U && r.ring_active == 1U);
+    /* 2. 航向锁理想偏航 κ * ds 与实测陀螺完全吻合（heading_err ≈ 0），角速度精确跟踪 0.60 * 2.0 = 1.20 rad/s */
+    assert(fabsf(r.heading_err) < 0.02f);
+    assert(fabsf(r.omega_ref - 1.20f) < 0.06f);
+}
+
 int main(void)
 {
     TrackState r;
@@ -1615,6 +1660,7 @@ int main(void)
     assert(!Sudoku_Solve(tiles, answer));
 
     step1_ring_zero_inner_cut_lqr();
+    step2_mpc_direct_tracking_and_heading_lock();
 
     lap_separated_ring_and_sudoku_speeds();
     estimated_curvature_hold();

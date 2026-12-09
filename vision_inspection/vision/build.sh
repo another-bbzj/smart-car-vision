@@ -19,6 +19,7 @@ case "$TARGET" in
     test_zebra)         SRC=../tests/test_zebra.cpp ;;
     test_curvature)     SRC=../tests/test_curvature.cpp ;;
     test_axle_frenet)   SRC=../tests/test_axle_frenet.cpp ;;
+    test_mpc)           SRC=../tests/test_mpc_controller.cpp ;;
     test_edge_filter)   SRC=../tests/test_edge_filter.cpp ;;
     test_cross_fill)    SRC=../tests/test_cross_fill.cpp ;;
     test_ring_state)    SRC=../tests/test_ring_state.cpp ;;
