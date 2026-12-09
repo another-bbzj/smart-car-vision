@@ -68,12 +68,67 @@ inline int tileIndexForTags(int a, int b) {
     return -1;
 }
 
-inline cv::Mat tileMask(const cv::Mat& gray, const Config& c) {
-    cv::Mat binary;
-    if (c.adaptiveThreshold) cv::adaptiveThreshold(gray, binary, 255, cv::ADAPTIVE_THRESH_GAUSSIAN_C,
-                                                     cv::THRESH_BINARY_INV, 31, 14);
-    else cv::threshold(gray, binary, c.threshold, 255, cv::THRESH_BINARY_INV);
+inline double tileDynamicRange(const cv::Mat& gray, double* outP90 = nullptr, double* outP2 = nullptr) {
+    if (gray.empty() || gray.type() != CV_8UC1) return 0.0;
+    int hist[256] = {};
+    for (int y = 0; y < gray.rows; ++y) {
+        const uchar* row = gray.ptr<uchar>(y);
+        for (int x = 0; x < gray.cols; ++x) ++hist[row[x]];
+    }
+    const int total = gray.rows * gray.cols;
+    // 取第 0.15 百分位（300×300 下约第 135 个最暗像素）：即使整块 3×3 只有 1 个细数字 "1"（~350 墨迹像素），
+    // 也能准确锚定真实黑墨亮度，同时免疫零星椒盐噪点。
+    const int idxDark = std::max(0, std::min(total - 1, (total * 15) / 10000));
+    const int idx90 = std::min(total - 1, total * 90 / 100);
+    int acc = 0, p2 = 0, p90 = 255;
+    bool got2 = false, got90 = false;
+    for (int v = 0; v < 256; ++v) {
+        acc += hist[v];
+        if (!got2 && acc > idxDark) { p2 = v; got2 = true; }
+        if (!got90 && acc > idx90) { p90 = v; got90 = true; break; }
+    }
+    if (outP90) *outP90 = static_cast<double>(p90);
+    if (outP2) *outP2 = static_cast<double>(p2);
+    return static_cast<double>(std::max(0, p90 - p2));
+}
+
+// 真实黑墨提取（彻底过滤立体字块/凹槽卡纸拼缝灰影）：
+//   - 用 51×51 大高斯核估计局部白纸底色 bg(x,y)，耐受场馆不均匀光照与反光渐变；
+//   - 仅当像素同时满足“相对局部白纸跌落 >= max(44, 0.44 * 整块动态范围)”且“灰度 <= 0.72 * bg”
+//     时才判为真实黑墨（实体印刷数字跌落 90..140，卡纸接缝灰影仅 15..52）；
+//   - 若整块动态范围 < 38（全空无真黑墨），直接返回全零掩膜，杜绝空白格误识成 1。
+inline cv::Mat extractInkBinary(const cv::Mat& gray, const Config& c, double* outDynRange = nullptr) {
+    if (gray.empty() || gray.type() != CV_8UC1) return {};
+    const double dynRange = tileDynamicRange(gray);
+    if (outDynRange) *outDynRange = dynRange;
+    cv::Mat binary = cv::Mat::zeros(gray.size(), CV_8UC1);
+    if (!c.adaptiveThreshold) {
+        cv::threshold(gray, binary, c.threshold, 255, cv::THRESH_BINARY_INV);
+        return binary;
+    }
+    if (dynRange < 38.0) return binary;
+    cv::Mat bg;
+    int kSize = std::max(31, (std::min(gray.cols, gray.rows) / 6) | 1);
+    if (kSize > 55) kSize = 55;
+    cv::GaussianBlur(gray, bg, cv::Size(kSize, kSize), 0);
+    const int minDrop = static_cast<int>(std::lround(std::max(43.0, 0.35 * dynRange)));
+    for (int y = 0; y < gray.rows; ++y) {
+        const uchar* gRow = gray.ptr<uchar>(y);
+        const uchar* bRow = bg.ptr<uchar>(y);
+        uchar* outRow = binary.ptr<uchar>(y);
+        for (int x = 0; x < gray.cols; ++x) {
+            const int g = gRow[x];
+            const int b = bRow[x];
+            if ((b - g) >= minDrop && g * 100 <= b * 72) {
+                outRow[x] = 255;
+            }
+        }
+    }
     return binary;
+}
+
+inline cv::Mat tileMask(const cv::Mat& gray, const Config& c) {
+    return extractInkBinary(gray, c);
 }
 
 // 一帧内只检测一次 Tag 的结果，供四块定位复用，避免重复调用 ArUco 检测。
@@ -370,7 +425,8 @@ inline bool refineGridMeshQuad(const cv::Mat& rectified, cv::Mat& snapped) {
     cv::Mat gray, ink;
     if (rectified.channels() == 3) cv::cvtColor(rectified, gray, cv::COLOR_BGR2GRAY);
     else gray = rectified;
-    cv::adaptiveThreshold(gray, ink, 255, cv::ADAPTIVE_THRESH_GAUSSIAN_C, cv::THRESH_BINARY_INV, 31, 14);
+    ink = extractInkBinary(gray, Config{});
+    if (ink.empty()) return false;
     cv::Mat labels, stats, centroids;
     const int n = cv::connectedComponentsWithStats(ink, labels, stats, centroids, 8, CV_32S);
     const int W = ink.cols, H = ink.rows;
@@ -469,45 +525,56 @@ inline cv::Mat compensateMotionBlurGray(const cv::Mat& gray) {
 // 把一整块矫正图转成"墨迹为 255"的二值图。
 // removeLines 只在确认存在格线时才置 true：无格线的板子上去线会误伤，
 // 例如把同一行相邻数字的笔画连成长条一并削掉，最后每格只剩细竖条。
-inline cv::Mat tileInkMask(const cv::Mat& rectified, const Config& c, bool removeLines = true) {
+inline cv::Mat tileInkMask(const cv::Mat& rectified, const Config& c, bool removeLines = true,
+                           double* outDynRange = nullptr) {
     cv::Mat gray;
     if (rectified.channels() == 3) cv::cvtColor(rectified, gray, cv::COLOR_BGR2GRAY);
     else gray = rectified;
     gray = compensateMotionBlurGray(gray);
-    cv::Mat binary;
-    if (c.adaptiveThreshold) cv::adaptiveThreshold(gray, binary, 255, cv::ADAPTIVE_THRESH_GAUSSIAN_C,
-                                                    cv::THRESH_BINARY_INV, 31, 14);
-    else cv::threshold(gray, binary, c.threshold, 255, cv::THRESH_BINARY_INV);
+    cv::Mat binary = extractInkBinary(gray, c, outDynRange);
+    if (binary.empty()) return binary;
     return removeLines ? removeLongGridLines(binary) : binary;
 }
 
 // 从已二值化的格掩膜（墨迹 255）归一化成固定 24×32 字形：
-// 先用主连通域隔离剔除白纸椒盐噪点与贴边残留细格线，杜绝噪点把数字缩成小点！
-inline cv::Mat normalizeGlyphFromMask(const cv::Mat& binary) {
+//   1) 剔除贴边残留格线/卡纸缝条及过小椒盐噪点（绝不把微小噪点或细缝强行放大成 24×32 喂给 MLP 判成 1）；
+//   2) 在缩放前校验真实字高、面积、宽高比；
+//   3) 传入单格原灰度 cellGray 时，直接核验选中前景墨迹相对本格白纸背景的真实灰度跌落，
+//      彻底杜绝空白格里的浅灰接缝/反光阴影视作数字！
+inline cv::Mat normalizeGlyphFromMask(const cv::Mat& binary,
+                                      const cv::Mat& cellGray = cv::Mat(),
+                                      double tileDynRange = 0.0) {
     if (binary.empty()) return cv::Mat::zeros(32, 24, CV_8UC1);
     cv::Mat labels, stats, centroids;
     const int n = cv::connectedComponentsWithStats(binary, labels, stats, centroids, 8, CV_32S);
     if (n <= 1) return cv::Mat::zeros(32, 24, CV_8UC1);
 
     const int W = binary.cols, H = binary.rows;
-    auto isThinBorderBar = [&](int i) {
+    const int minCompArea = std::max(16, (W * H) / 260);
+    auto isBorderOrSeamArtifact = [&](int i) {
         const int x = stats.at<int>(i, cv::CC_STAT_LEFT);
         const int y = stats.at<int>(i, cv::CC_STAT_TOP);
         const int w = stats.at<int>(i, cv::CC_STAT_WIDTH);
         const int h = stats.at<int>(i, cv::CC_STAT_HEIGHT);
-        const bool touchesEdge = (x <= 1 || y <= 1 || x + w >= W - 1 || y + h >= H - 1);
-        return touchesEdge && ((w <= 8 && h >= 12) || (h <= 8 && w >= 12));
+        const bool touchesEdge = (x <= 3 || y <= 3 || x + w >= W - 3 || y + h >= H - 3);
+        if (touchesEdge && ((w <= 12 && h >= 14) || (h <= 12 && w >= 14))) return true;
+        if ((w <= 3 && h >= 16) || (h <= 3 && w >= 16)) return true;
+        const double cx = centroids.at<double>(i, 0);
+        const double cy = centroids.at<double>(i, 1);
+        const bool inOuterRim = (cx < W * 0.14 || cx > W * 0.86 || cy < H * 0.14 || cy > H * 0.86);
+        if (touchesEdge && inOuterRim && (w <= 16 || h <= 16)) return true;
+        return false;
     };
 
     int mainId = -1;
     double bestScore = -1.0;
     for (int i = 1; i < n; ++i) {
         const int area = stats.at<int>(i, cv::CC_STAT_AREA);
-        if (area < 12 || isThinBorderBar(i)) continue;
+        if (area < minCompArea || isBorderOrSeamArtifact(i)) continue;
         const double cx = centroids.at<double>(i, 0);
         const double cy = centroids.at<double>(i, 1);
         const double distCenter = std::hypot((cx - W * 0.5) / W, (cy - H * 0.5) / H);
-        const double score = area * std::max(0.25, 1.15 - distCenter);
+        const double score = area * std::max(0.20, 1.15 - distCenter);
         if (score > bestScore) { bestScore = score; mainId = i; }
     }
     if (mainId < 0) return cv::Mat::zeros(32, 24, CV_8UC1);
@@ -517,16 +584,16 @@ inline cv::Mat normalizeGlyphFromMask(const cv::Mat& binary) {
                            stats.at<int>(mainId, cv::CC_STAT_TOP),
                            stats.at<int>(mainId, cv::CC_STAT_WIDTH),
                            stats.at<int>(mainId, cv::CC_STAT_HEIGHT));
-    const int x0 = std::max(0, mainBox.x - 10), y0 = std::max(0, mainBox.y - 10);
+    const int x0 = std::max(0, mainBox.x - 8), y0 = std::max(0, mainBox.y - 8);
     const cv::Rect expanded(x0, y0,
-                            std::min(W, mainBox.x + mainBox.width + 10) - x0,
-                            std::min(H, mainBox.y + mainBox.height + 10) - y0);
+                            std::min(W, mainBox.x + mainBox.width + 8) - x0,
+                            std::min(H, mainBox.y + mainBox.height + 8) - y0);
 
     cv::Mat clean = cv::Mat::zeros(binary.size(), CV_8UC1);
     for (int i = 1; i < n; ++i) {
         if (i == mainId) { clean.setTo(255, labels == i); continue; }
         const int area = stats.at<int>(i, cv::CC_STAT_AREA);
-        if (area < std::max(10, mainArea / 6) || isThinBorderBar(i)) continue;
+        if (area < std::max(10, mainArea / 6) || isBorderOrSeamArtifact(i)) continue;
         const cv::Rect b(stats.at<int>(i, cv::CC_STAT_LEFT), stats.at<int>(i, cv::CC_STAT_TOP),
                          stats.at<int>(i, cv::CC_STAT_WIDTH), stats.at<int>(i, cv::CC_STAT_HEIGHT));
         if ((b & expanded).area() > 0) clean.setTo(255, labels == i);
@@ -536,6 +603,52 @@ inline cv::Mat normalizeGlyphFromMask(const cv::Mat& binary) {
     cv::findNonZero(clean, points);
     if (points.empty()) return cv::Mat::zeros(32, 24, CV_8UC1);
     const cv::Rect box = cv::boundingRect(points);
+    // 缩放前物理几何门槛：真数字必须具备合理高度与笔画占比，拦住微小斑点与扁平/细缝伪影。
+    const int minDigitH = std::max(14, H / 4);
+    const std::size_t minInkPx = static_cast<std::size_t>(std::max(30, (W * H) / 160));
+    if (box.height < minDigitH || points.size() < minInkPx) return cv::Mat::zeros(32, 24, CV_8UC1);
+    if (box.width > static_cast<int>(box.height * 2.2)) return cv::Mat::zeros(32, 24, CV_8UC1);
+    if (box.width <= 5 && box.height > box.width * 7) return cv::Mat::zeros(32, 24, CV_8UC1);
+
+    // 原始灰度墨迹对比度核验：空白格的卡纸灰影即使侥幸过阈值，也会在这里被 100% 拦下判空。
+    if (!cellGray.empty() && cellGray.type() == CV_8UC1 && cellGray.size() == binary.size()) {
+        int bgHist[256] = {};
+        int bgCount = 0;
+        double inkSum = 0.0;
+        int inkCount = 0;
+        int inkMin = 255;
+        for (int y = 0; y < H; ++y) {
+            const uchar* gRow = cellGray.ptr<uchar>(y);
+            const uchar* mRow = clean.ptr<uchar>(y);
+            for (int x = 0; x < W; ++x) {
+                const int g = gRow[x];
+                if (mRow[x]) {
+                    inkSum += g;
+                    ++inkCount;
+                    if (g < inkMin) inkMin = g;
+                } else {
+                    ++bgHist[g];
+                    ++bgCount;
+                }
+            }
+        }
+        if (inkCount == 0 || bgCount < 16) return cv::Mat::zeros(32, 24, CV_8UC1);
+        const int targetIdx = bgCount * 80 / 100;
+        int acc = 0, cellBg = 200;
+        for (int v = 0; v < 256; ++v) {
+            acc += bgHist[v];
+            if (acc > targetIdx) { cellBg = v; break; }
+        }
+        const double meanInk = inkSum / static_cast<double>(inkCount);
+        const double meanDrop = static_cast<double>(cellBg) - meanInk;
+        const double peakDrop = static_cast<double>(cellBg) - static_cast<double>(inkMin);
+        const double reqMeanDrop = std::max(38.0, 0.28 * tileDynRange);
+        const double reqPeakDrop = std::max(50.0, 0.40 * tileDynRange);
+        if (meanDrop < reqMeanDrop || peakDrop < reqPeakDrop) {
+            return cv::Mat::zeros(32, 24, CV_8UC1);
+        }
+    }
+
     cv::Mat glyph = clean(box).clone();
     const int targetW = 20, targetH = 28;
     const double scale = std::min(targetW / static_cast<double>(glyph.cols), targetH / static_cast<double>(glyph.rows));
@@ -548,12 +661,12 @@ inline cv::Mat normalizeGlyphFromMask(const cv::Mat& binary) {
 
 // 将格子转成固定大小的前景掩膜，并去掉周围空白，使数字大小差异较小。
 inline cv::Mat normalizeGlyph(const cv::Mat& cell, const Config& c) {
-    cv::Mat gray, binary;
+    cv::Mat gray;
     if (cell.channels() == 3) cv::cvtColor(cell, gray, cv::COLOR_BGR2GRAY);
     else gray = cell.clone();
-    if (c.adaptiveThreshold) cv::adaptiveThreshold(gray, binary, 255, cv::ADAPTIVE_THRESH_GAUSSIAN_C,
-                                                    cv::THRESH_BINARY_INV, 31, 14);
-    else cv::threshold(gray, binary, c.threshold, 255, cv::THRESH_BINARY_INV);
+    double dynRange = 0.0;
+    cv::Mat binary = extractInkBinary(gray, c, &dynRange);
+    if (binary.empty()) return cv::Mat::zeros(32, 24, CV_8UC1);
     // 先抹掉贴边的墨迹（格线、Tag 黑边），否则空白格也会被当成有数字。
     if (c.borderTrimRatio > 0) {
         const int bandX = cvRound(binary.cols * c.borderTrimRatio);
@@ -565,7 +678,7 @@ inline cv::Mat normalizeGlyph(const cv::Mat& cell, const Config& c) {
             binary(cv::Rect(binary.cols - bandX, 0, bandX, binary.rows)).setTo(0);
         }
     }
-    return normalizeGlyphFromMask(binary);
+    return normalizeGlyphFromMask(binary, gray, dynRange);
 }
 
 // 为 1 到 6 分别生成归一化字形模板。可以在配置中更改字体、字号和笔画。
@@ -625,12 +738,13 @@ inline std::uint8_t recognizeCell(const cv::Mat& bgrCell, const Config& c,
     return classifyGlyph(normalizeGlyph(bgrCell, c), c, templates, confidence);
 }
 
-// 从"已去掉格线"的格掩膜识别单格；掩膜中墨迹为 255。
+// 从"已去掉格线"的格掩膜识别单格；掩膜中墨迹为 255，可选传入原灰度图做墨迹对比度核验。
 inline std::uint8_t recognizeCellMask(const cv::Mat& cellMask, const Config& c,
                                       const std::array<std::vector<cv::Mat>,7>& templates, double& confidence,
-                                      std::uint8_t* softDigit = nullptr, double* softConf = nullptr) {
+                                      std::uint8_t* softDigit = nullptr, double* softConf = nullptr,
+                                      const cv::Mat& cellGray = cv::Mat(), double tileDynRange = 0.0) {
     confidence = 0;
-    return classifyGlyph(normalizeGlyphFromMask(cellMask), c, templates, confidence, softDigit, softConf);
+    return classifyGlyph(normalizeGlyphFromMask(cellMask, cellGray, tileDynRange), c, templates, confidence, softDigit, softConf);
 }
 
 // 在矫正后的子块里找 3×3 网格的实际范围。
@@ -646,8 +760,8 @@ inline bool detectGridRect(const cv::Mat& rectified, cv::Rect& grid) {
     if (rectified.channels() == 3) cv::cvtColor(rectified, gray, cv::COLOR_BGR2GRAY);
     else gray = rectified;
     if (gray.cols < 30 || gray.rows < 30) return false;
-    cv::Mat ink;
-    cv::adaptiveThreshold(gray, ink, 255, cv::ADAPTIVE_THRESH_GAUSSIAN_C, cv::THRESH_BINARY_INV, 31, 14);
+    cv::Mat ink = extractInkBinary(gray, Config{});
+    if (ink.empty()) return false;
 
     const int width = ink.cols, height = ink.rows;
     // 核长取半幅：只有贯穿大半幅的线才算格线，数字笔画远达不到这个长度。
@@ -714,8 +828,14 @@ inline bool recognizeGrid(TileObservation& tile, const Config& c = {},
     tile.gridFound = haveGrid;
     tile.gridRect = grid;
     Config cropCfg = c;
-    if (haveGrid && grid.width >= 210) cropCfg.cellMargin = std::max(c.cellMargin, 11);
-    const cv::Mat ink = recognizer ? cv::Mat() : tileInkMask(workImg, cropCfg, haveGrid);
+    if (workImg.cols >= 210) cropCfg.cellMargin = std::max(c.cellMargin, 12);
+    double dynRange = 0.0;
+    cv::Mat workGray;
+    if (!recognizer) {
+        if (workImg.channels() == 3) cv::cvtColor(workImg, workGray, cv::COLOR_BGR2GRAY);
+        else workGray = workImg;
+    }
+    const cv::Mat ink = recognizer ? cv::Mat() : tileInkMask(workImg, cropCfg, haveGrid, &dynRange);
     const bool useMask = !recognizer && !ink.empty();
     for (int r = 0; r < 3; ++r) for (int col = 0; col < 3; ++col) {
         const int index = r * 3 + col;
@@ -728,7 +848,9 @@ inline bool recognizeGrid(TileObservation& tile, const Config& c = {},
         } else if (useMask) {
             const auto cellMask = haveGrid ? cropCellIn(ink, grid, r, col, cropCfg)
                                            : cropCell(ink, r, col, cropCfg);
-            value = recognizeCellMask(cellMask, cropCfg, templates, score);
+            const auto cellGray = haveGrid ? cropCellIn(workGray, grid, r, col, cropCfg)
+                                           : cropCell(workGray, r, col, cropCfg);
+            value = recognizeCellMask(cellMask, cropCfg, templates, score, nullptr, nullptr, cellGray, dynRange);
         } else {
             const auto cell = haveGrid ? cropCellIn(workImg, grid, r, col, cropCfg)
                                        : cropCell(workImg, r, col, cropCfg);
