@@ -3091,8 +3091,6 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
 
     debug_draw::drawState(birdView,state);
     debug_draw::drawRingState(birdView, ringState);
-    const bool ppCalibrated = config::kMetersPerPixel > 0.f && config::kWheelBaseMeters > 0.f;
-    debug_draw::drawPurePursuit(birdView, pp, hasPreview, ppCalibrated);
     }
     // 曲率上报：普通赛道默认发布；环岛/十字等元素阶段默认**不**发布（保守策略），
     // 现场要测元素曲率时用 --publish-elements 手动打开。断路盲走期间一律不发布。
@@ -3159,6 +3157,10 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         }
     } else if (!options.enableMpc || selectedCenter == nullptr || !result.seedFound) {
         ltvMpc.reset();
+    }
+    if (renderBird) {
+        const bool ppCalibrated = config::kMetersPerPixel > 0.f && config::kWheelBaseMeters > 0.f;
+        debug_draw::drawPurePursuit(birdView, pp, hasPreview, ppCalibrated);
     }
     lastRingTurnKappa = pp.valid ? pp.curvature : 0.f;
     const bool publishedCurvature = vision_link::mapCurvature(
