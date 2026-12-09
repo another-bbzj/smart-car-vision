@@ -40,9 +40,9 @@
 #define TRACK_RING_DEFAULT_RPM          220U     /* 第一圈环岛 RUNNING->OUT 默认目标转速，rpm */
 #define TRACK_RING_LAP2_DEFAULT_RPM     200U     /* 第二圈环岛 RUNNING->OUT 默认目标转速，rpm */
 #define TRACK_RING_HOLD_MS              220U     /* 环岛标志短时丢帧保持时间，毫秒 */
-#define TRACK_LOOKAHEAD_MIN_PX          50U      /* 屏幕可调预瞄点下限，鸟瞰像素 */
-#define TRACK_LOOKAHEAD_MAX_PX          220U     /* 屏幕可调预瞄点上限，鸟瞰像素 */
-#define TRACK_RING_LOOKAHEAD_MAX_PX     200U     /* 环岛预瞄点上限，鸟瞰像素 */
+#define TRACK_LOOKAHEAD_MIN_PX          1U       /* 屏幕可调预瞄点下限（去掉 50px 人为下限），鸟瞰像素 */
+#define TRACK_LOOKAHEAD_MAX_PX          500U     /* 屏幕可调预瞄点上限（去掉 220px 限幅，覆盖整幅 480px 鸟瞰画布），鸟瞰像素 */
+#define TRACK_RING_LOOKAHEAD_MAX_PX     500U     /* 环岛预瞄点上限（去掉 200px 限幅），鸟瞰像素 */
 #define TRACK_LOOKAHEAD_STEP_FINE       5U       /* 单按 UP/DOWN 预瞄步进，px */
 #define TRACK_LOOKAHEAD_STEP_COARSE     10U      /* 长按连发预瞄步进，px */
 #define TRACK_LAP1_LOOKAHEAD_DEFAULT_PX 130U     /* 第一圈普通赛道默认预瞄点，px */

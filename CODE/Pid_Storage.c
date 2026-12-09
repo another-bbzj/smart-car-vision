@@ -287,16 +287,16 @@ static int decode(const uint32_t *r,CarParams *p) {
             p->gain[1][1]=(float)(r[6]&0xFFFFU)/100.0f;
             p->gain[1][2]=(float)(r[6]>>16)/100.0f;
             p->lap.lap1_rpm=rpm_decode_step5(r[7]);
-            p->lap.lap1_lookahead_px=(uint16_t)((r[7]>>8)&0xFFU);
+            p->lap.lap1_lookahead_px=(uint16_t)(((r[7]>>8)&0xFFU) | (((r[9]>>16)&3U)<<8));
             p->lap.lap1_ring_rpm=rpm_decode_step5(r[7]>>16);
-            p->lap.lap1_ring_lookahead_px=(uint16_t)((r[7]>>24)&0xFFU);
+            p->lap.lap1_ring_lookahead_px=(uint16_t)(((r[7]>>24)&0xFFU) | (((r[9]>>18)&3U)<<8));
             p->lap.lap2_rpm=rpm_decode_step5(r[8]);
-            p->lap.lap2_lookahead_px=(uint16_t)((r[8]>>8)&0xFFU);
+            p->lap.lap2_lookahead_px=(uint16_t)(((r[8]>>8)&0xFFU) | (((r[9]>>20)&3U)<<8));
             p->lap.lap2_ring_rpm=rpm_decode_step5(r[8]>>16);
-            p->lap.lap2_ring_lookahead_px=(uint16_t)((r[8]>>24)&0xFFU);
+            p->lap.lap2_ring_lookahead_px=(uint16_t)(((r[8]>>24)&0xFFU) | (((r[9]>>22)&3U)<<8));
             p->lap.sudoku_rpm=rpm_decode_step5(r[9]);
-            p->lap.sudoku_lookahead_px=(uint16_t)((r[9]>>8)&0xFFU);
-            if((r[9]>>16)!=0U) return 0;
+            p->lap.sudoku_lookahead_px=(uint16_t)(((r[9]>>8)&0xFFU) | (((r[9]>>24)&3U)<<8));
+            if((r[9]>>26)!=0U) return 0;
         }
         Track_CurveDefaults(&p->curve);
         Track_NavDefaults(&p->nav);
@@ -414,7 +414,12 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
          ((uint32_t)rpm_encode_step5(p->lap.lap2_ring_rpm) << 16) |
          (((uint32_t)p->lap.lap2_ring_lookahead_px & 0xFFU) << 24);
     r[9]=(uint32_t)rpm_encode_step5(p->lap.sudoku_rpm) |
-         (((uint32_t)p->lap.sudoku_lookahead_px & 0xFFU) << 8);
+         (((uint32_t)p->lap.sudoku_lookahead_px & 0xFFU) << 8) |
+         ((((uint32_t)p->lap.lap1_lookahead_px >> 8) & 3U) << 16) |
+         ((((uint32_t)p->lap.lap1_ring_lookahead_px >> 8) & 3U) << 18) |
+         ((((uint32_t)p->lap.lap2_lookahead_px >> 8) & 3U) << 20) |
+         ((((uint32_t)p->lap.lap2_ring_lookahead_px >> 8) & 3U) << 22) |
+         ((((uint32_t)p->lap.sudoku_lookahead_px >> 8) & 3U) << 24);
     r[10]=((uint32_t)u16_round100(p->yaw_kp) & 0x7FFU) |
           (((uint32_t)u16_round100(p->yaw_ki) & 0xFFFFU) << 11) |
           (((uint32_t)quantize_step(p->nav.vis_alpha_x100, 5U) & 0x1FU) << 27);
