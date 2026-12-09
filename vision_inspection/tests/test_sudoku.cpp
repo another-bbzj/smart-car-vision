@@ -197,6 +197,50 @@ int main() {
                   viaMarkers.corners == viaImage.corners,
                   "pre-detected marker path matches per-tile detection");
         }
+        // 实体立体卡纸/泡沫板数独回归：灰白底(150) + 拼缝阴影(95..125) + 真黑印刷字(20)，无黑格线。
+        // 覆盖：1) 空白格拼缝绝不误识为 1；2) 整块仅 1 个细数字 "1" 不被动态范围吞掉；
+        //       3) 全空行（如 T0 底行全空）绝不触发旧版墨迹外接框缩格错位。
+        {
+            auto makeFoamTile = [](const sudoku::Grid3& cells) {
+                cv::Mat img(300, 300, CV_8UC3, cv::Scalar(150, 150, 150));
+                for (int r = 0; r < 3; ++r) {
+                    for (int c = 0; c < 3; ++c) {
+                        const int x0 = c * 100, y0 = r * 100;
+                        cv::rectangle(img, cv::Rect(x0 + 2, y0 + 2, 96, 96), cv::Scalar(118, 118, 118), 2);
+                        cv::line(img, {x0 + 13, y0 + 14}, {x0 + 13, y0 + 86}, cv::Scalar(106, 106, 106), 3);
+                        cv::line(img, {x0 + 14, y0 + 86}, {x0 + 86, y0 + 86}, cv::Scalar(102, 102, 102), 3);
+                        if (cells[r * 3 + c]) {
+                            const std::string text(1, static_cast<char>('0' + cells[r * 3 + c]));
+                            int baseline = 0;
+                            const auto sz = cv::getTextSize(text, cv::FONT_HERSHEY_SIMPLEX, 1.5, 4, &baseline);
+                            cv::putText(img, text, {x0 + (100 - sz.width) / 2, y0 + (100 + sz.height) / 2},
+                                        cv::FONT_HERSHEY_SIMPLEX, 1.5, cv::Scalar(20, 20, 20), 4, cv::LINE_AA);
+                        }
+                    }
+                }
+                return img;
+            };
+            const std::vector<std::pair<const char*, sudoku::Grid3>> cases = {
+                {"foamboard T2-like [.,6,4 / 3,.,2 / .,4,.] rejects seam shadows", {0,6,4, 3,0,2, 0,4,0}},
+                {"foamboard T1-like [.,5,. / 1,.,3 / 5,.,4] rejects seam shadows", {0,5,0, 1,0,3, 5,0,4}},
+                {"foamboard sparse single digit [1] keeps true ink without blanking", {0,0,0, 0,1,0, 0,0,0}},
+                {"foamboard all-blank rejects every shadow seam cleanly", {0,0,0, 0,0,0, 0,0,0}},
+                {"foamboard empty bottom row [1,.,3 / 2,5,4 / .,.,.] never shrinks grid", {1,0,3, 2,5,4, 0,0,0}},
+            };
+            for (const auto& kv : cases) {
+                sudoku::TileObservation t;
+                t.tileIndex = 0;
+                t.localized = true;
+                t.rectified = makeFoamTile(kv.second);
+                const bool ok = sudoku::recognizeGrid(t);
+                if (!ok || t.cells != kv.second) {
+                    std::cerr << "FAIL case: " << kv.first << " got:";
+                    for (auto v : t.cells) std::cerr << ' ' << int(v);
+                    std::cerr << '\n';
+                }
+                check(ok && t.cells == kv.second, kv.first);
+            }
+        }
         std::cout << "All Sudoku tests passed. AprilTag and real-font OCR still need fixture/field calibration.\n";
         return 0;
     } catch (const std::exception& e) { std::cerr << "FAIL: " << e.what() << '\n'; return 1; }
