@@ -160,9 +160,11 @@ int main(void) {
         wide.lap.lap2_lookahead_px=450U;
         wide.lap.lap2_ring_lookahead_px=500U;
         wide.lap.sudoku_lookahead_px=5U;
+        wide.lap.yellow_rpm=145U;
         assert(CarParams_Save(&io,&wide)==PARAMS_SAVED);
         assert(CarParams_Save(&io,&wide)==PARAMS_UNCHANGED);
         assert(CarParams_Load(&io,&got)==1 && CarParams_Equal(&got,&wide));
+        assert(got.lap.yellow_rpm==145U);
         assert(fabsf(got.gain[0][0]-1200.5f)<0.15f && fabsf(got.gain[1][0]-1200.5f)<0.15f);
         assert(fabsf(got.yaw_kp-185.25f)<0.02f);
         assert(got.nav.k_psi_x100==12000U && got.nav.heading_kp_x100==8500U);

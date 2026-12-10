@@ -64,27 +64,33 @@
  *   - 第二圈红障采用“多帧防抖 -> 接近预减速 -> 到点刹停 5 s -> 冷却重布防”。
  * ------------------------------------------------------------------------- */
 #define TRACK_BYPASS_SIDE               (-1.0f)  /* 绕障方向：-1 写死右绕（远离左侧 16cm 紧邻环岛）、+1 左绕 */
-#define TRACK_BYPASS_OFFSET_M           0.25f    /* 绕障安全横向右偏，米（20cm车宽+5cm盘=15cm，留足 10cm 余量且距右邻道 42cm） */
-#define TRACK_BYPASS_AFTER_M            0.68f    /* 越过路障中心后到回正目标的纵向总距离，米 */
-#define TRACK_BYPASS_CLEAR_M            0.18f    /* 平行段越过路障中心后的纯陀螺盲走清尾距离，米 */
-#define TRACK_BYPASS_SPEED_MPS          0.0f     /* 绕障限速：0=不降速，全程保持当前巡航转速平滑越障 */
-#define TRACK_BYPASS_OUT_ANGLE_RAD      0.52f    /* 外切段固定右偏航角（约 30°，干净利落不抽搐），rad */
-#define TRACK_BYPASS_RET_ANGLE_RAD      0.44f    /* 回切段固定左偏航角（约 25°，到中线自动归零绝不左冲），rad */
+#define TRACK_BYPASS_OFFSET_M           0.23f    /* 绕障安全横向右偏，米（20cm车宽+5cm盘=15cm，留 8cm 余量且紧凑回正） */
+#define TRACK_BYPASS_AFTER_M            0.54f    /* 越过路障中心后到回正目标的纵向总距离，米（紧凑收尾，给后方180°急弯留足直道） */
+#define TRACK_BYPASS_CLEAR_M            0.15f    /* 平行段越过路障中心后的纯陀螺盲走清尾距离，米 */
+#define TRACK_BYPASS_SPEED_MPS          0.0f     /* 兼容保留宏（实际绕障/接近/出障缓冲均使用屏幕可调 yellow_rpm） */
+#define TRACK_YELLOW_DEFAULT_RPM        160U     /* 黄障接近+绕障+回正缓冲默认目标转速，rpm（菜单“黄障轮速”可调，掉电保存） */
+#define TRACK_YELLOW_DECEL_MPS2         5.0f     /* 识别到黄障后的主动刹车减速度下限，m/s²（保证切出前稳稳降到目标转速） */
+#define TRACK_BYPASS_POST_HOLD_M        0.35f    /* 绕障回正后继续保持黄障转速的缓冲里程，米（防刚回正就猛加速冲出后方急弯） */
+#define TRACK_BYPASS_POST_HOLD_MS       1000U    /* 绕障回正后保持黄障转速的最长时间，毫秒 */
+#define TRACK_BYPASS_OUT_ANGLE_RAD      0.56f    /* 外切段固定右偏航角（约 32°，干脆切出），rad */
+#define TRACK_BYPASS_RET_ANGLE_RAD      0.54f    /* 回切段固定左偏航角（约 31°，近中线自动切入严格回正阻尼），rad */
+#define TRACK_BYPASS_ALIGN_OFFSET_M     0.055f   /* 进入回正阻尼区的横向误差门限，米 */
+#define TRACK_BYPASS_REJOIN_HEADING_RAD 0.085f   /* 允许交回视觉巡线的最大残余偏航角（<4.9°，确保车身彻底拉直进急弯），rad */
 #define TRACK_BYPASS_MAX_ENTRY_CURVE    1.25f    /* 仅在车已拉直入黄障直道时锁陀螺零位（防弯中锁歪），1/m */
 #define TRACK_BYPASS_MAX_ENTRY_GYRO     1.00f    /* 仅在角速度收敛后锁陀螺零位，rad/s */
 #define TRACK_BYPASS_TIMEOUT_MS         8000U    /* 绕障保护超时（超时平滑回巡线，绝不锁故障停车），毫秒 */
 /* 控制端黄障绕障总开关：
- *   1 = F407 200Hz 纯陀螺仪固定角度 + 编码器里程三段闭环右绕（不降速、屏蔽绕障期间视觉邻道/十字干扰）；
+ *   1 = F407 200Hz 主动降速至 yellow_rpm + 纯陀螺仪固定角度三段右绕 + 严格拉直回正 + 急弯口缓冲；
  *   0 = 关闭 F407 绕障，退回图像端绕障。
  * 可用编译期 -DTRACK_YELLOW_BYPASS_ENABLE=0 覆盖。 */
 #ifndef TRACK_YELLOW_BYPASS_ENABLE
 #define TRACK_YELLOW_BYPASS_ENABLE      1U
 #endif
 #define TRACK_YELLOW_CONFIRM_FRAMES     2U       /* 黄障连续确认帧数（视觉端已 3 帧稳定，控制端 2 帧防漏检碾压） */
-#define TRACK_YELLOW_APPROACH_DIST_M    1.25f    /* 黄障提前跟踪距离上限，米 */
-#define TRACK_YELLOW_TRIGGER_DIST_M     0.72f    /* 黄障触发固定角度右绕距离上限（不降速全速提前切出），米 */
+#define TRACK_YELLOW_APPROACH_DIST_M    1.25f    /* 黄障提前跟踪并启动预减速距离上限，米 */
+#define TRACK_YELLOW_TRIGGER_DIST_M     0.68f    /* 黄障触发固定角度右绕距离上限，米 */
 #define TRACK_YELLOW_DEFAULT_DIST_M     0.55f    /* 无距离位时黄障默认触发距离，米 */
-#define TRACK_YELLOW_APPROACH_SPEED_MPS 0.0f     /* 黄障接近预减速：0=不降速，全程保持设定转速 */
+#define TRACK_YELLOW_APPROACH_SPEED_MPS 0.0f     /* 兼容保留宏（实际使用 profile.yellow_rpm） */
 #define TRACK_RED_CONFIRM_FRAMES        3U       /* 红障多帧防抖确认数，防单帧误停 5 s */
 #define TRACK_RED_APPROACH_DIST_M       0.95f    /* 第二圈红障预减速距离上限，米 */
 #define TRACK_RED_STOP_DIST_M           0.28f    /* 第二圈红障刹停距离上限，米 */
@@ -353,6 +359,7 @@ typedef struct {
     uint16_t lap2_ring_lookahead_px; /* 第二圈环岛预瞄点，px */
     uint16_t sudoku_rpm;             /* 第二圈数独区限速转速，rpm */
     uint16_t sudoku_lookahead_px;    /* 第二圈数独区预瞄点，px */
+    uint16_t yellow_rpm;             /* 黄障接近/绕障/回正缓冲目标转速，rpm（屏幕可调，Flash v6 保存） */
 } TrackLapProfile;
 
 /* 赛段枚举，顺序参与菜单显示与遥测，不可随意改。 */
@@ -430,6 +437,10 @@ typedef struct {
     float sudoku_zone_entry_odom; /* 进入数独区时的里程，m */
     float sudoku_zone_until_odom; /* 保持低速到该里程，m */
     uint32_t sudoku_zone_entry_ms; /* 进入数独区的时间，ms */
+    /* 黄障回正后的急弯入口缓冲限速状态。 */
+    uint8_t yellow_post_active; /* 1=刚出黄障，保持黄障转速稳进后方急弯 */
+    float yellow_post_until_odom; /* 缓冲结束里程，m */
+    uint32_t yellow_post_entry_ms; /* 进入缓冲时刻，ms */
 
     /* 转向限幅与陀螺角速度直出差速 PWM 状态 */
     TrackCurveParams curve;     /* 仅使用 curve_limit_milli / omega_limit_milli */
@@ -550,6 +561,7 @@ static inline void Track_LapDefaults(TrackLapProfile *p)
     p->lap2_ring_lookahead_px = TRACK_LAP2_RING_LOOKAHEAD_PX;
     p->sudoku_rpm = TRACK_SUDOKU_SPEED_RPM;
     p->sudoku_lookahead_px = TRACK_SUDOKU_LOOKAHEAD_PX;
+    p->yellow_rpm = TRACK_YELLOW_DEFAULT_RPM;
 }
 
 void Track_SetRingParams(TrackState *r, const TrackRingParams *p);
