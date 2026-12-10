@@ -97,7 +97,7 @@ int main(void) {
     b.gain[0][0]=NAN; assert(CarParams_Save(&io,&b)==PARAMS_INVALID);
     b.gain[0][0]=-1; assert(CarParams_Save(&io,&b)==PARAMS_INVALID);
     b.gain[0][0]=INFINITY; assert(CarParams_Save(&io,&b)==PARAMS_INVALID);
-    b.gain[0][0]=656; assert(CarParams_Save(&io,&b)==PARAMS_INVALID);
+    b.gain[0][0]=1.0f; b.gain[0][1]=656; assert(CarParams_Save(&io,&b)==PARAMS_INVALID);
     assert(f.writes==writes);
     Car_Init(&car); CarParams_Capture(&car,&got);
     assert(!CarParams_Apply(&car,&b));
@@ -137,7 +137,8 @@ int main(void) {
            fabsf(car.yaw_kp-12.35f)<0.005f && fabsf(car.yaw_ki-4.25f)<0.005f);
     {
         CarParams bad=a;
-        bad.yaw_kp=25.0f; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
+        bad.yaw_kp=-1.0f; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
+        bad=a; bad.yaw_ki=501.0f; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
         bad=a; bad.nav.ay_max_x100=900U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
         bad=a; bad.nav.err_slow_pct=50U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
         bad=a; bad.nav.curve_min_v_x100=15U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
@@ -146,17 +147,29 @@ int main(void) {
         bad=a; bad.lap.lap1_lookahead_px=TRACK_LOOKAHEAD_MAX_PX + 1U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
         bad=a; bad.lap.sudoku_rpm=10U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
     }
-    /* 去限幅后的宽范围预瞄（<50 与 >255 px，10 位打包）必须完整往返 Flash v5。 */
+    /* 去限幅后的宽范围预瞄（1..500 px）与无上限速度环/角度环/角速度环 Kp 必须完整往返 Flash v6。 */
     {
         CarParams wide=a;
+        wide.gain[0][0]=1200.5f;
+        wide.gain[1][0]=1200.5f;
+        wide.yaw_kp=185.25f;
+        wide.nav.k_psi_x100=12000U;      /* 120.00 */
+        wide.nav.heading_kp_x100=8500U;  /* 85.00 */
         wide.lap.lap1_lookahead_px=320U;
         wide.lap.lap1_ring_lookahead_px=20U;
         wide.lap.lap2_lookahead_px=450U;
         wide.lap.lap2_ring_lookahead_px=500U;
         wide.lap.sudoku_lookahead_px=5U;
         assert(CarParams_Save(&io,&wide)==PARAMS_SAVED);
+        assert(CarParams_Save(&io,&wide)==PARAMS_UNCHANGED);
         assert(CarParams_Load(&io,&got)==1 && CarParams_Equal(&got,&wide));
+        assert(fabsf(got.gain[0][0]-1200.5f)<0.15f && fabsf(got.gain[1][0]-1200.5f)<0.15f);
+        assert(fabsf(got.yaw_kp-185.25f)<0.02f);
+        assert(got.nav.k_psi_x100==12000U && got.nav.heading_kp_x100==8500U);
         assert(memcmp(&got.lap,&wide.lap,sizeof wide.lap)==0);
+        Car_Init(&car);
+        assert(CarParams_Apply(&car,&got));
+        assert(fabsf(car.pid_speed[0].kp-1200.5f)<0.15f && fabsf(car.yaw_kp-185.25f)<0.02f);
     }
     a.curve_enable=1U; a.yaw_enable=1U;
     a.yaw_kp=TRACK_YAW_KP; a.yaw_ki=TRACK_YAW_KI;

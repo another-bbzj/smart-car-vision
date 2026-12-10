@@ -679,16 +679,41 @@ int main(void)
     press(&menu,&car,KEY_BACK,START_READY);        /* -> 顶层 */
     assert(menu.depth == 0 && menu.group == MENU_TUNE && menu.nav_sp == 0);
 
-    /* 候选值边界。 */
+    /* 候选值边界：速度环/角度环/角速度环 Kp 已去掉上限，Ki/Kd 保留 655.35 上限。 */
     menu.depth = 2;
     menu.group = MENU_LEFT_PID;
     menu.item[MENU_LEFT_PID] = 0;
-    menu.candidate = 65535;
+    menu.candidate = 65535U;
     press(&menu,&car,KEY_UP,START_READY);
-    assert(menu.candidate == 65535);
+    assert(menu.candidate == 65545U);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(fabsf(car.pid_speed[0].kp - 655.45f) < 0.01f);
+    assert(Car_SetPid(&car, 0U, before, car.pid_speed[0].ki, car.pid_speed[0].kd) == 0U);
+    assert(Car_SetPid(&car, 1U, before, car.pid_speed[1].ki, car.pid_speed[1].kd) == 0U);
+    menu.item[MENU_LEFT_PID] = 1;
+    menu.candidate = 65535U;
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.candidate == 65535U);
+    menu.item[MENU_LEFT_PID] = 0;
     menu.candidate = 0;
     press(&menu,&car,KEY_DOWN,START_READY);
     assert(menu.candidate == 0);
+    /* 角速度环 Kp、航向锁 Kp、环岛 Kp 均允许超过原 20.00 上限。 */
+    menu.group = MENU_YAW; menu.item[MENU_YAW] = YAW_ITEM_KP; menu.candidate = 2500U;
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.candidate == 2510U);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(fabsf(car.yaw_kp - 25.10f) < 0.01f);
+    menu.group = MENU_NAV; menu.item[MENU_NAV] = NAV_ITEM_HEADING_KP; menu.candidate = 5000U;
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.candidate == 5010U);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.nav.heading_kp_x100 == 5010U);
+    menu.group = MENU_RING; menu.item[MENU_RING] = RING_ITEM_YAW_KP; menu.candidate = 4000U;
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.candidate == 4010U);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.ring.yaw_kp_x100 == 4010U);
     assert(Car_SetPid(&car,2,1,1,1) == 2);
     assert(Car_SetPid(&car,0,NAN,1,1) == 2);
     assert(car.pid_speed[0].kp == before);
