@@ -292,7 +292,9 @@ typedef struct {
     uint8_t zebra_active, sudoku_zone_active, ring_active, obs_approach, bypass_stage; /* 斑马线/数独区限速/环岛中/路障预减速/绕障子阶段 */
     uint8_t fault_derate;                                      /* 1=当前处于故障降额（参考轮速 90%） */
     uint8_t imu_present, gyro_ok;                              /* 陀螺在位/数据新鲜 */
+    uint8_t launch_calibrating;                                /* 1=发车前正在重置并校零 MPU6050 */
     uint16_t samples;                                          /* 零偏标定已采样本数 */
+    uint16_t samples_target;                                   /* 本轮标定目标样本数（0=默认 2000） */
     uint8_t tile_mask;                                         /* 已收到的数独子块位图 */
     uint8_t params_dirty, params_saved;                        /* 参数是否与 Flash 一致 */
     uint8_t launch_road_count;                                 /* 发车已连续确认的有效赛道帧数 */

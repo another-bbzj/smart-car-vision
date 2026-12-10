@@ -1746,14 +1746,17 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             style = UI_STYLE_WARN;
             snprintf(s,sizeof s,"*有未保存修改,请写Flash");
         } else if (depth == 0U && row == 5U) {
-            /* 首页第 5 行：开机/复位后直接显示 MPU6050 2 秒校零进度与 Z 轴角度/角速度。 */
-            if (!v->imu_present) {
+            /* 首页第 5 行：开机/复位与发车重校期间显示 MPU6050 校零进度，完成后显示 Z 轴角度/角速度。 */
+            unsigned target = v->samples_target ? v->samples_target : (unsigned)GYRO_BIAS_SAMPLES;
+            if (v->launch_calibrating) {
+                style = UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"发车校零 %u/%u",(unsigned)v->samples,target);
+            } else if (!v->imu_present) {
                 style = UI_STYLE_WARN;
                 snprintf(s,sizeof s,"MPU6050不可用");
-            } else if (v->samples < GYRO_BIAS_SAMPLES) {
+            } else if (v->samples < target) {
                 style = UI_STYLE_WARN;
-                snprintf(s,sizeof s,"MPU校零 %u/%u",
-                         (unsigned)v->samples,(unsigned)GYRO_BIAS_SAMPLES);
+                snprintf(s,sizeof s,"MPU校零 %u/%u",(unsigned)v->samples,target);
             } else if (v->gyro_ok) {
                 float ang = clamp_display(v->gyro_angle_deg, 9999.9f);
                 float dps = clamp_display(v->gyro_dps, 999.9f);
@@ -1914,6 +1917,17 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
     } else if (group == MENU_LAUNCH_CTRL && item == LAUNCH_ITEM_STATUS) {
         TrackLapProfile lp_st;
         Menu_GetLapProfile(m, &lp_st);
+        if (v->launch_calibrating) {
+            unsigned target = v->samples_target ? v->samples_target : (unsigned)GYRO_LAUNCH_BIAS_SAMPLES;
+            if (row == 2) { style = UI_STYLE_EDIT; snprintf(s,sizeof s,"发车校零中: 请保持静止"); }
+            if (row == 3) snprintf(s,sizeof s,"零偏采样 %u/%u",(unsigned)v->samples,target);
+            if (row == 4) { style = UI_STYLE_GOOD; snprintf(s,sizeof s,"校零完成自动发车"); }
+            if (row == 5) snprintf(s,sizeof s,"1圈%3u/%upx 2圈%3u/%upx",
+                                   rpm,(unsigned)lp_st.lap1_lookahead_px,
+                                   rpm2,(unsigned)lp_st.lap2_lookahead_px);
+            if (row == 6) { style = UI_STYLE_HINT; snprintf(s,sizeof s,"电机已锁停,请保持静止"); }
+            if (row == 7) { style = UI_STYLE_WARN; snprintf(s,sizeof s,"按返回键或UP取消发车"); }
+        } else {
         phase_count = (unsigned)(sizeof phases / sizeof phases[0]);
         if (row == 2) {
             unsigned phase = v->phase;
@@ -1967,6 +1981,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             spd0 = fmaxf(-999.0f, fminf(999.0f, spd0));
             spd1 = fmaxf(-999.0f, fminf(999.0f, spd1));
             snprintf(s,sizeof s,"设%3u/%upx L%4.0f R%4.0f",cur_rpm,cur_la,(double)spd0,(double)spd1);
+        }
         }
     } else if (lap_param_for(group, item) != LAP_PARAM_NONE) {
         unsigned cur_val = lap_cfg_value(m, group, item);
@@ -2226,18 +2241,18 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             snprintf(s,sizeof s,"%s %6.1f %6.1f %6.1f", w ? "右" : "左",v->reference[w],v->speed[w],v->pwm[w]);
         }
     } else if (item == 1U) {
+        unsigned target = v->samples_target ? v->samples_target : (unsigned)GYRO_BIAS_SAMPLES;
         if (row == 2) {
-            style = (!v->imu_present || v->samples < GYRO_BIAS_SAMPLES || !v->gyro_ok)
+            style = (!v->imu_present || v->samples < target || !v->gyro_ok)
                     ? UI_STYLE_WARN : UI_STYLE_GOOD;
             snprintf(s,sizeof s,"%s",!v->imu_present ? "MPU6050不可用" :
-                     (v->samples < GYRO_BIAS_SAMPLES ? "校零中: 请保持静止" :
+                     (v->samples < target ? "校零中: 请保持静止" :
                       (v->gyro_ok ? "陀螺仪数据正常" : "陀螺仪过期/不可用")));
         }
         if (row == 3) {
-            snprintf(s,sizeof s,"零偏采样 %u/%u",
-                     (unsigned)v->samples,(unsigned)GYRO_BIAS_SAMPLES);
+            snprintf(s,sizeof s,"零偏采样 %u/%u",(unsigned)v->samples,target);
         }
-        if (row == 4 && v->samples >= GYRO_BIAS_SAMPLES) {
+        if (row == 4 && v->samples >= target) {
             float bias = clamp_display(v->bias_dps, 999.999f);
             snprintf(s,sizeof s,"Z轴零偏 %+.3f deg/s",(double)bias);
         }
@@ -2251,7 +2266,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         }
         if (row == 7) {
             style = UI_STYLE_HINT;
-            snprintf(s,sizeof s,"复位自动校零(2s)");
+            snprintf(s,sizeof s,"复位2s / 发车1s自动校零");
         }
     } else if (!v->fresh) {
         if (row == 2) snprintf(s,sizeof s,"无新鲜视觉帧");

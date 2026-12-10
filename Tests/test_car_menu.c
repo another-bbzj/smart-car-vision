@@ -863,7 +863,7 @@ int main(void)
     assert(strstr(rows[2],"校零中"));
     assert(strstr(rows[3],"1200/2000"));
     assert(!rows[4][0]);
-    assert(strstr(rows[7],"复位自动校零(2s)"));
+    assert(strstr(rows[7],"发车1s自动校零"));
     /* 校零完成且数据新鲜：完整打印 Z 轴零偏、速率和角度。 */
     view.samples = GYRO_BIAS_SAMPLES;
     view.gyro_ok = 1;
@@ -1160,6 +1160,23 @@ int main(void)
     view.menu.params_status = (CarParamsStatus)99;
     Menu_DrawRow(&view,3,board,0);
     assert(strstr(rows[3],"读写失败"));
+
+    /* 发车前陀螺仪重校零界面渲染：显示采样进度、请保持静止与取消提示。 */
+    memset(&view,0,sizeof view);
+    view.menu.depth = 2;
+    view.menu.group = MENU_LAUNCH_CTRL;
+    view.menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_STATUS;
+    view.launch_calibrating = 1U;
+    view.samples = 420U;
+    view.samples_target = GYRO_LAUNCH_BIAS_SAMPLES;
+    Menu_DrawRow(&view,2,board,0);
+    assert(strstr(rows[2],"发车校零中"));
+    Menu_DrawRow(&view,3,board,0);
+    assert(strstr(rows[3],"420/1000"));
+    Menu_DrawRow(&view,4,board,0);
+    assert(strstr(rows[4],"自动发车"));
+    Menu_DrawRow(&view,7,board,0);
+    assert(strstr(rows[7],"取消发车"));
     puts("PASS three-level menu, launch gates, PID transaction, cancellation and rendering");
     return 0;
 }
