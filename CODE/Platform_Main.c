@@ -112,6 +112,16 @@ static uint16_t status_prev_la[5];
 /* 平台层请求标志：写参数、时基重挂、菜单整屏重画。 */
 static volatile uint8_t params_pending, params_rebase, menu_refresh;
 
+/* 发车前陀螺仪硬件重初始化与静止校零状态机：每次发车必重校，防撞击后 I²C 锁死或零偏漂移。 */
+typedef enum {
+    LAUNCH_CALIB_IDLE = 0U,
+    LAUNCH_CALIB_REQ  = 1U, /* PIT 已收到发车请求，等待主循环执行 MPU6050 硬件复位并开启校零 */
+    LAUNCH_CALIB_WAIT = 2U  /* 主循环已完成硬件重初始化，1 kHz 静止校零中，完成后自动发车 */
+} LaunchCalibState;
+static volatile uint8_t launch_calib;
+static uint32_t launch_calib_start_ms;
+static uint32_t launch_calib_session;
+
 /* ---------------------------------------------------------------------------
  * 独立看门狗
  * 功能：主循环约 4 s 不喂狗就复位，把“卡在某个忙等/死循环”变成可恢复的重启。
@@ -668,7 +678,9 @@ static void poll_menu(void)
         __set_PRIMASK(mask);
 
         view.imu_present = Gyro_Present();
+        view.launch_calibrating = (uint8_t)(launch_calib != LAUNCH_CALIB_IDLE);
         view.samples = (uint16_t)Gyro_Samples();
+        view.samples_target = (uint16_t)Gyro_TargetSamples();
         view.gyro_ok = Gyro_Fresh();
         view.bias_dps = Gyro_BiasRad() * 57.2957795f;
         view.gyro_dps = Gyro_RateRad() * 57.2957795f;
@@ -677,6 +689,35 @@ static void poll_menu(void)
     }
 
     Menu_DrawRow(&view, row++, shown_board, shown_result);
+}
+
+/*
+ * 函数名称：poll_launch_calib
+ * 函数功能：主循环响应发车前校零请求：解锁 I²C、软复位并唤醒 MPU6050，启动 1 s 静止零偏标定。
+ * 参数说明：无。
+ * 返回参数：无。
+ * 备注信息：必须在主循环调用（内含 ~220 ms 硬件复位延时），前后喂狗防 IWDG 误复位。
+ */
+static void poll_launch_calib(void)
+{
+    uint32_t mask;
+
+    if (launch_calib != LAUNCH_CALIB_REQ)
+    {
+        return;
+    }
+    iwdg_feed();
+    Gyro_Recalibrate(GYRO_LAUNCH_BIAS_SAMPLES);
+    iwdg_feed();
+
+    mask = __get_PRIMASK();
+    __disable_irq();
+    if (launch_calib == LAUNCH_CALIB_REQ)
+    {
+        launch_calib = LAUNCH_CALIB_WAIT;
+        launch_calib_start_ms = HAL_GetTick();
+    }
+    __set_PRIMASK(mask);
 }
 
 /*
@@ -697,7 +738,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
     uint32_t now = HAL_GetTick();
     uint8_t fresh = CarVision_GetObservation(&vision, now, &o);
     uint8_t still = (fabsf(car.speed[0]) < 2 && fabsf(car.speed[1]) < 2);
-    uint8_t up, launch = 0;
+    uint8_t up, launch = 0, start_race_now = 0;
 
     chassis_still = still && car.state == CAR_STOP;
     up = (NEUQ_GPIO_read(KEY_UP_PIN) == GPIO_Low) ? 1U : 0U;
@@ -710,11 +751,19 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         scan_ms = 0;
     }
 
-    /* 停车优先于排队的 OK，也优先于本拍收到的蓝牙 ARM；整段按住都算停车。 */
-    if (up && (car.state != CAR_STOP || stop_release_ms))
+    /* 停车优先于排队的 OK，也优先于本拍收到的蓝牙 ARM 与发车前校零；整段按住都算停车/取消。 */
+    if (up && (car.state != CAR_STOP || stop_release_ms || launch_calib != LAUNCH_CALIB_IDLE))
     {
         Car_LocalStop(&car);
         Menu_Disarm(&menu);
+        if (launch_calib != LAUNCH_CALIB_IDLE)
+        {
+            launch_calib = LAUNCH_CALIB_IDLE;
+            if (menu.group == MENU_LAUNCH_CTRL && menu.item[MENU_LAUNCH_CTRL] == LAUNCH_ITEM_STATUS)
+            {
+                menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_START;
+            }
+        }
         stop_release_ms = KEY_DEBOUNCE_COUNT * KEY_SCAN_PERIOD_MS;
     }
     else if (stop_release_ms)
@@ -728,12 +777,14 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         car.bt_stop_req = 0U;
         Car_LocalStop(&car);
         Menu_Disarm(&menu);
+        launch_calib = LAUNCH_CALIB_IDLE;
     }
 
     if (finish_pending)
     {
         Car_LocalStop(&car);
         Menu_Disarm(&menu);
+        launch_calib = LAUNCH_CALIB_IDLE;
     }
 
     /* 停车且收尾完成后结束本轮视觉会话：发送端不必重启，下一次 HELLO
@@ -768,6 +819,20 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
             continue;
         }
 
+        if (key.type == KEY_EVENT_PRESS && key.id == KEY_BACK && launch_calib != LAUNCH_CALIB_IDLE)
+        {
+            launch_calib = LAUNCH_CALIB_IDLE;
+            if (menu.group == MENU_LAUNCH_CTRL && menu.item[MENU_LAUNCH_CTRL] == LAUNCH_ITEM_STATUS)
+            {
+                menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_START;
+                continue;
+            }
+        }
+        if (launch_calib != LAUNCH_CALIB_IDLE)
+        {
+            continue;
+        }
+
         action = Menu_Key(&menu, key, &car, menu_start);
         if (action == MENU_SAVE_PARAMS)
         {
@@ -782,14 +847,14 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
     }
 
     /* 预备发车：视觉就绪后自动触发，和按 OK 走同一条发车通路。 */
-    if (Menu_PollArmed(&menu, menu_start) == MENU_LAUNCH)
+    if (launch_calib == LAUNCH_CALIB_IDLE && Menu_PollArmed(&menu, menu_start) == MENU_LAUNCH)
     {
         launch = 1;
     }
 
     /* 网页自动发车：复用 menu_start（同一套 3 帧/会话/曲率/元素判定）。
      * 与菜单预备相同的取消条件；START_READY 时只发一次。 */
-    if (car.web_auto_launch)
+    if (launch_calib == LAUNCH_CALIB_IDLE && car.web_auto_launch)
     {
         if (menu_start == START_READY)
         {
@@ -804,9 +869,40 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         }
     }
 
-    if (launch && Car_StartRace(&car))
+    /* 每次启动发车必先重初始化并静止校零 MPU6050（约 1.2 s），防止撞击后陀螺锁死或零偏漂移。 */
+    if (launch && car.state == CAR_STOP && !finish_pending && launch_calib == LAUNCH_CALIB_IDLE)
+    {
+        Car_LocalStop(&car);
+        launch_calib = LAUNCH_CALIB_REQ;
+        launch_calib_start_ms = now;
+        launch_calib_session = o.session;
+    }
+
+    if (launch_calib != LAUNCH_CALIB_IDLE)
+    {
+        Car_LocalStop(&car);
+        if (launch_calib == LAUNCH_CALIB_WAIT)
+        {
+            if (Gyro_Calibrated() || !Gyro_Present())
+            {
+                launch_calib = LAUNCH_CALIB_IDLE;
+                start_race_now = 1;
+            }
+            else if ((uint32_t)(now - launch_calib_start_ms) >= GYRO_LAUNCH_CALIB_TIMEOUT_MS)
+            {
+                launch_calib = LAUNCH_CALIB_IDLE;
+                if (menu.group == MENU_LAUNCH_CTRL && menu.item[MENU_LAUNCH_CTRL] == LAUNCH_ITEM_STATUS)
+                {
+                    menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_START;
+                }
+            }
+        }
+    }
+
+    if (start_race_now && Car_StartRace(&car))
     {
         TrackLapProfile lp_launch;
+        uint32_t sess = o.session ? o.session : launch_calib_session;
         Menu_GetLapProfile(&menu, &lp_launch);
         /* 新比赛从空数独缓存开始；Pi 会在 STATUS 进入自主 RUN 时同步 reset。 */
         CarVision_ClearTiles(&vision);
@@ -815,8 +911,8 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         Track_SetNavParams(&track, &menu.nav);       /* 发车时把菜单角速度Kd与航向/横向参数拷进巡线状态 */
         Track_SetRingParams(&track, &menu.ring);     /* 发车时把菜单环岛专用 PID 与转速拷进巡线状态 */
         Track_SetLapProfile(&track, &lp_launch);     /* 发车时把一/二圈/环岛/数独配置拷进巡线状态 */
-        display_session = o.session;
-        race_session = o.session;
+        display_session = sess;
+        race_session = sess;
         result_status = SUDOKU_COLLECTING;
         finish_tile_mask = 0U;
         live_reset_pending = 1U;
@@ -1819,6 +1915,7 @@ void Car_Main(void)
     for (;;)
     {
         poll_params();
+        poll_launch_calib();
         poll_bt_text();
         Vofa_Poll();
         Gyro_Poll(chassis_still);
