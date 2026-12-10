@@ -168,14 +168,14 @@ enum {
 /* 航向与横向环子页的项号，顺序参与菜单显示与测试。 */
 enum {
     NAV_ITEM_ENABLE = 0,      /* 复合导航开关 (0/1) */
-    NAV_ITEM_K_PSI,           /* 航向增益 Kpsi (0.00..20.00 /s) */
+    NAV_ITEM_K_PSI,           /* 航向增益 Kpsi (不限上限，>=0) */
     NAV_ITEM_K_Y,             /* 横向增益 Ky (0.00..15.00 /s) */
     NAV_ITEM_FF_GAIN,         /* 曲率前馈系数 (0.00..2.00) */
     NAV_ITEM_VIS_ALPHA,       /* 视觉融合权重 (0.05..1.00) */
     NAV_ITEM_LAG_MS,          /* 视觉延迟补偿 (0..80 ms) */
     NAV_ITEM_V0,              /* 低速软化 V0 (0.05..1.00 m/s) */
     NAV_ITEM_AY_MAX,          /* 向心加速度 ay (0.50..6.00 m/s2) */
-    NAV_ITEM_HEADING_KP,      /* 回退航向锁 Kp (0.00..20.00 /s) */
+    NAV_ITEM_HEADING_KP,      /* 角度环/回退航向锁 Kp (不限上限，>=0) */
     NAV_ITEM_DECEL,           /* 入弯减速率 (0.50..10.00 m/s2) */
     NAV_ITEM_ACCEL,           /* 出弯加速率 (0.50..10.00 m/s2) */
     NAV_ITEM_CURVE_SLOW,      /* 急弯降速开关 (0=恒速, 1=降速) */
@@ -188,10 +188,10 @@ enum {
 
 /* 环岛专用闭环 PID 子页（RUNNING 开始到出环 OUT 期间自动生效；环岛轮速与预瞄位于各圈环岛页）。 */
 enum {
-    RING_ITEM_YAW_KP = 0,     /* 环岛角速度 Kp (0.00..20.00) */
+    RING_ITEM_YAW_KP = 0,     /* 环岛角速度 Kp (不限上限，>=0) */
     RING_ITEM_YAW_KI,         /* 环岛角速度 Ki (0.00..500.00) */
     RING_ITEM_YAW_KD,         /* 环岛陀螺阻尼 Kd (0.00..100.00) */
-    RING_ITEM_K_PSI,          /* 环岛航向增益 Kpsi (0.00..20.00) */
+    RING_ITEM_K_PSI,          /* 环岛航向增益 Kpsi (不限上限，>=0) */
     RING_ITEM_K_Y,            /* 环岛横向增益 Ky (0.00..15.00) */
     RING_ITEM_COUNT
 };

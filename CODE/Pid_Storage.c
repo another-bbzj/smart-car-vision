@@ -89,6 +89,76 @@ static uint16_t u16_round100(float v) {
     return (uint16_t)(v * 100.0f + 0.5f);
 }
 
+/* 16 位自适应量程无符号增益编码（速度环 Kp 与角速度环 Kp 掉电存储）：
+ *   0xxxxxxxxxxxxxxx (15b): 0.00 .. 327.67   步进 0.01（常用区无损）
+ *   10xxxxxxxxxxxxxx (14b): 327.7 .. 1638.3  步进 0.10
+ *   110xxxxxxxxxxxxx (13b): 1639 .. 8191     步进 1.00
+ *   111xxxxxxxxxxxxx (13b): 8200 .. 819100   步进 100.0 */
+static uint16_t gain16_encode(float v) {
+    if (!(v > 0.0f) || !isfinite(v)) return 0U;
+    if (v <= 327.674f) {
+        uint32_t q = (uint32_t)(v * 100.0f + 0.5f);
+        if (q > 0x7FFFU) q = 0x7FFFU;
+        return (uint16_t)q;
+    }
+    if (v <= 1638.34f) {
+        uint32_t q = (uint32_t)(v * 10.0f + 0.5f);
+        if (q > 0x3FFFU) q = 0x3FFFU;
+        return (uint16_t)(0x8000U | q);
+    }
+    if (v <= 8191.4f) {
+        uint32_t q = (uint32_t)(v + 0.5f);
+        if (q > 0x1FFFU) q = 0x1FFFU;
+        return (uint16_t)(0xC000U | q);
+    }
+    {
+        double qd = (double)v * 0.01 + 0.5;
+        uint32_t q = (qd >= 8191.0) ? 0x1FFFU : (uint32_t)qd;
+        return (uint16_t)(0xE000U | q);
+    }
+}
+
+static float gain16_decode(uint16_t code) {
+    if ((code & 0x8000U) == 0U) return (float)code * 0.01f;
+    if ((code & 0x4000U) == 0U) return (float)(code & 0x3FFFU) * 0.1f;
+    if ((code & 0x2000U) == 0U) return (float)(code & 0x1FFFU);
+    return (float)(code & 0x1FFFU) * 100.0f;
+}
+
+/* 11 位自适应量程编码（航向增益 Kpsi ×100 与角度环航向锁 Kp ×100 掉电存储）：
+ *   0xxxxxxxxxx (10b): 0.00 .. 102.30  步进 0.10（常用区无损）
+ *   10xxxxxxxxx ( 9b): 103 .. 511      步进 1.00
+ *   110xxxxxxxx ( 8b): 520 .. 2550     步进 10.0
+ *   111xxxxxxxx ( 8b): 2600 .. 25500   步进 100.0 */
+static uint16_t gain11_encode_x100(uint32_t x100) {
+    if (x100 <= 10234U) {
+        uint32_t q = (x100 + 5U) / 10U;
+        if (q > 0x3FFU) q = 0x3FFU;
+        return (uint16_t)q;
+    }
+    if (x100 <= 51149U) {
+        uint32_t q = (x100 + 50U) / 100U;
+        if (q > 0x1FFU) q = 0x1FFU;
+        return (uint16_t)(0x400U | q);
+    }
+    if (x100 <= 255499U) {
+        uint32_t q = (x100 + 500U) / 1000U;
+        if (q > 0xFFU) q = 0xFFU;
+        return (uint16_t)(0x600U | q);
+    }
+    {
+        uint32_t q = (x100 >= 2550000U) ? 0xFFU : ((x100 + 5000U) / 10000U);
+        return (uint16_t)(0x700U | q);
+    }
+}
+
+static uint32_t gain11_decode_x100(uint16_t code) {
+    if ((code & 0x400U) == 0U) return (uint32_t)(code & 0x3FFU) * 10U;
+    if ((code & 0x200U) == 0U) return (uint32_t)(code & 0x1FFU) * 100U;
+    if ((code & 0x100U) == 0U) return (uint32_t)(code & 0xFFU) * 1000U;
+    return (uint32_t)(code & 0xFFU) * 10000U;
+}
+
 static uint16_t quantize_step(uint16_t v, uint16_t step) {
     return (uint16_t)(((uint32_t)v + (step / 2U)) / step);
 }
@@ -113,13 +183,11 @@ static int valid_nav(const TrackNavParams *n) {
     return n->stanley_enable <= 1U &&
            n->vision_lag_ms <= 80U &&
            n->gyro_kd_x100 <= 10000U &&
-           n->k_psi_x100 <= 2000U &&
            n->k_y_x100 <= 1500U &&
            n->ff_gain_x100 <= 200U &&
            n->vis_alpha_x100 >= 5U && n->vis_alpha_x100 <= 100U &&
            n->v0_x100 >= 5U && n->v0_x100 <= 100U &&
            n->ay_max_x100 >= 50U && n->ay_max_x100 <= 600U &&
-           n->heading_kp_x100 <= 2000U &&
            n->decel_x100 >= 50U && n->decel_x100 <= 1000U &&
            n->accel_x100 >= 50U && n->accel_x100 <= 1000U &&
            n->curve_slow_enable <= 1U &&
@@ -154,9 +222,12 @@ static uint16_t rpm_decode_step5(uint32_t code) {
 
 static int valid(const CarParams *p) {
     unsigned w,k;
-    for(w=0;w<2;w++) for(k=0;k<3;k++)
-        if(!isfinite(p->gain[w][k]) || p->gain[w][k]<0 || p->gain[w][k]>655.35f) return 0;
-    if(!isfinite(p->yaw_kp) || p->yaw_kp<0.0f || p->yaw_kp>20.0f) return 0;
+    for(w=0;w<2;w++) {
+        if(!isfinite(p->gain[w][0]) || p->gain[w][0]<0.0f) return 0;
+        for(k=1;k<3;k++)
+            if(!isfinite(p->gain[w][k]) || p->gain[w][k]<0.0f || p->gain[w][k]>655.35f) return 0;
+    }
+    if(!isfinite(p->yaw_kp) || p->yaw_kp<0.0f) return 0;
     if(!isfinite(p->yaw_ki) || p->yaw_ki<0.0f || p->yaw_ki>500.0f) return 0;
     return p->curve_enable <= 1U && p->yaw_enable <= 1U &&
            valid_curve(&p->curve) && valid_nav(&p->nav) && valid_lap(&p->lap);
@@ -188,12 +259,30 @@ int CarParams_Apply(Car_Core *c,const CarParams *p) {
 
 int CarParams_Equal(const CarParams *a,const CarParams *b) {
     unsigned w,k;
-    for(w=0;w<2;w++) for(k=0;k<3;k++) if(u16_round100(a->gain[w][k])!=u16_round100(b->gain[w][k])) return 0;
+    for(w=0;w<2;w++) {
+        if(gain16_encode(a->gain[w][0])!=gain16_encode(b->gain[w][0])) return 0;
+        for(k=1;k<3;k++) if(u16_round100(a->gain[w][k])!=u16_round100(b->gain[w][k])) return 0;
+    }
     return a->curve_enable==b->curve_enable && a->yaw_enable==b->yaw_enable &&
-           u16_round100(a->yaw_kp)==u16_round100(b->yaw_kp) &&
+           gain16_encode(a->yaw_kp)==gain16_encode(b->yaw_kp) &&
            u16_round100(a->yaw_ki)==u16_round100(b->yaw_ki) &&
            memcmp(&a->curve,&b->curve,sizeof a->curve)==0 &&
-           memcmp(&a->nav,&b->nav,sizeof a->nav)==0 &&
+           a->nav.stanley_enable==b->nav.stanley_enable &&
+           a->nav.vision_lag_ms==b->nav.vision_lag_ms &&
+           a->nav.gyro_kd_x100==b->nav.gyro_kd_x100 &&
+           gain11_encode_x100(a->nav.k_psi_x100)==gain11_encode_x100(b->nav.k_psi_x100) &&
+           gain11_encode_x100(a->nav.heading_kp_x100)==gain11_encode_x100(b->nav.heading_kp_x100) &&
+           a->nav.k_y_x100==b->nav.k_y_x100 &&
+           a->nav.ff_gain_x100==b->nav.ff_gain_x100 &&
+           a->nav.vis_alpha_x100==b->nav.vis_alpha_x100 &&
+           a->nav.v0_x100==b->nav.v0_x100 &&
+           a->nav.ay_max_x100==b->nav.ay_max_x100 &&
+           a->nav.decel_x100==b->nav.decel_x100 &&
+           a->nav.accel_x100==b->nav.accel_x100 &&
+           a->nav.curve_min_v_x100==b->nav.curve_min_v_x100 &&
+           a->nav.curve_slow_enable==b->nav.curve_slow_enable &&
+           a->nav.err_slow_pct==b->nav.err_slow_pct &&
+           a->nav.pure_stanley_enable==b->nav.pure_stanley_enable &&
            rpm_encode_step5(a->lap.lap1_rpm)==rpm_encode_step5(b->lap.lap1_rpm) &&
            a->lap.lap1_lookahead_px==b->lap.lap1_lookahead_px &&
            rpm_encode_step5(a->lap.lap1_ring_rpm)==rpm_encode_step5(b->lap.lap1_ring_rpm) &&
@@ -325,6 +414,56 @@ static int decode(const uint32_t *r,CarParams *p) {
         p->nav.decel_x100=(uint16_t)(((r[13]>>16)&0x7FU)*10U);
         p->nav.accel_x100=(uint16_t)(((r[13]>>23)&0x7FU)*10U);
         p->nav.err_slow_pct=err_slow_decode((r[13]>>30)&3U);
+    } else if(r[1]==6U && r[3]==10U) {
+        /* v6：无上限速度环 Kp / 角速度环 Kp（16b 自适应编码）与 Kpsi / 航向锁 Kp（11b 自适应编码），
+         * 兼顾 9 位 1..500px 预瞄点与全部导航/分圈配置，满占 320 位零浪费。 */
+        Track_CurveDefaults(&p->curve);
+        Track_NavDefaults(&p->nav);
+        p->gain[0][0]=gain16_decode((uint16_t)(r[4]&0xFFFFU));
+        p->gain[0][1]=(float)(r[4]>>16)/100.0f;
+        p->gain[0][2]=(float)(r[5]&0xFFFFU)/100.0f;
+        p->gain[1][0]=gain16_decode((uint16_t)(r[5]>>16));
+        p->gain[1][1]=(float)(r[6]&0xFFFFU)/100.0f;
+        p->gain[1][2]=(float)(r[6]>>16)/100.0f;
+
+        p->lap.lap1_rpm=rpm_decode_step5(r[7]);
+        p->lap.lap1_lookahead_px=(uint16_t)((r[7]>>8)&0x1FFU);
+        p->lap.lap1_ring_rpm=rpm_decode_step5(r[7]>>17);
+        p->lap.lap1_ring_lookahead_px=(uint16_t)(((r[7]>>25)&0x7FU) | (((r[9]>>17)&3U)<<7));
+
+        p->lap.lap2_rpm=rpm_decode_step5(r[8]);
+        p->lap.lap2_lookahead_px=(uint16_t)((r[8]>>8)&0x1FFU);
+        p->lap.lap2_ring_rpm=rpm_decode_step5(r[8]>>17);
+        p->lap.lap2_ring_lookahead_px=(uint16_t)(((r[8]>>25)&0x7FU) | (((r[9]>>19)&3U)<<7));
+
+        p->lap.sudoku_rpm=rpm_decode_step5(r[9]);
+        p->lap.sudoku_lookahead_px=(uint16_t)((r[9]>>8)&0x1FFU);
+        p->nav.vis_alpha_x100=(uint16_t)(((r[9]>>21)&0x1FU)*5U);
+        p->nav.ff_gain_x100=(uint16_t)(((r[9]>>26)&0x3FU)*5U);
+
+        p->yaw_kp=gain16_decode((uint16_t)(r[10]&0xFFFFU));
+        p->yaw_ki=(float)(r[10]>>16)/100.0f;
+
+        p->nav.k_psi_x100=gain11_decode_x100((uint16_t)(r[11]&0x7FFU));
+        p->nav.heading_kp_x100=gain11_decode_x100((uint16_t)((r[11]>>11)&0x7FFU));
+        p->nav.gyro_kd_x100=(uint16_t)(((r[11]>>22)&0x7FU)*100U);
+        p->curve_enable=(uint8_t)((r[11]>>29)&1U);
+        p->yaw_enable=(uint8_t)((r[11]>>30)&1U);
+        p->nav.stanley_enable=(uint8_t)((r[11]>>31)&1U);
+
+        p->nav.vision_lag_ms=(uint8_t)(r[12]&0x7FU);
+        p->nav.v0_x100=(uint16_t)(((r[12]>>7)&0x1FU)*5U);
+        p->nav.ay_max_x100=(uint16_t)(((r[12]>>12)&0x3FU)*10U);
+        p->nav.k_y_x100=(uint16_t)(((r[12]>>18)&0xFFU)*10U);
+        p->nav.curve_slow_enable=((r[12]>>26)&1U) ? 0U : 1U;
+        p->nav.curve_min_v_x100=(uint16_t)(20U + (((r[12]>>27)&0x0FU)*5U));
+        p->nav.pure_stanley_enable=(uint8_t)((r[12]>>31)&1U);
+
+        p->curve.curve_limit_milli=(uint16_t)((r[13]&0xFFU)*100U);
+        p->curve.omega_limit_milli=(uint16_t)(((r[13]>>8)&0xFFU)*100U);
+        p->nav.decel_x100=(uint16_t)(((r[13]>>16)&0x7FU)*10U);
+        p->nav.accel_x100=(uint16_t)(((r[13]>>23)&0x7FU)*10U);
+        p->nav.err_slow_pct=err_slow_decode((r[13]>>30)&3U);
     } else {
         return 0;
     }
@@ -401,39 +540,36 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
         if(s.used[bank] && !io->erase(io->ctx,bank)) return PARAMS_ERROR;
     }
     memset(r,0xff,sizeof r);
-    r[0]=PID_PARAM_MAGIC; r[1]=5U; r[2]=s.found?s.sequence+1U:1U; r[3]=10U;
-    r[4]=(uint32_t)u16_round100(p->gain[0][0]) | ((uint32_t)u16_round100(p->gain[0][1]) << 16);
-    r[5]=(uint32_t)u16_round100(p->gain[0][2]) | ((uint32_t)u16_round100(p->gain[1][0]) << 16);
+    r[0]=PID_PARAM_MAGIC; r[1]=6U; r[2]=s.found?s.sequence+1U:1U; r[3]=10U;
+    r[4]=(uint32_t)gain16_encode(p->gain[0][0]) | ((uint32_t)u16_round100(p->gain[0][1]) << 16);
+    r[5]=(uint32_t)u16_round100(p->gain[0][2]) | ((uint32_t)gain16_encode(p->gain[1][0]) << 16);
     r[6]=(uint32_t)u16_round100(p->gain[1][1]) | ((uint32_t)u16_round100(p->gain[1][2]) << 16);
     r[7]=(uint32_t)rpm_encode_step5(p->lap.lap1_rpm) |
-         (((uint32_t)p->lap.lap1_lookahead_px & 0xFFU) << 8) |
-         ((uint32_t)rpm_encode_step5(p->lap.lap1_ring_rpm) << 16) |
-         (((uint32_t)p->lap.lap1_ring_lookahead_px & 0xFFU) << 24);
+         (((uint32_t)p->lap.lap1_lookahead_px & 0x1FFU) << 8) |
+         ((uint32_t)rpm_encode_step5(p->lap.lap1_ring_rpm) << 17) |
+         (((uint32_t)p->lap.lap1_ring_lookahead_px & 0x7FU) << 25);
     r[8]=(uint32_t)rpm_encode_step5(p->lap.lap2_rpm) |
-         (((uint32_t)p->lap.lap2_lookahead_px & 0xFFU) << 8) |
-         ((uint32_t)rpm_encode_step5(p->lap.lap2_ring_rpm) << 16) |
-         (((uint32_t)p->lap.lap2_ring_lookahead_px & 0xFFU) << 24);
+         (((uint32_t)p->lap.lap2_lookahead_px & 0x1FFU) << 8) |
+         ((uint32_t)rpm_encode_step5(p->lap.lap2_ring_rpm) << 17) |
+         (((uint32_t)p->lap.lap2_ring_lookahead_px & 0x7FU) << 25);
     r[9]=(uint32_t)rpm_encode_step5(p->lap.sudoku_rpm) |
-         (((uint32_t)p->lap.sudoku_lookahead_px & 0xFFU) << 8) |
-         ((((uint32_t)p->lap.lap1_lookahead_px >> 8) & 3U) << 16) |
-         ((((uint32_t)p->lap.lap1_ring_lookahead_px >> 8) & 3U) << 18) |
-         ((((uint32_t)p->lap.lap2_lookahead_px >> 8) & 3U) << 20) |
-         ((((uint32_t)p->lap.lap2_ring_lookahead_px >> 8) & 3U) << 22) |
-         ((((uint32_t)p->lap.sudoku_lookahead_px >> 8) & 3U) << 24);
-    r[10]=((uint32_t)u16_round100(p->yaw_kp) & 0x7FFU) |
-          (((uint32_t)u16_round100(p->yaw_ki) & 0xFFFFU) << 11) |
-          (((uint32_t)quantize_step(p->nav.vis_alpha_x100, 5U) & 0x1FU) << 27);
-    r[11]=((uint32_t)quantize_step(p->nav.gyro_kd_x100, 100U) & 0x7FU) |
-          (((uint32_t)quantize_step(p->nav.k_psi_x100, 10U) & 0xFFU) << 7) |
-          (((uint32_t)quantize_step(p->nav.k_y_x100, 10U) & 0xFFU) << 15) |
-          (((uint32_t)quantize_step(p->nav.ff_gain_x100, 5U) & 0x3FU) << 23) |
+         (((uint32_t)p->lap.sudoku_lookahead_px & 0x1FFU) << 8) |
+         ((((uint32_t)p->lap.lap1_ring_lookahead_px >> 7) & 3U) << 17) |
+         ((((uint32_t)p->lap.lap2_ring_lookahead_px >> 7) & 3U) << 19) |
+         (((uint32_t)quantize_step(p->nav.vis_alpha_x100, 5U) & 0x1FU) << 21) |
+         (((uint32_t)quantize_step(p->nav.ff_gain_x100, 5U) & 0x3FU) << 26);
+    r[10]=(uint32_t)gain16_encode(p->yaw_kp) |
+          ((uint32_t)u16_round100(p->yaw_ki) << 16);
+    r[11]=((uint32_t)gain11_encode_x100(p->nav.k_psi_x100) & 0x7FFU) |
+          (((uint32_t)gain11_encode_x100(p->nav.heading_kp_x100) & 0x7FFU) << 11) |
+          (((uint32_t)quantize_step(p->nav.gyro_kd_x100, 100U) & 0x7FU) << 22) |
           ((uint32_t)(p->curve_enable?1U:0U) << 29) |
           ((uint32_t)(p->yaw_enable?1U:0U) << 30) |
           ((uint32_t)(p->nav.stanley_enable?1U:0U) << 31);
     r[12]=((uint32_t)p->nav.vision_lag_ms & 0x7FU) |
           (((uint32_t)quantize_step(p->nav.v0_x100, 5U) & 0x1FU) << 7) |
           (((uint32_t)quantize_step(p->nav.ay_max_x100, 10U) & 0x3FU) << 12) |
-          (((uint32_t)quantize_step(p->nav.heading_kp_x100, 10U) & 0xFFU) << 18) |
+          (((uint32_t)quantize_step(p->nav.k_y_x100, 10U) & 0xFFU) << 18) |
           ((uint32_t)(p->nav.curve_slow_enable ? 0U : 1U) << 26) |
           (((uint32_t)quantize_step((uint16_t)(p->nav.curve_min_v_x100 - 20U), 5U) & 0x0FU) << 27) |
           ((uint32_t)(p->nav.pure_stanley_enable ? 1U : 0U) << 31);

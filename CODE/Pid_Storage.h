@@ -42,7 +42,7 @@ typedef struct {
     TrackCurveParams curve;
     uint8_t curve_enable;   /* 1=曲率滤波启用，0=直通 */
     uint8_t yaw_enable;     /* 1=角速度闭环启用，0=旁路 */
-    float yaw_kp;           /* 角速度环比例增益 (0..20.00) */
+    float yaw_kp;           /* 角速度环比例增益 (不限上限，>=0) */
     float yaw_ki;           /* 角速度环积分增益 (0..500.00) */
     TrackNavParams nav;     /* 陀螺微分阻尼 Kd + 航向与横向环全部 11 项参数 */
     TrackLapProfile lap;    /* 第一圈 / 第二圈 / 数独区转速与预瞄配置（v5 掉电保存） */

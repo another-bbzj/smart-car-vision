@@ -192,13 +192,13 @@ void Track_SetNavParams(TrackState *r, const TrackNavParams *p)
     r->nav.stanley_enable  = p->stanley_enable ? 1U : 0U;
     r->nav.vision_lag_ms   = (uint8_t)clamp_u16(p->vision_lag_ms, 0U, 80U);
     r->nav.gyro_kd_x100    = clamp_u16(p->gyro_kd_x100, 0U, 10000U);
-    r->nav.k_psi_x100      = clamp_u16(p->k_psi_x100, 0U, 2000U);
+    r->nav.k_psi_x100      = p->k_psi_x100;
     r->nav.k_y_x100        = clamp_u16(p->k_y_x100, 0U, 1500U);
     r->nav.ff_gain_x100    = clamp_u16(p->ff_gain_x100, 0U, 200U);
     r->nav.vis_alpha_x100  = clamp_u16(p->vis_alpha_x100, 5U, 100U);
     r->nav.v0_x100         = clamp_u16(p->v0_x100, 5U, 100U);
     r->nav.ay_max_x100     = clamp_u16(p->ay_max_x100, 50U, 600U);
-    r->nav.heading_kp_x100 = clamp_u16(p->heading_kp_x100, 0U, 2000U);
+    r->nav.heading_kp_x100 = p->heading_kp_x100;
     r->nav.decel_x100        = clamp_u16(p->decel_x100, 50U, 1000U);
     r->nav.accel_x100        = clamp_u16(p->accel_x100, 50U, 1000U);
     r->nav.curve_slow_enable = p->curve_slow_enable ? 1U : 0U;
@@ -221,11 +221,12 @@ void Track_SetRingParams(TrackState *r, const TrackRingParams *p)
     }
     rpm_hi = (uint16_t)fminf((float)TRACK_MAX_RPM, BOARD_RPM_LIMIT);
     r->ring.rpm          = clamp_u16(p->rpm, (uint16_t)TRACK_MIN_RPM, rpm_hi);
-    r->ring.yaw_kp_x100  = clamp_u16(p->yaw_kp_x100, 0U, 2000U);
+    r->ring.yaw_kp_x100  = p->yaw_kp_x100;
     r->ring.yaw_ki_x100  = clamp_u16(p->yaw_ki_x100, 0U, 50000U);
     r->ring.gyro_kd_x100 = clamp_u16(p->gyro_kd_x100, 0U, 10000U);
-    r->ring.k_psi_x100   = clamp_u16(p->k_psi_x100, 0U, 2000U);
+    r->ring.k_psi_x100   = p->k_psi_x100;
     r->ring.k_y_x100     = clamp_u16(p->k_y_x100, 0U, 1500U);
+    r->ring.reserved     = 0U;
     r->ring.rpm_lap2     = (p->rpm_lap2 > 0U)
                          ? clamp_u16(p->rpm_lap2, (uint16_t)TRACK_MIN_RPM, rpm_hi)
                          : (uint16_t)TRACK_RING_LAP2_DEFAULT_RPM;
