@@ -319,6 +319,34 @@ uint8_t Car_SetPid(Car_Core *c, unsigned wheel, float kp, float ki, float kd)
     return 0U;
 }
 
+/* 行进间无扰切换速度环 PID 增益：保留积分/微分与上一拍输出，切圈或进出环岛零顿挫。 */
+void Car_ApplySpeedPidLive(Car_Core *c, float kp, float ki, float kd)
+{
+    unsigned i;
+
+    if (c == NULL || !(kp >= 0.0f && kp <= FLT_MAX) ||
+        !(ki >= 0.0f && ki <= 655.35f) ||
+        !(kd >= 0.0f && kd <= 655.35f))
+    {
+        return;
+    }
+    if (c->pid_speed[0].kp == kp && c->pid_speed[0].ki == ki && c->pid_speed[0].kd == kd &&
+        c->pid_speed[1].kp == kp && c->pid_speed[1].ki == ki && c->pid_speed[1].kd == kd &&
+        c->pid_avg.kp == kp && c->pid_avg.ki == ki && c->pid_avg.kd == kd)
+    {
+        return;
+    }
+    for (i = 0U; i < 2U; i++)
+    {
+        c->pid_speed[i].kp = kp;
+        c->pid_speed[i].ki = ki;
+        c->pid_speed[i].kd = kd;
+    }
+    c->pid_avg.kp = kp;
+    c->pid_avg.ki = ki;
+    c->pid_avg.kd = kd;
+}
+
 uint8_t Car_SetYaw(Car_Core *c, uint8_t enable, float kp, float ki)
 {
     if (enable > 1U || !(kp >= 0.0f && kp <= FLT_MAX) ||

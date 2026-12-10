@@ -36,6 +36,10 @@ static void ensure_nav_init(TrackState *r)
     {
         Track_NavDefaults(&r->nav);
     }
+    if (r->nav_lap2_valid && r->nav_lap2.ay_max_x100 == 0U)
+    {
+        Track_NavDefaults(&r->nav_lap2);
+    }
 }
 
 static void ensure_ring_init(TrackState *r)
@@ -48,6 +52,10 @@ static void ensure_ring_init(TrackState *r)
     {
         r->ring.rpm_lap2 = TRACK_RING_LAP2_DEFAULT_RPM;
     }
+    if (r->ring_lap2_valid && r->ring_lap2.rpm == 0U)
+    {
+        Track_RingDefaults(&r->ring_lap2);
+    }
 }
 
 static void ensure_profile_init(TrackState *r)
@@ -56,6 +64,47 @@ static void ensure_profile_init(TrackState *r)
     {
         Track_LapDefaults(&r->profile);
     }
+}
+
+uint8_t Track_ActiveSlot(const TrackState *r)
+{
+    if (!r) return TRACK_SLOT_LAP1_NORMAL;
+    return (uint8_t)(((r->lap >= 2U) ? 2U : 0U) + (r->ring_active ? 1U : 0U));
+}
+
+uint8_t Track_ActiveYawEnable(const TrackState *r)
+{
+    if (!r) return 1U;
+    return (r->lap >= 2U && r->yaw_lap2_valid) ? r->yaw_enable_lap2 : r->yaw_enable;
+}
+
+static const TrackNavParams *active_nav_params(const TrackState *r)
+{
+    return (r->lap >= 2U && r->nav_lap2_valid) ? &r->nav_lap2 : &r->nav;
+}
+
+static const TrackRingParams *active_ring_params(const TrackState *r)
+{
+    return (r->lap >= 2U && r->ring_lap2_valid) ? &r->ring_lap2 : &r->ring;
+}
+
+static const TrackCurveParams *active_curve_params(const TrackState *r)
+{
+    if (r->curve_slots_valid)
+    {
+        return &r->curve_slot[Track_ActiveSlot(r)];
+    }
+    return &r->curve;
+}
+
+static float active_yaw_kp(const TrackState *r)
+{
+    return (r->lap >= 2U && r->yaw_lap2_valid) ? r->yaw_kp_lap2 : r->yaw_kp;
+}
+
+static float active_yaw_ki(const TrackState *r)
+{
+    return (r->lap >= 2U && r->yaw_lap2_valid) ? r->yaw_ki_lap2 : r->yaw_ki;
 }
 
 static float active_lap_speed_mps(const TrackState *r)
@@ -96,14 +145,14 @@ static float active_yellow_speed_mps(const TrackState *r)
 
 static float curve_limit_inv_m(const TrackState *r)
 {
-    const uint16_t milli = r->curve.curve_limit_milli;
+    const uint16_t milli = active_curve_params(r)->curve_limit_milli;
     return (milli >= TRACK_CURVE_LIMIT_MIN_MILLI && milli <= TRACK_CURVE_LIMIT_MAX_MILLI)
          ? (float)milli * 0.001f : TRACK_CURVE_LIMIT_INV_M;
 }
 
 static float omega_limit_rad_s(const TrackState *r)
 {
-    const uint16_t milli = r->curve.omega_limit_milli;
+    const uint16_t milli = active_curve_params(r)->omega_limit_milli;
     return (milli >= TRACK_OMEGA_LIMIT_MIN_MILLI && milli <= TRACK_OMEGA_LIMIT_MAX_MILLI)
          ? (float)milli * 0.001f : TRACK_YAW_COMMAND_LIMIT;
 }
@@ -151,7 +200,7 @@ static void anchor_from_history(TrackState *r, uint16_t age_ms)
     unsigned past_idx;
 
     ensure_nav_init(r);
-    delay_ms = (uint32_t)age_ms + (uint32_t)r->nav.vision_lag_ms;
+    delay_ms = (uint32_t)age_ms + (uint32_t)active_nav_params(r)->vision_lag_ms;
     delay_ticks = (unsigned)((delay_ms + 2U) / 5U);
 
     if (r->hist_fill == 0U)
@@ -173,6 +222,7 @@ static void anchor_from_history(TrackState *r, uint16_t age_ms)
 
 void Track_Start(TrackState *r)
 {
+    unsigned s;
     memset(r, 0, sizeof(*r));
     r->lap = (TRACK_START_LAP >= 2U) ? 2U : 1U;
     r->lap2_start_m = 0.0f;
@@ -180,66 +230,112 @@ void Track_Start(TrackState *r)
     r->last_gap = r->last_action = -100.0f;
     r->zebra_last_dist = -100.0f;
     Track_CurveDefaults(&r->curve);
+    for (s = 0U; s < TRACK_SLOT_COUNT; ++s)
+    {
+        Track_CurveDefaults(&r->curve_slot[s]);
+    }
     Track_NavDefaults(&r->nav);
+    Track_NavDefaults(&r->nav_lap2);
     Track_RingDefaults(&r->ring);
+    Track_RingDefaults(&r->ring_lap2);
     Track_LapDefaults(&r->profile);
     r->yaw_kp = TRACK_YAW_KP;
     r->yaw_ki = TRACK_YAW_KI;
     r->yaw_enable = 1U;
+    r->yaw_kp_lap2 = TRACK_YAW_KP;
+    r->yaw_ki_lap2 = TRACK_YAW_KI;
+    r->yaw_enable_lap2 = 1U;
+}
+
+static void copy_nav_clamped(TrackNavParams *dst, const TrackNavParams *p)
+{
+    if (p->ay_max_x100 == 0U)
+    {
+        Track_NavDefaults(dst);
+        return;
+    }
+    dst->stanley_enable  = p->stanley_enable ? 1U : 0U;
+    dst->vision_lag_ms   = (uint8_t)clamp_u16(p->vision_lag_ms, 0U, 80U);
+    dst->gyro_kd_x100    = clamp_u16(p->gyro_kd_x100, 0U, 10000U);
+    dst->k_psi_x100      = p->k_psi_x100;
+    dst->k_y_x100        = clamp_u16(p->k_y_x100, 0U, 1500U);
+    dst->ff_gain_x100    = clamp_u16(p->ff_gain_x100, 0U, 200U);
+    dst->vis_alpha_x100  = clamp_u16(p->vis_alpha_x100, 5U, 100U);
+    dst->v0_x100         = clamp_u16(p->v0_x100, 5U, 100U);
+    dst->ay_max_x100     = clamp_u16(p->ay_max_x100, 50U, 600U);
+    dst->heading_kp_x100 = p->heading_kp_x100;
+    dst->decel_x100        = clamp_u16(p->decel_x100, 50U, 1000U);
+    dst->accel_x100        = clamp_u16(p->accel_x100, 50U, 1000U);
+    dst->curve_slow_enable = p->curve_slow_enable ? 1U : 0U;
+    if (p->err_slow_pct == 0U) dst->err_slow_pct = 0U;
+    else if (p->err_slow_pct <= 45U) dst->err_slow_pct = 30U;
+    else if (p->err_slow_pct <= 80U) dst->err_slow_pct = 60U;
+    else dst->err_slow_pct = 100U;
+    dst->curve_min_v_x100  = clamp_u16(p->curve_min_v_x100 ? p->curve_min_v_x100 : 20U, 20U, 95U);
+    dst->pure_stanley_enable = p->pure_stanley_enable ? 1U : 0U;
+    dst->reserved = 0U;
 }
 
 void Track_SetNavParams(TrackState *r, const TrackNavParams *p)
 {
     if (!r || !p) return;
-    if (p->ay_max_x100 == 0U)
+    copy_nav_clamped(&r->nav, p);
+}
+
+void Track_SetNavParamsLap2(TrackState *r, const TrackNavParams *p)
+{
+    if (!r || !p) return;
+    copy_nav_clamped(&r->nav_lap2, p);
+    r->nav_lap2_valid = 1U;
+}
+
+void Track_SetYawLap2(TrackState *r, uint8_t enable, float kp, float ki)
+{
+    if (!r || !isfinite(kp) || kp < 0.0f || !isfinite(ki) || ki < 0.0f || ki > 500.0f)
     {
-        Track_NavDefaults(&r->nav);
         return;
     }
-    r->nav.stanley_enable  = p->stanley_enable ? 1U : 0U;
-    r->nav.vision_lag_ms   = (uint8_t)clamp_u16(p->vision_lag_ms, 0U, 80U);
-    r->nav.gyro_kd_x100    = clamp_u16(p->gyro_kd_x100, 0U, 10000U);
-    r->nav.k_psi_x100      = p->k_psi_x100;
-    r->nav.k_y_x100        = clamp_u16(p->k_y_x100, 0U, 1500U);
-    r->nav.ff_gain_x100    = clamp_u16(p->ff_gain_x100, 0U, 200U);
-    r->nav.vis_alpha_x100  = clamp_u16(p->vis_alpha_x100, 5U, 100U);
-    r->nav.v0_x100         = clamp_u16(p->v0_x100, 5U, 100U);
-    r->nav.ay_max_x100     = clamp_u16(p->ay_max_x100, 50U, 600U);
-    r->nav.heading_kp_x100 = p->heading_kp_x100;
-    r->nav.decel_x100        = clamp_u16(p->decel_x100, 50U, 1000U);
-    r->nav.accel_x100        = clamp_u16(p->accel_x100, 50U, 1000U);
-    r->nav.curve_slow_enable = p->curve_slow_enable ? 1U : 0U;
-    if (p->err_slow_pct == 0U) r->nav.err_slow_pct = 0U;
-    else if (p->err_slow_pct <= 45U) r->nav.err_slow_pct = 30U;
-    else if (p->err_slow_pct <= 80U) r->nav.err_slow_pct = 60U;
-    else r->nav.err_slow_pct = 100U;
-    r->nav.curve_min_v_x100  = clamp_u16(p->curve_min_v_x100 ? p->curve_min_v_x100 : 20U, 20U, 95U);
-    r->nav.pure_stanley_enable = p->pure_stanley_enable ? 1U : 0U;
+    r->yaw_enable_lap2 = enable ? 1U : 0U;
+    r->yaw_kp_lap2 = kp;
+    r->yaw_ki_lap2 = ki;
+    r->yaw_lap2_valid = 1U;
+}
+
+static void copy_ring_clamped(TrackRingParams *dst, const TrackRingParams *p)
+{
+    uint16_t rpm_hi;
+    if (p->rpm == 0U)
+    {
+        Track_RingDefaults(dst);
+        return;
+    }
+    rpm_hi = (uint16_t)fminf((float)TRACK_MAX_RPM, BOARD_RPM_LIMIT);
+    dst->rpm          = clamp_u16(p->rpm, (uint16_t)TRACK_MIN_RPM, rpm_hi);
+    dst->yaw_kp_x100  = p->yaw_kp_x100;
+    dst->yaw_ki_x100  = clamp_u16(p->yaw_ki_x100, 0U, 50000U);
+    dst->gyro_kd_x100 = clamp_u16(p->gyro_kd_x100, 0U, 10000U);
+    dst->k_psi_x100   = p->k_psi_x100;
+    dst->k_y_x100     = clamp_u16(p->k_y_x100, 0U, 1500U);
+    dst->reserved     = 0U;
+    dst->rpm_lap2     = (p->rpm_lap2 > 0U)
+                      ? clamp_u16(p->rpm_lap2, (uint16_t)TRACK_MIN_RPM, rpm_hi)
+                      : (uint16_t)TRACK_RING_LAP2_DEFAULT_RPM;
 }
 
 void Track_SetRingParams(TrackState *r, const TrackRingParams *p)
 {
-    uint16_t rpm_hi;
     if (!r || !p) return;
-    if (p->rpm == 0U)
-    {
-        Track_RingDefaults(&r->ring);
-        return;
-    }
-    rpm_hi = (uint16_t)fminf((float)TRACK_MAX_RPM, BOARD_RPM_LIMIT);
-    r->ring.rpm          = clamp_u16(p->rpm, (uint16_t)TRACK_MIN_RPM, rpm_hi);
-    r->ring.yaw_kp_x100  = p->yaw_kp_x100;
-    r->ring.yaw_ki_x100  = clamp_u16(p->yaw_ki_x100, 0U, 50000U);
-    r->ring.gyro_kd_x100 = clamp_u16(p->gyro_kd_x100, 0U, 10000U);
-    r->ring.k_psi_x100   = p->k_psi_x100;
-    r->ring.k_y_x100     = clamp_u16(p->k_y_x100, 0U, 1500U);
-    r->ring.reserved     = 0U;
-    r->ring.rpm_lap2     = (p->rpm_lap2 > 0U)
-                         ? clamp_u16(p->rpm_lap2, (uint16_t)TRACK_MIN_RPM, rpm_hi)
-                         : (uint16_t)TRACK_RING_LAP2_DEFAULT_RPM;
+    copy_ring_clamped(&r->ring, p);
     ensure_profile_init(r);
     r->profile.lap1_ring_rpm = r->ring.rpm;
     r->profile.lap2_ring_rpm = r->ring.rpm_lap2;
+}
+
+void Track_SetRingParamsLap2(TrackState *r, const TrackRingParams *p)
+{
+    if (!r || !p) return;
+    copy_ring_clamped(&r->ring_lap2, p);
+    r->ring_lap2_valid = 1U;
 }
 
 uint16_t Track_ClampLookaheadPx(uint16_t px, uint16_t max_px)
@@ -295,6 +391,27 @@ void Track_SetCurveParams(TrackState *r, const TrackCurveParams *p)
     Track_CurveDefaults(&r->curve);
     r->curve.curve_limit_milli = p->curve_limit_milli;
     r->curve.omega_limit_milli = p->omega_limit_milli;
+    r->curve_slot[TRACK_SLOT_LAP1_NORMAL] = r->curve;
+}
+
+void Track_SetCurveSlots(TrackState *r, const TrackCurveParams slots[TRACK_SLOT_COUNT])
+{
+    unsigned s;
+    if (!r || !slots) return;
+    for (s = 0U; s < TRACK_SLOT_COUNT; ++s)
+    {
+        Track_CurveDefaults(&r->curve_slot[s]);
+        if (slots[s].curve_limit_milli >= TRACK_CURVE_LIMIT_MIN_MILLI &&
+            slots[s].curve_limit_milli <= TRACK_CURVE_LIMIT_MAX_MILLI &&
+            slots[s].omega_limit_milli >= TRACK_OMEGA_LIMIT_MIN_MILLI &&
+            slots[s].omega_limit_milli <= TRACK_OMEGA_LIMIT_MAX_MILLI)
+        {
+            r->curve_slot[s].curve_limit_milli = slots[s].curve_limit_milli;
+            r->curve_slot[s].omega_limit_milli = slots[s].omega_limit_milli;
+        }
+    }
+    r->curve = r->curve_slot[TRACK_SLOT_LAP1_NORMAL];
+    r->curve_slots_valid = 1U;
 }
 
 float Track_ClampRpm(float target_rpm)
@@ -369,7 +486,7 @@ static float gyro_turn_pwm(TrackState *r, float ref_raw, float gyro,
     r->omega_ref = ref;
     r->omega_gyro = (gyro_ok && isfinite(gyro)) ? gyro : 0.0f;
 
-    if (!r->yaw_enable || !gyro_ok || !isfinite(gyro) || v < TRACK_YAW_MIN_SPEED_MPS)
+    if (!Track_ActiveYawEnable(r) || !gyro_ok || !isfinite(gyro) || v < TRACK_YAW_MIN_SPEED_MPS)
     {
         r->yaw_integral = 0.0f;
         r->gyro_deriv = 0.0f;
@@ -399,15 +516,17 @@ static float gyro_turn_pwm(TrackState *r, float ref_raw, float gyro,
     ensure_ring_init(r);
     if (r->ring_active)
     {
-        kp_pwm = ((float)r->ring.yaw_kp_x100 * 0.01f) * TRACK_GYRO_PWM_SCALE;
-        ki_pwm = ((float)r->ring.yaw_ki_x100 * 0.01f) * TRACK_GYRO_PWM_SCALE;
-        d_term = -((float)r->ring.gyro_kd_x100 * 0.01f) * r->gyro_deriv;
+        const TrackRingParams *rp = active_ring_params(r);
+        kp_pwm = ((float)rp->yaw_kp_x100 * 0.01f) * TRACK_GYRO_PWM_SCALE;
+        ki_pwm = ((float)rp->yaw_ki_x100 * 0.01f) * TRACK_GYRO_PWM_SCALE;
+        d_term = -((float)rp->gyro_kd_x100 * 0.01f) * r->gyro_deriv;
     }
     else
     {
-        kp_pwm = r->yaw_kp * TRACK_GYRO_PWM_SCALE;
-        ki_pwm = r->yaw_ki * TRACK_GYRO_PWM_SCALE;
-        d_term = -((float)r->nav.gyro_kd_x100 * 0.01f) * r->gyro_deriv;
+        const TrackNavParams *np = active_nav_params(r);
+        kp_pwm = active_yaw_kp(r) * TRACK_GYRO_PWM_SCALE;
+        ki_pwm = active_yaw_ki(r) * TRACK_GYRO_PWM_SCALE;
+        d_term = -((float)np->gyro_kd_x100 * 0.01f) * r->gyro_deriv;
     }
     p_term = kp_pwm * e;
     integ = limit(r->yaw_integral + ki_pwm * e * dt, TRACK_GYRO_I_LIMIT_PWM);
@@ -500,7 +619,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     ensure_nav_init(r);
     ensure_ring_init(r);
     ensure_profile_init(r);
-    pure_stanley = r->nav.pure_stanley_enable ? 1 : 0;
+    pure_stanley = active_nav_params(r)->pure_stanley_enable ? 1 : 0;
 
     /* 航向融合：陀螺短时更可信（85%），轮速差在丢陀螺时兜底（15%）。 */
     if (gyro_ok && isfinite(gyro)) dyaw = 0.85f * gyro * dt + 0.15f * dyaw;
@@ -641,7 +760,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                 }
                 else
                 {
-                    float vis_alpha = (float)r->nav.vis_alpha_x100 * 0.01f;
+                    float vis_alpha = (float)active_nav_params(r)->vis_alpha_x100 * 0.01f;
                     r->est_heading_rad += vis_alpha * (vis_hdg_now - r->est_heading_rad);
                     r->est_lateral_m += vis_alpha * (vis_lat_now - r->est_lateral_m);
                 }
@@ -709,7 +828,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                     }
                     else
                     {
-                        float vis_alpha = (float)r->nav.vis_alpha_x100 * 0.01f;
+                        float vis_alpha = (float)active_nav_params(r)->vis_alpha_x100 * 0.01f;
                         r->est_heading_rad += vis_alpha * (vis_hdg_now - r->est_heading_rad);
                         r->est_lateral_m += vis_alpha * (vis_lat_now - r->est_lateral_m);
                     }
@@ -788,7 +907,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                         const float lag_s = fminf(0.250f,
                             ((float)o->processing_age_ms +
                              (float)rx_age_ms +
-                             (float)r->nav.vision_lag_ms) * 0.001f);
+                             (float)active_nav_params(r)->vision_lag_ms) * 0.001f);
                         const float lag_m = fmaxf(0.0f, r->v_meas_mps) * lag_s;
                         const float obs_odom = r->distance - lag_m;
                         const float new_far_odom = obs_odom + o->distance_m;
@@ -1269,8 +1388,9 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             }
             else
             {
-                float max_up = ((float)r->nav.accel_x100 * 0.01f) * dt;
-                float max_down = fmaxf((float)r->nav.decel_x100 * 0.01f, TRACK_YELLOW_DECEL_MPS2) * dt;
+                const TrackNavParams *np_b = active_nav_params(r);
+                float max_up = ((float)np_b->accel_x100 * 0.01f) * dt;
+                float max_down = fmaxf((float)np_b->decel_x100 * 0.01f, TRACK_YELLOW_DECEL_MPS2) * dt;
                 if (bypass_v > r->speed_cmd + max_up) r->speed_cmd += max_up;
                 else if (bypass_v < r->speed_cmd - max_down) r->speed_cmd -= max_down;
                 else r->speed_cmd = bypass_v;
@@ -1377,15 +1497,17 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
          *   ω_ref = -(k_psi * max(v, 0.35) / 0.55) * tan(δ)
          * 直道小误差下 tan(δ)≈δ 避免画龙；急弯大误差下 tan(δ) 提供充足转向角速度。
          */
-        float min_v_cfg = (float)r->nav.curve_min_v_x100 * 0.01f;
+        const TrackNavParams *np = active_nav_params(r);
+        const TrackRingParams *rp = active_ring_params(r);
+        float min_v_cfg = (float)np->curve_min_v_x100 * 0.01f;
         float min_v = fminf(speed, min_v_cfg);
         float v_des = speed;
-        float accel_up = (float)r->nav.accel_x100 * 0.01f;
-        float decel_down = (float)r->nav.decel_x100 * 0.01f;
-        float err_scale = (float)r->nav.err_slow_pct * 0.01f;
-        float k_y = (float)(r->ring_active ? r->ring.k_y_x100 : r->nav.k_y_x100) * 0.01f;
-        float v0 = (float)r->nav.v0_x100 * 0.01f;
-        float k_psi = (float)(r->ring_active ? r->ring.k_psi_x100 : r->nav.k_psi_x100) * 0.01f;
+        float accel_up = (float)np->accel_x100 * 0.01f;
+        float decel_down = (float)np->decel_x100 * 0.01f;
+        float err_scale = (float)np->err_slow_pct * 0.01f;
+        float k_y = (float)(r->ring_active ? rp->k_y_x100 : np->k_y_x100) * 0.01f;
+        float v0 = (float)np->v0_x100 * 0.01f;
+        float k_psi = (float)(r->ring_active ? rp->k_psi_x100 : np->k_psi_x100) * 0.01f;
         float v_for_ctrl, v_scale, theta_lat, delta, omega_target = 0.0f;
 
 #if TRACK_ZEBRA_SLOW_ENABLE
@@ -1404,7 +1526,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         }
         decel_down = fmaxf(decel_down, sudoku_decel_floor(r));
 
-        if (r->nav.curve_slow_enable && err_scale > 0.0f && r->est_pose_valid)
+        if (np->curve_slow_enable && err_scale > 0.0f && r->est_pose_valid)
         {
             float err_denom = 1.0f
                             + err_scale * (TRACK_ERR_SLOW_PSI_GAIN * fabsf(r->est_heading_rad)
@@ -1454,9 +1576,11 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         return make_drive(r, speed, omega_target, gyro, gyro_ok, dt);
     }
 
-    if (r->nav.stanley_enable && r->est_pose_valid && r->track_curve_valid && !curve_lost &&
+    if (active_nav_params(r)->stanley_enable && r->est_pose_valid && r->track_curve_valid && !curve_lost &&
         (uint32_t)(now - r->last_pose_ms) < TRACK_CURVE_HOLD_ANCHOR_MS)
     {
+        const TrackNavParams *np = active_nav_params(r);
+        const TrackRingParams *rp = active_ring_params(r);
         float k_track = limit(r->curve_track, curve_limit_inv_m(r));
         float k_ff = k_track;
         /* 环内（ring_active）与已稳定入弯段（|k_track| >= 0.35）严格采用圆拟合真实轨道曲率 k_track，
@@ -1468,16 +1592,16 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             k_ff = limit(r->curve_cmd, curve_limit_inv_m(r));
         }
         float k_plan = fmaxf(fabsf(k_ff), fabsf(r->curve_cmd));
-        float min_v_cfg = (float)r->nav.curve_min_v_x100 * 0.01f;
+        float min_v_cfg = (float)np->curve_min_v_x100 * 0.01f;
         float min_v = fminf(speed, min_v_cfg);
         float v_des = speed;
-        float ay_max = (float)r->nav.ay_max_x100 * 0.01f;
-        float accel_up = (float)r->nav.accel_x100 * 0.01f;
-        float decel_down = (float)r->nav.decel_x100 * 0.01f;
-        float err_scale = (float)r->nav.err_slow_pct * 0.01f;
-        float k_y = (float)(r->ring_active ? r->ring.k_y_x100 : r->nav.k_y_x100) * 0.01f;
-        float ff_gain = (float)r->nav.ff_gain_x100 * 0.01f;
-        float k_psi = (float)(r->ring_active ? r->ring.k_psi_x100 : r->nav.k_psi_x100) * 0.01f;
+        float ay_max = (float)np->ay_max_x100 * 0.01f;
+        float accel_up = (float)np->accel_x100 * 0.01f;
+        float decel_down = (float)np->decel_x100 * 0.01f;
+        float err_scale = (float)np->err_slow_pct * 0.01f;
+        float k_y = (float)(r->ring_active ? rp->k_y_x100 : np->k_y_x100) * 0.01f;
+        float ff_gain = (float)np->ff_gain_x100 * 0.01f;
+        float k_psi = (float)(r->ring_active ? rp->k_psi_x100 : np->k_psi_x100) * 0.01f;
         float v_for_ctrl, denom, cos_psi, omega_ff, lqr_k1, lqr_k2, lat_clamped, psi_clamped, omega_target;
 
 #if TRACK_ZEBRA_SLOW_ENABLE
@@ -1496,7 +1620,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         }
         decel_down = fmaxf(decel_down, sudoku_decel_floor(r));
 
-        if (r->nav.curve_slow_enable)
+        if (np->curve_slow_enable)
         {
             if (k_plan > 0.3f)
             {
@@ -1548,12 +1672,13 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         return make_drive(r, speed, omega_target, gyro, gyro_ok, dt);
     }
     {
+        const TrackNavParams *np = active_nav_params(r);
         float abs_k = fabsf(r->curve_cmd);
         float v_des = speed;
-        float min_v_cfg = (float)r->nav.curve_min_v_x100 * 0.01f;
-        float err_scale = (float)r->nav.err_slow_pct * 0.01f;
-        float accel_up = (float)r->nav.accel_x100 * 0.01f;
-        float decel_down = (float)r->nav.decel_x100 * 0.01f;
+        float min_v_cfg = (float)np->curve_min_v_x100 * 0.01f;
+        float err_scale = (float)np->err_slow_pct * 0.01f;
+        float accel_up = (float)np->accel_x100 * 0.01f;
+        float decel_down = (float)np->decel_x100 * 0.01f;
         float omega_v;
         float omega_target;
 
@@ -1573,7 +1698,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         }
         decel_down = fmaxf(decel_down, sudoku_decel_floor(r));
 
-        if (r->nav.curve_slow_enable && err_scale > 0.0f && abs_k > TRACK_CURVE_SLOW_START_INV_M)
+        if (np->curve_slow_enable && err_scale > 0.0f && abs_k > TRACK_CURVE_SLOW_START_INV_M)
         {
             float scale = 1.0f / (1.0f + (err_scale * TRACK_CURVE_SLOW_GAIN) * (abs_k - TRACK_CURVE_SLOW_START_INV_M));
             float curved_v = base_v * scale;
@@ -1600,7 +1725,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
              * 按实测线速度计算 ω = v_meas * κ，防止 κ_real = (v_cmd / v_meas) * κ 被放大内切。 */
             float v_eff = (r->distance >= 0.15f && r->v_meas_mps > 0.15f && r->v_meas_mps < speed)
                         ? r->v_meas_mps : speed;
-            omega_v = r->nav.curve_slow_enable
+            omega_v = np->curve_slow_enable
                     ? (TRACK_CURVE_OMEGA_KEEP_RATIO * base_v + (1.0f - TRACK_CURVE_OMEGA_KEEP_RATIO) * v_eff)
                     : v_eff;
         }
@@ -1612,14 +1737,14 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         {
             r->anchor_valid = 0U;
         }
-        else if (r->anchor_valid && r->yaw_enable && gyro_ok &&
+        else if (r->anchor_valid && Track_ActiveYawEnable(r) && gyro_ok &&
                  isfinite(gyro) && speed >= TRACK_YAW_MIN_SPEED_MPS)
         {
             float k_eff = (speed > 0.05f) ? (omega_v / speed) * r->curve_cmd : r->curve_cmd;
             float ds_since = fmaxf(0.0f, r->distance - r->anchor_dist);
             float ideal_dyaw = k_eff * ds_since;
             float actual_dyaw = r->yaw - r->anchor_yaw;
-            float heading_kp = (float)r->nav.heading_kp_x100 * 0.01f;
+            float heading_kp = (float)np->heading_kp_x100 * 0.01f;
             r->heading_err = limit(ideal_dyaw - actual_dyaw, TRACK_HEADING_ERR_LIMIT_RAD);
             omega_target += heading_kp * r->heading_err;
         }

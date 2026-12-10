@@ -190,6 +190,7 @@ typedef struct
 void Car_Init(Car_Core *c);
 int Car_StartRace(Car_Core *c);
 uint8_t Car_SetPid(Car_Core *c, unsigned wheel, float kp, float ki, float kd);
+void Car_ApplySpeedPidLive(Car_Core *c, float kp, float ki, float kd);
 uint8_t Car_SetYaw(Car_Core *c, uint8_t enable, float kp, float ki);
 void Car_SetYawStream(Car_Core *c, uint8_t on);
 uint8_t Car_SetBench(Car_Core *c, uint8_t enable, uint16_t speed_rpm, int16_t curvature_milli);

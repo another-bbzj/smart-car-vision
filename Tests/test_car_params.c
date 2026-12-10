@@ -5,26 +5,26 @@
 #include <stdio.h>
 #include <string.h>
 
-/* 一条记录固定写 16 个字，最后写 commit；预算恰好等于字数时整条记录有效。 */
-#define RECORD_WORDS 16
+/* 一条 v7 记录固定写 32 个字（128 字节双块），最后写 commit；预算恰好等于字数时整条记录有效。 */
+#define RECORD_WORDS 32
 
-/* Two tiny NOR sectors force rollover quickly. Bits can only change 1 -> 0. */
+/* Two tiny NOR sectors (256 B each = 2 x 128 B v7 records) force rollover quickly. Bits can only change 1 -> 0. */
 typedef struct {
-    uint32_t mem[2][32];
+    uint32_t mem[2][64];
     int budget, writes, erases, read_fail, erase_fail;
 } Flash;
 static int rd(void *ctx, unsigned bank, uint32_t off, uint32_t w[16]) {
-    Flash *f=ctx; assert(bank<2 && off+64<=128 && off%64==0);
+    Flash *f=ctx; assert(bank<2 && off+64<=256 && off%64==0);
     if(f->read_fail) return 0;
     memcpy(w,&f->mem[bank][off/4],64); return 1;
 }
 static int erase(void *ctx, unsigned bank) {
     Flash *f=ctx; assert(bank<2); ++f->erases;
     if(f->erase_fail) { memset(&f->mem[bank][0],0xff,8U*sizeof(f->mem[bank][0])); return 0; }
-    memset(f->mem[bank],0xff,128); return 1;
+    memset(f->mem[bank],0xff,256); return 1;
 }
 static int prog(void *ctx,unsigned bank,uint32_t off,uint32_t w) {
-    Flash *f=ctx; uint32_t *p; assert(bank<2 && off<128 && off%4==0);
+    Flash *f=ctx; uint32_t *p; assert(bank<2 && off<256 && off%4==0);
     p=&f->mem[bank][off/4]; assert((*p&w)==w);
     if(f->budget==0) { *p &= w|0x55555555U; return 0; }
     if(f->budget>0) --f->budget;
@@ -42,14 +42,17 @@ static uint32_t record_crc(const uint32_t *w) {
 }
 int main(void) {
     Flash f, baseline;
-    CarParamsIO io={&f,128,rd,erase,prog};
-    CarParams a={{{1.25f,0.12f,0.03f},{2.5f,0.23f,0.04f}},
-                 {80U,40U,20U,500U,1500U,30000U,TRACK_CURVE_LIMIT_MILLI,TRACK_YAW_COMMAND_LIMIT_MILLI},
-                 1U, 1U, TRACK_YAW_KP, TRACK_YAW_KI, {0}, {0}}, b, got;
+    CarParamsIO io={&f,256,rd,erase,prog};
+    CarParams a, b, got;
     Car_Core car;
     int writes, erases, cut;
-    Track_NavDefaults(&a.nav);
-    Track_LapDefaults(&a.lap);
+    CarParams_InitDefaults(&a);
+    a.gain[0][0]=1.25f; a.gain[0][1]=0.12f; a.gain[0][2]=0.03f;
+    a.gain[1][0]=2.5f;  a.gain[1][1]=0.23f; a.gain[1][2]=0.04f;
+    a.speed_pid[0][0]=1.25f; a.speed_pid[0][1]=0.12f; a.speed_pid[0][2]=0.03f;
+    a.speed_pid[1][0]=1.25f; a.speed_pid[1][1]=0.12f; a.speed_pid[1][2]=0.03f;
+    a.speed_pid[2][0]=1.25f; a.speed_pid[2][1]=0.12f; a.speed_pid[2][2]=0.03f;
+    a.speed_pid[3][0]=1.25f; a.speed_pid[3][1]=0.12f; a.speed_pid[3][2]=0.03f;
     b=a; got=a;
     reset(&f);
     assert(CarParams_Load(&io,&got)==0 && CarParams_Equal(&got,&a));
@@ -79,7 +82,7 @@ int main(void) {
     }
     f=baseline;
     assert(CarParams_Save(&io,&b)==PARAMS_SAVED);
-    f.mem[0][16+4] ^= 1U; /* Bad CRC: recover preceding complete record. */
+    f.mem[0][32+4] ^= 1U; /* Bad CRC on 2nd v7 record: recover preceding complete record. */
     assert(CarParams_Load(&io,&got)==1 && CarParams_Equal(&got,&a));
     reset(&f);
     for(cut=0;cut<4;cut++) { a.gain[0][0]=(float)cut; assert(CarParams_Save(&io,&a)==PARAMS_SAVED); }
@@ -147,14 +150,53 @@ int main(void) {
         bad=a; bad.lap.lap1_lookahead_px=TRACK_LOOKAHEAD_MAX_PX + 1U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
         bad=a; bad.lap.sudoku_rpm=10U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
     }
-    /* 去限幅后的宽范围预瞄（1..500 px）与无上限速度环/角度环/角速度环 Kp 必须完整往返 Flash v6。 */
+    /* 去限幅后的宽范围预瞄（1..500 px）、无上限速度环/角度环/角速度环 Kp 以及
+     * v7 全四态独立速度环/转向限幅、一二圈独立常态 PID/导航、一二圈独立环岛 PID 完整往返。 */
     {
         CarParams wide=a;
         wide.gain[0][0]=1200.5f;
         wide.gain[1][0]=1200.5f;
+        wide.speed_pid[0][0]=1200.5f; wide.speed_pid[0][1]=0.95f; wide.speed_pid[0][2]=0.05f;
+        wide.speed_pid[1][0]=320.25f; wide.speed_pid[1][1]=1.40f; wide.speed_pid[1][2]=0.15f;
+        wide.speed_pid[2][0]=450.5f;  wide.speed_pid[2][1]=1.10f; wide.speed_pid[2][2]=0.20f;
+        wide.speed_pid[3][0]=88.75f;  wide.speed_pid[3][1]=2.35f; wide.speed_pid[3][2]=0.30f;
+        wide.curve.curve_limit_milli=12500U; wide.curve.omega_limit_milli=6500U;
+        wide.curve_slot[0]=wide.curve;
+        wide.curve_slot[1].curve_limit_milli=15500U; wide.curve_slot[1].omega_limit_milli=8200U;
+        wide.curve_slot[2].curve_limit_milli=11000U; wide.curve_slot[2].omega_limit_milli=7400U;
+        wide.curve_slot[3].curve_limit_milli=19000U; wide.curve_slot[3].omega_limit_milli=9800U;
         wide.yaw_kp=185.25f;
+        wide.yaw_enable_lap2=0U;
+        wide.yaw_kp_lap2=275.50f;
+        wide.yaw_ki_lap2=6.75f;
         wide.nav.k_psi_x100=12000U;      /* 120.00 */
         wide.nav.heading_kp_x100=8500U;  /* 85.00 */
+        wide.nav_lap2.stanley_enable=1U;
+        wide.nav_lap2.vision_lag_ms=18U;
+        wide.nav_lap2.gyro_kd_x100=3100U;
+        wide.nav_lap2.k_psi_x100=9400U;
+        wide.nav_lap2.heading_kp_x100=6200U;
+        wide.nav_lap2.k_y_x100=420U;
+        wide.nav_lap2.ff_gain_x100=115U;
+        wide.nav_lap2.vis_alpha_x100=55U;
+        wide.nav_lap2.v0_x100=20U;
+        wide.nav_lap2.ay_max_x100=240U;
+        wide.nav_lap2.decel_x100=620U;
+        wide.nav_lap2.accel_x100=210U;
+        wide.nav_lap2.curve_slow_enable=1U;
+        wide.nav_lap2.curve_min_v_x100=55U;
+        wide.nav_lap2.err_slow_pct=60U;
+        wide.nav_lap2.pure_stanley_enable=0U;
+        wide.ring_lap[0].yaw_kp_x100=4125U;   /* 41.25 */
+        wide.ring_lap[0].yaw_ki_x100=135U;    /* 1.35 */
+        wide.ring_lap[0].gyro_kd_x100=1850U;  /* 18.50 */
+        wide.ring_lap[0].k_psi_x100=6850U;    /* 68.50 */
+        wide.ring_lap[0].k_y_x100=410U;       /* 4.10 */
+        wide.ring_lap[1].yaw_kp_x100=52000U;  /* 520.00 (uncapped) */
+        wide.ring_lap[1].yaw_ki_x100=285U;    /* 2.85 */
+        wide.ring_lap[1].gyro_kd_x100=2900U;  /* 29.00 */
+        wide.ring_lap[1].k_psi_x100=14500U;   /* 145.00 */
+        wide.ring_lap[1].k_y_x100=720U;       /* 7.20 */
         wide.lap.lap1_lookahead_px=320U;
         wide.lap.lap1_ring_lookahead_px=20U;
         wide.lap.lap2_lookahead_px=450U;
@@ -166,8 +208,22 @@ int main(void) {
         assert(CarParams_Load(&io,&got)==1 && CarParams_Equal(&got,&wide));
         assert(got.lap.yellow_rpm==145U);
         assert(fabsf(got.gain[0][0]-1200.5f)<0.15f && fabsf(got.gain[1][0]-1200.5f)<0.15f);
+        assert(fabsf(got.speed_pid[1][0]-320.25f)<0.02f && fabsf(got.speed_pid[1][1]-1.40f)<0.01f && fabsf(got.speed_pid[1][2]-0.15f)<0.01f);
+        assert(fabsf(got.speed_pid[2][0]-450.5f)<0.15f && fabsf(got.speed_pid[2][1]-1.10f)<0.01f && fabsf(got.speed_pid[2][2]-0.20f)<0.01f);
+        assert(fabsf(got.speed_pid[3][0]-88.75f)<0.02f && fabsf(got.speed_pid[3][1]-2.35f)<0.01f && fabsf(got.speed_pid[3][2]-0.30f)<0.01f);
+        assert(got.curve_slot[1].curve_limit_milli==15500U && got.curve_slot[1].omega_limit_milli==8200U);
+        assert(got.curve_slot[2].curve_limit_milli==11000U && got.curve_slot[2].omega_limit_milli==7400U);
+        assert(got.curve_slot[3].curve_limit_milli==19000U && got.curve_slot[3].omega_limit_milli==9800U);
         assert(fabsf(got.yaw_kp-185.25f)<0.02f);
+        assert(got.yaw_enable_lap2==0U && fabsf(got.yaw_kp_lap2-275.50f)<0.02f && fabsf(got.yaw_ki_lap2-6.75f)<0.01f);
         assert(got.nav.k_psi_x100==12000U && got.nav.heading_kp_x100==8500U);
+        assert(memcmp(&got.nav_lap2,&wide.nav_lap2,sizeof wide.nav_lap2)==0);
+        assert(got.ring_lap[0].yaw_kp_x100==4125U && got.ring_lap[0].yaw_ki_x100==135U &&
+               got.ring_lap[0].gyro_kd_x100==1850U && got.ring_lap[0].k_psi_x100==6850U &&
+               got.ring_lap[0].k_y_x100==410U);
+        assert(got.ring_lap[1].yaw_kp_x100==52000U && got.ring_lap[1].yaw_ki_x100==285U &&
+               got.ring_lap[1].gyro_kd_x100==2900U && got.ring_lap[1].k_psi_x100==14500U &&
+               got.ring_lap[1].k_y_x100==720U);
         assert(memcmp(&got.lap,&wide.lap,sizeof wide.lap)==0);
         Car_Init(&car);
         assert(CarParams_Apply(&car,&got));
@@ -177,6 +233,36 @@ int main(void) {
     a.yaw_kp=TRACK_YAW_KP; a.yaw_ki=TRACK_YAW_KI;
     Track_NavDefaults(&a.nav);
     Track_LapDefaults(&a.lap);
+
+    /* v6 旧记录（64 字节单块，count=10 + yellow_rpm）仍可无损加载，二圈与四态无缝继承，再次保存自动升迁至 v7 128 字节。 */
+    {
+        uint32_t r[16]; unsigned i;
+        memset(r, 0xff, sizeof r);
+        r[0] = 0x50494431U; r[1] = 6U; r[2] = 96U;
+        r[3] = 10U | (((uint32_t)((150U - TRACK_MIN_RPM) / 5U) + 1U) << 8);
+        r[4] = 1500U | (120U << 16);   /* L: Kp=15.00, Ki=1.20 */
+        r[5] = 25U   | (1500U << 16);  /* L Kd=0.25, R Kp=15.00 */
+        r[6] = 120U  | (25U << 16);    /* R Ki=1.20, Kd=0.25 */
+        r[7] = ((300U - TRACK_MIN_RPM) / 5U) | (150U << 8) | (((220U - TRACK_MIN_RPM) / 5U) << 17) | ((90U & 0x7FU) << 25);
+        r[8] = ((260U - TRACK_MIN_RPM) / 5U) | (120U << 8) | (((190U - TRACK_MIN_RPM) / 5U) << 17) | ((80U & 0x7FU) << 25);
+        r[9] = ((100U - TRACK_MIN_RPM) / 5U) | (100U << 8) | (9U << 21) | (20U << 26); /* vis_alpha=45, ff_gain=100 */
+        r[10] = 1400U | (350U << 16);  /* yaw_kp=14.00, yaw_ki=3.50 */
+        r[11] = 40U | (55U << 11) | (15U << 22) | (1U << 30) | (1U << 31); /* Kpsi=4.00, hdg=5.50, Kd=15.00, yaw_en=1, stanley=1 */
+        r[12] = 20U | (5U << 7) | (18U << 12) | (28U << 18) | (5U << 27);  /* lag=20, v0=0.25, ay=1.80, Ky=2.80, min_v=0.45 */
+        r[13] = 140U | (75U << 8) | (45U << 16) | (20U << 23);             /* kappa=14.0, omega=7.5, decel=4.5, accel=2.0 */
+        r[14] = record_crc(r); r[15] = 0x434F4D54U;
+        reset(&f);
+        for (i = 0U; i < 16U; ++i) f.mem[0][i] = r[i];
+        assert(CarParams_Load(&io, &got) == 1);
+        assert(got.lap.yellow_rpm == 150U && got.lap.lap1_ring_rpm == 220U && got.lap.lap2_ring_rpm == 190U);
+        assert(fabsf(got.gain[0][0] - 15.0f) < 0.01f && fabsf(got.speed_pid[2][0] - 15.0f) < 0.01f);
+        assert(fabsf(got.yaw_kp - 14.0f) < 0.01f && fabsf(got.yaw_kp_lap2 - 14.0f) < 0.01f);
+        assert(got.curve_slot[3].curve_limit_milli == 14000U && got.curve_slot[3].omega_limit_milli == 7500U);
+        /* 在保留 64 字节旧 v6 记录之后追加保存 v7 128 字节记录（off=64..191），序号递增至 97。 */
+        got.ring_lap[1].yaw_kp_x100 = 3300U;
+        assert(CarParams_Save(&io, &got) == PARAMS_SAVED);
+        assert(CarParams_Load(&io, &b) == 1 && b.ring_lap[1].yaw_kp_x100 == 3300U && CarParams_Equal(&b, &got));
+    }
 
     /* v3 记录（count=10）仍可加载：旧开关/限幅生效，新增角速度与导航字段回退默认。 */
     {
