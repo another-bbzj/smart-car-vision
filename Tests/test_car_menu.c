@@ -1177,6 +1177,23 @@ int main(void)
     assert(strstr(rows[4],"自动发车"));
     Menu_DrawRow(&view,7,board,0);
     assert(strstr(rows[7],"取消发车"));
+
+    /* 黄障轮速调节验证（发车控制页 -> 黄障轮速）。 */
+    Menu_Init(&menu);
+    car.state = CAR_STOP;
+    menu.depth = 1;
+    menu.group = MENU_LAUNCH_CTRL;
+    menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_YELLOW_RPM;
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 2 &&
+           menu.candidate == TRACK_YELLOW_DEFAULT_RPM);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.candidate == TRACK_YELLOW_DEFAULT_RPM - TRACK_RPM_STEP_FINE);
+    press(&menu,&car,KEY_OK,START_READY);
+    {
+        TrackLapProfile lp;
+        Menu_GetLapProfile(&menu, &lp);
+        assert(lp.yellow_rpm == TRACK_YELLOW_DEFAULT_RPM - TRACK_RPM_STEP_FINE);
+    }
     puts("PASS three-level menu, launch gates, PID transaction, cancellation and rendering");
     return 0;
 }
