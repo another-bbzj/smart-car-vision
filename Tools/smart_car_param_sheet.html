@@ -1,0 +1,1676 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>智能车 Flash v7 全参数调参记录表</title>
+<style>
+  :root {
+    --bg: #F4F7FA;
+    --surface: #FFFFFF;
+    --surface-sub: #F8FAFC;
+    --ink: #132030;
+    --ink-2: #4A5D73;
+    --ink-3: #7A8DA3;
+    --line: #D8E1EB;
+    --line-strong: #B6C6D8;
+
+    --c-l1n: #1B5E9E;
+    --c-l1n-bg: #EEF5FC;
+    --c-l1r: #117A65;
+    --c-l1r-bg: #EAF8F4;
+    --c-l2n: #4A44A6;
+    --c-l2n-bg: #F1F0FC;
+    --c-l2r: #B45309;
+    --c-l2r-bg: #FEF5E8;
+    --c-sp: #6D3B8E;
+    --c-sp-bg: #F7F1FA;
+
+    --dirty-bg: #FFFBEB;
+    --dirty-bd: #D97706;
+    --ok: #15803D;
+    --ok-bg: #EDFDF3;
+    --warn: #B45309;
+    --warn-bg: #FEF3C7;
+    --bad: #B91C1C;
+    --bad-bg: #FEE2E2;
+
+    --sans: "PingFang SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
+    --mono: "Cascadia Mono", "JetBrains Mono", "Consolas", ui-monospace, monospace;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 13px; line-height: 1.45; }
+
+  /* 顶部工具栏 */
+  .topbar {
+    position: sticky; top: 0; z-index: 40;
+    background: var(--ink); color: #F8FAFC;
+    border-bottom: 2px solid #263A52;
+    padding: 10px 16px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; margin-right: auto; }
+  .brand h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: 0.2px; }
+  .brand .ver {
+    font-family: var(--mono); font-size: 11px; color: #93C5FD;
+    background: rgba(147,197,253,0.14); border: 1px solid rgba(147,197,253,0.3);
+    padding: 2px 7px; border-radius: 3px;
+  }
+  .tabs { display: flex; background: #1E3148; border-radius: 5px; padding: 2px; gap: 2px; }
+  .tab-btn {
+    border: 0; background: transparent; color: #CBD5E1; cursor: pointer;
+    padding: 6px 12px; border-radius: 4px; font-family: var(--sans); font-size: 12.5px; font-weight: 600;
+  }
+  .tab-btn:hover { color: #FFFFFF; }
+  .tab-btn.active { background: #FFFFFF; color: var(--ink); }
+
+  .actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .btn {
+    border: 1px solid #3A5270; background: #1E3148; color: #F1F5F9;
+    padding: 6px 10px; border-radius: 4px; cursor: pointer;
+    font-family: var(--sans); font-size: 12px; font-weight: 600;
+    transition: background-color 0.12s ease;
+  }
+  .btn:hover { background: #2B4566; }
+  .btn-primary { background: #2563EB; border-color: #3B82F6; color: #FFFFFF; }
+  .btn-primary:hover { background: #1D4ED8; }
+  .btn-light {
+    border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink);
+    padding: 5px 10px; border-radius: 4px; cursor: pointer;
+    font-family: var(--sans); font-size: 12px; font-weight: 600;
+  }
+  .btn-light:hover { background: #EEF3F8; }
+  .btn-danger { border-color: #FCA5A5; background: #FFF5F5; color: var(--bad); }
+  .btn-danger:hover { background: var(--bad-bg); }
+  .btn-sm { padding: 3px 8px; font-size: 11.5px; }
+
+  /* 主布局 */
+  .shell {
+    display: grid; grid-template-columns: 272px minmax(0, 1fr);
+    min-height: calc(100vh - 52px);
+  }
+  .sidebar {
+    background: var(--surface); border-right: 1px solid var(--line);
+    padding: 14px 12px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .sidebar-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .sidebar-head h2 { margin: 0; font-size: 13.5px; font-weight: 700; color: var(--ink); }
+  .search-input {
+    width: 100%; padding: 6px 9px; border: 1px solid var(--line-strong);
+    border-radius: 4px; font-family: var(--sans); font-size: 12.5px; color: var(--ink);
+    background: var(--surface-sub);
+  }
+  .search-input:focus { outline: 2px solid #2563EB; outline-offset: -1px; background: #FFFFFF; }
+  .profile-list { display: flex; flex-direction: column; gap: 6px; overflow-y: auto; flex: 1; }
+  .profile-item {
+    border: 1px solid var(--line); border-radius: 5px; padding: 9px 10px;
+    background: var(--surface); cursor: pointer; text-align: left; width: 100%;
+    font-family: var(--sans); color: var(--ink);
+  }
+  .profile-item:hover { border-color: #94A8BF; background: #FAFCFF; }
+  .profile-item.active {
+    border-color: var(--c-l1n); background: var(--c-l1n-bg);
+    box-shadow: inset 3px 0 0 var(--c-l1n);
+  }
+  .pi-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }
+  .pi-name { font-weight: 700; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge {
+    display: inline-block; padding: 1px 6px; border-radius: 3px; font-size: 11px; font-weight: 600; flex-shrink: 0;
+  }
+  .b-pass { background: var(--ok-bg); color: var(--ok); }
+  .b-test { background: var(--warn-bg); color: var(--warn); }
+  .b-fail { background: var(--bad-bg); color: var(--bad); }
+  .b-ref  { background: #E2E8F0; color: #334155; }
+  .pi-meta {
+    font-family: var(--mono); font-size: 11px; color: var(--ink-2);
+    display: flex; flex-wrap: wrap; gap: 6px; font-variant-numeric: tabular-nums;
+  }
+  .pi-note { font-size: 11.5px; color: var(--ink-3); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .sidebar-foot {
+    border-top: 1px solid var(--line); padding-top: 10px;
+    font-size: 11.5px; color: var(--ink-2); display: flex; flex-direction: column; gap: 6px;
+  }
+  .save-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); margin-right: 5px; }
+
+  /* 主工作区 */
+  .main { padding: 16px 18px 40px; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+  .panel {
+    background: var(--surface); border: 1px solid var(--line); border-radius: 6px;
+    overflow: hidden;
+  }
+  .panel-head {
+    padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--surface-sub);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .panel-title { font-size: 13.5px; font-weight: 700; color: var(--ink); margin: 0; }
+
+  /* 方案元信息网格 */
+  .meta-grid {
+    padding: 12px 14px;
+    display: grid; grid-template-columns: 2fr 1fr 1fr 1fr 1fr 1fr; gap: 10px;
+  }
+  .field { display: flex; flex-direction: column; gap: 3px; }
+  .field label { font-size: 11.5px; font-weight: 600; color: var(--ink-2); }
+  .field input, .field select, .field textarea {
+    border: 1px solid var(--line-strong); border-radius: 4px; padding: 6px 8px;
+    font-family: var(--sans); font-size: 12.5px; color: var(--ink); background: #FFFFFF;
+  }
+  .field input.num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .field input:focus, .field select:focus, .field textarea:focus {
+    outline: 2px solid #2563EB; outline-offset: -1px;
+  }
+  .meta-note { grid-column: 1 / -1; }
+  .meta-note textarea { width: 100%; min-height: 44px; resize: vertical; }
+
+  /* 速览条：6 档速度即时换算 m/s */
+  .speed-strip {
+    display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
+    border-top: 1px solid var(--line); background: #FCFDFE;
+  }
+  .speed-cell {
+    padding: 8px 12px; border-right: 1px solid var(--line);
+    display: flex; flex-direction: column; gap: 2px;
+  }
+  .speed-cell:last-child { border-right: 0; }
+  .speed-cell .sc-lbl { font-size: 11px; font-weight: 700; }
+  .speed-cell .sc-val { font-family: var(--mono); font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .speed-cell .sc-sub { font-family: var(--mono); font-size: 11px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+
+  /* 表格过滤栏 */
+  .filter-bar {
+    padding: 8px 14px; border-bottom: 1px solid var(--line); background: #FFFFFF;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .filter-left { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .chip-group { display: flex; flex-wrap: wrap; gap: 4px; }
+  .chip {
+    border: 1px solid var(--line-strong); background: #FFFFFF; color: var(--ink-2);
+    padding: 3px 9px; border-radius: 999px; cursor: pointer; font-size: 12px; font-weight: 600;
+  }
+  .chip.active { background: var(--ink); border-color: var(--ink); color: #FFFFFF; }
+  .chk-label { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--ink-2); cursor: pointer; user-select: none; }
+  .copy-helpers { display: flex; flex-wrap: wrap; gap: 6px; }
+
+  /* 参数矩阵主表 */
+  .table-wrap { overflow-x: auto; }
+  table.matrix { width: 100%; border-collapse: collapse; table-layout: fixed; min-width: 920px; }
+  table.matrix th, table.matrix td {
+    border-bottom: 1px solid var(--line); border-right: 1px solid var(--line);
+    padding: 6px 8px; vertical-align: middle;
+  }
+  table.matrix th:last-child, table.matrix td:last-child { border-right: 0; }
+  table.matrix thead th {
+    position: sticky; top: 0; z-index: 10;
+    font-size: 12px; font-weight: 700; text-align: left; padding: 9px 8px;
+    border-bottom: 2px solid var(--line-strong);
+  }
+  th.col-param { width: 28%; background: #F1F5F9; color: var(--ink); }
+  th.col-l1n   { width: 18%; background: var(--c-l1n-bg); color: var(--c-l1n); }
+  th.col-l1r   { width: 18%; background: var(--c-l1r-bg); color: var(--c-l1r); }
+  th.col-l2n   { width: 18%; background: var(--c-l2n-bg); color: var(--c-l2n); }
+  th.col-l2r   { width: 18%; background: var(--c-l2r-bg); color: var(--c-l2r); }
+  th .th-sub { display: block; font-weight: 500; font-size: 11px; opacity: 0.85; font-family: var(--mono); margin-top: 1px; }
+
+  tr.sec-row td {
+    background: #EDF2F7; color: var(--ink); font-weight: 700; font-size: 12.5px;
+    padding: 7px 10px; border-top: 1px solid var(--line-strong);
+  }
+  tr.sec-row .sec-desc { font-weight: 400; color: var(--ink-2); font-size: 11.5px; margin-left: 8px; }
+
+  .p-name { font-weight: 700; font-size: 12.5px; color: var(--ink); display: flex; align-items: center; gap: 6px; }
+  .p-unit { font-family: var(--mono); font-size: 11px; color: var(--ink-2); font-weight: 500; }
+  .p-meta { font-size: 11px; color: var(--ink-3); margin-top: 2px; display: flex; flex-wrap: wrap; gap: 6px; }
+  .p-lcd  { color: #3B526B; }
+  .p-def  { font-family: var(--mono); }
+
+  td.cell-na {
+    background: #F8FAFC; color: #B0BEC5; text-align: center; font-family: var(--mono); font-size: 12px;
+  }
+  td.cell-edit { background: #FFFFFF; }
+  td.cell-edit.is-changed {
+    background: var(--dirty-bg);
+    box-shadow: inset 3px 0 0 var(--dirty-bd);
+  }
+  .in-wrap { display: flex; align-items: center; gap: 5px; }
+  .p-input, .p-select {
+    width: 100%; padding: 5px 7px; border: 1px solid #C7D4E2; border-radius: 4px;
+    font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--ink);
+    background: #FFFFFF; font-variant-numeric: tabular-nums;
+  }
+  .p-input:focus, .p-select:focus { outline: 2px solid #2563EB; outline-offset: -1px; border-color: #2563EB; }
+  .p-input.invalid { border-color: var(--bad); background: var(--bad-bg); }
+  .in-hint { font-family: var(--mono); font-size: 10.5px; color: var(--ink-3); margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+  /* 特殊区域行（数独与黄障） */
+  .special-grid {
+    padding: 12px 14px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px;
+  }
+  .sp-card {
+    border: 1px solid var(--line); border-radius: 5px; padding: 10px 12px; background: #FFFFFF;
+  }
+  .sp-card.is-changed { background: var(--dirty-bg); border-color: var(--dirty-bd); }
+  .sp-card .sp-title { font-weight: 700; font-size: 12.5px; color: var(--c-sp); margin-bottom: 4px; }
+  .sp-card .sp-path { font-size: 11px; color: var(--ink-3); margin-bottom: 6px; }
+
+  /* 对比视图与总览表 */
+  .cmp-bar {
+    padding: 12px 14px; border-bottom: 1px solid var(--line); background: var(--surface-sub);
+    display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+  }
+  .cmp-bar select {
+    padding: 6px 10px; border: 1px solid var(--line-strong); border-radius: 4px;
+    font-family: var(--sans); font-size: 13px; font-weight: 600; background: #FFFFFF;
+  }
+  table.std-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  table.std-table th, table.std-table td {
+    border-bottom: 1px solid var(--line); border-right: 1px solid var(--line);
+    padding: 7px 9px; text-align: left;
+  }
+  table.std-table th:last-child, table.std-table td:last-child { border-right: 0; }
+  table.std-table thead th { background: #F1F5F9; font-weight: 700; white-space: nowrap; }
+  table.std-table td.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .delta-pos { color: #0F766E; font-weight: 700; }
+  .delta-neg { color: #B91C1C; font-weight: 700; }
+  .delta-chg { color: #B45309; font-weight: 700; }
+  tr.row-hl td { background: #FFFBEB; }
+
+  .toast {
+    position: fixed; right: 18px; bottom: 18px; z-index: 99;
+    background: var(--ink); color: #FFFFFF; padding: 9px 14px; border-radius: 5px;
+    font-size: 12.5px; font-weight: 600; box-shadow: 0 6px 20px rgba(19,32,48,0.22);
+    opacity: 0; pointer-events: none; transform: translateY(8px);
+    transition: opacity 0.16s ease, transform 0.16s ease;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  .hidden { display: none !important; }
+
+  @media (max-width: 1024px) {
+    .shell { grid-template-columns: 1fr; }
+    .sidebar { border-right: 0; border-bottom: 1px solid var(--line); }
+    .meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .speed-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .special-grid { grid-template-columns: 1fr; }
+  }
+
+  /* A4 打印样式 */
+  @media print {
+    body { background: #FFFFFF; font-size: 11px; }
+    .topbar, .sidebar, .filter-bar, .copy-helpers, .no-print, .toast { display: none !important; }
+    .shell { display: block; }
+    .main { padding: 0; }
+    .panel { border: 1px solid #999; border-radius: 0; box-shadow: none; break-inside: avoid-page; }
+    table.matrix { min-width: 0; }
+    .p-input, .p-select { border: 0; padding: 1px 0; font-size: 11px; background: transparent; }
+    td.cell-edit.is-changed { background: #F0F0F0 !important; box-shadow: none; }
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <h1>智能车全参数调参记录表</h1>
+    <span class="ver">STM32F407 · Flash v7 (128B 四态独立)</span>
+  </div>
+  <nav class="tabs" role="tablist">
+    <button class="tab-btn active" data-view="editor">参数编辑矩阵</button>
+    <button class="tab-btn" data-view="overview">速度与圈数总览</button>
+    <button class="tab-btn" data-view="compare">双方案对比</button>
+  </nav>
+  <div class="actions">
+    <button class="btn btn-primary" id="btnNew">+ 新建方案</button>
+    <button class="btn" id="btnDup">复制当前</button>
+    <button class="btn" id="btnExportCsv">导出 CSV</button>
+    <button class="btn" id="btnExportMd">复制 Markdown</button>
+    <button class="btn" id="btnExportJson">导出 JSON</button>
+    <button class="btn" id="btnImportJson">导入 JSON</button>
+    <button class="btn" id="btnPrint">打印纸质表</button>
+    <input type="file" id="fileImport" accept=".json,application/json" class="hidden">
+  </div>
+</header>
+
+<div class="shell">
+  <aside class="sidebar">
+    <div class="sidebar-head">
+      <h2>已记录方案 (<span id="profileCount">0</span>)</h2>
+      <button class="btn-light btn-sm" id="btnResetDemo" title="重置回内置参考模板">恢复模板</button>
+    </div>
+    <input type="search" class="search-input" id="searchProfile" placeholder="按名称、转速、备注筛选…">
+    <div class="profile-list" id="profileList"></div>
+    <div class="sidebar-foot">
+      <div><span class="save-dot"></span><span id="saveState">已自动保存到本机浏览器</span></div>
+      <div>轮半径标定：<code style="font-family:var(--mono)">R = 0.0325 m</code>（100 rpm ≈ 0.34 m/s）</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- 视图 1：单方案四态矩阵编辑器 -->
+    <section id="viewEditor" class="view-pane">
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">方案基本记录（用于按速度、电池电压、圈速归档）</h2>
+          <div class="no-print" style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button class="btn-light btn-sm" id="btnLoadDefaults">全部重置为固件默认</button>
+            <button class="btn-light btn-sm btn-danger" id="btnDelete">删除本方案</button>
+          </div>
+        </div>
+        <div class="meta-grid">
+          <div class="field">
+            <label for="metaName">方案名称</label>
+            <input id="metaName" type="text" placeholder="例如：320rpm 稳定版 / 380rpm 冲刺版">
+          </div>
+          <div class="field">
+            <label for="metaStatus">跑车结论</label>
+            <select id="metaStatus">
+              <option value="pass">稳定完赛</option>
+              <option value="test">调试中</option>
+              <option value="fail">出线/失稳</option>
+              <option value="ref">出厂基准</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="metaLapTime">两圈总耗时 (s)</label>
+            <input id="metaLapTime" class="num" type="text" placeholder="如 58.4">
+          </div>
+          <div class="field">
+            <label for="metaBattery">电池电压 (V)</label>
+            <input id="metaBattery" class="num" type="text" placeholder="如 12.1">
+          </div>
+          <div class="field">
+            <label for="metaBranch">视觉/控制算法</label>
+            <select id="metaBranch">
+              <option value="MPC (step2)">MPC (step2)</option>
+              <option value="Frenet LQR (step1)">Frenet LQR (step1)</option>
+              <option value="Stanley (main)">Stanley (main)</option>
+              <option value="Pure Stanley">纯 Stanley</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="metaDate">记录时间</label>
+            <input id="metaDate" class="num" type="text">
+          </div>
+          <div class="field meta-note">
+            <label for="metaNote">实车现象与下次调整备注（如：一圈大环岛微内切、黄障后180°急弯回正稳、二圈小环岛出环略摆）</label>
+            <textarea id="metaNote" placeholder="记录跑车现象、场地光线、轮胎抓地、下次准备动哪一项参数…"></textarea>
+          </div>
+        </div>
+        <div class="speed-strip" id="speedStrip"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">四态独立参数对照编辑表（共 79 项 Flash v7 参数，与 STM32 LCD 菜单一一对应）</h2>
+          <div class="copy-helpers no-print">
+            <button class="btn-light btn-sm" id="btnCopyL1NtoL2N" title="把一圈常态的全部 PID/导航/限幅复制到二圈常态">1圈常态 → 2圈常态</button>
+            <button class="btn-light btn-sm" id="btnCopyL1RtoL2R" title="把一圈环岛的 PID/速度环/限幅复制到二圈环岛">1圈环岛 → 2圈环岛</button>
+            <button class="btn-light btn-sm" id="btnCopySpeedAll" title="把一圈常态双轮速度环 Kp/Ki/Kd 同步到其余三态">同步槽0速度环到四态</button>
+          </div>
+        </div>
+        <div class="filter-bar no-print">
+          <div class="filter-left">
+            <div class="chip-group" id="sectionChips">
+              <button class="chip active" data-sec="all">全部参数</button>
+              <button class="chip" data-sec="speed_la">轮速与预瞄</button>
+              <button class="chip" data-sec="speed_pid">双轮速度环</button>
+              <button class="chip" data-sec="curve">转向限幅</button>
+              <button class="chip" data-sec="ring_pid">环岛闭环PID</button>
+              <button class="chip" data-sec="yaw">常态角速度环</button>
+              <button class="chip" data-sec="nav">航向与横向环</button>
+            </div>
+            <label class="chk-label">
+              <input type="checkbox" id="chkDiffOnly"> 仅显示相对出厂默认改动过的项
+            </label>
+          </div>
+          <div style="font-size:11.5px; color:var(--ink-2)">
+            黄色底纹 = 相对编译默认已改动 · <span id="changedCounter" style="font-family:var(--mono); font-weight:700;">0</span> 项改动
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="matrix" id="matrixTable">
+            <thead>
+              <tr>
+                <th class="col-param">参数项 / 单位 / LCD 菜单路径<span class="th-sub">括号内为 Flash v7 范围与出厂默认值</span></th>
+                <th class="col-l1n">1圈常态 (Slot 0)<span class="th-sub">调参页 → 第一圈 → 常态</span></th>
+                <th class="col-l1r">1圈环岛 (Slot 1)<span class="th-sub">调参页 → 第一圈 → 环岛</span></th>
+                <th class="col-l2n">2圈常态 (Slot 2)<span class="th-sub">调参页 → 第二圈 → 常态</span></th>
+                <th class="col-l2r">2圈环岛 (Slot 3)<span class="th-sub">调参页 → 第二圈 → 环岛</span></th>
+              </tr>
+            </thead>
+            <tbody id="matrixBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">特殊元素区独立参数（第二圈数独区 &amp; 全程黄障绕障）</h2>
+          <span style="font-size:11.5px; color:var(--ink-2)">均随 Flash v7 掉电保存，状态栏实时显示</span>
+        </div>
+        <div class="special-grid" id="specialGrid"></div>
+      </div>
+    </section>
+
+    <!-- 视图 2：多速度/多圈方案总览表 -->
+    <section id="viewOverview" class="view-pane hidden">
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">全部速度与分圈方案横向总览（点击任意行进入编辑）</h2>
+          <span style="font-size:11.5px; color:var(--ink-2)">便于横向比对不同目标转速下的一/二圈常态与大/小环岛核心 PID 趋势</span>
+        </div>
+        <div class="table-wrap">
+          <table class="std-table" id="overviewTable">
+            <thead>
+              <tr>
+                <th>方案名称</th>
+                <th>结论</th>
+                <th>算法</th>
+                <th>圈速(s)</th>
+                <th>电压(V)</th>
+                <th>1圈常态<br>RPM/LA</th>
+                <th>1圈环岛<br>RPM/LA</th>
+                <th>2圈常态<br>RPM/LA</th>
+                <th>2圈环岛<br>RPM/LA</th>
+                <th>数独/黄障<br>RPM</th>
+                <th>速度环Kp<br>0/1/2/3</th>
+                <th>常态角Kp<br>1圈/2圈</th>
+                <th>环岛角Kp<br>1环/2环</th>
+                <th>环岛Kpsi<br>1环/2环</th>
+                <th>环岛Ky<br>1环/2环</th>
+                <th>备注</th>
+              </tr>
+            </thead>
+            <tbody id="overviewBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 视图 3：双方案精确差异对比 -->
+    <section id="viewCompare" class="view-pane hidden">
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">双方案逐项差异对比（精准定位不同速度档位改了哪些参数）</h2>
+        </div>
+        <div class="cmp-bar">
+          <label>基准方案 A：<select id="cmpSelectA"></select></label>
+          <label>对比方案 B：<select id="cmpSelectB"></select></label>
+          <label class="chk-label"><input type="checkbox" id="cmpDiffOnly" checked> 仅看有差异的参数</label>
+          <span id="cmpSummary" style="margin-left:auto; font-size:12px; color:var(--ink-2); font-family:var(--mono);"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="std-table">
+            <thead>
+              <tr>
+                <th style="width:18%">所属模块</th>
+                <th style="width:24%">参数名称</th>
+                <th style="width:14%">作用态</th>
+                <th style="width:15%">方案 A</th>
+                <th style="width:15%">方案 B</th>
+                <th style="width:14%">差值 (B - A)</th>
+              </tr>
+            </thead>
+            <tbody id="compareBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  const STORAGE_KEY = 'smart_car_flash_v7_param_logbook_v1';
+  const RPM_TO_MPS = (2 * Math.PI * 0.0325) / 60;
+
+  /* 与固件 Track_Fsm.h / Pid.h 100% 一致的出厂默认值 */
+  function createDefaultParams() {
+    return {
+      /* 轮速与预瞄（11 项） */
+      lap1_rpm: 300,
+      lap1_la: 130,
+      lap1_ring_rpm: 220,
+      lap1_ring_la: 95,
+      lap2_rpm: 300,
+      lap2_la: 120,
+      lap2_ring_rpm: 200,
+      lap2_ring_la: 90,
+      sudoku_rpm: 100,
+      sudoku_la: 100,
+      yellow_rpm: 160,
+
+      /* 四态独立双轮速度环（slot 0..3 × Kp/Ki/Kd） */
+      s0_spd_kp: 10.0, s0_spd_ki: 0.80, s0_spd_kd: 0.00,
+      s1_spd_kp: 10.0, s1_spd_ki: 0.80, s1_spd_kd: 0.00,
+      s2_spd_kp: 10.0, s2_spd_ki: 0.80, s2_spd_kd: 0.00,
+      s3_spd_kp: 10.0, s3_spd_ki: 0.80, s3_spd_kd: 0.00,
+
+      /* 四态独立转向限幅（曲率 /m，角速度 rad/s） */
+      s0_curve_lim: 15.0, s0_omega_lim: 10.0,
+      s1_curve_lim: 15.0, s1_omega_lim: 10.0,
+      s2_curve_lim: 15.0, s2_omega_lim: 10.0,
+      s3_curve_lim: 15.0, s3_omega_lim: 10.0,
+
+      /* 一/二圈环岛独立闭环 PID（5 项 × 2） */
+      r1_yaw_kp: 6.0, r1_yaw_ki: 2.50, r1_gyro_kd: 10.0, r1_k_psi: 3.20, r1_k_y: 2.80,
+      r2_yaw_kp: 6.0, r2_yaw_ki: 2.50, r2_gyro_kd: 10.0, r2_k_psi: 3.20, r2_k_y: 2.80,
+
+      /* 一/二圈常态角速度环（4 项 × 2） */
+      n1_yaw_en: 1, n1_yaw_kp: 6.0, n1_yaw_ki: 2.50, n1_gyro_kd: 10.0,
+      n2_yaw_en: 1, n2_yaw_kp: 6.0, n2_yaw_ki: 2.50, n2_gyro_kd: 10.0,
+
+      /* 一/二圈常态航向与横向环（14 项 × 2，不含已在角速度环列出的 gyro_kd） */
+      n1_stanley_en: 1, n1_k_psi: 3.20, n1_k_y: 2.80, n1_ff_gain: 1.00,
+      n1_vis_alpha: 0.45, n1_lag_ms: 15, n1_v0: 0.25, n1_ay_max: 1.80,
+      n1_heading_kp: 5.50, n1_decel: 4.50, n1_accel: 2.00,
+      n1_curve_slow: 1, n1_min_v: 0.20, n1_err_slow: 100, n1_pure_stanley: 0,
+
+      n2_stanley_en: 1, n2_k_psi: 3.20, n2_k_y: 2.80, n2_ff_gain: 1.00,
+      n2_vis_alpha: 0.45, n2_lag_ms: 15, n2_v0: 0.25, n2_ay_max: 1.80,
+      n2_heading_kp: 5.50, n2_decel: 4.50, n2_accel: 2.00,
+      n2_curve_slow: 1, n2_min_v: 0.20, n2_err_slow: 100, n2_pure_stanley: 0
+    };
+  }
+
+  const DEFAULTS = createDefaultParams();
+
+  /* 四态对照矩阵完整行定义 */
+  const MATRIX_SECTIONS = [
+    {
+      id: 'speed_la',
+      title: '1. 分圈与环岛轮速 / 预瞄距离',
+      desc: '轮速 20..900 rpm（Flash 步进 5），预瞄 1..500 px 实时同步香橙派',
+      rows: [
+        {
+          label: '目标轮速', unit: 'rpm', lcd: '各态第1项 / 发车控制',
+          type: 'number', min: 20, max: 900, step: 5, showMps: true,
+          keys: ['lap1_rpm', 'lap1_ring_rpm', 'lap2_rpm', 'lap2_ring_rpm']
+        },
+        {
+          label: '视觉预瞄距离', unit: 'px', lcd: '各态第2项 / 发车控制',
+          type: 'number', min: 1, max: 500, step: 5,
+          keys: ['lap1_la', 'lap1_ring_la', 'lap2_la', 'lap2_ring_la']
+        }
+      ]
+    },
+    {
+      id: 'speed_pid',
+      title: '2. 双轮速度环 PID（四态完全独立，行进间无扰热切换）',
+      desc: 'Kp 已取消上限（>=0），Ki/Kd 范围 0..655.35，左右轮自动同步',
+      rows: [
+        {
+          label: '速度环比例 Kp', unit: 'PWM/rpm', lcd: '各态 → 双轮速度环 → 比例 Kp',
+          type: 'number', min: 0, max: 800000, step: 0.1,
+          keys: ['s0_spd_kp', 's1_spd_kp', 's2_spd_kp', 's3_spd_kp']
+        },
+        {
+          label: '速度环积分 Ki', unit: '5ms离散', lcd: '各态 → 双轮速度环 → 积分 Ki',
+          type: 'number', min: 0, max: 655.35, step: 0.05,
+          keys: ['s0_spd_ki', 's1_spd_ki', 's2_spd_ki', 's3_spd_ki']
+        },
+        {
+          label: '速度环微分 Kd', unit: '5ms离散', lcd: '各态 → 双轮速度环 → 微分 Kd',
+          type: 'number', min: 0, max: 655.35, step: 0.05,
+          keys: ['s0_spd_kd', 's1_spd_kd', 's2_spd_kd', 's3_spd_kd']
+        }
+      ]
+    },
+    {
+      id: 'curve',
+      title: '3. 转向安全硬限幅（四态完全独立）',
+      desc: '大/小环岛或高/低速圈可分别放宽或收紧曲率与总角速度天花板',
+      rows: [
+        {
+          label: '曲率硬限幅', unit: '/m', lcd: '各态 → 转向限幅 → 曲率限幅',
+          type: 'number', min: 1.0, max: 25.0, step: 0.1,
+          keys: ['s0_curve_lim', 's1_curve_lim', 's2_curve_lim', 's3_curve_lim']
+        },
+        {
+          label: '总角速度限幅', unit: 'rad/s', lcd: '各态 → 转向限幅 → 角速度限幅',
+          type: 'number', min: 1.0, max: 25.0, step: 0.1,
+          keys: ['s0_omega_lim', 's1_omega_lim', 's2_omega_lim', 's3_omega_lim']
+        }
+      ]
+    },
+    {
+      id: 'ring_pid',
+      title: '4. 环岛专用闭环 PID（1圈大环岛 vs 2圈小环岛独立，已存入 Flash v7）',
+      desc: '视觉进入环岛 RUNNING 到出环 OUT 自动切入；Kp/Kpsi 无上限',
+      rows: [
+        {
+          label: '环岛角速度 Kp', unit: '×100 PWM/(r/s)', lcd: '环岛 → 环岛闭环PID → 环岛角速度 Kp',
+          type: 'number', min: 0, max: 800000, step: 0.1,
+          keys: [null, 'r1_yaw_kp', null, 'r2_yaw_kp']
+        },
+        {
+          label: '环岛角速度 Ki', unit: '0..500', lcd: '环岛 → 环岛闭环PID → 环岛角速度 Ki',
+          type: 'number', min: 0, max: 500, step: 0.1,
+          keys: [null, 'r1_yaw_ki', null, 'r2_yaw_ki']
+        },
+        {
+          label: '环岛陀螺阻尼 Kd', unit: '0..100', lcd: '环岛 → 环岛闭环PID → 环岛阻尼 Kd',
+          type: 'number', min: 0, max: 100, step: 1,
+          keys: [null, 'r1_gyro_kd', null, 'r2_gyro_kd']
+        },
+        {
+          label: '环岛航向增益 Kpsi', unit: '不限上限', lcd: '环岛 → 环岛闭环PID → 环岛航向 Kpsi',
+          type: 'number', min: 0, max: 800000, step: 0.1,
+          keys: [null, 'r1_k_psi', null, 'r2_k_psi']
+        },
+        {
+          label: '环岛横向增益 Ky', unit: '0..15', lcd: '环岛 → 环岛闭环PID → 环岛横向 Ky',
+          type: 'number', min: 0, max: 15, step: 0.1,
+          keys: [null, 'r1_k_y', null, 'r2_k_y']
+        }
+      ]
+    },
+    {
+      id: 'yaw',
+      title: '5. 常态陀螺角速度环（1圈常态 vs 2圈常态独立）',
+      desc: '直出差速 turn_pwm；Kp 已取消上限，Kd Flash 步进 1.00',
+      rows: [
+        {
+          label: '角速度闭环开关', unit: '0/1', lcd: '常态 → 角速度环 → 闭环开关',
+          type: 'select', options: [{v: 1, t: '1 · 启用'}, {v: 0, t: '0 · 旁路(纯速度环)'}],
+          keys: ['n1_yaw_en', null, 'n2_yaw_en', null]
+        },
+        {
+          label: '常态角速度 Kp', unit: '×100 PWM/(r/s)', lcd: '常态 → 角速度环 → 比例 Kp',
+          type: 'number', min: 0, max: 800000, step: 0.1,
+          keys: ['n1_yaw_kp', null, 'n2_yaw_kp', null]
+        },
+        {
+          label: '常态角速度 Ki', unit: '0..500', lcd: '常态 → 角速度环 → 积分 Ki',
+          type: 'number', min: 0, max: 500, step: 0.1,
+          keys: ['n1_yaw_ki', null, 'n2_yaw_ki', null]
+        },
+        {
+          label: '常态微分阻尼 Kd', unit: '0..100', lcd: '常态 → 角速度环 → 微分阻尼 Kd',
+          type: 'number', min: 0, max: 100, step: 1,
+          keys: ['n1_gyro_kd', null, 'n2_gyro_kd', null]
+        }
+      ]
+    },
+    {
+      id: 'nav',
+      title: '6. 航向与横向环全部参数（1圈常态 vs 2圈常态独立）',
+      desc: 'Kpsi 与回退航向锁 Kp 已取消上限；高车速建议单独微调二圈延迟补偿、ay 与加减速斜率',
+      rows: [
+        {
+          label: '复合导航开关', unit: '0/1', lcd: '常态 → 航向与横向环 → 复合导航开关',
+          type: 'select', options: [{v: 1, t: '1 · 启用'}, {v: 0, t: '0 · 关闭(纯曲率+航向锁)'}],
+          keys: ['n1_stanley_en', null, 'n2_stanley_en', null]
+        },
+        {
+          label: '航向增益 Kpsi', unit: '不限上限', lcd: '常态 → 航向与横向环 → 航向增益 Kpsi',
+          type: 'number', min: 0, max: 25500, step: 0.1,
+          keys: ['n1_k_psi', null, 'n2_k_psi', null]
+        },
+        {
+          label: '横向增益 Ky', unit: '0..15 /s', lcd: '常态 → 航向与横向环 → 横向增益 Ky',
+          type: 'number', min: 0, max: 15, step: 0.1,
+          keys: ['n1_k_y', null, 'n2_k_y', null]
+        },
+        {
+          label: '曲率前馈系数', unit: '0..2.00', lcd: '常态 → 航向与横向环 → 曲率前馈系数',
+          type: 'number', min: 0, max: 2.0, step: 0.05,
+          keys: ['n1_ff_gain', null, 'n2_ff_gain', null]
+        },
+        {
+          label: '视觉融合权重', unit: '0.05..1.00', lcd: '常态 → 航向与横向环 → 视觉融合权重',
+          type: 'number', min: 0.05, max: 1.0, step: 0.05,
+          keys: ['n1_vis_alpha', null, 'n2_vis_alpha', null]
+        },
+        {
+          label: '视觉延迟补偿', unit: '0..80 ms', lcd: '常态 → 航向与横向环 → 视觉延迟补偿',
+          type: 'number', min: 0, max: 80, step: 1,
+          keys: ['n1_lag_ms', null, 'n2_lag_ms', null]
+        },
+        {
+          label: '低速软化 V0', unit: '0.05..1.00 m/s', lcd: '常态 → 航向与横向环 → 低速软化 V0',
+          type: 'number', min: 0.05, max: 1.0, step: 0.05,
+          keys: ['n1_v0', null, 'n2_v0', null]
+        },
+        {
+          label: '向心加速度上限 ay', unit: '0.50..6.00 m/s²', lcd: '常态 → 航向与横向环 → 向心加速度 ay',
+          type: 'number', min: 0.5, max: 6.0, step: 0.1,
+          keys: ['n1_ay_max', null, 'n2_ay_max', null]
+        },
+        {
+          label: '角度环 / 回退航向锁 Kp', unit: '不限上限', lcd: '常态 → 航向与横向环 → 回退航向锁 Kp',
+          type: 'number', min: 0, max: 25500, step: 0.1,
+          keys: ['n1_heading_kp', null, 'n2_heading_kp', null]
+        },
+        {
+          label: '入弯减速率', unit: '0.50..10.0 m/s²', lcd: '常态 → 航向与横向环 → 入弯减速率',
+          type: 'number', min: 0.5, max: 10.0, step: 0.1,
+          keys: ['n1_decel', null, 'n2_decel', null]
+        },
+        {
+          label: '出弯加速率', unit: '0.50..10.0 m/s²', lcd: '常态 → 航向与横向环 → 出弯加速率',
+          type: 'number', min: 0.5, max: 10.0, step: 0.1,
+          keys: ['n1_accel', null, 'n2_accel', null]
+        },
+        {
+          label: '急弯降速开关', unit: '0/1', lcd: '常态 → 航向与横向环 → 急弯降速开关',
+          type: 'select', options: [{v: 1, t: '1 · 启用降速'}, {v: 0, t: '0 · 恒速过弯'}],
+          keys: ['n1_curve_slow', null, 'n2_curve_slow', null]
+        },
+        {
+          label: '弯道保底最低速', unit: '0.20..0.95 m/s', lcd: '常态 → 航向与横向环 → 弯道最低速',
+          type: 'number', min: 0.2, max: 0.95, step: 0.05, showRpm: true,
+          keys: ['n1_min_v', null, 'n2_min_v', null]
+        },
+        {
+          label: '降速惩罚倍率', unit: '%', lcd: '常态 → 航向与横向环 → 降速惩罚倍率',
+          type: 'select',
+          options: [{v: 0, t: '0% (关闭)'}, {v: 30, t: '30%'}, {v: 60, t: '60%'}, {v: 100, t: '100%'}],
+          keys: ['n1_err_slow', null, 'n2_err_slow', null]
+        },
+        {
+          label: '纯斯坦利开关', unit: '0/1', lcd: '常态 → 航向与横向环 → 纯斯坦利开关',
+          type: 'select', options: [{v: 0, t: '0 · 关闭(默认MPC/LQR)'}, {v: 1, t: '1 · 纯Stanley(屏蔽曲率)'}],
+          keys: ['n1_pure_stanley', null, 'n2_pure_stanley', null]
+        }
+      ]
+    }
+  ];
+
+  const SPECIAL_FIELDS = [
+    {
+      key: 'sudoku_rpm', label: '数独区限速轮速', unit: 'rpm',
+      path: '调参页 → 第二圈 → 数独 → 数独轮速', min: 20, max: 900, step: 5, showMps: true
+    },
+    {
+      key: 'sudoku_la', label: '数独区预瞄距离', unit: 'px',
+      path: '调参页 → 第二圈 → 数独 → 数独预瞄距离', min: 1, max: 500, step: 5
+    },
+    {
+      key: 'yellow_rpm', label: '黄障接近 / 绕障 / 急弯口缓冲轮速', unit: 'rpm',
+      path: '发车页 → 发车控制 → 黄障轮速（或一/二圈常态末尾）', min: 20, max: 900, step: 5, showMps: true
+    }
+  ];
+
+  const SLOT_NAMES = ['1圈常态', '1圈环岛', '2圈常态', '2圈环岛'];
+
+  function nowStamp() {
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function buildSeedProfiles() {
+    const pDefault = {
+      id: 'preset_default',
+      name: '出厂默认基准 (300/300)',
+      status: 'ref',
+      lapTime: '',
+      battery: '12.0',
+      branch: 'MPC (step2)',
+      date: nowStamp(),
+      note: '与当前固件编译默认值 100% 对齐，可作为所有实车调参的对照基线。',
+      params: createDefaultParams()
+    };
+
+    const pSteady = {
+      id: 'preset_steady_240',
+      name: '低速稳跑模板 (240/220)',
+      status: 'test',
+      lapTime: '',
+      battery: '12.1',
+      branch: 'MPC (step2)',
+      date: nowStamp(),
+      note: '用于新场地首次联调：一圈大环岛 200 rpm，二圈小环岛 175 rpm，黄障 145 rpm 稳过 180° 急弯。',
+      params: Object.assign(createDefaultParams(), {
+        lap1_rpm: 240, lap1_la: 120,
+        lap1_ring_rpm: 200, lap1_ring_la: 95,
+        lap2_rpm: 220, lap2_la: 115,
+        lap2_ring_rpm: 175, lap2_ring_la: 85,
+        sudoku_rpm: 100, sudoku_la: 100,
+        yellow_rpm: 145,
+        r1_yaw_kp: 6.5, r2_yaw_kp: 8.0, r2_k_psi: 3.6
+      })
+    };
+
+    const pSprint = {
+      id: 'preset_sprint_360',
+      name: '高速冲刺模板 (360/320)',
+      status: 'test',
+      lapTime: '',
+      battery: '12.4',
+      branch: 'MPC (step2)',
+      date: nowStamp(),
+      note: '预留高速档参考框架：一圈提速冲刺，二圈照顾数独与小环岛适当略降并提高二圈环岛角速度 Kp 与入弯减速率。',
+      params: Object.assign(createDefaultParams(), {
+        lap1_rpm: 360, lap1_la: 150,
+        lap1_ring_rpm: 250, lap1_ring_la: 105,
+        lap2_rpm: 320, lap2_la: 135,
+        lap2_ring_rpm: 210, lap2_ring_la: 90,
+        sudoku_rpm: 105, sudoku_la: 100,
+        yellow_rpm: 155,
+        s0_spd_kp: 12.0, s2_spd_kp: 12.0,
+        n1_yaw_kp: 7.5, n2_yaw_kp: 7.0,
+        n1_decel: 5.5, n2_decel: 6.0,
+        r1_yaw_kp: 7.5, r1_gyro_kd: 12.0,
+        r2_yaw_kp: 9.5, r2_gyro_kd: 14.0, r2_k_psi: 4.0
+      })
+    };
+
+    return [pDefault, pSteady, pSprint];
+  }
+
+  /* 全局状态 */
+  const state = {
+    profiles: [],
+    activeId: null,
+    view: 'editor',
+    sectionFilter: 'all',
+    diffOnly: false,
+    search: '',
+    cmpA: null,
+    cmpB: null,
+    cmpDiffOnly: true
+  };
+
+  function loadState() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.profiles) && parsed.profiles.length > 0) {
+          state.profiles = parsed.profiles.map((p) => ({
+            id: p.id || ('run_' + Math.random().toString(36).slice(2, 9)),
+            name: String(p.name || '未命名方案'),
+            status: p.status || 'test',
+            lapTime: p.lapTime == null ? '' : String(p.lapTime),
+            battery: p.battery == null ? '' : String(p.battery),
+            branch: p.branch || 'MPC (step2)',
+            date: p.date || nowStamp(),
+            note: p.note == null ? '' : String(p.note),
+            params: Object.assign(createDefaultParams(), p.params || {})
+          }));
+          state.activeId = parsed.activeId || state.profiles[0].id;
+          return;
+        }
+      }
+    } catch (e) { /* ignore corrupt storage */ }
+    state.profiles = buildSeedProfiles();
+    state.activeId = state.profiles[0].id;
+  }
+
+  function saveState() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({
+        activeId: state.activeId,
+        profiles: state.profiles
+      }));
+      const el = document.getElementById('saveState');
+      if (el) el.textContent = '已自动保存 · ' + nowStamp().slice(11);
+    } catch (e) {
+      showToast('本地存储空间不足，请导出 JSON 备份');
+    }
+  }
+
+  function activeProfile() {
+    let p = state.profiles.find((x) => x.id === state.activeId);
+    if (!p && state.profiles.length > 0) {
+      p = state.profiles[0];
+      state.activeId = p.id;
+    }
+    return p;
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove('show'), 2200);
+  }
+
+  function statusMeta(st) {
+    if (st === 'pass') return { text: '稳定完赛', cls: 'b-pass' };
+    if (st === 'fail') return { text: '出线/失稳', cls: 'b-fail' };
+    if (st === 'ref')  return { text: '出厂基准', cls: 'b-ref' };
+    return { text: '调试中', cls: 'b-test' };
+  }
+
+  function fmtNum(val) {
+    if (typeof val !== 'number' || !Number.isFinite(val)) return '0';
+    return Number.isInteger(val) ? String(val) : String(Number(val.toFixed(2)));
+  }
+
+  function isChanged(key, val) {
+    return Math.abs(Number(val) - Number(DEFAULTS[key])) > 1e-6;
+  }
+
+  function countChanges(params) {
+    let n = 0;
+    for (const k of Object.keys(DEFAULTS)) {
+      if (isChanged(k, params[k])) n++;
+    }
+    return n;
+  }
+
+  /* 渲染左侧方案列表 */
+  function renderSidebar() {
+    const list = document.getElementById('profileList');
+    const q = state.search.trim().toLowerCase();
+    document.getElementById('profileCount').textContent = String(state.profiles.length);
+
+    const items = state.profiles.filter((p) => {
+      if (!q) return true;
+      const hay = `${p.name} ${p.note} ${p.branch} ${p.params.lap1_rpm} ${p.params.lap2_rpm} ${p.lapTime}`.toLowerCase();
+      return hay.includes(q);
+    });
+
+    list.innerHTML = '';
+    for (const p of items) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'profile-item' + (p.id === state.activeId ? ' active' : '');
+      const st = statusMeta(p.status);
+      const timeStr = p.lapTime ? `${p.lapTime}s` : '--';
+      btn.innerHTML = `
+        <div class="pi-top">
+          <span class="pi-name"></span>
+          <span class="badge ${st.cls}">${st.text}</span>
+        </div>
+        <div class="pi-meta">
+          <span>1圈:${p.params.lap1_rpm}/${p.params.lap1_ring_rpm}</span>
+          <span>2圈:${p.params.lap2_rpm}/${p.params.lap2_ring_rpm}</span>
+          <span>⏱${timeStr}</span>
+        </div>
+        <div class="pi-note"></div>
+      `;
+      btn.querySelector('.pi-name').textContent = p.name;
+      btn.querySelector('.pi-note').textContent = p.note || '无备注';
+      btn.addEventListener('click', () => {
+        state.activeId = p.id;
+        saveState();
+        renderAll();
+      });
+      list.appendChild(btn);
+    }
+  }
+
+  /* 渲染顶部 6 档速度换算条 */
+  function renderSpeedStrip(p) {
+    const items = [
+      { lbl: '1圈常态', color: 'var(--c-l1n)', rpm: p.params.lap1_rpm, la: p.params.lap1_la },
+      { lbl: '1圈环岛', color: 'var(--c-l1r)', rpm: p.params.lap1_ring_rpm, la: p.params.lap1_ring_la },
+      { lbl: '2圈常态', color: 'var(--c-l2n)', rpm: p.params.lap2_rpm, la: p.params.lap2_la },
+      { lbl: '2圈环岛', color: 'var(--c-l2r)', rpm: p.params.lap2_ring_rpm, la: p.params.lap2_ring_la },
+      { lbl: '数独限速', color: 'var(--c-sp)',  rpm: p.params.sudoku_rpm, la: p.params.sudoku_la },
+      { lbl: '黄障绕障', color: '#B45309',      rpm: p.params.yellow_rpm, la: null }
+    ];
+    const strip = document.getElementById('speedStrip');
+    strip.innerHTML = items.map((it) => {
+      const mps = (it.rpm * RPM_TO_MPS).toFixed(2);
+      const laTxt = it.la != null ? ` · 预瞄 ${it.la}px` : ' · 主动降速+缓冲';
+      return `
+        <div class="speed-cell">
+          <span class="sc-lbl" style="color:${it.color}">${it.lbl}</span>
+          <span class="sc-val">${it.rpm} rpm</span>
+          <span class="sc-sub">${mps} m/s${laTxt}</span>
+        </div>
+      `;
+    }).join('');
+  }
+
+  /* 渲染元信息区 */
+  function renderMeta(p) {
+    document.getElementById('metaName').value = p.name;
+    document.getElementById('metaStatus').value = p.status;
+    document.getElementById('metaLapTime').value = p.lapTime;
+    document.getElementById('metaBattery').value = p.battery;
+    document.getElementById('metaBranch').value = p.branch;
+    document.getElementById('metaDate').value = p.date;
+    document.getElementById('metaNote').value = p.note;
+    renderSpeedStrip(p);
+  }
+
+  /* 渲染四态参数对照主表 */
+  function renderMatrix(p) {
+    const tbody = document.getElementById('matrixBody');
+    tbody.innerHTML = '';
+    document.getElementById('changedCounter').textContent = String(countChanges(p.params));
+
+    for (const sec of MATRIX_SECTIONS) {
+      if (state.sectionFilter !== 'all' && state.sectionFilter !== sec.id) continue;
+
+      const visibleRows = sec.rows.filter((r) => {
+        if (!state.diffOnly) return true;
+        return r.keys.some((k) => k && isChanged(k, p.params[k]));
+      });
+      if (visibleRows.length === 0) continue;
+
+      const secTr = document.createElement('tr');
+      secTr.className = 'sec-row';
+      secTr.innerHTML = `<td colspan="5">${sec.title}<span class="sec-desc">${sec.desc}</span></td>`;
+      tbody.appendChild(secTr);
+
+      for (const row of visibleRows) {
+        const tr = document.createElement('tr');
+        const firstKey = row.keys.find((k) => k !== null);
+        const defVal = firstKey ? DEFAULTS[firstKey] : '';
+        const rangeHint = row.type === 'number'
+          ? (row.max >= 20000 ? `范围 >=${row.min}` : `范围 ${row.min}..${row.max}`)
+          : '枚举选项';
+
+        const tdHead = document.createElement('td');
+        tdHead.innerHTML = `
+          <div class="p-name">${row.label} <span class="p-unit">(${row.unit})</span></div>
+          <div class="p-meta">
+            <span class="p-lcd">${row.lcd}</span>
+            <span class="p-def">${rangeHint} · 默认 ${fmtNum(defVal)}</span>
+          </div>
+        `;
+        tr.appendChild(tdHead);
+
+        for (let col = 0; col < 4; col++) {
+          const key = row.keys[col];
+          const td = document.createElement('td');
+          if (!key) {
+            td.className = 'cell-na';
+            td.textContent = '—';
+            tr.appendChild(td);
+            continue;
+          }
+
+          const val = p.params[key];
+          td.className = 'cell-edit' + (isChanged(key, val) ? ' is-changed' : '');
+
+          if (row.type === 'select') {
+            const sel = document.createElement('select');
+            sel.className = 'p-select';
+            for (const opt of row.options) {
+              const o = document.createElement('option');
+              o.value = String(opt.v);
+              o.textContent = opt.t;
+              if (Number(val) === opt.v) o.selected = true;
+              sel.appendChild(o);
+            }
+            sel.addEventListener('change', () => {
+              p.params[key] = Number(sel.value);
+              p.date = nowStamp();
+              saveState();
+              td.classList.toggle('is-changed', isChanged(key, p.params[key]));
+              document.getElementById('changedCounter').textContent = String(countChanges(p.params));
+              document.getElementById('metaDate').value = p.date;
+            });
+            td.appendChild(sel);
+          } else {
+            const inp = document.createElement('input');
+            inp.type = 'number';
+            inp.className = 'p-input';
+            inp.min = String(row.min);
+            inp.max = String(row.max);
+            inp.step = String(row.step);
+            inp.value = fmtNum(val);
+
+            const hint = document.createElement('div');
+            hint.className = 'in-hint';
+            const updateHint = (num) => {
+              if (row.showMps) {
+                hint.textContent = `≈ ${(num * RPM_TO_MPS).toFixed(2)} m/s`;
+              } else if (row.showRpm) {
+                hint.textContent = `≈ ${Math.round(num / RPM_TO_MPS)} rpm`;
+              } else if (isChanged(key, num)) {
+                const diff = num - DEFAULTS[key];
+                hint.textContent = `默认 ${fmtNum(DEFAULTS[key])} (${diff >= 0 ? '+' : ''}${fmtNum(diff)})`;
+              } else {
+                hint.textContent = '';
+              }
+            };
+            updateHint(val);
+
+            inp.addEventListener('input', () => {
+              const num = Number(inp.value);
+              const bad = !Number.isFinite(num) || num < row.min || num > row.max;
+              inp.classList.toggle('invalid', bad);
+              if (bad) return;
+              p.params[key] = num;
+              p.date = nowStamp();
+              saveState();
+              td.classList.toggle('is-changed', isChanged(key, num));
+              updateHint(num);
+              document.getElementById('changedCounter').textContent = String(countChanges(p.params));
+              document.getElementById('metaDate').value = p.date;
+              if (row.showMps || key.endsWith('_la')) {
+                renderSpeedStrip(p);
+                renderSidebar();
+              }
+            });
+
+            td.appendChild(inp);
+            td.appendChild(hint);
+          }
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+    }
+  }
+
+  /* 渲染数独区与黄障区卡片 */
+  function renderSpecial(p) {
+    const grid = document.getElementById('specialGrid');
+    grid.innerHTML = '';
+    for (const f of SPECIAL_FIELDS) {
+      const val = p.params[f.key];
+      const card = document.createElement('div');
+      card.className = 'sp-card' + (isChanged(f.key, val) ? ' is-changed' : '');
+      card.innerHTML = `
+        <div class="sp-title">${f.label} (${f.unit})</div>
+        <div class="sp-path">${f.path} · 默认 ${DEFAULTS[f.key]}</div>
+      `;
+      const inp = document.createElement('input');
+      inp.type = 'number';
+      inp.className = 'p-input';
+      inp.min = String(f.min);
+      inp.max = String(f.max);
+      inp.step = String(f.step);
+      inp.value = fmtNum(val);
+
+      const hint = document.createElement('div');
+      hint.className = 'in-hint';
+      const upd = (num) => {
+        hint.textContent = f.showMps
+          ? `≈ ${(num * RPM_TO_MPS).toFixed(2)} m/s · 范围 ${f.min}..${f.max}`
+          : `范围 ${f.min}..${f.max} ${f.unit}`;
+      };
+      upd(val);
+
+      inp.addEventListener('input', () => {
+        const num = Number(inp.value);
+        const bad = !Number.isFinite(num) || num < f.min || num > f.max;
+        inp.classList.toggle('invalid', bad);
+        if (bad) return;
+        p.params[f.key] = num;
+        p.date = nowStamp();
+        saveState();
+        card.classList.toggle('is-changed', isChanged(f.key, num));
+        upd(num);
+        document.getElementById('changedCounter').textContent = String(countChanges(p.params));
+        renderSpeedStrip(p);
+        renderSidebar();
+      });
+
+      card.appendChild(inp);
+      card.appendChild(hint);
+      grid.appendChild(card);
+    }
+  }
+
+  /* 渲染总览表 */
+  function renderOverview() {
+    const tbody = document.getElementById('overviewBody');
+    tbody.innerHTML = '';
+    for (const p of state.profiles) {
+      const tr = document.createElement('tr');
+      tr.style.cursor = 'pointer';
+      if (p.id === state.activeId) tr.className = 'row-hl';
+      const st = statusMeta(p.status);
+      const q = p.params;
+      tr.innerHTML = `
+        <td><strong></strong></td>
+        <td><span class="badge ${st.cls}">${st.text}</span></td>
+        <td class="mono">${p.branch}</td>
+        <td class="mono">${p.lapTime || '—'}</td>
+        <td class="mono">${p.battery || '—'}</td>
+        <td class="mono" style="color:var(--c-l1n)">${q.lap1_rpm} / ${q.lap1_la}</td>
+        <td class="mono" style="color:var(--c-l1r)">${q.lap1_ring_rpm} / ${q.lap1_ring_la}</td>
+        <td class="mono" style="color:var(--c-l2n)">${q.lap2_rpm} / ${q.lap2_la}</td>
+        <td class="mono" style="color:var(--c-l2r)">${q.lap2_ring_rpm} / ${q.lap2_ring_la}</td>
+        <td class="mono">${q.sudoku_rpm} / ${q.yellow_rpm}</td>
+        <td class="mono">${fmtNum(q.s0_spd_kp)}/${fmtNum(q.s1_spd_kp)}/${fmtNum(q.s2_spd_kp)}/${fmtNum(q.s3_spd_kp)}</td>
+        <td class="mono">${fmtNum(q.n1_yaw_kp)} / ${fmtNum(q.n2_yaw_kp)}</td>
+        <td class="mono">${fmtNum(q.r1_yaw_kp)} / ${fmtNum(q.r2_yaw_kp)}</td>
+        <td class="mono">${fmtNum(q.r1_k_psi)} / ${fmtNum(q.r2_k_psi)}</td>
+        <td class="mono">${fmtNum(q.r1_k_y)} / ${fmtNum(q.r2_k_y)}</td>
+        <td></td>
+      `;
+      tr.querySelector('strong').textContent = p.name;
+      tr.lastElementChild.textContent = p.note || '';
+      tr.addEventListener('click', () => {
+        state.activeId = p.id;
+        switchView('editor');
+        saveState();
+        renderAll();
+      });
+      tbody.appendChild(tr);
+    }
+  }
+
+  /* 收集全部 79 个扁平字段，用于对比与导出 */
+  function allFlatFields() {
+    const list = [];
+    for (const sec of MATRIX_SECTIONS) {
+      for (const row of sec.rows) {
+        for (let col = 0; col < 4; col++) {
+          const key = row.keys[col];
+          if (!key) continue;
+          list.push({
+            sec: sec.title,
+            label: row.label,
+            unit: row.unit,
+            slot: SLOT_NAMES[col],
+            key,
+            type: row.type,
+            options: row.options || null
+          });
+        }
+      }
+    }
+    for (const f of SPECIAL_FIELDS) {
+      list.push({
+        sec: '7. 特殊区域 (数独/黄障)',
+        label: f.label,
+        unit: f.unit,
+        slot: '专用区',
+        key: f.key,
+        type: 'number',
+        options: null
+      });
+    }
+    return list;
+  }
+
+  function formatFlatValue(f, val) {
+    if (f.type === 'select' && f.options) {
+      const hit = f.options.find((o) => o.v === Number(val));
+      return hit ? hit.t : String(val);
+    }
+    return `${fmtNum(Number(val))} ${f.unit}`;
+  }
+
+  /* 渲染双方案对比 */
+  function renderCompare() {
+    const selA = document.getElementById('cmpSelectA');
+    const selB = document.getElementById('cmpSelectB');
+    if (!state.cmpA || !state.profiles.some((x) => x.id === state.cmpA)) {
+      state.cmpA = state.profiles[0]?.id || null;
+    }
+    if (!state.cmpB || !state.profiles.some((x) => x.id === state.cmpB)) {
+      state.cmpB = (state.profiles[1] || state.profiles[0])?.id || null;
+    }
+
+    const fillSel = (sel, cur) => {
+      sel.innerHTML = '';
+      for (const p of state.profiles) {
+        const o = document.createElement('option');
+        o.value = p.id;
+        o.textContent = `${p.name} (${p.params.lap1_rpm}/${p.params.lap2_rpm} rpm)`;
+        if (p.id === cur) o.selected = true;
+        sel.appendChild(o);
+      }
+    };
+    fillSel(selA, state.cmpA);
+    fillSel(selB, state.cmpB);
+
+    const pA = state.profiles.find((x) => x.id === state.cmpA);
+    const pB = state.profiles.find((x) => x.id === state.cmpB);
+    const tbody = document.getElementById('compareBody');
+    tbody.innerHTML = '';
+    if (!pA || !pB) return;
+
+    const fields = allFlatFields();
+    let diffCount = 0;
+    for (const f of fields) {
+      const vA = Number(pA.params[f.key]);
+      const vB = Number(pB.params[f.key]);
+      const same = Math.abs(vA - vB) <= 1e-6;
+      if (!same) diffCount++;
+      if (state.cmpDiffOnly && same) continue;
+
+      const tr = document.createElement('tr');
+      if (!same) tr.className = 'row-hl';
+      let deltaHtml = '0';
+      if (!same) {
+        if (f.type === 'select') {
+          deltaHtml = '<span class="delta-chg">已切换</span>';
+        } else {
+          const d = vB - vA;
+          const cls = d > 0 ? 'delta-pos' : 'delta-neg';
+          deltaHtml = `<span class="${cls}">${d > 0 ? '+' : ''}${fmtNum(d)} ${f.unit}</span>`;
+        }
+      }
+      tr.innerHTML = `
+        <td>${f.sec}</td>
+        <td><strong>${f.label}</strong></td>
+        <td>${f.slot}</td>
+        <td class="mono">${formatFlatValue(f, vA)}</td>
+        <td class="mono">${formatFlatValue(f, vB)}</td>
+        <td class="mono">${deltaHtml}</td>
+      `;
+      tbody.appendChild(tr);
+    }
+
+    if (tbody.children.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; padding:24px; color:var(--ink-3);">两个方案全部 79 项参数完全一致</td></tr>';
+    }
+    document.getElementById('cmpSummary').textContent = `共 ${fields.length} 项参数，其中 ${diffCount} 项存在差异`;
+  }
+
+  function switchView(v) {
+    state.view = v;
+    document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
+    document.getElementById('viewEditor').classList.toggle('hidden', v !== 'editor');
+    document.getElementById('viewOverview').classList.toggle('hidden', v !== 'overview');
+    document.getElementById('viewCompare').classList.toggle('hidden', v !== 'compare');
+    if (v === 'overview') renderOverview();
+    if (v === 'compare') renderCompare();
+  }
+
+  function renderAll() {
+    const p = activeProfile();
+    renderSidebar();
+    if (p) {
+      renderMeta(p);
+      renderMatrix(p);
+      renderSpecial(p);
+    }
+    if (state.view === 'overview') renderOverview();
+    if (state.view === 'compare') renderCompare();
+  }
+
+  /* 导出工具：CSV / JSON / Markdown */
+  function downloadText(filename, content, mime) {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function exportCsv() {
+    const fields = allFlatFields();
+    const esc = (s) => '"' + String(s == null ? '' : s).replace(/"/g, '""') + '"';
+    const header = ['方案名称', '结论', '算法', '两圈耗时(s)', '电池电压(V)', '记录时间', '备注']
+      .concat(fields.map((f) => `${f.slot}-${f.label}(${f.unit})`));
+    const lines = [header.map(esc).join(',')];
+    for (const p of state.profiles) {
+      const row = [
+        p.name, statusMeta(p.status).text, p.branch, p.lapTime, p.battery, p.date, p.note
+      ].concat(fields.map((f) => fmtNum(Number(p.params[f.key]))));
+      lines.push(row.map(esc).join(','));
+    }
+    downloadText(`smart_car_params_v7_${nowStamp().slice(0, 10)}.csv`, '\uFEFF' + lines.join('\r\n'), 'text/csv;charset=utf-8');
+    showToast('已导出全方案 CSV 表格（Excel 可直接打开）');
+  }
+
+  function exportJson() {
+    const payload = {
+      schema: 'smart_car_flash_v7_logbook',
+      exportedAt: nowStamp(),
+      profiles: state.profiles
+    };
+    downloadText(`smart_car_params_v7_${nowStamp().slice(0, 10)}.json`, JSON.stringify(payload, null, 2), 'application/json');
+    showToast('已导出全量 JSON 备份');
+  }
+
+  function copyMarkdown() {
+    const p = activeProfile();
+    if (!p) return;
+    const lines = [
+      `# ${p.name}（${statusMeta(p.status).text}）`,
+      `- 算法：${p.branch} | 两圈耗时：${p.lapTime || '—'} s | 电压：${p.battery || '—'} V | 记录：${p.date}`,
+      `- 备注：${p.note || '无'}`,
+      '',
+      '| 参数项 | 1圈常态 | 1圈环岛 | 2圈常态 | 2圈环岛 |',
+      '| :--- | :---: | :---: | :---: | :---: |'
+    ];
+    for (const sec of MATRIX_SECTIONS) {
+      for (const r of sec.rows) {
+        const vals = r.keys.map((k) => {
+          if (!k) return '—';
+          const v = p.params[k];
+          if (r.type === 'select') {
+            const hit = r.options.find((o) => o.v === Number(v));
+            return hit ? hit.t : String(v);
+          }
+          return fmtNum(v);
+        });
+        lines.push(`| ${r.label} (${r.unit}) | ${vals.join(' | ')} |`);
+      }
+    }
+    lines.push('');
+    lines.push(`- 数独区：\`${p.params.sudoku_rpm} rpm\` / \`${p.params.sudoku_la} px\` · 黄障轮速：\`${p.params.yellow_rpm} rpm\``);
+    const md = lines.join('\n');
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(md).then(() => showToast('已复制当前方案 Markdown 表格'));
+    } else {
+      downloadText(`${p.name.replace(/[\\/:*?"<>|]/g, '_')}.md`, md, 'text/markdown;charset=utf-8');
+      showToast('已下载当前方案 Markdown 文件');
+    }
+  }
+
+  /* 绑定全部交互事件 */
+  function bindEvents() {
+    document.querySelectorAll('.tab-btn').forEach((b) => {
+      b.addEventListener('click', () => switchView(b.dataset.view));
+    });
+
+    document.getElementById('searchProfile').addEventListener('input', (e) => {
+      state.search = e.target.value;
+      renderSidebar();
+    });
+
+    document.querySelectorAll('#sectionChips .chip').forEach((ch) => {
+      ch.addEventListener('click', () => {
+        document.querySelectorAll('#sectionChips .chip').forEach((x) => x.classList.remove('active'));
+        ch.classList.add('active');
+        state.sectionFilter = ch.dataset.sec;
+        renderMatrix(activeProfile());
+      });
+    });
+
+    document.getElementById('chkDiffOnly').addEventListener('change', (e) => {
+      state.diffOnly = e.target.checked;
+      renderMatrix(activeProfile());
+    });
+
+    /* 元信息实时保存 */
+    const metaBind = (id, prop) => {
+      document.getElementById(id).addEventListener('input', (e) => {
+        const p = activeProfile();
+        if (!p) return;
+        p[prop] = e.target.value;
+        saveState();
+        renderSidebar();
+      });
+    };
+    metaBind('metaName', 'name');
+    metaBind('metaStatus', 'status');
+    metaBind('metaLapTime', 'lapTime');
+    metaBind('metaBattery', 'battery');
+    metaBind('metaBranch', 'branch');
+    metaBind('metaDate', 'date');
+    metaBind('metaNote', 'note');
+
+    /* 新建 / 复制 / 删除 / 重置 */
+    document.getElementById('btnNew').addEventListener('click', () => {
+      const idx = state.profiles.length + 1;
+      const np = {
+        id: 'run_' + Date.now(),
+        name: `测试方案 #${idx} (300/300)`,
+        status: 'test',
+        lapTime: '',
+        battery: '12.2',
+        branch: 'MPC (step2)',
+        date: nowStamp(),
+        note: '',
+        params: createDefaultParams()
+      };
+      state.profiles.unshift(np);
+      state.activeId = np.id;
+      saveState();
+      switchView('editor');
+      renderAll();
+      showToast('已新建空白参数方案');
+    });
+
+    document.getElementById('btnDup').addEventListener('click', () => {
+      const cur = activeProfile();
+      if (!cur) return;
+      const copy = JSON.parse(JSON.stringify(cur));
+      copy.id = 'run_' + Date.now();
+      copy.name = cur.name + ' (副本)';
+      copy.status = 'test';
+      copy.date = nowStamp();
+      state.profiles.unshift(copy);
+      state.activeId = copy.id;
+      saveState();
+      switchView('editor');
+      renderAll();
+      showToast('已复制当前方案为新记录');
+    });
+
+    document.getElementById('btnDelete').addEventListener('click', () => {
+      if (state.profiles.length <= 1) {
+        showToast('至少保留一个参数方案');
+        return;
+      }
+      const cur = activeProfile();
+      if (!confirm(`确定删除方案「${cur.name}」吗？删除后无法撤销。`)) return;
+      state.profiles = state.profiles.filter((x) => x.id !== cur.id);
+      state.activeId = state.profiles[0].id;
+      saveState();
+      renderAll();
+      showToast('已删除方案');
+    });
+
+    document.getElementById('btnLoadDefaults').addEventListener('click', () => {
+      const cur = activeProfile();
+      if (!cur) return;
+      if (!confirm(`确定把「${cur.name}」的全部 79 项参数重置为固件出厂默认值吗？`)) return;
+      cur.params = createDefaultParams();
+      cur.date = nowStamp();
+      saveState();
+      renderAll();
+      showToast('已重置为固件默认参数');
+    });
+
+    document.getElementById('btnResetDemo').addEventListener('click', () => {
+      if (!confirm('将清空本地记录并恢复 3 套内置参考模板，建议先导出 JSON 备份。确定继续？')) return;
+      state.profiles = buildSeedProfiles();
+      state.activeId = state.profiles[0].id;
+      saveState();
+      renderAll();
+      showToast('已恢复内置参考模板');
+    });
+
+    /* 一键跨态复制 */
+    document.getElementById('btnCopyL1NtoL2N').addEventListener('click', () => {
+      const q = activeProfile().params;
+      q.s2_spd_kp = q.s0_spd_kp; q.s2_spd_ki = q.s0_spd_ki; q.s2_spd_kd = q.s0_spd_kd;
+      q.s2_curve_lim = q.s0_curve_lim; q.s2_omega_lim = q.s0_omega_lim;
+      const navKeys = [
+        'yaw_en','yaw_kp','yaw_ki','gyro_kd','stanley_en','k_psi','k_y','ff_gain',
+        'vis_alpha','lag_ms','v0','ay_max','heading_kp','decel','accel',
+        'curve_slow','min_v','err_slow','pure_stanley'
+      ];
+      for (const k of navKeys) q['n2_' + k] = q['n1_' + k];
+      saveState();
+      renderAll();
+      showToast('已把 1圈常态 PID / 导航 / 限幅 复制到 2圈常态');
+    });
+
+    document.getElementById('btnCopyL1RtoL2R').addEventListener('click', () => {
+      const q = activeProfile().params;
+      q.s3_spd_kp = q.s1_spd_kp; q.s3_spd_ki = q.s1_spd_ki; q.s3_spd_kd = q.s1_spd_kd;
+      q.s3_curve_lim = q.s1_curve_lim; q.s3_omega_lim = q.s1_omega_lim;
+      q.r2_yaw_kp = q.r1_yaw_kp; q.r2_yaw_ki = q.r1_yaw_ki; q.r2_gyro_kd = q.r1_gyro_kd;
+      q.r2_k_psi = q.r1_k_psi; q.r2_k_y = q.r1_k_y;
+      saveState();
+      renderAll();
+      showToast('已把 1圈环岛 PID / 速度环 / 限幅 复制到 2圈环岛');
+    });
+
+    document.getElementById('btnCopySpeedAll').addEventListener('click', () => {
+      const q = activeProfile().params;
+      for (const s of ['s1', 's2', 's3']) {
+        q[s + '_spd_kp'] = q.s0_spd_kp;
+        q[s + '_spd_ki'] = q.s0_spd_ki;
+        q[s + '_spd_kd'] = q.s0_spd_kd;
+      }
+      saveState();
+      renderAll();
+      showToast('已把槽 0 双轮速度环同步到全部四态');
+    });
+
+    /* 导出与导入 */
+    document.getElementById('btnExportCsv').addEventListener('click', exportCsv);
+    document.getElementById('btnExportJson').addEventListener('click', exportJson);
+    document.getElementById('btnExportMd').addEventListener('click', copyMarkdown);
+    document.getElementById('btnPrint').addEventListener('click', () => window.print());
+
+    const fileInput = document.getElementById('fileImport');
+    document.getElementById('btnImportJson').addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const obj = JSON.parse(String(reader.result));
+          const list = Array.isArray(obj) ? obj : (Array.isArray(obj.profiles) ? obj.profiles : null);
+          if (!list || list.length === 0) throw new Error('格式不含有效方案列表');
+          const imported = list.map((p) => ({
+            id: 'imp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+            name: String(p.name || '导入方案'),
+            status: p.status || 'test',
+            lapTime: p.lapTime == null ? '' : String(p.lapTime),
+            battery: p.battery == null ? '' : String(p.battery),
+            branch: p.branch || 'MPC (step2)',
+            date: p.date || nowStamp(),
+            note: p.note == null ? '' : String(p.note),
+            params: Object.assign(createDefaultParams(), p.params || {})
+          }));
+          state.profiles = imported.concat(state.profiles);
+          state.activeId = imported[0].id;
+          saveState();
+          renderAll();
+          showToast(`成功导入 ${imported.length} 套方案`);
+        } catch (err) {
+          showToast('JSON 导入失败：' + err.message);
+        }
+        fileInput.value = '';
+      };
+      reader.readAsText(file, 'utf-8');
+    });
+
+    /* 双方案对比选择 */
+    document.getElementById('cmpSelectA').addEventListener('change', (e) => {
+      state.cmpA = e.target.value;
+      renderCompare();
+    });
+    document.getElementById('cmpSelectB').addEventListener('change', (e) => {
+      state.cmpB = e.target.value;
+      renderCompare();
+    });
+    document.getElementById('cmpDiffOnly').addEventListener('change', (e) => {
+      state.cmpDiffOnly = e.target.checked;
+      renderCompare();
+    });
+  }
+
+  loadState();
+  bindEvents();
+  renderAll();
+})();
+</script>
+</body>
+</html>
