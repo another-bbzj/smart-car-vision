@@ -297,34 +297,35 @@ typedef struct {
 
 /* 角速度阻尼与复合导航参数（菜单“角速度环 -> Kd”及“闭环 -> 航向与横向环”可调）。 */
 typedef struct {
-    uint8_t  stanley_enable;  /* 1=启用复合导航，0=回退纯跟踪+航向锁 */
-    uint8_t  vision_lag_ms;   /* 视觉固定延迟补偿，ms (0..80) */
-    uint16_t gyro_kd_x100;    /* 陀螺微分阻尼 Kd ×100 (0..10000 -> 0..100.00) */
-    uint16_t k_psi_x100;      /* 航向合成误差增益 K_psi ×100 (0..2000 -> 0..20.00) */
-    uint16_t k_y_x100;        /* 横向角斜率 K_y ×100 (0..1500 -> 0..15.00) */
-    uint16_t ff_gain_x100;    /* 赛道曲率前馈系数 ×100 (0..200 -> 0..2.00) */
-    uint16_t vis_alpha_x100;  /* 视觉互补融合权重 ×100 (5..100 -> 0.05..1.00) */
-    uint16_t v0_x100;         /* 低速软化偏置 v0 ×100 (5..100 -> 0.05..1.00) */
-    uint16_t ay_max_x100;     /* 轮胎最大向心加速度 ay_max ×100 (50..600 -> 0.50..6.00) */
-    uint16_t heading_kp_x100; /* 回退航向锁 Kp ×100 (0..2000 -> 0..20.00) */
-    uint16_t decel_x100;      /* 入弯减速度上限 ×100 (50..1000 -> 0.50..10.00) */
-    uint16_t accel_x100;      /* 出弯加速度上限 ×100 (50..1000 -> 0.50..10.00) */
-    uint8_t  curve_slow_enable; /* 1=启用急弯降速，0=关闭(单环/四环均恒速过弯) */
-    uint8_t  err_slow_pct;    /* 误差与急弯降速惩罚倍率: 0 / 30 / 60 / 100 (%) */
-    uint16_t curve_min_v_x100;/* 急弯保底最低线速度 ×100 (20..95 -> 0.20..0.95 m/s) */
+    uint8_t  stanley_enable;      /* 1=启用复合导航，0=回退纯跟踪+航向锁 */
+    uint8_t  vision_lag_ms;       /* 视觉固定延迟补偿，ms (0..80) */
+    uint16_t gyro_kd_x100;        /* 陀螺微分阻尼 Kd ×100 (0..10000 -> 0..100.00) */
+    uint32_t k_psi_x100;          /* 航向合成误差增益 K_psi ×100 (不限上限，>=0) */
+    uint32_t heading_kp_x100;     /* 角度环/回退航向锁 Kp ×100 (不限上限，>=0) */
+    uint16_t k_y_x100;            /* 横向角斜率 K_y ×100 (0..1500 -> 0..15.00) */
+    uint16_t ff_gain_x100;        /* 赛道曲率前馈系数 ×100 (0..200 -> 0..2.00) */
+    uint16_t vis_alpha_x100;      /* 视觉互补融合权重 ×100 (5..100 -> 0.05..1.00) */
+    uint16_t v0_x100;             /* 低速软化偏置 v0 ×100 (5..100 -> 0.05..1.00) */
+    uint16_t ay_max_x100;         /* 轮胎最大向心加速度 ay_max ×100 (50..600 -> 0.50..6.00) */
+    uint16_t decel_x100;          /* 入弯减速度上限 ×100 (50..1000 -> 0.50..10.00) */
+    uint16_t accel_x100;          /* 出弯加速度上限 ×100 (50..1000 -> 0.50..10.00) */
+    uint16_t curve_min_v_x100;    /* 急弯保底最低线速度 ×100 (20..95 -> 0.20..0.95 m/s) */
+    uint8_t  curve_slow_enable;   /* 1=启用急弯降速，0=关闭(单环/四环均恒速过弯) */
+    uint8_t  err_slow_pct;        /* 误差与急弯降速惩罚倍率: 0 / 30 / 60 / 100 (%) */
     uint8_t  pure_stanley_enable; /* 1=纯斯坦利模式(屏蔽曲率接收,仅用横偏+航向角) */
-    uint8_t  reserved;        /* 对齐保留字节，固定为 0，防 memcmp 比较未初始化填充字节 */
+    uint8_t  reserved;            /* 对齐保留字节，固定为 0，零填充字节便于 memcmp */
 } TrackNavParams;
 
 /* 环岛专用 PID 与目标转速参数（视觉进入 RUNNING 到出环 OUT 期间自动生效，菜单可在线调节）。 */
 typedef struct {
+    uint32_t yaw_kp_x100;  /* 环岛角速度环比例 Kp ×100 (不限上限，>=0) */
+    uint32_t k_psi_x100;   /* 环岛航向增益 Kpsi ×100 (不限上限，>=0) */
     uint16_t rpm;          /* 第一圈环岛目标转速，rpm (TRACK_MIN_RPM..TRACK_MAX_RPM) */
-    uint16_t yaw_kp_x100;  /* 环岛角速度环比例 Kp ×100 (0..2000 -> 0..20.00) */
     uint16_t yaw_ki_x100;  /* 环岛角速度环积分 Ki ×100 (0..50000 -> 0..500.00) */
     uint16_t gyro_kd_x100; /* 环岛陀螺微分阻尼 Kd ×100 (0..10000 -> 0..100.00) */
-    uint16_t k_psi_x100;   /* 环岛航向增益 Kpsi ×100 (0..2000 -> 0..20.00) */
     uint16_t k_y_x100;     /* 环岛横向增益 Ky ×100 (0..1500 -> 0..15.00) */
     uint16_t rpm_lap2;     /* 第二圈环岛目标转速，rpm（0=沿用第二圈默认值） */
+    uint16_t reserved;     /* 对齐保留字节，固定为 0 */
 } TrackRingParams;
 
 /* 分圈与数独区独立参数（第一圈 / 第二圈 / 数独区状态完全分开，屏幕可调、可掉电保存，
@@ -493,13 +494,13 @@ static inline void Track_NavDefaults(TrackNavParams *p)
     p->stanley_enable = (uint8_t)(TRACK_STANLEY_NAV_ENABLE ? 1U : 0U);
     p->vision_lag_ms = (uint8_t)TRACK_VISION_FIXED_LAG_MS;
     p->gyro_kd_x100 = (uint16_t)(TRACK_GYRO_KD_PWM * 100.0f + 0.5f);
-    p->k_psi_x100 = (uint16_t)(TRACK_STANLEY_K_PSI * 100.0f + 0.5f);
+    p->k_psi_x100 = (uint32_t)(TRACK_STANLEY_K_PSI * 100.0f + 0.5f);
     p->k_y_x100 = (uint16_t)(TRACK_STANLEY_K_Y * 100.0f + 0.5f);
     p->ff_gain_x100 = (uint16_t)(TRACK_STANLEY_FF_GAIN * 100.0f + 0.5f);
     p->vis_alpha_x100 = (uint16_t)(TRACK_STANLEY_VIS_ALPHA * 100.0f + 0.5f);
     p->v0_x100 = (uint16_t)(TRACK_STANLEY_V0_MPS * 100.0f + 0.5f);
     p->ay_max_x100 = (uint16_t)(TRACK_MAX_LAT_ACCEL_MPS2 * 100.0f + 0.5f);
-    p->heading_kp_x100 = (uint16_t)(TRACK_HEADING_KP * 100.0f + 0.5f);
+    p->heading_kp_x100 = (uint32_t)(TRACK_HEADING_KP * 100.0f + 0.5f);
     p->decel_x100 = (uint16_t)(TRACK_DECEL_DOWN_MPS2 * 100.0f + 0.5f);
     p->accel_x100 = (uint16_t)(TRACK_ACCEL_UP_MPS2 * 100.0f + 0.5f);
     p->curve_slow_enable = 1U;
@@ -515,12 +516,13 @@ static inline void Track_RingDefaults(TrackRingParams *p)
 {
     if (!p) return;
     p->rpm = TRACK_RING_DEFAULT_RPM;
-    p->yaw_kp_x100 = (uint16_t)(TRACK_YAW_KP * 100.0f + 0.5f);
+    p->yaw_kp_x100 = (uint32_t)(TRACK_YAW_KP * 100.0f + 0.5f);
     p->yaw_ki_x100 = (uint16_t)(TRACK_YAW_KI * 100.0f + 0.5f);
     p->gyro_kd_x100 = (uint16_t)(TRACK_GYRO_KD_PWM * 100.0f + 0.5f);
-    p->k_psi_x100 = (uint16_t)(TRACK_STANLEY_K_PSI * 100.0f + 0.5f);
+    p->k_psi_x100 = (uint32_t)(TRACK_STANLEY_K_PSI * 100.0f + 0.5f);
     p->k_y_x100 = (uint16_t)(TRACK_STANLEY_K_Y * 100.0f + 0.5f);
     p->rpm_lap2 = TRACK_RING_LAP2_DEFAULT_RPM;
+    p->reserved = 0U;
 }
 
 static inline void Track_LapDefaults(TrackLapProfile *p)

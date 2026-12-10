@@ -19,6 +19,7 @@
  */
 #include "Task_Fsm.h"
 
+#include <float.h>
 #include <string.h>
 
 static float absolute(float x)
@@ -320,8 +321,8 @@ uint8_t Car_SetPid(Car_Core *c, unsigned wheel, float kp, float ki, float kd)
 
 uint8_t Car_SetYaw(Car_Core *c, uint8_t enable, float kp, float ki)
 {
-    if (enable > 1U || kp != kp || ki != ki ||
-        kp < 0.0f || kp > 20.0f || ki < 0.0f || ki > 500.0f)
+    if (enable > 1U || !(kp >= 0.0f && kp <= FLT_MAX) ||
+        !(ki >= 0.0f && ki <= 500.0f))
     {
         return 2U;
     }

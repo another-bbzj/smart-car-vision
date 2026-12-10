@@ -633,13 +633,23 @@ static unsigned ring_value(const TrackRingParams *rp, unsigned item)
     }
 }
 
+/* 无上限 Kp 步进：单按固定 0.10（精细可调），长按连发按当前数量级自动加速。 */
+static unsigned kp_step_amount(unsigned current, uint8_t key_type)
+{
+    if (key_type != KEY_EVENT_REPEAT) return 10U;
+    if (current < 2000U) return 50U;
+    if (current < 10000U) return 200U;
+    if (current < 100000U) return 1000U;
+    return 5000U;
+}
+
 static unsigned ring_step(unsigned item, unsigned current, uint8_t key_id, uint8_t key_type)
 {
     unsigned max, step;
 
     if (item == RING_ITEM_YAW_KP || item == RING_ITEM_K_PSI) {
-        max = 2000U;
-        step = key_type == KEY_EVENT_REPEAT ? 50U : 10U;
+        max = ~0U;
+        step = kp_step_amount(current, key_type);
     } else if (item == RING_ITEM_YAW_KI) {
         max = 50000U;
         step = key_type == KEY_EVENT_REPEAT ? 10U : 1U;
@@ -666,8 +676,7 @@ static uint8_t ring_apply(MenuState *m, Car_Core *car, unsigned item, unsigned c
     }
     switch (item) {
     case RING_ITEM_YAW_KP:
-        if (candidate > 2000U) return FB_INVALID;
-        m->ring.yaw_kp_x100 = (uint16_t)candidate;
+        m->ring.yaw_kp_x100 = (uint32_t)candidate;
         return FB_APPLIED;
     case RING_ITEM_YAW_KI:
         if (candidate > 50000U) return FB_INVALID;
@@ -678,8 +687,7 @@ static uint8_t ring_apply(MenuState *m, Car_Core *car, unsigned item, unsigned c
         m->ring.gyro_kd_x100 = (uint16_t)candidate;
         return FB_APPLIED;
     case RING_ITEM_K_PSI:
-        if (candidate > 2000U) return FB_INVALID;
-        m->ring.k_psi_x100 = (uint16_t)candidate;
+        m->ring.k_psi_x100 = (uint32_t)candidate;
         return FB_APPLIED;
     case RING_ITEM_K_Y:
         if (candidate > 1500U) return FB_INVALID;
@@ -875,12 +883,12 @@ static unsigned yaw_value(const MenuState *m, const Car_Core *car, unsigned item
     }
     yaw_current(car, &kp, &ki, &enable);
     if (item == YAW_ITEM_ENABLE) return enable ? 1U : 0U;
-    if (item == YAW_ITEM_KP) return (unsigned)(kp * 100.0f + 0.5f);
-    return (unsigned)(ki * 100.0f + 0.5f);
+    if (item == YAW_ITEM_KP) return (unsigned)((double)kp * 100.0 + 0.5);
+    return (unsigned)((double)ki * 100.0 + 0.5);
 }
 
 /*
- * 偏航率参数步进与闭环页一致：Kp 单按 0.10、连发 0.50（上限 20.00）；
+ * 偏航率参数步进：Kp 去掉上限（单按 0.10、连发自适应加速）；
  * Ki 单按 0.01、连发 0.10（上限 500.00）；Kd 单按 1.00、连发 5.00（上限 100.00）；
  * 开关项只接受 0/1。
  */
@@ -892,8 +900,8 @@ static unsigned yaw_step(unsigned item, unsigned current, uint8_t key_id, uint8_
         return key_id == KEY_UP ? 1U : 0U;
     }
     if (item == YAW_ITEM_KP) {
-        max = 2000U;
-        step = key_type == KEY_EVENT_REPEAT ? 50U : 10U;
+        max = ~0U;
+        step = kp_step_amount(current, key_type);
     } else if (item == YAW_ITEM_KI) {
         max = 50000U;
         step = key_type == KEY_EVENT_REPEAT ? 10U : 1U;
@@ -930,8 +938,7 @@ static uint8_t yaw_apply(MenuState *m, Car_Core *car, unsigned item, unsigned ca
     if (item == YAW_ITEM_ENABLE) {
         enable = candidate ? 1U : 0U;
     } else if (item == YAW_ITEM_KP) {
-        if (candidate > 2000U) candidate = 2000U;
-        kp = candidate / 100.0f;
+        kp = (float)((double)candidate / 100.0);
     } else {
         if (candidate > 50000U) candidate = 50000U;
         ki = candidate / 100.0f;
@@ -949,7 +956,7 @@ static const char *const s_yaw_desc[YAW_ITEM_SAVE] = {
 
 typedef struct {
     uint16_t lo;
-    uint16_t hi;
+    uint32_t hi;
     uint16_t step_fine;
     uint16_t step_coarse;
     const char *range_hint;
@@ -957,21 +964,21 @@ typedef struct {
 } NavItemSpec;
 
 static const NavItemSpec s_nav_specs[NAV_ITEM_SAVE] = {
-    {  0U,    1U,  1U,  1U, "关闭后仅跑曲率+航向锁", "关=仅曲率+航向锁,便调内环" }, /* NAV_ITEM_ENABLE */
-    {  0U, 2000U, 10U, 50U, "范围 0.00..20.00",       "环3航向纠偏 | 画龙大减小" }, /* NAV_ITEM_K_PSI */
-    {  0U, 1500U, 10U, 50U, "范围 0.00..15.00",       "环4回中 | 偏跑增/画龙减半" }, /* NAV_ITEM_K_Y */
-    {  0U,  200U,  5U, 20U, "范围 0.00..2.00",        "曲率前馈 | 猛扎弯心降0.1" }, /* NAV_ITEM_FF_GAIN */
-    {  5U,  100U,  5U, 10U, "范围 0.05..1.00",        "视觉融合权重 | 抖动调小" }, /* NAV_ITEM_VIS_ALPHA */
-    {  0U,   80U,  1U,  5U, "范围 0..80 ms",          "延迟补偿 | 过转向内切降5" }, /* NAV_ITEM_LAG_MS */
-    {  5U,  100U,  5U, 10U, "范围 0.05..1.00",        "低速软化偏置 | 防低速猛摆" }, /* NAV_ITEM_V0 */
-    { 50U,  600U, 10U, 50U, "范围 0.50..6.00",        "弯道抓地极限 | 冲外线调小" }, /* NAV_ITEM_AY_MAX */
-    {  0U, 2000U, 10U, 50U, "范围 0.00..20.00",       "单边航向锁 | 切单边抖调小" }, /* NAV_ITEM_HEADING_KP */
-    { 50U, 1000U, 10U, 50U, "范围 0.50..10.00",         "入弯刹车率 | 冲外线增大" }, /* NAV_ITEM_DECEL */
-    { 50U, 1000U, 10U, 50U, "范围 0.50..10.00",         "出弯加速率 | 出弯猛窜调小" }, /* NAV_ITEM_ACCEL */
-    {  0U,    1U,  1U,  1U, "关则单环/四环均不弯道减速", "关=恒速过弯,防U弯降速卡死" }, /* NAV_ITEM_CURVE_SLOW */
-    { 20U,   95U,  5U, 10U, "范围 0.20..0.95 m/s",       "急弯保底速,卡弯调至0.45+" }, /* NAV_ITEM_MIN_V */
-    {  0U,    3U,  1U,  1U, "档位 0% / 30% / 60% / 100%", "误差/急弯降速力度,0%关闭" }, /* NAV_ITEM_ERR_SLOW */
-    {  0U,    1U,  1U,  1U, "开=屏蔽曲率,仅横偏+航向角", "纯Stanley(关曲率) | 关=默认" }, /* NAV_ITEM_PURE_STANLEY */
+    {  0U,          1U,  1U,  1U, "关闭后仅跑曲率+航向锁", "关=仅曲率+航向锁,便调内环" }, /* NAV_ITEM_ENABLE */
+    {  0U, 0xFFFFFFFFU, 10U, 50U, "范围 不限上限 (>=0)",    "环3航向纠偏 | 画龙大减小" }, /* NAV_ITEM_K_PSI */
+    {  0U,       1500U, 10U, 50U, "范围 0.00..15.00",       "环4回中 | 偏跑增/画龙减半" }, /* NAV_ITEM_K_Y */
+    {  0U,        200U,  5U, 20U, "范围 0.00..2.00",        "曲率前馈 | 猛扎弯心降0.1" }, /* NAV_ITEM_FF_GAIN */
+    {  5U,        100U,  5U, 10U, "范围 0.05..1.00",        "视觉融合权重 | 抖动调小" }, /* NAV_ITEM_VIS_ALPHA */
+    {  0U,         80U,  1U,  5U, "范围 0..80 ms",          "延迟补偿 | 过转向内切降5" }, /* NAV_ITEM_LAG_MS */
+    {  5U,        100U,  5U, 10U, "范围 0.05..1.00",        "低速软化偏置 | 防低速猛摆" }, /* NAV_ITEM_V0 */
+    { 50U,        600U, 10U, 50U, "范围 0.50..6.00",        "弯道抓地极限 | 冲外线调小" }, /* NAV_ITEM_AY_MAX */
+    {  0U, 0xFFFFFFFFU, 10U, 50U, "范围 不限上限 (>=0)",    "角度环航向锁 | 抖则调小" }, /* NAV_ITEM_HEADING_KP */
+    { 50U,       1000U, 10U, 50U, "范围 0.50..10.00",       "入弯刹车率 | 冲外线增大" }, /* NAV_ITEM_DECEL */
+    { 50U,       1000U, 10U, 50U, "范围 0.50..10.00",       "出弯加速率 | 出弯猛窜调小" }, /* NAV_ITEM_ACCEL */
+    {  0U,          1U,  1U,  1U, "关则单环/四环均不弯道减速", "关=恒速过弯,防U弯降速卡死" }, /* NAV_ITEM_CURVE_SLOW */
+    { 20U,         95U,  5U, 10U, "范围 0.20..0.95 m/s",    "急弯保底速,卡弯调至0.45+" }, /* NAV_ITEM_MIN_V */
+    {  0U,          3U,  1U,  1U, "档位 0% / 30% / 60% / 100%", "误差/急弯降速力度,0%关闭" }, /* NAV_ITEM_ERR_SLOW */
+    {  0U,          1U,  1U,  1U, "开=屏蔽曲率,仅横偏+航向角", "纯Stanley(关曲率) | 关=默认" }, /* NAV_ITEM_PURE_STANLEY */
 };
 
 static const uint8_t s_err_slow_levels[4] = { 0U, 30U, 60U, 100U };
@@ -1051,11 +1058,15 @@ static unsigned nav_step(unsigned item, unsigned current, uint8_t key_id, uint8_
         return key_id == KEY_UP ? 1U : 0U;
     }
     sp = &s_nav_specs[item];
-    step = key_type == KEY_EVENT_REPEAT ? sp->step_coarse : sp->step_fine;
+    if (item == NAV_ITEM_K_PSI || item == NAV_ITEM_HEADING_KP) {
+        step = kp_step_amount(current, key_type);
+    } else {
+        step = key_type == KEY_EVENT_REPEAT ? sp->step_coarse : sp->step_fine;
+    }
     if (current < sp->lo) current = sp->lo;
     if (current > sp->hi) current = sp->hi;
     if (key_id == KEY_UP) {
-        return current + step > sp->hi ? sp->hi : current + step;
+        return current > sp->hi - step ? sp->hi : current + step;
     }
     return current < (unsigned)sp->lo + step ? sp->lo : current - step;
 }
@@ -1079,14 +1090,14 @@ static uint8_t nav_apply(MenuState *m, Car_Core *car, unsigned item, unsigned ca
     }
     switch (item) {
     case NAV_ITEM_ENABLE:     m->nav.stanley_enable  = candidate ? 1U : 0U; break;
-    case NAV_ITEM_K_PSI:      m->nav.k_psi_x100      = (uint16_t)candidate; break;
+    case NAV_ITEM_K_PSI:      m->nav.k_psi_x100      = (uint32_t)candidate; break;
     case NAV_ITEM_K_Y:        m->nav.k_y_x100        = (uint16_t)candidate; break;
     case NAV_ITEM_FF_GAIN:    m->nav.ff_gain_x100    = (uint16_t)candidate; break;
     case NAV_ITEM_VIS_ALPHA:  m->nav.vis_alpha_x100  = (uint16_t)candidate; break;
     case NAV_ITEM_LAG_MS:     m->nav.vision_lag_ms   = (uint8_t)candidate;  break;
     case NAV_ITEM_V0:         m->nav.v0_x100         = (uint16_t)candidate; break;
     case NAV_ITEM_AY_MAX:     m->nav.ay_max_x100     = (uint16_t)candidate; break;
-    case NAV_ITEM_HEADING_KP: m->nav.heading_kp_x100 = (uint16_t)candidate; break;
+    case NAV_ITEM_HEADING_KP: m->nav.heading_kp_x100 = (uint32_t)candidate; break;
     case NAV_ITEM_DECEL:      m->nav.decel_x100      = (uint16_t)candidate; break;
     case NAV_ITEM_ACCEL:      m->nav.accel_x100      = (uint16_t)candidate; break;
     case NAV_ITEM_CURVE_SLOW:   m->nav.curve_slow_enable = candidate ? 1U : 0U; break;
@@ -1367,7 +1378,7 @@ static void load_edit_candidate(MenuState *m, const Car_Core *car)
     } else if (is_pid_group(group) && item < 3U) {
         const Car_PidInc_Struct *p = &car->pid_speed[0];
         float gains[] = {p->kp, p->ki, p->kd};
-        m->candidate = (unsigned)(gains[item] * 100.0f + 0.5f);
+        m->candidate = (unsigned)((double)gains[item] * 100.0 + 0.5);
     } else if (group == MENU_YAW && item < YAW_ITEM_SAVE) {
         m->candidate = yaw_value(m, car, item);
     } else if (group == MENU_NAV && item < NAV_ITEM_SAVE) {
@@ -1452,16 +1463,19 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
         } else if (curve_page && item < CURVE_ITEM_SAVE) {
             m->candidate = curve_step(m, item, m->candidate, key.id, key.type);
         } else if (pid && item < 3U) {
-            /* Kp 单按 0.10、连发 0.50；Ki/Kd 保持单按 0.01、连发 0.10。 */
-            unsigned step;
-            if (item == 0U)
-                step = key.type == KEY_EVENT_REPEAT ? 50U : 10U;
-            else
+            /* 速度环 Kp 去掉上限（单按 0.10、连发自适应加速）；Ki/Kd 保持 0..655.35。 */
+            unsigned step, max;
+            if (item == 0U) {
+                step = kp_step_amount(m->candidate, key.type);
+                max = ~0U;
+            } else {
                 step = key.type == KEY_EVENT_REPEAT ? 10U : 1U;
+                max = 65535U;
+            }
             if (key.id == KEY_UP)
-                m->candidate = m->candidate > 65535U-step ? 65535U : m->candidate+step;
+                m->candidate = m->candidate > max - step ? max : m->candidate + step;
             else
-                m->candidate = m->candidate < step ? 0U : m->candidate-step;
+                m->candidate = m->candidate < step ? 0U : m->candidate - step;
         } else if (guide_page && item < GUIDE_ITEM_COUNT) {
             /* 排错速查详情页：UP/DOWN 直接切换 7 类现象卡片。 */
             item = (uint8_t)(key.id == KEY_UP ? (item + GUIDE_ITEM_COUNT - 1U) % GUIDE_ITEM_COUNT
@@ -1510,7 +1524,7 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
             Car_PidInc_Struct *p = &car->pid_speed[0];
             float gains[] = {p->kp, p->ki, p->kd};
             uint8_t r0, r1;
-            gains[item] = m->candidate / 100.0f;
+            gains[item] = (float)((double)m->candidate / 100.0);
             r0 = Car_SetPid(car, 0U, gains[0], gains[1], gains[2]);
             r1 = (r0 == 0U) ? Car_SetPid(car, 1U, gains[0], gains[1], gains[2]) : r0;
             m->feedback = (r0 == 0U && r1 == 0U) ? FB_APPLIED
@@ -2088,10 +2102,10 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             }
             if (row == 4) { style = UI_STYLE_HINT; snprintf(s,sizeof s,"%s",desc4); }
         } else {
-            unsigned cur = item == YAW_ITEM_KP ? (unsigned)(v->yaw_kp * 100.0f + 0.5f)
-                         : (item == YAW_ITEM_KI ? (unsigned)(v->yaw_ki * 100.0f + 0.5f)
+            unsigned cur = item == YAW_ITEM_KP ? (unsigned)((double)v->yaw_kp * 100.0 + 0.5)
+                         : (item == YAW_ITEM_KI ? (unsigned)((double)v->yaw_ki * 100.0 + 0.5)
                                                 : nav_effective(m).gyro_kd_x100);
-            const char *range_txt = item == YAW_ITEM_KP ? "0.00..20.00"
+            const char *range_txt = item == YAW_ITEM_KP ? "不限上限 (>=0)"
                                   : (item == YAW_ITEM_KI ? "0.00..500.00" : "0.00..100.00");
             if (row == 2) snprintf(s,sizeof s,"当前 %.2f",cur / 100.0);
             if (row == 3) {
@@ -2161,7 +2175,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
     } else if (group == MENU_RING && item < RING_ITEM_COUNT) {
         TrackRingParams rp = ring_effective(m);
         unsigned cur = ring_value(&rp, item);
-        const char *range_txt = (item == RING_ITEM_YAW_KP || item == RING_ITEM_K_PSI) ? "0.00..20.00"
+        const char *range_txt = (item == RING_ITEM_YAW_KP || item == RING_ITEM_K_PSI) ? "不限上限 (>=0)"
                               : (item == RING_ITEM_YAW_KI ? "0.00..500.00"
                               : (item == RING_ITEM_YAW_KD ? "0.00..100.00" : "0.00..15.00"));
         if (row == 2) snprintf(s,sizeof s,"当前 %.2f",cur / 100.0);
@@ -2186,6 +2200,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         if (row == 2) snprintf(s,sizeof s,"当前 %.2f",v->gains[item]);
         if (row == 3) { style = UI_STYLE_EDIT; snprintf(s,sizeof s,"编辑 %.2f",m->candidate/100.0); }
         if (row == 4) snprintf(s,sizeof s,"左右轮同步  OK应用到内存");
+        if (row == 5) snprintf(s,sizeof s,"范围 %s", item == 0U ? "不限上限 (>=0)" : "0.00..655.35");
         if (row == 6) snprintf(s,sizeof s,"%s",m->feedback == FB_APPLIED ? "已生效" :
                                (v->state != CAR_STOP || m->feedback == FB_STOP ? "请先停车再应用" :
                                (m->feedback == FB_INVALID ? "参数无效" : "按返回键放弃修改")));
