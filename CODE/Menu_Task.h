@@ -106,6 +106,7 @@ enum {
     LAUNCH_ITEM_LAP1_LA,       /* 一圈预瞄距离 */
     LAUNCH_ITEM_LAP2_RPM,      /* 二圈轮速 */
     LAUNCH_ITEM_LAP2_LA,       /* 二圈预瞄距离 */
+    LAUNCH_ITEM_YELLOW_RPM,    /* 黄障轮速 (识别/绕障/回正缓冲) */
     LAUNCH_ITEM_SAVE,          /* 保存参数到Flash */
     LAUNCH_ITEM_COUNT
 };
@@ -141,6 +142,7 @@ enum {
     NORMAL_ITEM_NAV,           /* 航向与横向环 */
     NORMAL_ITEM_CURVE,         /* 转向限幅 */
     NORMAL_ITEM_GUIDE,         /* 排错速查 */
+    NORMAL_ITEM_YELLOW_RPM,    /* 黄障轮速 */
     NORMAL_ITEM_COUNT
 };
 

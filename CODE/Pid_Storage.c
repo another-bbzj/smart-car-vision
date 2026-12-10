@@ -207,7 +207,8 @@ static int valid_lap(const TrackLapProfile *l) {
            l->lap2_ring_rpm >= TRACK_MIN_RPM && l->lap2_ring_rpm <= TRACK_MAX_RPM &&
            l->lap2_ring_lookahead_px >= TRACK_LOOKAHEAD_MIN_PX && l->lap2_ring_lookahead_px <= TRACK_RING_LOOKAHEAD_MAX_PX &&
            l->sudoku_rpm >= TRACK_MIN_RPM && l->sudoku_rpm <= TRACK_MAX_RPM &&
-           l->sudoku_lookahead_px >= TRACK_LOOKAHEAD_MIN_PX && l->sudoku_lookahead_px <= TRACK_LOOKAHEAD_MAX_PX;
+           l->sudoku_lookahead_px >= TRACK_LOOKAHEAD_MIN_PX && l->sudoku_lookahead_px <= TRACK_LOOKAHEAD_MAX_PX &&
+           l->yellow_rpm >= TRACK_MIN_RPM && l->yellow_rpm <= TRACK_MAX_RPM;
 }
 
 static uint8_t rpm_encode_step5(uint16_t rpm) {
@@ -292,7 +293,8 @@ int CarParams_Equal(const CarParams *a,const CarParams *b) {
            rpm_encode_step5(a->lap.lap2_ring_rpm)==rpm_encode_step5(b->lap.lap2_ring_rpm) &&
            a->lap.lap2_ring_lookahead_px==b->lap.lap2_ring_lookahead_px &&
            rpm_encode_step5(a->lap.sudoku_rpm)==rpm_encode_step5(b->lap.sudoku_rpm) &&
-           a->lap.sudoku_lookahead_px==b->lap.sudoku_lookahead_px;
+           a->lap.sudoku_lookahead_px==b->lap.sudoku_lookahead_px &&
+           rpm_encode_step5(a->lap.yellow_rpm)==rpm_encode_step5(b->lap.yellow_rpm);
 }
 
 /*
@@ -414,11 +416,15 @@ static int decode(const uint32_t *r,CarParams *p) {
         p->nav.decel_x100=(uint16_t)(((r[13]>>16)&0x7FU)*10U);
         p->nav.accel_x100=(uint16_t)(((r[13]>>23)&0x7FU)*10U);
         p->nav.err_slow_pct=err_slow_decode((r[13]>>30)&3U);
-    } else if(r[1]==6U && r[3]==10U) {
+    } else if(r[1]==6U && (r[3]&0xFFU)==10U && (r[3]>>16)==0U) {
         /* v6：无上限速度环 Kp / 角速度环 Kp（16b 自适应编码）与 Kpsi / 航向锁 Kp（11b 自适应编码），
-         * 兼顾 9 位 1..500px 预瞄点与全部导航/分圈配置，满占 320 位零浪费。 */
+         * r[3][15:8] 保存 yellow_rpm（0=旧 v6 默认值，1..177=20..900 rpm 步进 5），满占 320+8 位无损往返。 */
+        uint32_t yellow_code = (r[3] >> 8) & 0xFFU;
         Track_CurveDefaults(&p->curve);
         Track_NavDefaults(&p->nav);
+        p->lap.yellow_rpm = (yellow_code == 0U)
+                          ? (uint16_t)TRACK_YELLOW_DEFAULT_RPM
+                          : rpm_decode_step5(yellow_code - 1U);
         p->gain[0][0]=gain16_decode((uint16_t)(r[4]&0xFFFFU));
         p->gain[0][1]=(float)(r[4]>>16)/100.0f;
         p->gain[0][2]=(float)(r[5]&0xFFFFU)/100.0f;
@@ -540,7 +546,8 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
         if(s.used[bank] && !io->erase(io->ctx,bank)) return PARAMS_ERROR;
     }
     memset(r,0xff,sizeof r);
-    r[0]=PID_PARAM_MAGIC; r[1]=6U; r[2]=s.found?s.sequence+1U:1U; r[3]=10U;
+    r[0]=PID_PARAM_MAGIC; r[1]=6U; r[2]=s.found?s.sequence+1U:1U;
+    r[3]=10U | (((uint32_t)rpm_encode_step5(p->lap.yellow_rpm) + 1U) << 8);
     r[4]=(uint32_t)gain16_encode(p->gain[0][0]) | ((uint32_t)u16_round100(p->gain[0][1]) << 16);
     r[5]=(uint32_t)u16_round100(p->gain[0][2]) | ((uint32_t)gain16_encode(p->gain[1][0]) << 16);
     r[6]=(uint32_t)u16_round100(p->gain[1][1]) | ((uint32_t)u16_round100(p->gain[1][2]) << 16);
