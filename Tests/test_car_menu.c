@@ -1194,6 +1194,153 @@ int main(void)
         Menu_GetLapProfile(&menu, &lp);
         assert(lp.yellow_rpm == TRACK_YELLOW_DEFAULT_RPM - TRACK_RPM_STEP_FINE);
     }
+
+    /* 四态独立 PID + 转向限幅 + 一/二圈环岛闭环 PID 独立编辑与 Flash v7 往返校验。 */
+    {
+        CarParams p_out, p_back;
+        float sp[3];
+        TrackCurveParams cs[TRACK_SLOT_COUNT];
+        TrackNavParams n1, n2;
+        TrackRingParams r1, r2;
+        uint8_t y1_en, y2_en;
+        float y1_kp, y1_ki, y2_kp, y2_ki;
+
+        Car_Init(&car);
+        Menu_Init(&menu);
+        /* 1) 进入 调参页 -> 第一圈 -> 环岛 -> 环岛闭环PID，调高一圈环岛 Kp (+10 -> +0.10) */
+        press(&menu,&car,KEY_DOWN,START_READY); /* 调参页 */
+        press(&menu,&car,KEY_OK,START_READY);   /* -> 第一圈 */
+        press(&menu,&car,KEY_OK,START_READY);   /* -> 常态 */
+        press(&menu,&car,KEY_DOWN,START_READY); /* -> 环岛 */
+        press(&menu,&car,KEY_OK,START_READY);   /* -> 一圈环岛 */
+        assert(menu.group == MENU_LAP1_RING);
+        press(&menu,&car,KEY_DOWN,START_READY); /* 一圈环岛预瞄 */
+        press(&menu,&car,KEY_DOWN,START_READY); /* 环岛闭环PID */
+        press(&menu,&car,KEY_OK,START_READY);   /* -> MENU_RING (slot 1 / lap 1) */
+        assert(menu.group == MENU_RING && menu.parent == MENU_LAP1_RING);
+        press(&menu,&car,KEY_OK,START_READY);   /* 编辑环岛角速度 Kp */
+        press(&menu,&car,KEY_UP,START_READY);   /* +0.10 */
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_BACK,START_READY);
+        /* 环岛闭环 PID 子页内提供直接保存入口 RING_ITEM_SAVE */
+        press(&menu,&car,KEY_UP,START_READY);
+        assert(menu.item[MENU_RING] == RING_ITEM_SAVE);
+        press(&menu,&car,KEY_OK,START_READY);
+        assert(press(&menu,&car,KEY_OK,START_READY) == MENU_SAVE_PARAMS);
+        menu.params_status = PARAMS_SAVED;
+        press(&menu,&car,KEY_BACK,START_READY);
+        press(&menu,&car,KEY_BACK,START_READY); /* -> 一圈环岛 */
+        /* 改一圈环岛双轮速度环 Kp (+0.10)，不污染槽 0（一圈常态） */
+        press(&menu,&car,KEY_DOWN,START_READY); /* 双轮速度环 */
+        assert(menu.item[MENU_LAP1_RING] == RING_CFG_ITEM_SPEED_PID);
+        press(&menu,&car,KEY_OK,START_READY);   /* -> MENU_LEFT_PID (slot 1) */
+        press(&menu,&car,KEY_OK,START_READY);   /* Kp */
+        press(&menu,&car,KEY_UP,START_READY);   /* +0.10 */
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_BACK,START_READY);
+        press(&menu,&car,KEY_BACK,START_READY); /* -> 一圈环岛 */
+        press(&menu,&car,KEY_BACK,START_READY); /* -> 第一圈 */
+        press(&menu,&car,KEY_BACK,START_READY); /* -> 调参页 */
+
+        /* 2) 进入 第二圈 -> 常态：独立修改二圈常态速度环、角速度环、航向环与转向限幅 */
+        press(&menu,&car,KEY_DOWN,START_READY); /* 第二圈 */
+        press(&menu,&car,KEY_OK,START_READY);   /* -> MENU_TUNE_LAP2 */
+        press(&menu,&car,KEY_OK,START_READY);   /* -> 二圈常态 */
+        assert(menu.group == MENU_LAP2_NORMAL);
+        press(&menu,&car,KEY_DOWN,START_READY); /* 二圈预瞄距离 */
+        press(&menu,&car,KEY_DOWN,START_READY); /* 双轮速度环 (slot 2) */
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_DOWN,START_READY); /* -0.10 */
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_BACK,START_READY);
+        press(&menu,&car,KEY_BACK,START_READY); /* -> 二圈常态 */
+        press(&menu,&car,KEY_DOWN,START_READY); /* 角速度环 (lap 2) */
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_DOWN,START_READY); /* Kp */
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_UP,START_READY);
+        press(&menu,&car,KEY_UP,START_READY);   /* +0.20 */
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_BACK,START_READY);
+        press(&menu,&car,KEY_BACK,START_READY); /* -> 二圈常态 */
+        press(&menu,&car,KEY_DOWN,START_READY); /* 航向与横向环 (lap 2) */
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_DOWN,START_READY); /* Kpsi */
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_UP,START_READY);   /* +0.10 */
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_BACK,START_READY);
+        press(&menu,&car,KEY_BACK,START_READY); /* -> 二圈常态 */
+        press(&menu,&car,KEY_DOWN,START_READY); /* 转向限幅 (slot 2) */
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_OK,START_READY);   /* 曲率限幅 */
+        press(&menu,&car,KEY_DOWN,START_READY); /* -0.10 */
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_BACK,START_READY);
+        press(&menu,&car,KEY_BACK,START_READY); /* -> 二圈常态 */
+        press(&menu,&car,KEY_BACK,START_READY); /* -> 第二圈 */
+
+        /* 3) 进入 第二圈 -> 环岛：独立修改二圈环岛 PID Kp (-0.10) 与速度环 Kp (+0.20) */
+        press(&menu,&car,KEY_DOWN,START_READY); /* 环岛 */
+        press(&menu,&car,KEY_OK,START_READY);   /* -> 二圈环岛 */
+        assert(menu.group == MENU_LAP2_RING);
+        press(&menu,&car,KEY_DOWN,START_READY); /* 预瞄 */
+        press(&menu,&car,KEY_DOWN,START_READY); /* 环岛闭环PID (lap 2) */
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_OK,START_READY);   /* Kp */
+        press(&menu,&car,KEY_DOWN,START_READY); /* -0.10 */
+        press(&menu,&car,KEY_OK,START_READY);
+        /* 渲染校验：2圈环岛PID 标题列宽合法 */
+        memset(&view, 0, sizeof view);
+        view.menu = menu;
+        for (row = 0; row < LCD_ROWS; ++row) Menu_DrawRow(&view, row, board, 0);
+        assert(strstr(rows[0], "2圈环岛PID"));
+        press(&menu,&car,KEY_BACK,START_READY);
+        press(&menu,&car,KEY_BACK,START_READY); /* -> 二圈环岛 */
+        press(&menu,&car,KEY_DOWN,START_READY); /* 双轮速度环 (slot 3) */
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_UP,START_READY);
+        press(&menu,&car,KEY_UP,START_READY);   /* +0.20 */
+        press(&menu,&car,KEY_OK,START_READY);
+
+        /* 断言四态全部严格隔离、互不串改！ */
+        Menu_GetSpeedPid(&menu, &car, TRACK_SLOT_LAP1_NORMAL, sp);
+        assert(fabsf(sp[0] - PID_DEFAULT_KP) < 0.01f);
+        Menu_GetSpeedPid(&menu, &car, TRACK_SLOT_LAP1_RING, sp);
+        assert(fabsf(sp[0] - (PID_DEFAULT_KP + 0.10f)) < 0.01f);
+        Menu_GetSpeedPid(&menu, &car, TRACK_SLOT_LAP2_NORMAL, sp);
+        assert(fabsf(sp[0] - (PID_DEFAULT_KP - 0.10f)) < 0.01f);
+        Menu_GetSpeedPid(&menu, &car, TRACK_SLOT_LAP2_RING, sp);
+        assert(fabsf(sp[0] - (PID_DEFAULT_KP + 0.20f)) < 0.01f);
+
+        Menu_GetYawForLap(&menu, &car, 0U, &y1_en, &y1_kp, &y1_ki);
+        Menu_GetYawForLap(&menu, &car, 1U, &y2_en, &y2_kp, &y2_ki);
+        assert(fabsf(y1_kp - TRACK_YAW_KP) < 0.01f);
+        assert(fabsf(y2_kp - (TRACK_YAW_KP + 0.20f)) < 0.01f);
+
+        Menu_GetNavForLap(&menu, 0U, &n1);
+        Menu_GetNavForLap(&menu, 1U, &n2);
+        assert(n1.k_psi_x100 == (unsigned)(TRACK_STANLEY_K_PSI * 100.0f + 0.5f));
+        assert(n2.k_psi_x100 == n1.k_psi_x100 + 10U);
+
+        Menu_GetRingForLap(&menu, 0U, &r1);
+        Menu_GetRingForLap(&menu, 1U, &r2);
+        assert(r1.yaw_kp_x100 == (unsigned)(TRACK_YAW_KP * 100.0f + 0.5f) + 10U);
+        assert(r2.yaw_kp_x100 == (unsigned)(TRACK_YAW_KP * 100.0f + 0.5f) - 10U);
+
+        Menu_GetCurveSlots(&menu, cs);
+        assert(cs[TRACK_SLOT_LAP1_NORMAL].curve_limit_milli == TRACK_CURVE_LIMIT_MILLI);
+        assert(cs[TRACK_SLOT_LAP2_NORMAL].curve_limit_milli == TRACK_CURVE_LIMIT_MILLI - 100U);
+
+        /* Menu_FillParams -> Menu_LoadParams 往返无损 */
+        Menu_FillParams(&menu, &car, &p_out);
+        Menu_Init(&menu);
+        Menu_LoadParams(&menu, &p_out);
+        Menu_FillParams(&menu, &car, &p_back);
+        assert(CarParams_Equal(&p_out, &p_back));
+    }
     puts("PASS three-level menu, launch gates, PID transaction, cancellation and rendering");
     return 0;
 }

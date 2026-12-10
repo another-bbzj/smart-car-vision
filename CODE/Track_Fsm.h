@@ -350,6 +350,15 @@ typedef struct {
     uint16_t yellow_rpm;             /* 黄障接近/绕障/回正缓冲目标转速，rpm（屏幕可调，Flash v6 保存） */
 } TrackLapProfile;
 
+/* 四态独立参数槽：一圈常态 / 一圈环岛 / 二圈常态 / 二圈环岛（速度环/转向限幅按槽独立，掉电保存）。 */
+typedef enum {
+    TRACK_SLOT_LAP1_NORMAL = 0U,
+    TRACK_SLOT_LAP1_RING   = 1U,
+    TRACK_SLOT_LAP2_NORMAL = 2U,
+    TRACK_SLOT_LAP2_RING   = 3U,
+    TRACK_SLOT_COUNT       = 4U
+} TrackProfileSlot;
+
 /* 赛段枚举，顺序参与菜单显示与遥测，不可随意改。 */
 typedef enum {
     TRACK_SEGMENT_TRACK,     /* 0：正常巡线 */
@@ -431,10 +440,13 @@ typedef struct {
     uint32_t yellow_post_entry_ms; /* 进入缓冲时刻，ms */
 
     /* 转向限幅与陀螺角速度直出差速 PWM 状态 */
-    TrackCurveParams curve;     /* 仅使用 curve_limit_milli / omega_limit_milli */
-    TrackNavParams nav;         /* 陀螺阻尼 Kd + 航向与横向环运行时可调参数 */
-    TrackRingParams ring;       /* 环岛 RUNNING->OUT 专用 PID 与目标转速参数 */
-    TrackLapProfile profile;    /* 第一圈 / 第二圈 / 数独区独立转速与预瞄配置 */
+    TrackCurveParams curve;     /* 槽 0（一圈常态）转向限幅（兼容旧口径） */
+    TrackCurveParams curve_slot[TRACK_SLOT_COUNT]; /* 四态独立转向限幅 */
+    TrackNavParams nav;         /* 一圈常态：陀螺阻尼 Kd + 航向与横向环全部 15 项 */
+    TrackNavParams nav_lap2;    /* 二圈常态：独立陀螺阻尼 Kd + 航向与横向环全部 15 项 */
+    TrackRingParams ring;       /* 一圈环岛 RUNNING->OUT 专用 PID 与目标转速参数 */
+    TrackRingParams ring_lap2;  /* 二圈环岛 RUNNING->OUT 专用独立 PID 与目标转速参数 */
+    TrackLapProfile profile;    /* 第一圈 / 第二圈 / 数独区 / 黄障独立转速与预瞄配置 */
     float curve_pp;             /* 视觉纯跟踪曲率原值，1/m（遥测） */
     float curve_target;         /* 硬限幅后的直通曲率，1/m */
     float curve_cmd;            /* 与 curve_target 一致（无滤波延迟） */
@@ -447,8 +459,14 @@ typedef struct {
     float yaw_integral;         /* 陀螺角速度环积分项，PWM */
     float gyro_last;            /* 上一拍陀螺角速度，rad/s */
     float gyro_deriv;           /* 低通滤波后的角加速度 d(gyro)/dt，rad/s² */
-    float yaw_kp, yaw_ki;       /* 陀螺角速度环增益（命令 9/菜单标度） */
-    uint8_t yaw_enable;         /* 1=启用陀螺角速度闭环，0=仅用运动学前馈 */
+    float yaw_kp, yaw_ki;       /* 一圈常态陀螺角速度环增益（命令 9/菜单标度） */
+    float yaw_kp_lap2, yaw_ki_lap2; /* 二圈常态陀螺角速度环独立增益 */
+    uint8_t yaw_enable;         /* 一圈常态：1=启用陀螺角速度闭环，0=仅用运动学前馈 */
+    uint8_t yaw_enable_lap2;    /* 二圈常态：1=启用陀螺角速度闭环，0=仅用运动学前馈 */
+    uint8_t curve_slots_valid;  /* 1=四态转向限幅已单独配置 */
+    uint8_t nav_lap2_valid;     /* 1=二圈导航参数已单独配置 */
+    uint8_t ring_lap2_valid;    /* 1=二圈环岛 PID 已单独配置 */
+    uint8_t yaw_lap2_valid;     /* 1=二圈常态角速度环已单独配置 */
     uint8_t gyro_d_init;        /* 1=已有上一拍陀螺读数 */
     uint8_t curve_estimated;    /* 1=当前 last_curve 来自单边补线估计 */
     uint8_t track_curve_valid;  /* 1=最新帧 bit5 置位 */
@@ -498,6 +516,7 @@ static inline void Track_CurveDefaults(TrackCurveParams *p)
 }
 
 void Track_SetCurveParams(TrackState *r, const TrackCurveParams *p);
+void Track_SetCurveSlots(TrackState *r, const TrackCurveParams slots[TRACK_SLOT_COUNT]);
 
 static inline void Track_NavDefaults(TrackNavParams *p)
 {
@@ -522,6 +541,8 @@ static inline void Track_NavDefaults(TrackNavParams *p)
 }
 
 void Track_SetNavParams(TrackState *r, const TrackNavParams *p);
+void Track_SetNavParamsLap2(TrackState *r, const TrackNavParams *p);
+void Track_SetYawLap2(TrackState *r, uint8_t enable, float kp, float ki);
 
 static inline void Track_RingDefaults(TrackRingParams *p)
 {
@@ -553,7 +574,10 @@ static inline void Track_LapDefaults(TrackLapProfile *p)
 }
 
 void Track_SetRingParams(TrackState *r, const TrackRingParams *p);
+void Track_SetRingParamsLap2(TrackState *r, const TrackRingParams *p);
 void Track_SetLapProfile(TrackState *r, const TrackLapProfile *p);
+uint8_t Track_ActiveSlot(const TrackState *r);
+uint8_t Track_ActiveYawEnable(const TrackState *r);
 uint16_t Track_ClampLookaheadPx(uint16_t px, uint16_t max_px);
 float Track_ClampRpm(float target_rpm);
 

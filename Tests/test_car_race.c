@@ -1619,6 +1619,64 @@ int main(void)
     cmd = Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 1, 2505);
     assert(r.phase == TRACK_SEGMENT_TRACK && !r.degraded && cmd.target_rpm > 0.0f);
 
+    /* 四态独立 PID 与转向限幅运行期隔离验证：一/二圈常态与一/二圈环岛互不干扰，切速环无扰不复位积分。 */
+    {
+        TrackState t1, t2;
+        TrackRingParams r1, r2;
+        TrackCurveParams cs[TRACK_SLOT_COUNT];
+        TrackDrive d_l1_norm, d_l2_norm, d_l1_ring, d_l2_ring;
+        CarVisionObservation obs = {0};
+        unsigned s;
+
+        Track_RingDefaults(&r1);
+        Track_RingDefaults(&r2);
+        r1.yaw_kp_x100 = 500U;   /* 一圈环岛柔和 Kp=5.0 */
+        r2.yaw_kp_x100 = 2500U;  /* 二圈环岛强硬 Kp=25.0 */
+        for (s = 0U; s < TRACK_SLOT_COUNT; ++s) Track_CurveDefaults(&cs[s]);
+        cs[TRACK_SLOT_LAP1_NORMAL].omega_limit_milli = 6000U;
+        cs[TRACK_SLOT_LAP2_NORMAL].omega_limit_milli = 12000U;
+
+        Track_StartAtLap(&t1, 240.0f, 1U);
+        Track_StartAtLap(&t2, 240.0f, 2U);
+        Track_SetCurveSlots(&t1, cs);
+        Track_SetCurveSlots(&t2, cs);
+        t1.yaw_kp = 6.0f;  t2.yaw_kp = 6.0f;
+        Track_SetYawLap2(&t1, 1U, 18.0f, TRACK_YAW_KI);
+        Track_SetYawLap2(&t2, 1U, 18.0f, TRACK_YAW_KI);
+        Track_SetRingParams(&t1, &r1); Track_SetRingParamsLap2(&t1, &r2);
+        Track_SetRingParams(&t2, &r1); Track_SetRingParamsLap2(&t2, &r2);
+
+        obs.valid_mask = VISION_CURVATURE_VALID;
+        obs.curvature_inv_m = 2.0f;
+        obs.confidence = 1.0f;
+        obs.element = VISION_ELEMENT_NONE;
+        obs.sequence = 1U;
+        d_l1_norm = Track_Step(&t1, &obs, 0.004f, 0.004f, 0.005f, 0.0f, 1U, 0U, 10U);
+        d_l2_norm = Track_Step(&t2, &obs, 0.004f, 0.004f, 0.005f, 0.0f, 1U, 0U, 10U);
+        assert(Track_ActiveSlot(&t1) == TRACK_SLOT_LAP1_NORMAL);
+        assert(Track_ActiveSlot(&t2) == TRACK_SLOT_LAP2_NORMAL);
+        assert(d_l2_norm.turn_pwm > d_l1_norm.turn_pwm + 500.0f);
+
+        obs.element = VISION_ELEMENT_RING;
+        obs.sequence = 2U;
+        d_l1_ring = Track_Step(&t1, &obs, 0.004f, 0.004f, 0.005f, 0.0f, 1U, 0U, 15U);
+        d_l2_ring = Track_Step(&t2, &obs, 0.004f, 0.004f, 0.005f, 0.0f, 1U, 0U, 15U);
+        assert(Track_ActiveSlot(&t1) == TRACK_SLOT_LAP1_RING);
+        assert(Track_ActiveSlot(&t2) == TRACK_SLOT_LAP2_RING);
+        assert(d_l2_ring.turn_pwm > d_l1_ring.turn_pwm + 1000.0f);
+
+        /* 无扰切速度环增益：保留 integral 不清零。 */
+        Car_Init(&car);
+        assert(Car_StartRace(&car));
+        car.pid_avg.integral = 1234.0f;
+        Car_ApplySpeedPidLive(&car, 22.5f, 1.45f, 0.12f);
+        assert(fabsf(car.pid_avg.kp - 22.5f) < 0.001f &&
+               fabsf(car.pid_speed[0].kp - 22.5f) < 0.001f &&
+               fabsf(car.pid_speed[1].kp - 22.5f) < 0.001f &&
+               fabsf(car.pid_avg.integral - 1234.0f) < 0.001f);
+        Car_LocalStop(&car);
+    }
+
     two_laps();
     puts("PASS race authority, zero-lag curvature, gyro direct PWM diff, constant cruise, two laps, gaps, bypass, red dwell, finish and Sudoku");
     return 0;

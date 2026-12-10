@@ -56,8 +56,9 @@ static Car_Core car;
 /* 巡线状态：里程、航向、赛段。 */
 static TrackState track;
 
-/* 偏航率台架：进入沿时初始化一次 TrackState，退出时清标志。 */
+/* 偏航率台架与自主比赛状态沿：用于退出比赛后自动恢复槽 0（一圈常态）速度环。 */
 static uint8_t bench_was_on;
+static uint8_t race_was_on;
 
 /* 视觉协议解析器：只维护观测与数独缓存，不直接控制电机。 */
 static CarVision vision;
@@ -609,11 +610,7 @@ static void poll_menu(void)
         view.menu = menu;
         {
             CarParams current;
-            CarParams_Capture(&car, &current);
-            current.curve = menu.curve;   /* 与保存时一致：曲率/导航/分圈参数来自菜单 */
-            current.curve_enable = menu.curve_enable;
-            current.nav = menu.nav;
-            Menu_GetLapProfile(&menu, &current.lap);
+            Menu_FillParams(&menu, &car, &current);
             view.params_saved = params_saved;
             view.params_dirty = !params_saved || !CarParams_Equal(&current, &saved_params);
         }
@@ -718,6 +715,44 @@ static void poll_launch_calib(void)
         launch_calib_start_ms = HAL_GetTick();
     }
     __set_PRIMASK(mask);
+}
+
+/* 把一/二圈常态与双环岛全部独立参数同步进巡线状态机。 */
+static void sync_track_all_slots(void)
+{
+    TrackCurveParams curve_slots[TRACK_SLOT_COUNT];
+    TrackNavParams nav1, nav2;
+    TrackRingParams ring1, ring2;
+    TrackLapProfile lp;
+    uint8_t y1_en, y2_en;
+    float y1_kp, y1_ki, y2_kp, y2_ki;
+
+    Menu_GetCurveSlots(&menu, curve_slots);
+    Menu_GetNavForLap(&menu, 0U, &nav1);
+    Menu_GetNavForLap(&menu, 1U, &nav2);
+    Menu_GetRingForLap(&menu, 0U, &ring1);
+    Menu_GetRingForLap(&menu, 1U, &ring2);
+    Menu_GetLapProfile(&menu, &lp);
+    Menu_GetYawForLap(&menu, &car, 0U, &y1_en, &y1_kp, &y1_ki);
+    Menu_GetYawForLap(&menu, &car, 1U, &y2_en, &y2_kp, &y2_ki);
+
+    Track_SetCurveSlots(&track, curve_slots);
+    Track_SetNavParams(&track, &nav1);
+    Track_SetNavParamsLap2(&track, &nav2);
+    Track_SetRingParams(&track, &ring1);
+    Track_SetRingParamsLap2(&track, &ring2);
+    Track_SetLapProfile(&track, &lp);
+    track.yaw_enable = y1_en;
+    track.yaw_kp = y1_kp;
+    track.yaw_ki = y1_ki;
+    Track_SetYawLap2(&track, y2_en, y2_kp, y2_ki);
+}
+
+static void apply_active_speed_slot(uint8_t slot)
+{
+    float pid_g[3];
+    Menu_GetSpeedPid(&menu, &car, slot, pid_g);
+    Car_ApplySpeedPidLive(&car, pid_g[0], pid_g[1], pid_g[2]);
 }
 
 /*
@@ -903,14 +938,18 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
     {
         TrackLapProfile lp_launch;
         uint32_t sess = o.session ? o.session : launch_calib_session;
+        /* 发车前先把停车状态下可能经蓝牙改过的槽 0 速度环镜像到菜单槽 0。 */
+        menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][0] = car.pid_speed[0].kp;
+        menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][1] = car.pid_speed[0].ki;
+        menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][2] = car.pid_speed[0].kd;
+        menu.speed_pid_init = 1U;
         Menu_GetLapProfile(&menu, &lp_launch);
         /* 新比赛从空数独缓存开始；Pi 会在 STATUS 进入自主 RUN 时同步 reset。 */
         CarVision_ClearTiles(&vision);
         Track_StartWithRpm(&track, (float)lp_launch.lap1_rpm);
-        Track_SetCurveParams(&track, &menu.curve);   /* 发车时把菜单转向限幅拷进巡线状态 */
-        Track_SetNavParams(&track, &menu.nav);       /* 发车时把菜单角速度Kd与航向/横向参数拷进巡线状态 */
-        Track_SetRingParams(&track, &menu.ring);     /* 发车时把菜单环岛专用 PID 与转速拷进巡线状态 */
-        Track_SetLapProfile(&track, &lp_launch);     /* 发车时把一/二圈/环岛/数独配置拷进巡线状态 */
+        sync_track_all_slots();
+        apply_active_speed_slot(Track_ActiveSlot(&track));
+        race_was_on = 1U;
         display_session = sess;
         race_session = sess;
         result_status = SUDOKU_COLLECTING;
@@ -953,22 +992,13 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
     if (car.motion == CAR_MOTION_RACE)
     {
         float metres = 6.2831853f * TRACK_RADIUS_M / ENCODER_CPR;
-        TrackLapProfile lp_run;
-        Menu_GetLapProfile(&menu, &lp_run);
-        /* 命令 9 与菜单可在比赛/暂停期间修改参数；每拍同步进巡线状态。 */
-        Track_SetNavParams(&track, &menu.nav);
-        Track_SetRingParams(&track, &menu.ring);
-        Track_SetLapProfile(&track, &lp_run);
-        if (car.yaw_configured)
-        {
-            track.yaw_kp = car.yaw_kp;
-            track.yaw_ki = car.yaw_ki;
-            track.yaw_enable = car.yaw_enable;
-        }
+        /* 每拍同步四态独立参数并在切圈/进出环岛时无扰切换速度环 PID。 */
+        sync_track_all_slots();
         TrackDrive cmd = Track_Step(&track,
                                     (fresh && !Uart_VisionFault()) ? &o : NULL,
                                     l * metres, r * metres, dt_us * 0.000001f,
                                     Gyro_RateRad(), Gyro_Fresh(), still, now);
+        apply_active_speed_slot(Track_ActiveSlot(&track));
 
         if (track.phase == TRACK_SEGMENT_FAULT)
         {
@@ -986,8 +1016,16 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
             }
             Menu_ShowResult(&menu);
             Car_LocalStop(&car);
+            if (menu.speed_pid_init)
+            {
+                Car_ApplySpeedPidLive(&car,
+                                      menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][0],
+                                      menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][1],
+                                      menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][2]);
+            }
+            race_was_on = 0U;
         }
-        else if (!track.yaw_enable)
+        else if (!Track_ActiveYawEnable(&track))
         {
             /* 旁路陀螺角速度环（仅跑速度环）时切回左右轮独立速度环 PID 闭环差速，
              * 避免 Car_RaceDirect 的纯开环前馈 PWM 被电机死区和万向轮摩擦吞掉。 */
@@ -997,6 +1035,18 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         {
             Car_RaceDirect(&car, cmd.target_rpm, cmd.turn_pwm, cmd.rpm);
         }
+    }
+    else if (race_was_on)
+    {
+        /* 急停/手动中断比赛后把底盘速度环恢复到槽 0（一圈常态），避免停车后菜单与蓝牙读到二圈/环岛临时增益。 */
+        if (menu.speed_pid_init)
+        {
+            Car_ApplySpeedPidLive(&car,
+                                  menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][0],
+                                  menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][1],
+                                  menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][2]);
+        }
+        race_was_on = 0U;
     }
 }
 
@@ -1030,11 +1080,7 @@ static void poll_params(void)
         __set_PRIMASK(mask);
         return;
     }
-    CarParams_Capture(&car, &current);
-    current.curve = menu.curve;   /* 曲率/导航/分圈参数不在 Car_Core 里，从菜单取当前值 */
-    current.curve_enable = menu.curve_enable;
-    current.nav = menu.nav;
-    Menu_GetLapProfile(&menu, &current.lap);
+    Menu_FillParams(&menu, &car, &current);
     Motor_Apply(0, 0);
     Motor_Apply(1, 0);
     __set_PRIMASK(mask);
@@ -1857,14 +1903,7 @@ void Car_Main(void)
     /* v1/v2/v3 记录加载时 saved_params.curve/nav 与开关已被解码器填成默认值。 */
     if (params_saved)
     {
-        menu.curve = saved_params.curve;
-        menu.curve_enable = saved_params.curve_enable;
-        menu.nav = saved_params.nav;
-        menu.lap = saved_params.lap;
-        menu.race_rpm = saved_params.lap.lap1_rpm;
-        menu.race_rpm_lap2 = saved_params.lap.lap2_rpm;
-        menu.ring.rpm = saved_params.lap.lap1_ring_rpm;
-        menu.ring.rpm_lap2 = saved_params.lap.lap2_ring_rpm;
+        Menu_LoadParams(&menu, &saved_params);
     }
     menu.params_status = params_saved ? PARAMS_LOADED :
                          (loaded == 0 ? PARAMS_DEFAULTS : PARAMS_ERROR);

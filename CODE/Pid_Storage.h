@@ -36,17 +36,27 @@
 #define PID_FLASH_BASE           0x08040000U  /* 参数区起始地址 */
 #define PID_FLASH_SECTOR_BYTES   0x20000U     /* 单扇区大小，字节 */
 
-/* 掉电参数：左右轮内环 6 个增益 + 转向限幅 + 角速度 Kp/Ki/Kd + 航向与横向环 + 分圈/数独配置。 */
+/* 掉电参数：4 态独立速度环/转向限幅 + 一/二圈常态角速度环与导航环 + 一/二圈环岛独立闭环 PID + 分圈/数独/黄障配置（v7 128 字节）。 */
 typedef struct {
-    float gain[2][3];
-    TrackCurveParams curve;
-    uint8_t curve_enable;   /* 1=曲率滤波启用，0=直通 */
-    uint8_t yaw_enable;     /* 1=角速度闭环启用，0=旁路 */
-    float yaw_kp;           /* 角速度环比例增益 (不限上限，>=0) */
-    float yaw_ki;           /* 角速度环积分增益 (0..500.00) */
-    TrackNavParams nav;     /* 陀螺微分阻尼 Kd + 航向与横向环全部 11 项参数 */
-    TrackLapProfile lap;    /* 第一圈 / 第二圈 / 数独区转速与预瞄配置（v5 掉电保存） */
+    float gain[2][3];                              /* 槽 0（一圈常态）左右轮速度环，兼容旧口径 */
+    TrackCurveParams curve;                        /* 槽 0（一圈常态）转向限幅 */
+    uint8_t curve_enable;                          /* 1=曲率滤波启用，0=直通 */
+    uint8_t yaw_enable;                            /* 一圈常态角速度环开关 */
+    float yaw_kp;                                  /* 一圈常态角速度环比例增益 (不限上限，>=0) */
+    float yaw_ki;                                  /* 一圈常态角速度环积分增益 (0..500.00) */
+    TrackNavParams nav;                            /* 一圈常态：陀螺微分阻尼 Kd + 航向与横向环全部 15 项 */
+    TrackLapProfile lap;                           /* 第一圈 / 第二圈 / 环岛 / 数独 / 黄障转速与预瞄 */
+    float speed_pid[TRACK_SLOT_COUNT][3];          /* 四态独立速度环 [slot][Kp,Ki,Kd] */
+    TrackCurveParams curve_slot[TRACK_SLOT_COUNT]; /* 四态独立转向限幅 */
+    uint8_t yaw_enable_lap2;                       /* 二圈常态角速度环开关 */
+    float yaw_kp_lap2;                             /* 二圈常态角速度环比例增益 (不限上限，>=0) */
+    float yaw_ki_lap2;                             /* 二圈常态角速度环积分增益 (0..500.00) */
+    TrackNavParams nav_lap2;                       /* 二圈常态：独立陀螺阻尼 Kd + 航向与横向环全部 15 项 */
+    TrackRingParams ring_lap[2];                   /* 一圈环岛 [0] / 二圈环岛 [1] 独立闭环 PID */
 } CarParams;
+
+/* 把 CarParams 所有字段（含 v7 分圈/环岛字段）填充为合法编译默认值。 */
+void CarParams_InitDefaults(CarParams *out);
 
 /* 读写回调：把 Flash 访问与算法解耦，便于在 PC 上跑单元测试。 */
 typedef struct {
