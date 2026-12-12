@@ -644,27 +644,27 @@
       desc: '视觉进入环岛 RUNNING 到出环 OUT 自动切入；Kp/Kpsi 无上限',
       rows: [
         {
-          label: '环岛角速度 Kp', unit: '×100 PWM/(r/s)', lcd: '环岛 → 环岛闭环PID → 环岛角速度 Kp',
+          label: '环岛角速度 Kp', unit: '×100 PWM/(r/s)', lcd: '环岛 → 1/2圈环岛PID → 1/2圈环角 Kp',
           type: 'number', min: 0, max: 800000, step: 0.1,
           keys: [null, 'r1_yaw_kp', null, 'r2_yaw_kp']
         },
         {
-          label: '环岛角速度 Ki', unit: '0..500', lcd: '环岛 → 环岛闭环PID → 环岛角速度 Ki',
+          label: '环岛角速度 Ki', unit: '0..500', lcd: '环岛 → 1/2圈环岛PID → 1/2圈环角 Ki',
           type: 'number', min: 0, max: 500, step: 0.1,
           keys: [null, 'r1_yaw_ki', null, 'r2_yaw_ki']
         },
         {
-          label: '环岛陀螺阻尼 Kd', unit: '0..100', lcd: '环岛 → 环岛闭环PID → 环岛阻尼 Kd',
+          label: '环岛陀螺阻尼 Kd', unit: '0..100', lcd: '环岛 → 1/2圈环岛PID → 1/2圈环阻尼 Kd',
           type: 'number', min: 0, max: 100, step: 1,
           keys: [null, 'r1_gyro_kd', null, 'r2_gyro_kd']
         },
         {
-          label: '环岛航向增益 Kpsi', unit: '不限上限', lcd: '环岛 → 环岛闭环PID → 环岛航向 Kpsi',
+          label: '环岛航向增益 Kpsi', unit: '不限上限', lcd: '环岛 → 1/2圈环岛PID → 1/2圈环航 Kpsi',
           type: 'number', min: 0, max: 800000, step: 0.1,
           keys: [null, 'r1_k_psi', null, 'r2_k_psi']
         },
         {
-          label: '环岛横向增益 Ky', unit: '0..15', lcd: '环岛 → 环岛闭环PID → 环岛横向 Ky',
+          label: '环岛横向增益 Ky', unit: '0..15', lcd: '环岛 → 1/2圈环岛PID → 1/2圈环横 Ky',
           type: 'number', min: 0, max: 15, step: 0.1,
           keys: [null, 'r1_k_y', null, 'r2_k_y']
         }

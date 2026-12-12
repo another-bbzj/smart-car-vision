@@ -85,7 +85,8 @@ typedef enum {
     MENU_RIGHT_PID,    /* 兼容保留速度环槽位 */
     MENU_YAW,          /* 角速度环 */
     MENU_NAV,          /* 航向与横向环 */
-    MENU_RING,         /* 环岛闭环PID */
+    MENU_RING,         /* 一圈环岛闭环PID（独立菜单组，专管第一圈大环岛） */
+    MENU_RING_LAP2,    /* 二圈环岛闭环PID（独立菜单组，专管第二圈小环岛） */
     MENU_CURVE,        /* 转向限幅 */
     MENU_GUIDE,        /* 排错速查 (OK直达对应参数) */
     MENU_GROUPS
