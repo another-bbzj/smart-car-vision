@@ -375,6 +375,8 @@ void Track_SetLapProfile(TrackState *r, const TrackLapProfile *p)
     ensure_ring_init(r);
     r->ring.rpm = r->profile.lap1_ring_rpm;
     r->ring.rpm_lap2 = r->profile.lap2_ring_rpm;
+    r->ring_lap2.rpm = r->profile.lap2_ring_rpm;
+    r->ring_lap2.rpm_lap2 = r->profile.lap2_ring_rpm;
 }
 
 void Track_SetCurveParams(TrackState *r, const TrackCurveParams *p)
@@ -1728,7 +1730,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             float ds_since = fmaxf(0.0f, r->distance - r->anchor_dist);
             float ideal_dyaw = k_eff * ds_since;
             float actual_dyaw = r->yaw - r->anchor_yaw;
-            float heading_kp = (float)np->heading_kp_x100 * 0.01f;
+            float heading_kp = (float)(r->ring_active ? active_ring_params(r)->k_psi_x100 : np->heading_kp_x100) * 0.01f;
             r->heading_err = limit(ideal_dyaw - actual_dyaw, TRACK_HEADING_ERR_LIMIT_RAD);
             omega_target += heading_kp * r->heading_err;
         }
