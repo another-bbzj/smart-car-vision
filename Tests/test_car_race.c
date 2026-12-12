@@ -1751,6 +1751,35 @@ int main(void)
         assert(Track_ActiveSlot(&t2) == TRACK_SLOT_LAP2_RING);
         assert(d_l2_ring.turn_pwm > d_l1_ring.turn_pwm + 1000.0f);
 
+        /* Step 2 MPC 环岛内航向锁外环：1圈环岛与2圈环岛必须各自读取 ring.k_psi_x100 与 ring_lap2.k_psi_x100。 */
+        {
+            TrackState m1, m2;
+            TrackRingParams rm1, rm2;
+            CarVisionObservation mo = {0};
+            Track_RingDefaults(&rm1);
+            Track_RingDefaults(&rm2);
+            rm1.yaw_kp_x100 = 600U; rm2.yaw_kp_x100 = 600U;
+            rm1.k_psi_x100  = 200U; /* 1圈环岛航向 Kpsi = 2.0 */
+            rm2.k_psi_x100  = 1800U;/* 2圈环岛航向 Kpsi = 18.0 */
+            Track_StartAtLap(&m1, 220.0f, 1U);
+            Track_StartAtLap(&m2, 220.0f, 2U);
+            Track_SetRingParams(&m1, &rm1); Track_SetRingParamsLap2(&m1, &rm2);
+            Track_SetRingParams(&m2, &rm1); Track_SetRingParamsLap2(&m2, &rm2);
+            mo.valid_mask = VISION_CURVATURE_VALID; /* Step 2 MPC 纯曲率帧 */
+            mo.curvature_inv_m = 2.5f;
+            mo.confidence = 1.0f;
+            mo.element = VISION_ELEMENT_RING;
+            mo.sequence = 1U;
+            (void)Track_Step(&m1, &mo, 0.01f, 0.01f, 0.005f, 0.0f, 1U, 0U, 10U);
+            (void)Track_Step(&m2, &mo, 0.01f, 0.01f, 0.005f, 0.0f, 1U, 0U, 10U);
+            /* 向前走一段但陀螺角速度滞后，产生正 heading_err，验证两圈环岛外环 ω_ref 明显分离。 */
+            (void)Track_Step(&m1, &mo, 0.04f, 0.04f, 0.005f, 0.0f, 1U, 0U, 15U);
+            (void)Track_Step(&m2, &mo, 0.04f, 0.04f, 0.005f, 0.0f, 1U, 0U, 15U);
+            assert(m1.ring_active && m2.ring_active);
+            assert(m1.heading_err > 0.02f && m2.heading_err > 0.02f);
+            assert(m2.omega_ref > m1.omega_ref + 0.5f);
+        }
+
         /* 无扰切速度环增益：保留 integral 不清零。 */
         Car_Init(&car);
         assert(Car_StartRace(&car));

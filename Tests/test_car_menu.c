@@ -806,7 +806,7 @@ int main(void)
     for (group=0; group<MENU_GROUPS; ++group) {
         unsigned item_limit = (group == MENU_NAV) ? NAV_ITEM_COUNT
                             : (group == MENU_YAW ? YAW_ITEM_COUNT
-                            : (group == MENU_RING ? RING_ITEM_COUNT
+                            : ((group == MENU_RING || group == MENU_RING_LAP2) ? RING_ITEM_COUNT
                             : (group == MENU_GUIDE ? GUIDE_ITEM_COUNT
                             : (group == MENU_LAUNCH_CTRL ? LAUNCH_ITEM_COUNT
                             : ((group == MENU_LAP1_NORMAL || group == MENU_LAP2_NORMAL) ? NORMAL_ITEM_COUNT
@@ -1286,16 +1286,18 @@ int main(void)
         press(&menu,&car,KEY_OK,START_READY);   /* -> 二圈环岛 */
         assert(menu.group == MENU_LAP2_RING);
         press(&menu,&car,KEY_DOWN,START_READY); /* 预瞄 */
-        press(&menu,&car,KEY_DOWN,START_READY); /* 环岛闭环PID (lap 2) */
+        press(&menu,&car,KEY_DOWN,START_READY); /* 二圈环岛PID (MENU_RING_LAP2) */
         press(&menu,&car,KEY_OK,START_READY);
-        press(&menu,&car,KEY_OK,START_READY);   /* Kp */
+        assert(menu.group == MENU_RING_LAP2 && menu.parent == MENU_LAP2_RING);
+        press(&menu,&car,KEY_OK,START_READY);   /* 2圈环角 Kp */
         press(&menu,&car,KEY_DOWN,START_READY); /* -0.10 */
         press(&menu,&car,KEY_OK,START_READY);
-        /* 渲染校验：2圈环岛PID 标题列宽合法 */
+        /* 渲染校验：2圈环岛PID 标题列宽合法且显示 2圈环角 Kp */
         memset(&view, 0, sizeof view);
         view.menu = menu;
         for (row = 0; row < LCD_ROWS; ++row) Menu_DrawRow(&view, row, board, 0);
         assert(strstr(rows[0], "2圈环岛PID"));
+        assert(strstr(rows[1], "2圈环角 Kp"));
         press(&menu,&car,KEY_BACK,START_READY);
         press(&menu,&car,KEY_BACK,START_READY); /* -> 二圈环岛 */
         press(&menu,&car,KEY_DOWN,START_READY); /* 双轮速度环 (slot 3) */

@@ -79,7 +79,8 @@ enum {
     NODE_YAW_BASE         = NODE_RIGHT_BASE + 4,
     NODE_NAV_BASE         = NODE_YAW_BASE + YAW_ITEM_COUNT,
     NODE_RING_BASE        = NODE_NAV_BASE + NAV_ITEM_COUNT,
-    NODE_CURVE_BASE       = NODE_RING_BASE + RING_ITEM_COUNT,
+    NODE_RING_LAP2_BASE   = NODE_RING_BASE + RING_ITEM_COUNT,
+    NODE_CURVE_BASE       = NODE_RING_LAP2_BASE + RING_ITEM_COUNT,
     NODE_GUIDE_BASE       = NODE_CURVE_BASE + CURVE_ITEM_COUNT,
     MENU_NODE_COUNT       = NODE_GUIDE_BASE + GUIDE_ITEM_COUNT
 };
@@ -101,7 +102,8 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"双轮速度环",     MENU_RIGHT_PID,   0, NODE_RIGHT_BASE,       4,                    0, 0},
     {"角速度环",       MENU_YAW,         0, NODE_YAW_BASE,         YAW_ITEM_COUNT,       0, 0},
     {"航向与横向环",   MENU_NAV,         0, NODE_NAV_BASE,         NAV_ITEM_COUNT,       0, 0},
-    {"环岛闭环PID",    MENU_RING,        0, NODE_RING_BASE,        RING_ITEM_COUNT,      0, 0},
+    {"一圈环岛PID",    MENU_RING,        0, NODE_RING_BASE,        RING_ITEM_COUNT,      0, 0},
+    {"二圈环岛PID",    MENU_RING_LAP2,   0, NODE_RING_LAP2_BASE,   RING_ITEM_COUNT,      0, 0},
     {"转向限幅",       MENU_CURVE,       0, NODE_CURVE_BASE,       CURVE_ITEM_COUNT,     0, 0},
     {"排错速查",       MENU_GUIDE,       0, NODE_GUIDE_BASE,       GUIDE_ITEM_COUNT,     0, 0},
 
@@ -148,12 +150,12 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"排错速查 (OK直达)",MENU_LAP1_NORMAL, NORMAL_ITEM_GUIDE,      0, 0, 0, 0},
     {"黄障轮速",         MENU_LAP1_NORMAL, NORMAL_ITEM_YELLOW_RPM, 0, 0, 0, 0},
 
-    /* 第一圈 -> 环岛 (MENU_LAP1_RING) 项：环岛轮速/预瞄 + 环岛闭环 + 速度环 + 限幅 + 保存 */
+    /* 第一圈 -> 环岛 (MENU_LAP1_RING) 项：一圈环岛轮速/预瞄 + 一圈环岛PID + 速度环 + 限幅 + 保存 */
     {"一圈环岛轮速",     MENU_LAP1_RING, RING_CFG_ITEM_RPM,       0, 0, 0, 0},
     {"一圈环岛预瞄",     MENU_LAP1_RING, RING_CFG_ITEM_LOOKAHEAD, 0, 0, 0, 0},
-    {"环岛闭环PID",      MENU_LAP1_RING, RING_CFG_ITEM_PID,       0, 0, 0, 0},
-    {"双轮速度环",       MENU_LAP1_RING, RING_CFG_ITEM_SPEED_PID, 0, 0, 0, 0},
-    {"转向限幅",         MENU_LAP1_RING, RING_CFG_ITEM_CURVE,     0, 0, 0, 0},
+    {"一圈环岛PID",      MENU_LAP1_RING, RING_CFG_ITEM_PID,       0, 0, 0, 0},
+    {"一圈环速度环",     MENU_LAP1_RING, RING_CFG_ITEM_SPEED_PID, 0, 0, 0, 0},
+    {"一圈环限幅",       MENU_LAP1_RING, RING_CFG_ITEM_CURVE,     0, 0, 0, 0},
     {"保存参数到Flash",  MENU_LAP1_RING, RING_CFG_ITEM_SAVE,      0, 0, 0, 0},
 
     /* 第二圈 -> 常态 (MENU_LAP2_NORMAL) 项：轮速/预瞄 + 闭环页 + 限幅 */
@@ -166,12 +168,12 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"排错速查 (OK直达)",MENU_LAP2_NORMAL, NORMAL_ITEM_GUIDE,      0, 0, 0, 0},
     {"黄障轮速",         MENU_LAP2_NORMAL, NORMAL_ITEM_YELLOW_RPM, 0, 0, 0, 0},
 
-    /* 第二圈 -> 环岛 (MENU_LAP2_RING) 项：环岛轮速/预瞄 + 环岛闭环 + 速度环 + 限幅 + 保存 */
+    /* 第二圈 -> 环岛 (MENU_LAP2_RING) 项：二圈环岛轮速/预瞄 + 二圈环岛PID + 速度环 + 限幅 + 保存 */
     {"二圈环岛轮速",     MENU_LAP2_RING, RING_CFG_ITEM_RPM,       0, 0, 0, 0},
     {"二圈环岛预瞄",     MENU_LAP2_RING, RING_CFG_ITEM_LOOKAHEAD, 0, 0, 0, 0},
-    {"环岛闭环PID",      MENU_LAP2_RING, RING_CFG_ITEM_PID,       0, 0, 0, 0},
-    {"双轮速度环",       MENU_LAP2_RING, RING_CFG_ITEM_SPEED_PID, 0, 0, 0, 0},
-    {"转向限幅",         MENU_LAP2_RING, RING_CFG_ITEM_CURVE,     0, 0, 0, 0},
+    {"二圈环岛PID",      MENU_LAP2_RING, RING_CFG_ITEM_PID,       0, 0, 0, 0},
+    {"二圈环速度环",     MENU_LAP2_RING, RING_CFG_ITEM_SPEED_PID, 0, 0, 0, 0},
+    {"二圈环限幅",       MENU_LAP2_RING, RING_CFG_ITEM_CURVE,     0, 0, 0, 0},
     {"保存参数到Flash",  MENU_LAP2_RING, RING_CFG_ITEM_SAVE,      0, 0, 0, 0},
 
     /* 第二圈 -> 数独 (MENU_SUDOKU_CFG) 项：数独轮速 + 预瞄距离 + 保存 */
@@ -216,13 +218,21 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"纯斯坦利开关",      MENU_NAV, NAV_ITEM_PURE_STANLEY, 0, 0, 0, 0},
     {"保存参数到Flash",   MENU_NAV, NAV_ITEM_SAVE,         0, 0, 0, 0},
 
-    /* 环岛闭环PID (MENU_RING) 项 */
-    {"环岛角速度 Kp",     MENU_RING, RING_ITEM_YAW_KP, 0, 0, 0, 0},
-    {"环岛角速度 Ki",     MENU_RING, RING_ITEM_YAW_KI, 0, 0, 0, 0},
-    {"环岛阻尼 Kd",       MENU_RING, RING_ITEM_YAW_KD, 0, 0, 0, 0},
-    {"环岛航向 Kpsi",     MENU_RING, RING_ITEM_K_PSI,  0, 0, 0, 0},
-    {"环岛横向 Ky",       MENU_RING, RING_ITEM_K_Y,    0, 0, 0, 0},
+    /* 一圈环岛闭环PID (MENU_RING) 项 */
+    {"1圈环角 Kp",        MENU_RING, RING_ITEM_YAW_KP, 0, 0, 0, 0},
+    {"1圈环角 Ki",        MENU_RING, RING_ITEM_YAW_KI, 0, 0, 0, 0},
+    {"1圈环阻尼 Kd",      MENU_RING, RING_ITEM_YAW_KD, 0, 0, 0, 0},
+    {"1圈环航 Kpsi",      MENU_RING, RING_ITEM_K_PSI,  0, 0, 0, 0},
+    {"1圈环横 Ky",        MENU_RING, RING_ITEM_K_Y,    0, 0, 0, 0},
     {"保存参数到Flash",   MENU_RING, RING_ITEM_SAVE,   0, 0, 0, 0},
+
+    /* 二圈环岛闭环PID (MENU_RING_LAP2) 项 */
+    {"2圈环角 Kp",        MENU_RING_LAP2, RING_ITEM_YAW_KP, 0, 0, 0, 0},
+    {"2圈环角 Ki",        MENU_RING_LAP2, RING_ITEM_YAW_KI, 0, 0, 0, 0},
+    {"2圈环阻尼 Kd",      MENU_RING_LAP2, RING_ITEM_YAW_KD, 0, 0, 0, 0},
+    {"2圈环航 Kpsi",      MENU_RING_LAP2, RING_ITEM_K_PSI,  0, 0, 0, 0},
+    {"2圈环横 Ky",        MENU_RING_LAP2, RING_ITEM_K_Y,    0, 0, 0, 0},
+    {"保存参数到Flash",   MENU_RING_LAP2, RING_ITEM_SAVE,   0, 0, 0, 0},
 
     /* 转向限幅 (MENU_CURVE) 项 */
     {"曲率限幅",          MENU_CURVE, CURVE_ITEM_LIMIT_KAPPA, 0, 0, 0, 0},
@@ -306,8 +316,12 @@ static int menu_child_group(unsigned group, unsigned item, uint8_t *child)
         else if (item == NORMAL_ITEM_GUIDE) next = MENU_GUIDE;
         break;
     case MENU_LAP1_RING:
-    case MENU_LAP2_RING:
         if (item == RING_CFG_ITEM_PID) next = MENU_RING;
+        else if (item == RING_CFG_ITEM_SPEED_PID) next = MENU_LEFT_PID;
+        else if (item == RING_CFG_ITEM_CURVE) next = MENU_CURVE;
+        break;
+    case MENU_LAP2_RING:
+        if (item == RING_CFG_ITEM_PID) next = MENU_RING_LAP2;
         else if (item == RING_CFG_ITEM_SPEED_PID) next = MENU_LEFT_PID;
         else if (item == RING_CFG_ITEM_CURVE) next = MENU_CURVE;
         break;
@@ -329,7 +343,7 @@ static void menu_push_subpage(MenuState *m, uint8_t child)
     m->parent = (m->nav_sp > 0U) ? m->nav_stack[m->nav_sp - 1U] : 0U;
     m->group = child;
     m->depth = 1U;
-    if (child == MENU_RING || child == MENU_LEFT_PID ||
+    if (child == MENU_RING || child == MENU_RING_LAP2 || child == MENU_LEFT_PID ||
         child == MENU_YAW || child == MENU_NAV || child == MENU_CURVE) {
         m->item[child] = 0U;
     }
@@ -539,14 +553,19 @@ void Menu_Init(MenuState *m)
     m->curve_enable = 0U;                              /* 曲率滤波已删除，固定直通 */
 }
 
+static int is_ring_group(unsigned group)
+{
+    return group == MENU_RING || group == MENU_RING_LAP2;
+}
+
 /* 根据当前组与导航栈判断正在编辑的四态参数槽（一圈常态/一圈环岛/二圈常态/二圈环岛）。 */
 static uint8_t menu_active_slot(const MenuState *m)
 {
     unsigned i;
     if (m == NULL) return TRACK_SLOT_LAP1_NORMAL;
-    if (m->group == MENU_LAP1_RING)   return TRACK_SLOT_LAP1_RING;
+    if (m->group == MENU_RING || m->group == MENU_LAP1_RING) return TRACK_SLOT_LAP1_RING;
+    if (m->group == MENU_RING_LAP2 || m->group == MENU_LAP2_RING) return TRACK_SLOT_LAP2_RING;
     if (m->group == MENU_LAP2_NORMAL) return TRACK_SLOT_LAP2_NORMAL;
-    if (m->group == MENU_LAP2_RING)   return TRACK_SLOT_LAP2_RING;
     if (m->group == MENU_LAP1_NORMAL) return TRACK_SLOT_LAP1_NORMAL;
     for (i = m->nav_sp; i > 0U; --i) {
         uint8_t g = m->nav_stack[i - 1U];
@@ -1291,7 +1310,7 @@ static int is_save_item(unsigned group, unsigned item)
            (group == MENU_CURVE && item == CURVE_ITEM_SAVE) ||
            (group == MENU_YAW && item == YAW_ITEM_SAVE) ||
            (group == MENU_NAV && item == NAV_ITEM_SAVE) ||
-           (group == MENU_RING && item == RING_ITEM_SAVE) ||
+           (is_ring_group(group) && item == RING_ITEM_SAVE) ||
            (group == MENU_LAUNCH_CTRL && item == LAUNCH_ITEM_SAVE) ||
            ((group == MENU_LAP1_RING || group == MENU_LAP2_RING) && item == RING_CFG_ITEM_SAVE) ||
            (group == MENU_SUDOKU_CFG && item == SUDOKU_ITEM_SAVE);
@@ -1673,7 +1692,7 @@ static void load_edit_candidate(MenuState *m, const Car_Core *car)
     } else if (group == MENU_NAV && item < NAV_ITEM_SAVE) {
         TrackNavParams n = nav_effective(m);
         m->candidate = nav_value(&n, item);
-    } else if (group == MENU_RING && item < RING_ITEM_SAVE) {
+    } else if (is_ring_group(group) && item < RING_ITEM_SAVE) {
         TrackRingParams rp = ring_effective(m);
         m->candidate = ring_value(&rp, item);
     }
@@ -1698,7 +1717,7 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
     pid = (uint8_t)is_pid_group(m->group);
     yaw = (uint8_t)(m->group == MENU_YAW);
     nav_page = (uint8_t)(m->group == MENU_NAV);
-    ring_page = (uint8_t)(m->group == MENU_RING);
+    ring_page = (uint8_t)is_ring_group(m->group);
     guide_page = (uint8_t)(m->group == MENU_GUIDE);
     is_lap_param = (uint8_t)(lap_param_for(m->group, item) != LAP_PARAM_NONE);
     start_page = (m->group == MENU_LAUNCH_CTRL && item == LAUNCH_ITEM_START);
@@ -1988,8 +2007,8 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         } else if (depth > 0U && (group == MENU_YAW || group == MENU_NAV)) {
             snprintf(title_buf, sizeof title_buf, "%s%s", menu_active_lap(m) ? "2圈" : "1圈", s_nodes[group].name);
             title = title_buf;
-        } else if (depth > 0U && group == MENU_RING) {
-            snprintf(title_buf, sizeof title_buf, "%s环岛PID", menu_active_lap(m) ? "2圈" : "1圈");
+        } else if (depth > 0U && is_ring_group(group)) {
+            snprintf(title_buf, sizeof title_buf, "%s环岛PID", (group == MENU_RING_LAP2) ? "2圈" : "1圈");
             title = title_buf;
         }
         style = UI_STYLE_TITLE;
@@ -2016,7 +2035,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                    (is_pid_group(group) && item < 3U) ||
                    (group == MENU_YAW && item < YAW_ITEM_SAVE) ||
                    (group == MENU_NAV && item < NAV_ITEM_SAVE) ||
-                   (group == MENU_RING && item < RING_ITEM_SAVE) ||
+                   (is_ring_group(group) && item < RING_ITEM_SAVE) ||
                    (group == MENU_CURVE && item < CURVE_ITEM_SAVE)) {
             snprintf(s,sizeof s,"上下调节  OK应用  返回放弃");
         } else if (is_save_item(group, item)) {
@@ -2528,7 +2547,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                                (v->state != CAR_STOP || m->feedback == FB_STOP ? "请先停车再应用" :
                                (m->feedback == FB_INVALID ? "参数无效" : "按返回键放弃修改")));
         if (row == 7) { style = flash_style; snprintf(s,sizeof s,"%s",flash_row7); }
-    } else if (group == MENU_RING && item < RING_ITEM_SAVE) {
+    } else if (is_ring_group(group) && item < RING_ITEM_SAVE) {
         TrackRingParams rp = ring_effective(m);
         unsigned cur = ring_value(&rp, item);
         const char *range_txt = (item == RING_ITEM_YAW_KP || item == RING_ITEM_K_PSI) ? "不限上限 (>=0)"
@@ -2543,7 +2562,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             style = UI_STYLE_EDIT;
             snprintf(s,sizeof s,"编辑 %.2f",m->candidate / 100.0);
         }
-        if (row == 4) { style = UI_STYLE_HINT; snprintf(s,sizeof s,"第%u圈入环RUNNING生效", menu_active_lap(m) ? 2U : 1U); }
+        if (row == 4) { style = UI_STYLE_HINT; snprintf(s,sizeof s,"第%u圈入环RUNNING生效", (group == MENU_RING_LAP2) ? 2U : 1U); }
         if (row == 5) snprintf(s,sizeof s,"范围 %s",range_txt);
         if (row == 6) snprintf(s,sizeof s,"%s",m->feedback == FB_APPLIED ? "已生效" :
                                (v->state != CAR_STOP || m->feedback == FB_STOP ? "请先停车再应用" :
