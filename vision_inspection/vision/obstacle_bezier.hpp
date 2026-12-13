@@ -207,8 +207,8 @@ struct YellowBypassConfig {
     float triggerMaxMm = 950.f;        // 0.95 m 内提前生成/提交平滑大弧绕障规划（避免远弯跨道误触发）
     float triggerMinMm = 40.f;         // 过近已越过时不再重规划
     float clearFrontM = 0.08f;         // 障碍中心前 8 cm 到达最大外偏，提前让开整车
-    float clearBackM = 0.14f;          // 平行越障清尾 14 cm，确保车尾越过黄障后迅速回切
-    float returnLenM = 0.44f;          // 44 cm 平滑回切段，及时回到本道（防止冲向邻道或远端弯道）
+    float clearBackM = 0.20f;          // 平行越障清尾 20 cm，确保车尾彻底越过记住的黄障坐标后再回切
+    float returnLenM = 0.46f;          // 46 cm 平滑回切段，柔和回到本道（防止冲向邻道或远端弯道）
     int defaultSide = -1;              // 鸟瞰默认向左绕（-1），与 F407 TRACK_BYPASS_SIDE=+1(左) 一致
     bool autoSide = false;             // true 时按障碍偏左/偏右自动选择宽侧
     float sampleSpacingPx = config::kSampleSpacing;
@@ -292,13 +292,13 @@ inline int chooseSafestBypassSide(const obstacle::Detection& target,
     struct SideProbe { int valid = 0; int adjWhite = 0; int blue = 0; };
     auto probeSide = [&](int sideSign) {
         SideProbe sp;
-        for (float ds : {-60.f, -20.f, 20.f, 60.f, 100.f, 140.f, 180.f, 220.f}) {
+        for (float ds : {-40.f, 0.f, 40.f, 90.f, 140.f, 195.f, 255.f, 320.f, 385.f}) {
             const cv::Point centerImg = bird::transformBirdPointToImage(basePt + tang * ds);
             const bool hasCenterImg = centerImg.x >= 2 && centerImg.x < roadMask->cols - 2 &&
                                       centerImg.y >= 2 && centerImg.y < roadMask->rows - 2;
-            // 沿外侧扫描：仅当外侧白路与本道中心连线在原图上真正跨越 >=2 个蓝底像素（拓扑独立邻道！）时，
-            // 才计为相邻并行赛道；绝不把单一连通的宽直道/透视展宽白边误判为邻道！
-            for (float dOut : {30.f, 52.f, 75.f, 100.f, 125.f, 152.f, 180.f, 210.f}) {
+            // 仅扫描距本道白边 6..32 cm（25..136 px）内的真正紧邻危险区（如 H21 左侧 15 cm 紧邻环岛），
+            // 不把 55 cm 外的远侧平行直道误判成紧邻障碍而把车逼向近侧环岛！
+            for (float dOut : {25.f, 45.f, 65.f, 88.f, 112.f, 136.f}) {
                 const cv::Point2f pBird = basePt + tang * ds + rightN * (static_cast<float>(sideSign) * (roadHalfWidthPx + dOut));
                 const cv::Point pImg = bird::transformBirdPointToImage(pBird);
                 if (pImg.x < 4 || pImg.x >= roadMask->cols - 4 || pImg.y < 4 || pImg.y >= roadMask->rows - 4) continue;
@@ -502,7 +502,11 @@ public:
         sPeak1M_ = 0.f;
         sEndM_ = 0.f;
         offsetM_ = 0.27f;
+        obsLatM_ = 0.f;
+        rememberedObsBird_ = {0.f, 0.f};
+        hasRememberedObs_ = false;
         hasLastTime_ = false;
+        seenThisFrame_ = false;
         lastCurvature_ = 0.f;
         hasPrevCurve_ = false;
         prevCenter_.clear();
@@ -515,10 +519,17 @@ public:
         if (std::isfinite(kInvM)) lastCurvature_ = std::clamp(kInvM, -4.5f, 4.5f);
     }
 
+    void endFrame() { seenThisFrame_ = false; }
+
     bool active() const { return active_; }
     int side() const { return side_; }
     float sCarM() const { return sCarM_; }
+    float sObsM() const { return sObsM_; }
     float sEndM() const { return sEndM_; }
+    float obsRemainM() const { return sObsM_ - sCarM_; }
+    float obsLatM() const { return obsLatM_; }
+    bool hasRememberedObs() const { return active_ && hasRememberedObs_; }
+    cv::Point2f rememberedObsBird() const { return rememberedObsBird_; }
     const YellowBypassPlan& lastPlan() const { return lastPlan_; }
 
     // 五次 C2 光滑多项式 / 广义贝塞尔横向偏移函数 l(s)（米，鸟瞰左负右正）：
@@ -548,11 +559,27 @@ public:
     void advanceBlind(float dsM, std::chrono::steady_clock::time_point now,
                       const std::vector<cv::Point2f>* coastCenter = nullptr,
                       const std::vector<cv::Point2f>* coastLeft = nullptr,
-                      const std::vector<cv::Point2f>* coastRight = nullptr) {
+                      const std::vector<cv::Point2f>* coastRight = nullptr,
+                      const cv::Point2f* vehiclePoint = nullptr) {
         if (!active_) return;
-        if (std::isfinite(dsM) && dsM > 0.f) sCarM_ += dsM;
+        const float stepM = (std::isfinite(dsM) && dsM > 0.f) ? dsM : 0.f;
+        sCarM_ += stepM;
         lastStepAt_ = now;
         hasLastTime_ = true;
+        if (hasRememberedObs_ && stepM > 0.f) {
+            constexpr float kPxPerM = 1.f / config::kMetersPerPixel;
+            const float dsPx = std::clamp(stepM * kPxPerM, 0.f, 45.f);
+            if (vehiclePoint != nullptr) {
+                const float dth = std::clamp(lastCurvature_ * stepM, -0.18f, 0.18f);
+                const float cRot = std::cos(-dth), sRot = std::sin(-dth);
+                const float dx = rememberedObsBird_.x - vehiclePoint->x;
+                const float dy = rememberedObsBird_.y - vehiclePoint->y;
+                rememberedObsBird_ = {vehiclePoint->x + dx * cRot - dy * sRot,
+                                      vehiclePoint->y + dx * sRot + dy * cRot + dsPx};
+            } else {
+                rememberedObsBird_.y += dsPx;
+            }
+        }
         // 盲区 SE(2) 滑行期间持续同步预测轨，绝不清空 hasPrevCurve_，
         // 这样滑行结束重新看见白道时仍能瞬间识破“跳到旁边并行邻道（如 H 方案右上环外圈）”的假中心线！
         if (coastCenter != nullptr && coastCenter->size() >= 6) {
@@ -566,7 +593,8 @@ public:
         if (sCarM_ >= sEndM_ + 0.04f) reset();
     }
 
-    // 提交新的赛道系黄障绕行轨（若已在执行同一次绕障，则只用可见黄障距离做轻度纵向校准，绝不重置重算）。
+    // 提交新的赛道系黄障绕行轨并永久记住黄障道路坐标 (sObsM_, obsLatM_, rememberedObsBird_)；
+    // 已在绕障期间即使短暂失去稳定性，只要在预期距离 ±0.28 m 内再次看到黄障仍继续刷新记忆锚点。
     void commitOrSync(const obstacle::Detection& target,
                       const std::vector<cv::Point2f>* roadCenter,
                       std::chrono::steady_clock::time_point now,
@@ -574,17 +602,34 @@ public:
                       const cv::Mat* roadMask = nullptr,
                       const cv::Mat* blueMask = nullptr,
                       float roadHalfWidthPx = config::kRoadHalfWidth) {
-        if (target.color != obstacle::Color::Yellow || !target.stable || !target.distanceValid) return;
+        if (target.color != obstacle::Color::Yellow || !target.distanceValid) return;
         const float distM = target.forwardDistanceMm * 0.001f;
         if (distM < 0.02f || distM > cfg.triggerMaxMm * 0.001f) return;
 
+        float measuredLatM = 0.f;
+        bool latValid = false;
+        if (roadCenter != nullptr && roadCenter->size() >= 2 &&
+            std::isfinite(target.birdCenter.x) && std::isfinite(target.birdCenter.y)) {
+            float cx = 0.f, slope = 0.f;
+            if (sampleRoadCenterXAtY(*roadCenter, target.birdCenter.y, cx, slope)) {
+                measuredLatM = std::clamp((target.birdCenter.x - cx) * config::kMetersPerPixel, -0.22f, 0.22f);
+                latValid = true;
+            }
+        }
+
         if (!active_) {
+            if (!target.stable) return;
             const int side = chooseSafestBypassSide(target, roadCenter, roadMask, blueMask, roadHalfWidthPx, cfg);
             active_ = true;
             side_ = side;
-            offsetM_ = cfg.obstacleRadiusM + cfg.carHalfWidthM + cfg.safetyMarginM; // 0.24 m（朝开阔蓝区绕行）
+            offsetM_ = cfg.obstacleRadiusM + cfg.carHalfWidthM + cfg.safetyMarginM; // 0.26 m（朝开阔蓝区绕行）
             sCarM_ = 0.f;
             sObsM_ = distM;
+            obsLatM_ = latValid ? measuredLatM : 0.f;
+            if (std::isfinite(target.birdCenter.x) && std::isfinite(target.birdCenter.y)) {
+                rememberedObsBird_ = target.birdCenter;
+                hasRememberedObs_ = true;
+            }
             sPeak0M_ = std::max(0.f, sObsM_ - cfg.clearFrontM);
             const float outLenM = std::clamp(sPeak0M_, 0.36f, 0.65f);
             sStartM_ = std::max(0.f, sPeak0M_ - outLenM);
@@ -592,40 +637,88 @@ public:
             sEndM_ = sPeak1M_ + cfg.returnLenM;
             committedAt_ = now;
             lastStepAt_ = now;
+            lastSeenAt_ = now;
             hasLastTime_ = true;
+            seenThisFrame_ = true;
         } else {
-            // 黄障仍可见时，用实测前向距离轻度校正纵向进度 sCarM_，抑制轮速标度误差。
-            const float measuredS = sObsM_ - distM;
-            const float err = std::clamp(measuredS - sCarM_, -0.04f, 0.04f);
-            sCarM_ = std::max(0.f, sCarM_ + 0.30f * err);
+            const float expectedRemainM = std::max(0.f, sObsM_ - sCarM_);
+            if (!target.stable && std::abs(distM - expectedRemainM) > 0.28f) return;
+            // 黄障仍可见时，直接以实测物理前向距离 distM 为真值锚定纵向进度 sCarM_ 与记住的鸟瞰坐标，
+            // 彻底杜绝静止/台架/低速时被假车速向前盲推造成绕障曲线消失或抽风跳变！
+            lastSeenAt_ = now;
+            seenThisFrame_ = true;
+            if (latValid) obsLatM_ = 0.65f * obsLatM_ + 0.35f * measuredLatM;
+            if (std::isfinite(target.birdCenter.x) && std::isfinite(target.birdCenter.y)) {
+                rememberedObsBird_ = hasRememberedObs_
+                    ? (0.5f * rememberedObsBird_ + 0.5f * target.birdCenter)
+                    : target.birdCenter;
+                hasRememberedObs_ = true;
+            }
+            if (target.stable && distM > sObsM_ + 0.04f) {
+                // 车被向后推或台架重新摆放：平滑重锚障碍起点，保持 sCarM_=0。
+                sObsM_ = 0.5f * sObsM_ + 0.5f * distM;
+                sPeak0M_ = std::max(0.f, sObsM_ - cfg.clearFrontM);
+                const float outLenM = std::clamp(sPeak0M_, 0.36f, 0.65f);
+                sStartM_ = std::max(0.f, sPeak0M_ - outLenM);
+                sPeak1M_ = sObsM_ + cfg.clearBackM;
+                sEndM_ = sPeak1M_ + cfg.returnLenM;
+                sCarM_ = 0.f;
+            } else {
+                const float measuredS = std::max(0.f, sObsM_ - distM);
+                sCarM_ = 0.45f * sCarM_ + 0.55f * measuredS;
+            }
         }
     }
 
-    // 每帧推进车体沿轨弧长 sCarM_，并把 l(s) 投影到当帧实时可见赛道中线的法向上，
-    // 输出完整虚拟绕障车道（bypassCenter + leftVirtualEdge + rightVirtualEdge）。
+    // 每帧推进车体沿轨弧长 sCarM_，并把记住的黄障 Frenet 偏移 l(s) 投影到当帧实时可见赛道中线的法向上，
+    // 输出完整虚拟绕障车道（bypassCenter + leftVirtualEdge + rightVirtualEdge）以及实时记住的障碍鸟瞰坐标。
+    // 注意：不在入口清 seenThisFrame_，避免多候选循环中前一个候选拒收导致后一个候选丢失本帧已见标记；
+    // 调用方在整帧结束时调 endFrame() 清零。
     bool stepAndProject(const std::vector<cv::Point2f>* liveRoadCenter,
                         const cv::Point2f& vehiclePoint,
                         float speedMps,
                         float dtSec,
                         float roadHalfWidthPx,
                         std::chrono::steady_clock::time_point now,
-                        YellowBypassPlan& outPlan) {
+                        YellowBypassPlan& outPlan,
+                        bool speedKnown = false,
+                        bool yellowVisibleNow = false) {
         outPlan = {};
         if (!active_) return false;
 
-        const double totalMs = std::chrono::duration<double, std::milli>(now - committedAt_).count();
-        if (totalMs > 4500.0 || sCarM_ >= sEndM_ + 0.04f) {
+        const bool sawNow = seenThisFrame_;
+        const double sinceSeenMs = std::chrono::duration<double, std::milli>(now - lastSeenAt_).count();
+        const double maxBlindMs = speedKnown ? 12000.0 : 6000.0;
+        // 记住黄障坐标直到车体物理清尾越过 sEndM_：
+        // 绝不因 <1s 短暂看不见黄障而放弃绕障；仅在真实走完 sEndM_ 或超长异常超时后才复位。
+        if ((!yellowVisibleNow && sinceSeenMs > maxBlindMs) ||
+            sCarM_ >= sEndM_ + 0.04f) {
             reset();
             return false;
         }
 
-        const float vEff = (std::isfinite(speedMps) && speedMps > 0.08f) ? speedMps : 0.65f;
         float dtEff = dtSec;
         if (!(dtEff > 0.f)) {
             const float wallDt = hasLastTime_
                 ? static_cast<float>(std::chrono::duration<double>(now - lastStepAt_).count())
                 : 0.017f;
             dtEff = std::clamp(wallDt, 0.005f, 0.060f);
+        }
+        // 速度推进策略：
+        // 1) 本帧已实测黄障距离（sawNow）：sCarM_ 已直接由 sObsM_ - distM 精确对齐，严禁再叠假车速；
+        // 2) F407 实测车速已知（speedKnown）：严格采用真实车速（停车=0.0 m/s 纹丝不动，永不提前消失！）；
+        // 3) 跳帧仍可见黄障且无车速输入：不盲推进（vEff=0），等下一检测帧用实测 distM 精确更新；
+        // 4) 仅在黄障已离开视野且无 F407 车速遥测时，用保守 0.40 m/s 推演，绝不在 <1s 内误判已越障。
+        const float realV = (std::isfinite(speedMps) && speedMps > 0.f) ? speedMps : 0.f;
+        float vEff = 0.f;
+        if (sawNow) {
+            vEff = 0.f;
+        } else if (speedKnown) {
+            vEff = realV;
+        } else if (yellowVisibleNow) {
+            vEff = (realV > 0.08f) ? realV : 0.f;
+        } else {
+            vEff = (realV > 0.05f) ? realV : 0.40f;
         }
         const float sNextCarM = sCarM_ + vEff * dtEff;
         if (sNextCarM >= sEndM_ + 0.04f) {
@@ -717,8 +810,15 @@ public:
             const float obsErr = std::abs(sWorldM - sObsM_);
             if (obsErr < bestObsErr) {
                 bestObsErr = obsErr;
-                estObsBird = baseLine[i];
+                estObsBird = baseLine[i] + rightNormal * (obsLatM_ * kPxPerM);
             }
+        }
+        // 若障碍已滚到 baseLine 近端之后，沿车前近端切向反推记住的障碍鸟瞰坐标，保证车旁/清尾段仍有精准坐标。
+        const float sFirstM = sNextCarM + sLocalPx * config::kMetersPerPixel;
+        if (sObsM_ < sFirstM && baseLine.size() >= 2) {
+            const cv::Point2f r0(-t0.y, t0.x);
+            const float behindPx = (sFirstM - sObsM_) * kPxPerM;
+            estObsBird = baseLine.front() - t0 * behindPx + r0 * (obsLatM_ * kPxPerM);
         }
 
         outPlan.bypassCenter = bird::smoothPoints(outPlan.bypassCenter, 2);
@@ -780,14 +880,14 @@ public:
             }
             if (jumps.size() >= 4) {
                 std::nth_element(jumps.begin(), jumps.begin() + jumps.size() / 2, jumps.end());
-                if (jumps[jumps.size() / 2] > 65.f) {
+                if (jumps[jumps.size() / 2] > 65.f && (!yellowVisibleNow || realV > 0.12f)) {
                     outPlan = {};
                     return false;
                 }
             }
-            // 按真实 dtEff 自适应调整 EMA 权重：60fps(16.7ms) 为 0.38，30fps(33.3ms) 自动提升到 ~0.61，
-            // 保证不同帧率下具有一致的物理时间常数（tau ≈ 35 ms），避免 30fps 绕障拖尾滞后。
-            const float emaAlpha = std::clamp(1.f - std::exp(-dtEff / 0.035f), 0.35f, 0.78f);
+            // 按真实 dtEff 自适应调整 EMA 权重：静止/低速下进一步收紧阻尼，彻底消除边线像素抖动导致的补线抖动。
+            const float baseAlpha = std::clamp(1.f - std::exp(-dtEff / 0.035f), 0.35f, 0.78f);
+            const float emaAlpha = (speedKnown && realV < 0.05f) ? std::min(baseAlpha, 0.28f) : baseAlpha;
             blendByY(outPlan.bypassCenter, predCenter, emaAlpha);
             blendByY(outPlan.leftVirtualEdge, propLine(prevLeft_), emaAlpha);
             blendByY(outPlan.rightVirtualEdge, propLine(prevRight_), emaAlpha);
@@ -799,17 +899,127 @@ public:
         prevLeft_ = outPlan.leftVirtualEdge;
         prevRight_ = outPlan.rightVirtualEdge;
         hasPrevCurve_ = outPlan.bypassCenter.size() >= 6;
+        if (!sawNow) {
+            rememberedObsBird_ = estObsBird;
+            hasRememberedObs_ = true;
+        } else if (!hasRememberedObs_) {
+            rememberedObsBird_ = estObsBird;
+            hasRememberedObs_ = true;
+        }
 
         outPlan.valid = outPlan.bypassCenter.size() >= 6;
         outPlan.bypassSide = side_;
-        outPlan.obstacleBird = estObsBird;
-        outPlan.obstacleForwardMm = std::max(0.f, (sObsM_ - sCarM_) * 1000.f);
+        outPlan.obstacleBird = rememberedObsBird_;
+        outPlan.obstacleForwardMm = (sObsM_ - sCarM_) * 1000.f;
         outPlan.lateralOffsetPx = offsetM_ * kPxPerM;
         float minDist = 1e9f;
         for (const auto& pt : outPlan.bypassCenter) {
-            minDist = std::min(minDist, static_cast<float>(cv::norm(pt - estObsBird)));
+            minDist = std::min(minDist, static_cast<float>(cv::norm(pt - rememberedObsBird_)));
         }
         outPlan.minClearancePx = minDist;
+        lastPlan_ = outPlan;
+        return outPlan.valid;
+    }
+
+    // 终极兜底记忆推进：当实时道路候选因噪点/邻道拦截全部失败且外部滑行也到期时，
+    // 只要尚未清尾越过记住的黄障坐标（sCarM_ < sEndM_），就用 SE(2) 刚体递推保持紫线和记住的障碍坐标不消失！
+    bool stepMemoryFallback(const cv::Point2f& vehiclePoint,
+                            float speedMps,
+                            float dtSec,
+                            float roadHalfWidthPx,
+                            std::chrono::steady_clock::time_point now,
+                            YellowBypassPlan& outPlan,
+                            bool speedKnown = false) {
+        outPlan = {};
+        if (!active_ || !hasPrevCurve_ || prevCenter_.size() < 6) return false;
+
+        const double sinceSeenMs = std::chrono::duration<double, std::milli>(now - lastSeenAt_).count();
+        const double maxBlindMs = speedKnown ? 12000.0 : 6000.0;
+        if (sinceSeenMs > maxBlindMs || sCarM_ >= sEndM_ + 0.04f) {
+            reset();
+            return false;
+        }
+
+        float dtEff = dtSec;
+        if (!(dtEff > 0.f)) {
+            const float wallDt = hasLastTime_
+                ? static_cast<float>(std::chrono::duration<double>(now - lastStepAt_).count())
+                : 0.017f;
+            dtEff = std::clamp(wallDt, 0.005f, 0.060f);
+        }
+        const float realV = (std::isfinite(speedMps) && speedMps > 0.f) ? speedMps : 0.f;
+        const float vEff = speedKnown ? realV : ((realV > 0.05f) ? realV : 0.40f);
+        const float dsM = vEff * dtEff;
+        const float sNextCarM = sCarM_ + dsM;
+        if (sNextCarM >= sEndM_ + 0.04f) {
+            reset();
+            return false;
+        }
+
+        constexpr float kPxPerM = 1.f / config::kMetersPerPixel;
+        const float dsPx = std::clamp(dsM * kPxPerM, 0.f, 45.f);
+        const float dth = std::clamp(lastCurvature_ * dsM, -0.18f, 0.18f);
+        const float cRot = std::cos(-dth), sRot = std::sin(-dth);
+        auto propPt = [&](const cv::Point2f& pt) -> cv::Point2f {
+            const float dx = pt.x - vehiclePoint.x, dy = pt.y - vehiclePoint.y;
+            return {vehiclePoint.x + dx * cRot - dy * sRot,
+                    vehiclePoint.y + dx * sRot + dy * cRot + dsPx};
+        };
+        auto propLine = [&](const std::vector<cv::Point2f>& src) {
+            std::vector<cv::Point2f> dst;
+            dst.reserve(src.size());
+            for (const auto& pt : src) {
+                const auto p = propPt(pt);
+                if (p.y <= vehiclePoint.y + 80.f) dst.push_back(p);
+            }
+            return dst;
+        };
+
+        auto newCenter = propLine(prevCenter_);
+        if (newCenter.size() < 6) return false;
+        // 向前延伸末端切线，保证车前始终有足够长度供 Pure Pursuit 找到预瞄点。
+        const cv::Point2f pEnd = newCenter.back();
+        const cv::Point2f pPrev = newCenter[newCenter.size() - std::min<std::size_t>(10, newCenter.size())];
+        cv::Point2f tEnd = pEnd - pPrev;
+        const float tLen = static_cast<float>(cv::norm(tEnd));
+        if (tLen > 1e-4f) tEnd *= (1.f / tLen);
+        else tEnd = {0.f, -1.f};
+        while (newCenter.size() < 120 && newCenter.back().y > vehiclePoint.y - 260.f) {
+            newCenter.push_back(newCenter.back() + tEnd * config::kSampleSpacing);
+        }
+
+        std::vector<cv::Point2f> newLeft, newRight;
+        newLeft.reserve(newCenter.size());
+        newRight.reserve(newCenter.size());
+        for (std::size_t i = 0; i < newCenter.size(); ++i) {
+            const std::size_t i0 = i > 0 ? i - 1 : 0;
+            const std::size_t i1 = i + 1 < newCenter.size() ? i + 1 : newCenter.size() - 1;
+            cv::Point2f tg = newCenter[i1] - newCenter[i0];
+            const float l = static_cast<float>(cv::norm(tg));
+            if (l > 1e-4f) tg *= (1.f / l);
+            else tg = {0.f, -1.f};
+            const cv::Point2f rn(-tg.y, tg.x);
+            newLeft.push_back(newCenter[i] - rn * roadHalfWidthPx);
+            newRight.push_back(newCenter[i] + rn * roadHalfWidthPx);
+        }
+
+        if (hasRememberedObs_) rememberedObsBird_ = propPt(rememberedObsBird_);
+        sCarM_ = sNextCarM;
+        lastStepAt_ = now;
+        hasLastTime_ = true;
+        prevCenter_ = newCenter;
+        prevLeft_ = newLeft;
+        prevRight_ = newRight;
+        hasPrevCurve_ = newCenter.size() >= 6;
+
+        outPlan.valid = hasPrevCurve_;
+        outPlan.bypassSide = side_;
+        outPlan.obstacleBird = rememberedObsBird_;
+        outPlan.obstacleForwardMm = (sObsM_ - sCarM_) * 1000.f;
+        outPlan.lateralOffsetPx = offsetM_ * kPxPerM;
+        outPlan.bypassCenter = std::move(newCenter);
+        outPlan.leftVirtualEdge = std::move(newLeft);
+        outPlan.rightVirtualEdge = std::move(newRight);
         lastPlan_ = outPlan;
         return outPlan.valid;
     }
@@ -824,7 +1034,11 @@ private:
     float sPeak1M_ = 0.f;
     float sEndM_ = 0.f;
     float offsetM_ = 0.27f;
+    float obsLatM_ = 0.f;
+    cv::Point2f rememberedObsBird_{0.f, 0.f};
+    bool hasRememberedObs_ = false;
     bool hasLastTime_ = false;
+    bool seenThisFrame_ = false;
     float lastCurvature_ = 0.f;
     bool hasPrevCurve_ = false;
     std::vector<cv::Point2f> prevCenter_;
@@ -832,6 +1046,7 @@ private:
     std::vector<cv::Point2f> prevRight_;
     std::chrono::steady_clock::time_point committedAt_{};
     std::chrono::steady_clock::time_point lastStepAt_{};
+    std::chrono::steady_clock::time_point lastSeenAt_{};
     YellowBypassPlan lastPlan_;
 };
 

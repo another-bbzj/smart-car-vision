@@ -60,7 +60,7 @@ try {
     & (Join-Path $carOutput 'test_car_vision.exe')
     if ($LASTEXITCODE -ne 0) { throw 'Vision tests failed' }
 
-    clang -std=c99 -Wall -Wextra -Werror $inc Tests/test_car_menu.c CODE/Menu_Task.c CODE/Task_Fsm.c CODE/Pid.c CODE/Proto_Bluetooth.c -o build/test_car_menu.exe
+    clang -std=c99 -Wall -Wextra -Werror $inc '-DPID_STORAGE_WITH_FLASH=0' Tests/test_car_menu.c CODE/Menu_Task.c CODE/Pid_Storage.c CODE/Task_Fsm.c CODE/Pid.c CODE/Proto_Bluetooth.c -o build/test_car_menu.exe
     if ($LASTEXITCODE -ne 0) { throw 'Menu test compilation failed' }
     & (Join-Path $carOutput 'test_car_menu.exe')
     if ($LASTEXITCODE -ne 0) { throw 'Menu tests failed' }

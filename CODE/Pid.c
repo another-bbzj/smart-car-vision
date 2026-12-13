@@ -56,7 +56,7 @@ uint8_t Car_PidInc_init(Car_PidInc_Struct *p, float kp, float ki, float kd, floa
 
     if (!number(kp) || !number(ki) || !number(kd) || !number(limit) ||
         kp < 0.0f || ki < 0.0f || kd < 0.0f ||
-        kp > 655.35f || ki > 655.35f || kd > 655.35f ||
+        ki > 655.35f || kd > 655.35f ||
         limit <= 0.0f || limit > 10000.0f)
     {
         p->fault = 1U;

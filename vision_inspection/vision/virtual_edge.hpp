@@ -13,12 +13,13 @@
 
 namespace virtual_edge {
 
-enum class Kind { None = 0, Cross, RingIn, RingOut, YellowBypass };
+enum class Kind { None = 0, Cross, RingIn, RingOut, YellowBypass, Corner };
 enum class Phase { Idle = 0, Candidate, Committed, Tracking, Released };
 
 inline const char* kindName(Kind k) {
     switch (k) {
     case Kind::Cross: return "CROSS";
+    case Kind::Corner: return "CORNER";
     case Kind::RingIn: return "RING_IN";
     case Kind::RingOut: return "RING_OUT";
     case Kind::YellowBypass: return "YELLOW_BYPASS";
@@ -65,6 +66,133 @@ inline std::vector<cv::Point2f> propagatePolylineSE2(const std::vector<cv::Point
     }
     return out;
 }
+
+// 环岛专用精确米制刚体运动学逆变换：
+// 车体米制坐标系：x 向前、y 向右，转角 theta = dYawRightRad 右正。
+// 车体沿常曲率圆弧走过 (dsM, theta) 的平移向量：
+//   t = ds * (sin(theta)/theta, (1 - cos(theta))/theta)   (|theta| < 1e-4 时取泰勒极限)
+// 赛道静态点在新车体坐标系下更新为：
+//   p_new = R(-theta) * (p_old - t)
+// 其中 R(-theta) 把车前点在右转 +theta 后转到车体左侧 (-y)。
+inline cv::Point2f propagatePointKinematicMetric(const cv::Point2f& pt,
+                                                 const cv::Point2f& vehiclePoint,
+                                                 float dsM,
+                                                 float dYawRightRad,
+                                                 float metersPerPixel = config::kMetersPerPixel) {
+    const double mpp = static_cast<double>(metersPerPixel);
+    const double ox = (static_cast<double>(vehiclePoint.y) - static_cast<double>(pt.y)) * mpp; // x forward (m)
+    const double oy = (static_cast<double>(pt.x) - static_cast<double>(vehiclePoint.x)) * mpp; // y right (m)
+    const double ds = static_cast<double>(dsM);
+    const double th = static_cast<double>(dYawRightRad);
+
+    double tx = 0.0, ty = 0.0;
+    if (std::abs(th) < 1e-4) {
+        const double th2 = th * th;
+        tx = ds * (1.0 - th2 / 6.0);
+        ty = ds * (0.5 * th - (th * th2) / 24.0);
+    } else {
+        tx = ds * (std::sin(th) / th);
+        ty = ds * ((1.0 - std::cos(th)) / th);
+    }
+
+    const double rx = ox - tx;
+    const double ry = oy - ty;
+    const double c = std::cos(th);
+    const double s = std::sin(th);
+    // R(-th) = [[cos(th), sin(th)], [-sin(th), cos(th)]] in (x=fwd, y=right)
+    const double nx = c * rx + s * ry;
+    const double ny = -s * rx + c * ry;
+    return {static_cast<float>(static_cast<double>(vehiclePoint.x) + ny / mpp),
+            static_cast<float>(static_cast<double>(vehiclePoint.y) - nx / mpp)};
+}
+
+inline std::vector<cv::Point2f> propagatePolylineKinematicMetric(const std::vector<cv::Point2f>& src,
+                                                                 const cv::Point2f& vehiclePoint,
+                                                                 float dsM,
+                                                                 float dYawRightRad,
+                                                                 float metersPerPixel = config::kMetersPerPixel) {
+    std::vector<cv::Point2f> out;
+    out.reserve(src.size());
+    for (const auto& pt : src) {
+        const cv::Point2f moved = propagatePointKinematicMetric(pt, vehiclePoint, dsM, dYawRightRad, metersPerPixel);
+        if (moved.y <= vehiclePoint.y + 45.f && moved.y >= -260.f &&
+            moved.x >= -260.f && moved.x <= static_cast<float>(bird::kWidth) + 260.f) {
+            out.push_back(moved);
+        }
+    }
+    return out;
+}
+
+// 在正式转入前保存同一组实测地标。预测只移动车体系坐标，不刷新观测时间。
+struct RingApproachMemory {
+    using Stamp = std::chrono::steady_clock::time_point;
+    int side = 0;
+    bool confirmed = false;
+    Stamp seen{}, stepped{};
+    float traveled = 0.f;
+    cv::Point2f turn;
+    ring_geo::RingIslandInfo island;
+    ring_geo::RingUpperOuterInfo rim;
+
+    void advance(Stamp now, const cv::Point2f& vehicle, float ds, float yaw, bool valid) {
+        if (!side || now == stepped) return;
+        if (!valid || now < stepped || now - stepped > std::chrono::milliseconds(100) ||
+            now - seen > std::chrono::milliseconds(450) ||
+            !std::isfinite(ds) || ds < -0.005f || ds > 0.25f ||
+            !std::isfinite(yaw) || std::abs(yaw) > 0.5f || traveled + std::abs(ds) > 0.65f) {
+            *this = {};
+            return;
+        }
+        stepped = now;
+        traveled += std::abs(ds);
+        auto move = [&](cv::Point2f& p) { p = propagatePointKinematicMetric(p, vehicle, ds, yaw); };
+        move(turn);
+        move(island.center);
+        move(rim.farCorner);
+        for (auto& pt : rim.birdArc) move(pt);
+        if (remaining(vehicle) < -0.08f || (rim.farCorner.y >= vehicle.y) ||
+            side * (island.center.x - vehicle.x) <= 0.f) *this = {};
+    }
+
+    void observe(Stamp now, const cv::Point2f& vehicle, int direction,
+                 const ring_geo::RingIslandInfo& circle, const ring_geo::RingUpperOuterInfo& upper,
+                 bool pairedMouth) {
+        if (!direction || !circle.valid || !upper.valid || upper.birdArc.size() < 6 ||
+            !std::isfinite(circle.radius) || circle.radius < 60.f || circle.radius > 240.f ||
+            direction * (circle.center.x - vehicle.x) <= 0.f ||
+            upper.farCorner.y >= circle.center.y || (side && seen == now)) return;
+        const bool consistent = side == direction && cv::norm(circle.center - island.center) < 42.f &&
+            std::abs(circle.radius - island.radius) < 32.f &&
+            cv::norm(upper.farCorner - rim.farCorner) < 65.f;
+        if (side && !consistent && confirmed) {
+            *this = {};
+            return;
+        }
+        confirmed = consistent || pairedMouth;
+        side = direction;
+        stepped = seen = now;
+        traveled = 0.f;
+        // 起弯点与 UnifiedRingGuide 的距离定义一致，外角只是补线锚点，不能直接追它。
+        turn = {circle.center.x - side * (circle.radius + config::kRoadHalfWidth),
+                circle.center.y + 0.55f * circle.radius};
+        island.valid = true;
+        island.leftRing = direction < 0;
+        island.center = circle.center;
+        island.radius = circle.radius;
+        rim = upper;
+    }
+
+    float remaining(const cv::Point2f& vehicle) const {
+        return (vehicle.y - turn.y) * config::kMetersPerPixel;
+    }
+
+    bool reachable(const cv::Point2f& vehicle, float leadM) const {
+        return confirmed && side && remaining(vehicle) >= -0.08f &&
+            remaining(vehicle) <= std::clamp(leadM, 0.f, 0.14f) &&
+            std::abs(turn.x - vehicle.x) < 0.85f * config::kRoadHalfWidth &&
+            rim.farCorner.y < vehicle.y - 45.f;
+    }
+};
 
 // 在按纵坐标有序（近到远）的折线上插值给定 y 对应的 x。
 inline bool sampleXAtY(const std::vector<cv::Point2f>& line, float y, float& xOut) {
@@ -194,8 +322,12 @@ public:
         virtualCenter_.clear();
         anchorA_ = {0.f, 0.f};
         anchorB_ = {0.f, 0.f};
+        islandCenter_ = {0.f, 0.f};
+        islandRadiusPx_ = 0.f;
+        hasIslandCenter_ = false;
         traveledM_ = 0.f;
         lastCurvature_ = 0.f;
+        lastReleasedCenter_.clear();
         lateralResidualPx_ = 0.f;
         confirmStreak_ = 0;
         missedFrames_ = 0;
@@ -227,6 +359,8 @@ public:
         virtualL_ = vL;
         virtualR_ = vR;
         virtualCenter_ = vCenter;
+        blendRemaining_ = 0;
+        lastReleasedCenter_.clear();
         anchorA_ = anchorA;
         anchorB_ = anchorB;
         if (std::isfinite(curvatureInvM)) lastCurvature_ = std::clamp(curvatureInvM, -4.5f, 4.5f);
@@ -238,6 +372,154 @@ public:
         collisionStreak_ = 0;
         lateralResidualPx_ = 0.f;
         phase_ = (confirmStreak_ >= std::max(1, confirmRequired)) ? Phase::Committed : Phase::Candidate;
+    }
+
+    void setIslandEstimate(const cv::Point2f& center, float radiusPx) {
+        if (std::isfinite(center.x) && std::isfinite(center.y) &&
+            std::isfinite(radiusPx) && radiusPx >= 35.f && radiusPx <= 320.f) {
+            islandCenter_ = center;
+            islandRadiusPx_ = radiusPx;
+            hasIslandCenter_ = true;
+        }
+    }
+
+    // 环岛专用实测运动增量推进（绝不使用默认 0.55 m/s，绝不靠截断长 dt 续命，绝不重置最后实测时间/距离）：
+    //   1) 先检查距离上次几何实测的时间/路程预算，任一耗尽立即释放；
+    //   2) 用精确米制刚体运动学 p_new = R(-theta)*(p_old - t) 同步变换左右虚拟边、中心线、锚点与岛心；
+    //   3) 若本帧有可见一致实测边线，做 2-DoF 横向重锚（不改动纵向进度与预算）；
+    //   4) 图像缺失(roadMask.empty())与有效画面明确蓝区/撞岛分开处理，冲突立即撤销。
+    bool stepMeasuredRing(Kind expectedKind, int expectedSide,
+                          const cv::Point2f& vehiclePoint,
+                          float dsM, float dYawRightRad, bool motionValid,
+                          float maxCoastMs, float maxTravelM,
+                          const cv::Mat& roadMask,
+                          const cv::Mat& blueMask,
+                          const ring_geo::RingIslandInfo& island,
+                          float roadHalfWidth,
+                          const std::vector<cv::Point2f>* reanchorRealL,
+                          const std::vector<cv::Point2f>* reanchorRealR,
+                          std::chrono::steady_clock::time_point now) {
+        if (phase_ != Phase::Committed && phase_ != Phase::Tracking) return false;
+        if (kind_ != expectedKind || (expectedSide != 0 && side_ != expectedSide)) return false;
+        if (!motionValid || !std::isfinite(dsM) || !std::isfinite(dYawRightRad)) {
+            releaseWithBlend();
+            return false;
+        }
+
+        // 先检查时间/路程预算再变换，绝不通过截断长间隔续命。
+        const double elapsedMs = std::chrono::duration<double, std::milli>(now - lastMeasuredAt_).count();
+        const float stepAbsM = std::abs(dsM);
+        if (elapsedMs < 0.0 || elapsedMs > static_cast<double>(maxCoastMs) ||
+            (traveledM_ + stepAbsM) > maxTravelM) {
+            releaseWithBlend();
+            return false;
+        }
+
+        // 若单步转角过大，按子步分段变换以保持数值稳定（但不绕过上方失效检查）。
+        const int subSteps = std::max(1, static_cast<int>(std::ceil(std::abs(dYawRightRad) / 0.15f)));
+        const float subDs = dsM / static_cast<float>(subSteps);
+        const float subTh = dYawRightRad / static_cast<float>(subSteps);
+        for (int s = 0; s < subSteps; ++s) {
+            virtualL_ = propagatePolylineKinematicMetric(virtualL_, vehiclePoint, subDs, subTh);
+            virtualR_ = propagatePolylineKinematicMetric(virtualR_, vehiclePoint, subDs, subTh);
+            virtualCenter_ = propagatePolylineKinematicMetric(virtualCenter_, vehiclePoint, subDs, subTh);
+            anchorA_ = propagatePointKinematicMetric(anchorA_, vehiclePoint, subDs, subTh);
+            anchorB_ = propagatePointKinematicMetric(anchorB_, vehiclePoint, subDs, subTh);
+            if (hasIslandCenter_) {
+                islandCenter_ = propagatePointKinematicMetric(islandCenter_, vehiclePoint, subDs, subTh);
+            }
+        }
+        traveledM_ += stepAbsM;
+        lastStepAt_ = now;
+        hasLastStep_ = true;
+        ++missedFrames_;
+
+        // 若存在可见一致边线，仅做横向/微偏航重锚，绝不重置 lastMeasuredAt_ / traveledM_。
+        float totalDx = 0.f, totalDth = 0.f, resSum = 0.f;
+        int resCount = 0;
+        if (reanchorRealL != nullptr && !reanchorRealL->empty() && !virtualL_.empty()) {
+            float dx = 0.f, dth = 0.f;
+            const float r = reanchorLateral2DoF(virtualL_, *reanchorRealL, vehiclePoint, dx, dth);
+            if (r >= 0.f) { totalDx += dx; totalDth += dth; resSum += r; ++resCount; }
+        }
+        if (reanchorRealR != nullptr && !reanchorRealR->empty() && !virtualR_.empty()) {
+            float dx = 0.f, dth = 0.f;
+            const float r = reanchorLateral2DoF(virtualR_, *reanchorRealR, vehiclePoint, dx, dth);
+            if (r >= 0.f) { totalDx += dx; totalDth += dth; resSum += r; ++resCount; }
+        }
+        if (resCount > 0) {
+            const float avgDx = totalDx / static_cast<float>(resCount);
+            const float avgDth = totalDth / static_cast<float>(resCount);
+            lateralResidualPx_ = resSum / static_cast<float>(resCount);
+            applyLateralDelta(virtualCenter_, avgDx, avgDth, vehiclePoint.y - 120.f);
+            if (reanchorRealL == nullptr || reanchorRealL->empty())
+                applyLateralDelta(virtualL_, avgDx, avgDth, vehiclePoint.y - 120.f);
+            if (reanchorRealR == nullptr || reanchorRealR->empty())
+                applyLateralDelta(virtualR_, avgDx, avgDth, vehiclePoint.y - 120.f);
+        }
+
+        if (virtualCenter_.size() < 4 && virtualL_.size() >= 4 && virtualR_.size() >= 4) {
+            std::vector<cv::Point2f> mid;
+            const std::size_t n = std::min(virtualL_.size(), virtualR_.size());
+            mid.reserve(n);
+            for (std::size_t i = 0; i < n; ++i) mid.push_back((virtualL_[i] + virtualR_[i]) * 0.5f);
+            virtualCenter_ = std::move(mid);
+        }
+        if (virtualCenter_.size() < 4) {
+            releaseWithBlend();
+            return false;
+        }
+
+        // 有效图像下的安全校验：明确蓝区或内岛冲突立即拒绝。
+        // 优先使用本帧实测岛，其次使用经实测运动同步变换的记忆岛心。
+        ring_geo::RingIslandInfo checkIsland = island;
+        if (!checkIsland.valid && hasIslandCenter_) {
+            checkIsland.valid = true;
+            checkIsland.center = islandCenter_;
+            checkIsland.radius = islandRadiusPx_;
+        }
+        if (checkIsland.valid) {
+            const float minClear = std::max(18.f, checkIsland.radius + 0.30f * roadHalfWidth);
+            for (const auto& pt : virtualCenter_) {
+                if (cv::norm(pt - checkIsland.center) < minClear) {
+                    releaseWithBlend();
+                    return false;
+                }
+            }
+        }
+        if (!roadMask.empty()) {
+            std::vector<cv::Point2f> nearSpan;
+            nearSpan.reserve(virtualCenter_.size());
+            for (const auto& pt : virtualCenter_) {
+                if (vehiclePoint.y - pt.y <= 175.f) nearSpan.push_back(pt);
+            }
+            if (nearSpan.size() >= 3) {
+                int visPts = 0, explicitBlue = 0;
+                for (const auto& pt : nearSpan) {
+                    const cv::Point img = bird::transformBirdPointToImage(pt);
+                    if (img.x >= 2 && img.x < roadMask.cols - 2 && img.y >= 14 && img.y < roadMask.rows - 2) {
+                        ++visPts;
+                        if (!blueMask.empty() &&
+                            cv::countNonZero(blueMask(cv::Rect(img.x - 1, img.y - 1, 3, 3))) >= 6) {
+                            ++explicitBlue;
+                        }
+                    }
+                }
+                const bool blueBlocked = (visPts >= 3 && explicitBlue * 3 > visPts);
+                const bool maskUnsafe = !ring_geo::isPathCollisionFree(roadMask, nearSpan, checkIsland, roadHalfWidth);
+                if (blueBlocked || maskUnsafe) {
+                    if (blueBlocked || ++collisionStreak_ >= 2) {
+                        releaseWithBlend();
+                        return false;
+                    }
+                } else {
+                    collisionStreak_ = 0;
+                }
+            }
+        }
+
+        phase_ = Phase::Tracking;
+        return true;
     }
 
     // 当特征出画、遮挡或单帧丢检时，以真实车速 v 与曲率模型按 SE(2) 推进虚拟边线，
@@ -254,7 +536,8 @@ public:
                    float roadHalfWidth,
                    const std::vector<cv::Point2f>* reanchorRealL,
                    const std::vector<cv::Point2f>* reanchorRealR,
-                   std::chrono::steady_clock::time_point now) {
+                   std::chrono::steady_clock::time_point now,
+                   bool speedKnown = false) {
         if (phase_ != Phase::Committed && phase_ != Phase::Tracking) return false;
         if (kind_ != expectedKind || (expectedSide != 0 && side_ != expectedSide)) return false;
 
@@ -265,7 +548,10 @@ public:
         }
 
         // 计算物理推进量 ds = v * dt（单位：鸟瞰像素）与航向增量 dtheta = kappa * ds。
-        const float effSpeed = (std::isfinite(speedMps) && speedMps > 0.08f) ? speedMps : 0.55f;
+        // 若 F407 实测车速已知（speedKnown=true），静止时 v=0 严格冻结，绝不凭空幻想 0.55 m/s 向前漂移！
+        const float effSpeed = speedKnown
+            ? (std::isfinite(speedMps) ? std::max(0.f, speedMps) : 0.f)
+            : ((std::isfinite(speedMps) && speedMps > 0.08f) ? speedMps : 0.55f);
         float effDt = dtSec;
         if (!(effDt > 0.f)) {
             const float wallDt = hasLastStep_
@@ -277,7 +563,7 @@ public:
         hasLastStep_ = true;
 
         const float dsM = effSpeed * effDt;
-        const float dsPx = std::clamp(dsM / config::kMetersPerPixel, 1.5f, 45.f);
+        const float dsPx = (effSpeed <= 1e-4f) ? 0.f : std::clamp(dsM / config::kMetersPerPixel, 1.5f, 45.f);
         const float dtheta = propagateRotation ? std::clamp(lastCurvature_ * dsM, -0.18f, 0.18f) : 0.f;
 
         virtualL_ = propagatePolylineSE2(virtualL_, vehiclePoint, dsPx, dtheta);
@@ -379,10 +665,15 @@ public:
 
     // 释放后的若干帧内将旧虚拟轨道与新实测中线平滑混合，避免交接瞬间曲率阶跃。
     bool consumeReleaseBlend(const std::vector<cv::Point2f>& measuredCenter,
-                             std::vector<cv::Point2f>& blendedOut) {
+                             std::vector<cv::Point2f>& blendedOut,
+                             const cv::Point2f& vehiclePoint = {}, float distanceM = 0.f) {
         if (blendRemaining_ <= 0 || lastReleasedCenter_.size() < 4 || measuredCenter.size() < 4) {
             blendRemaining_ = 0;
             return false;
+        }
+        if (distanceM > 0.f) {
+            lastReleasedCenter_ = propagatePolylineSE2(lastReleasedCenter_, vehiclePoint,
+                distanceM / config::kMetersPerPixel, lastCurvature_ * distanceM);
         }
         const float w = static_cast<float>(blendRemaining_) / static_cast<float>(blendTotal_ + 1);
         blendedOut = blendCenterLines(lastReleasedCenter_, measuredCenter, w);
@@ -396,6 +687,14 @@ public:
     Phase phase() const { return phase_; }
     int side() const { return side_; }
     float traveledM() const { return traveledM_; }
+    float elapsedMs(std::chrono::steady_clock::time_point now) const {
+        if (!active()) return 0.f;
+        return static_cast<float>(std::max(0.0,
+            std::chrono::duration<double, std::milli>(now - lastMeasuredAt_).count()));
+    }
+    bool hasIslandCenter() const { return hasIslandCenter_; }
+    const cv::Point2f& islandCenter() const { return islandCenter_; }
+    float islandRadiusPx() const { return islandRadiusPx_; }
     float lateralResidualPx() const { return lateralResidualPx_; }
     int missedFrames() const { return missedFrames_; }
     const std::vector<cv::Point2f>& left() const { return virtualL_; }
@@ -415,6 +714,9 @@ private:
     std::vector<cv::Point2f> virtualL_, virtualR_, virtualCenter_;
     std::vector<cv::Point2f> lastReleasedCenter_;
     cv::Point2f anchorA_{0.f, 0.f}, anchorB_{0.f, 0.f};
+    cv::Point2f islandCenter_{0.f, 0.f};
+    float islandRadiusPx_ = 0.f;
+    bool hasIslandCenter_ = false;
     float traveledM_ = 0.f;
     float lastCurvature_ = 0.f;
     float lateralResidualPx_ = 0.f;

@@ -15,18 +15,15 @@
 ## 编译与测试（WSL Ubuntu）
 
 ```bash
-cd /mnt/c/smartcar/校赛/vision
+# 编译正式视觉程序（仅在 vision/ 中生成 vision）
+cd vision_inspection/vision
 bash build.sh vision
-bash build.sh test_frontend
-./test_frontend
-bash build.sh test_gap
-./test_gap
-bash build.sh test_obstacles
-./test_obstacles
-bash build.sh test_obstacle_task
-./test_obstacle_task
-bash build.sh test_vision_link
-./test_vision_link
+
+# 编译并运行单元测试（测试源码、构建脚本与产物统一放在 vision_inspection/tests/，绝不污染 vision/）
+cd ../tests
+bash build_tests.sh --run test_frontend test_gap test_obstacles test_obstacle_task test_vision_link
+# 一键编译并跑全量视觉单测：
+bash build_tests.sh --run all
 ```
 
 若 Ubuntu 缺少 OpenCV 开发包，需要先安装 `libopencv-dev`。
@@ -52,10 +49,9 @@ bash build.sh test_vision_link
 ./vision --camera 0 --camera-mjpg --vision-uart /dev/ttyS5 --single-edge-send
 # 开启数独识别（每 2 帧一次），确认块按 TYPE=2 发送
 ./vision --camera 0 --camera-mjpg --sudoku --tcp --status
-# 在 WSL 回放并检查协议曲率字段
-bash build.sh test_curvature
-./test_curvature
-./vision --video test_fixtures/sequence.avi --publish-curvature --output /tmp/vision-curvature --save-every 5
+# 在 WSL 回放并检查协议曲率字段（测试产物统一输出到 ../tests/bin/）
+bash ../tests/build_tests.sh --run test_curvature
+./vision --video ../tests/test_fixtures/sequence.avi --publish-curvature --output /tmp/vision-curvature --save-every 5
 ```
 
 ## 比赛相机采集帧率
@@ -90,7 +86,7 @@ bash build.sh test_curvature
 示例合成数据：
 
 ```bash
-./vision --video test_fixtures/sequence.avi --output /tmp/vision-replay --save-every 4
+./vision --video ../tests/test_fixtures/sequence.avi --output /tmp/vision-replay --save-every 4
 ```
 
 ## 验证情况

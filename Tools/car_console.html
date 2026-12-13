@@ -382,7 +382,7 @@ footer code{font:11px var(--mono);background:#eaf0f6;border-radius:4px;padding:2
       <div class="yaw-controls">
         <div class="pid-wheel">
           <div class="pid-wheel-head"><b>PI 增益</b><span>ω_cmd = ω_ref + Kp·e + Ki·∫e</span></div>
-          <div class="pid-row"><label for="yawKp">Kp</label><input type="number" id="yawKp" min="0" max="20" step="0.01" value="0.7"><input type="range" id="yawKpRange" min="0" max="5" step="0.01" value="0.7" aria-label="偏航率 Kp 滑块"></div>
+          <div class="pid-row"><label for="yawKp">Kp</label><input type="number" id="yawKp" min="0" max="655.35" step="0.01" value="0.7"><input type="range" id="yawKpRange" min="0" max="5" step="0.01" value="0.7" aria-label="偏航率 Kp 滑块"></div>
           <div class="pid-row"><label for="yawKi">Ki</label><input type="number" id="yawKi" min="0" max="500" step="0.5" value="22"><input type="range" id="yawKiRange" min="0" max="100" step="0.5" value="22" aria-label="偏航率 Ki 滑块"></div>
         </div>
         <div class="yaw-actions">
@@ -565,7 +565,7 @@ const TELEMETRY_FAST = 0xA5, TELEMETRY_SLOW = 0xA6, TELEMETRY_LENGTH = 7;
 const TELEMETRY_YAW = 0xA8, TELEMETRY_YAW_LENGTH = 9;
 const TELEMETRY_DIAG = 0xA7, TELEMETRY_DIAG_LENGTH = 25;
 const TELEMETRY_LAUNCH = 0xA9, TELEMETRY_LAUNCH_LENGTH = 8;
-const YAW_KP_MAX = 20, YAW_KI_MAX = 500;
+const YAW_KP_MAX = 655.35, YAW_KI_MAX = 500;
 const YAW_STREAM_REFRESH_MS = 1000;
 const RX_STALE_MS = 350;
 const TX_PERIOD_MS = 100;

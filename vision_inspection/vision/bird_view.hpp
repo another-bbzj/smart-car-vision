@@ -6,10 +6,16 @@
 #include <limits>
 #include <iostream>
 #include <algorithm>
+#include "axle_frenet.hpp"
 #include "track_config.hpp"
 
+#ifdef VISION_USE_EXTERN_TABLES
+extern const float UndistInverseMapH[480][640];
+extern const float UndistInverseMapW[480][640];
+#else
 #include "calibration/UndistInverseMapH.txt"
 #include "calibration/UndistInverseMapW.txt"
+#endif
 //本头文件中有一些鸟瞰图处理的函数，包括逆透视、绘制边线、平滑、重采样、寻找中线、寻找预瞄点、计算预瞄角度、计算转角度数、寻找角点和检测十字路口
 namespace bird {
 
@@ -170,6 +176,29 @@ namespace bird {
             remaining -= length;
         }
         return dst;
+    }
+
+    // 阶段 3a：剔除底部畸变角处 mazeWalk 向下回钩（dy > 0）的伪起段，防止后轴位姿/曲率反推与 MPC 盲区记忆被 -149° 假切向污染。
+    // 对正常由近到远（y 递减）的边线完全无操作；仅当起段向下或折返且后续存在 >= 8 点连续向前延伸时裁剪。
+    inline std::vector<cv::Point2f> trimBackwardStartHook(const std::vector<cv::Point2f>& edge) {
+        if (edge.size() < 12) return edge;
+        const std::size_t scanLimit = std::min<std::size_t>(edge.size() - 8, 20);
+        std::size_t cutIdx = 0;
+        for (std::size_t i = 0; i < scanLimit; ++i) {
+            const float dy = edge[i + 1].y - edge[i].y;
+            const float dx = std::abs(edge[i + 1].x - edge[i].x);
+            if (dy > 0.5f || (dy >= -0.5f && (cutIdx > 0 || dx > 2.5f))) {
+                cutIdx = i + 1;
+            } else if (cutIdx > 0) {
+                if (cutIdx + 5 < edge.size() && edge[cutIdx].y - edge[cutIdx + 5].y >= 10.f) {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if (cutIdx == 0 || edge.size() - cutIdx < 8) return edge;
+        return std::vector<cv::Point2f>(edge.begin() + static_cast<std::ptrdiff_t>(cutIdx), edge.end());
     }
 
     // 阶段 3b：十字补线。路口内左右边线会在拐点处中断或向外张开，
@@ -442,11 +471,14 @@ namespace bird {
         if (chordLen <= 1e-5f) return out;
         const float tx = chord.x / chordLen;
         const float ty = chord.y / chordLen;
+        // 拒绝明显反向或横向折叠的异常切向（如底部回钩导致的 -149°），防止底盘 LQR 满舵冲墙。
+        if (ty > -0.25f) return out;
         out.headingRad = std::atan2(tx, -ty);
         const cv::Point2f delta = center[nearest] - vehiclePoint;
         const float lateralPx = delta.x * (-ty) + delta.y * tx;
         out.lateralMeters = lateralPx * metersPerPixel;
-        out.valid = std::isfinite(out.lateralMeters) && std::isfinite(out.headingRad);
+        out.valid = std::isfinite(out.lateralMeters) && std::isfinite(out.headingRad) &&
+                    std::abs(out.headingRad) <= 1.25f && std::abs(out.lateralMeters) <= 0.65f;
         return out;
     }
 
@@ -480,6 +512,14 @@ namespace bird {
         if (count == 0) return 0.f;
         if (validOut) *validOut = true;
         return 0.5f * (sumKappa / static_cast<float>(count)) + 0.5f * signedPeak;
+    }
+
+    // Step 1 零盲区后轴反推位姿与精确圆拟合曲率封装（彻底消除车底盲区 -κ·d_blind 虚假航向与 50% 峰噪曲率高估）。
+    inline axle_frenet::Pose calculateAxleProjectedPose(const std::vector<cv::Point2f>& center,
+                                                        const cv::Point2f& vehiclePoint,
+                                                        float metersPerPixel,
+                                                        std::size_t maxPoints = 36) {
+        return axle_frenet::estimatePose(center, vehiclePoint.x, vehiclePoint.y, metersPerPixel, maxPoints);
     }
 
 } // namespace bird

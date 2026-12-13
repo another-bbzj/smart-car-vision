@@ -180,11 +180,18 @@ static void test_yaw_command(void)
     command(&c, 5, 0, 0);
     assert(c.result == 1);
 
-    /* 超范围增益拒绝，保持原值。 */
+    /* 大 Kp 不再受 20.00 上限限制：80.00 应被接受并生效；Ki 超 500 仍拒绝。 */
     c.motion = CAR_MOTION_IDLE;
-    p[0] = 0; p[1] = 1; p[2] = 0x1F; p[3] = 0x40; /* 80.00 > 20 */
+    p[0] = 0; p[1] = 1; p[2] = 0x1F; p[3] = 0x40; /* Kp=80.00, Ki=2.20 */
     command(&c, 9, p, 7);
-    assert(c.result == 2 && fabsf(c.yaw_kp - 0.70f) < 1e-4f);
+    assert(c.result == 0 && fabsf(c.yaw_kp - 80.0f) < 1e-4f);
+    p[4] = 0xEA; p[5] = 0x60; /* Ki=600.00 > 500 */
+    command(&c, 9, p, 7);
+    assert(c.result == 2 && fabsf(c.yaw_kp - 80.0f) < 1e-4f);
+    /* 还原 Ki=2.20 供后续子命令测试使用。 */
+    p[2] = 0; p[3] = 70; p[4] = 0; p[5] = 220;
+    command(&c, 9, p, 7);
+    assert(c.result == 0 && fabsf(c.yaw_kp - 0.70f) < 1e-4f);
 
     /* 数据流开关与 3 s 租约。 */
     p[0] = 1; p[1] = 1;

@@ -15,16 +15,19 @@
  *     主循环每 MENU_REFRESH_MS 取一次快照并开始刷屏，10 行在随后几轮
  *     主循环里连续画完。
  *
- *   菜单结构（与实车一致）
- *     Race        ：Start race / Race status / Sudoku result / Race RPM
- *     Sensors     ：Wheel speeds / IMU / Vision / Fault log
- *     闭环        ：左轮速度环 / 右轮速度环 / 角速度环 / 航向与横向环 / 排错速查
- *       左轮速度环：Kp / Ki / Kd / Save parameters
- *       右轮速度环：同上
- *       角速度环  ：闭环开关 / 比例 Kp / 积分 Ki / 微分阻尼 Kd / 保存参数到Flash
- *       航向与横向环：复合开关 / Kpsi / Ky / 前馈 / 融合 / 延迟 / V0 / ay / 航向锁 / 加减速率 / 保存参数到Flash
- *       排错速查  ：7 类实车现象卡片（OK 一键直达对应参数）
- *     转向限幅    ：曲率限幅 / 角速度限幅 / Save
+ *   菜单结构（按“发车 / 调参 / 监控”清晰分层）
+ *     发车页 (MENU_RACE)
+ *       ├── 发车控制 (MENU_LAUNCH_CTRL)：发车启动 / 比赛状态 / 一圈轮速 / 一圈预瞄距离 / 二圈轮速 / 二圈预瞄距离 / 保存参数到Flash
+ *       └── 数独显示 (采集页)          ：实时采集进度与 6x6 棋盘求解结果
+ *     调参页 (MENU_TUNE)
+ *       ├── 第一圈 (MENU_TUNE_LAP1)
+ *       │     ├── 常态 (MENU_LAP1_NORMAL)：一圈常态轮速 / 一圈预瞄距离 / 双轮速度环 / 角速度环 / 航向与横向环 / 转向限幅 / 排错速查
+ *       │     └── 环岛 (MENU_LAP1_RING)  ：一圈环岛轮速 / 一圈环岛预瞄 / 环岛闭环PID / 双轮速度环 / 转向限幅 / 保存参数到Flash
+ *       └── 第二圈 (MENU_TUNE_LAP2)
+ *             ├── 常态 (MENU_LAP2_NORMAL)：二圈常态轮速 / 二圈预瞄距离 / 双轮速度环 / 角速度环 / 航向与横向环 / 转向限幅 / 排错速查
+ *             ├── 环岛 (MENU_LAP2_RING)  ：二圈环岛轮速 / 二圈环岛预瞄 / 环岛闭环PID / 双轮速度环 / 转向限幅 / 保存参数到Flash
+ *             └── 数独 (MENU_SUDOKU_CFG) ：数独轮速 / 数独预瞄距离 / 保存参数到Flash
+ *     传感器监控 (MENU_SENSORS)         ：左右轮转速 / 陀螺仪 MPU6050 / 视觉数据 / 故障记录
  *
  *   导航结构
  *     组和组内项都组织成环形双向链表：节点表定义名字/所属组/项号，
@@ -63,17 +66,97 @@
 #endif
 
 typedef enum {
-    MENU_RACE,        /* 比赛控制 */
-    MENU_SENSORS,     /* 传感器监控 */
-    MENU_LOOP,        /* 闭环：子页入口 */
-    MENU_LEFT_PID,    /* 闭环子页：左轮速度环 */
-    MENU_RIGHT_PID,   /* 闭环子页：右轮速度环 */
-    MENU_YAW,         /* 闭环子页：角速度环 */
-    MENU_CURVE,       /* 转向限幅 */
-    MENU_NAV,         /* 闭环子页：航向与横向环 */
-    MENU_GUIDE,       /* 闭环子页：排错速查 (OK直达对应参数) */
+    MENU_RACE = 0,     /* 顶层 1：发车页 (发车控制 / 数独显示) */
+    MENU_TUNE,         /* 顶层 2：调参页 (第一圈 / 第二圈) */
+    MENU_SENSORS,      /* 顶层 3：传感器监控 (左右轮转速 / 陀螺仪 / 视觉数据 / 故障记录) */
+
+    MENU_LAUNCH_CTRL,  /* 发车页 -> 发车控制 (发车启动 / 比赛状态 / 一二圈轮速与预瞄 / 保存) */
+    MENU_TUNE_LAP1,    /* 调参页 -> 第一圈 (常态 / 环岛) */
+    MENU_TUNE_LAP2,    /* 调参页 -> 第二圈 (常态 / 环岛 / 数独) */
+
+    MENU_LAP1_NORMAL,  /* 第一圈 -> 常态 (轮速/预瞄 + 闭环页 + 限幅) */
+    MENU_LAP1_RING,    /* 第一圈 -> 环岛 (环岛轮速/预瞄 + 环岛闭环 + 速度环 + 限幅 + 保存) */
+    MENU_LAP2_NORMAL,  /* 第二圈 -> 常态 (轮速/预瞄 + 闭环页 + 限幅) */
+    MENU_LAP2_RING,    /* 第二圈 -> 环岛 (环岛轮速/预瞄 + 环岛闭环 + 速度环 + 限幅 + 保存) */
+    MENU_SUDOKU_CFG,   /* 第二圈 -> 数独 (数独轮速 / 数独预瞄距离 / 保存) */
+
+    /* 共用闭环与限幅子页（由各态子页经多级导航栈进入，BACK 精准返回原入口） */
+    MENU_LEFT_PID,     /* 双轮速度环 */
+    MENU_RIGHT_PID,    /* 兼容保留速度环槽位 */
+    MENU_YAW,          /* 角速度环 */
+    MENU_NAV,          /* 航向与横向环 */
+    MENU_RING,         /* 一圈环岛闭环PID（独立菜单组，专管第一圈大环岛） */
+    MENU_RING_LAP2,    /* 二圈环岛闭环PID（独立菜单组，专管第二圈小环岛） */
+    MENU_CURVE,        /* 转向限幅 */
+    MENU_GUIDE,        /* 排错速查 (OK直达对应参数) */
     MENU_GROUPS
 } MenuGroup;
+
+/* 发车页 (MENU_RACE) 项号 */
+enum {
+    RACE_ITEM_LAUNCH_CTRL = 0, /* 发车控制 */
+    RACE_ITEM_SUDOKU,          /* 数独显示(采集页) */
+    RACE_ITEM_COUNT
+};
+
+/* 发车控制页 (MENU_LAUNCH_CTRL) 项号 */
+enum {
+    LAUNCH_ITEM_START = 0,     /* 发车启动 */
+    LAUNCH_ITEM_STATUS,        /* 比赛状态 */
+    LAUNCH_ITEM_LAP1_RPM,      /* 一圈轮速 */
+    LAUNCH_ITEM_LAP1_LA,       /* 一圈预瞄距离 */
+    LAUNCH_ITEM_LAP2_RPM,      /* 二圈轮速 */
+    LAUNCH_ITEM_LAP2_LA,       /* 二圈预瞄距离 */
+    LAUNCH_ITEM_YELLOW_RPM,    /* 黄障轮速 (识别/绕障/回正缓冲) */
+    LAUNCH_ITEM_SAVE,          /* 保存参数到Flash */
+    LAUNCH_ITEM_COUNT
+};
+
+/* 调参页 (MENU_TUNE) 项号 */
+enum {
+    TUNE_ITEM_LAP1 = 0,        /* 第一圈 */
+    TUNE_ITEM_LAP2,            /* 第二圈 */
+    TUNE_ITEM_COUNT
+};
+
+/* 第一圈子页 (MENU_TUNE_LAP1) 项号 */
+enum {
+    TUNE_LAP1_ITEM_NORMAL = 0, /* 常态 */
+    TUNE_LAP1_ITEM_RING,       /* 环岛 */
+    TUNE_LAP1_ITEM_COUNT
+};
+
+/* 第二圈子页 (MENU_TUNE_LAP2) 项号 */
+enum {
+    TUNE_LAP2_ITEM_NORMAL = 0, /* 常态 */
+    TUNE_LAP2_ITEM_RING,       /* 环岛 */
+    TUNE_LAP2_ITEM_SUDOKU,     /* 数独 */
+    TUNE_LAP2_ITEM_COUNT
+};
+
+/* 第一/二圈常态子页 (MENU_LAP1_NORMAL / MENU_LAP2_NORMAL) 项号：轮速/预瞄 + 闭环页 + 限幅 */
+enum {
+    NORMAL_ITEM_RPM = 0,       /* 本圈常态轮速 */
+    NORMAL_ITEM_LOOKAHEAD,     /* 本圈预瞄距离 */
+    NORMAL_ITEM_SPEED_PID,     /* 双轮速度环 */
+    NORMAL_ITEM_YAW,           /* 角速度环 */
+    NORMAL_ITEM_NAV,           /* 航向与横向环 */
+    NORMAL_ITEM_CURVE,         /* 转向限幅 */
+    NORMAL_ITEM_GUIDE,         /* 排错速查 */
+    NORMAL_ITEM_YELLOW_RPM,    /* 黄障轮速 */
+    NORMAL_ITEM_COUNT
+};
+
+/* 第一/二圈环岛子页 (MENU_LAP1_RING / MENU_LAP2_RING) 项号：环岛轮速/预瞄 + 环岛闭环 + 限幅 */
+enum {
+    RING_CFG_ITEM_RPM = 0,     /* 本圈环岛轮速 */
+    RING_CFG_ITEM_LOOKAHEAD,   /* 本圈环岛预瞄距离 */
+    RING_CFG_ITEM_PID,         /* 环岛闭环PID */
+    RING_CFG_ITEM_SPEED_PID,   /* 双轮速度环 */
+    RING_CFG_ITEM_CURVE,       /* 转向限幅 */
+    RING_CFG_ITEM_SAVE,        /* 保存参数到Flash */
+    RING_CFG_ITEM_COUNT
+};
 
 /* 角速度环子页的项号，顺序参与菜单显示与测试。 */
 enum {
@@ -88,14 +171,14 @@ enum {
 /* 航向与横向环子页的项号，顺序参与菜单显示与测试。 */
 enum {
     NAV_ITEM_ENABLE = 0,      /* 复合导航开关 (0/1) */
-    NAV_ITEM_K_PSI,           /* 航向增益 Kpsi (0.00..20.00 /s) */
+    NAV_ITEM_K_PSI,           /* 航向增益 Kpsi (不限上限，>=0) */
     NAV_ITEM_K_Y,             /* 横向增益 Ky (0.00..15.00 /s) */
     NAV_ITEM_FF_GAIN,         /* 曲率前馈系数 (0.00..2.00) */
     NAV_ITEM_VIS_ALPHA,       /* 视觉融合权重 (0.05..1.00) */
     NAV_ITEM_LAG_MS,          /* 视觉延迟补偿 (0..80 ms) */
     NAV_ITEM_V0,              /* 低速软化 V0 (0.05..1.00 m/s) */
     NAV_ITEM_AY_MAX,          /* 向心加速度 ay (0.50..6.00 m/s2) */
-    NAV_ITEM_HEADING_KP,      /* 回退航向锁 Kp (0.00..20.00 /s) */
+    NAV_ITEM_HEADING_KP,      /* 角度环/回退航向锁 Kp (不限上限，>=0) */
     NAV_ITEM_DECEL,           /* 入弯减速率 (0.50..10.00 m/s2) */
     NAV_ITEM_ACCEL,           /* 出弯加速率 (0.50..10.00 m/s2) */
     NAV_ITEM_CURVE_SLOW,      /* 急弯降速开关 (0=恒速, 1=降速) */
@@ -104,6 +187,25 @@ enum {
     NAV_ITEM_PURE_STANLEY,    /* 纯斯坦利开关 (1=屏蔽曲率,仅用横偏+航向角) */
     NAV_ITEM_SAVE,            /* 保存参数到Flash */
     NAV_ITEM_COUNT
+};
+
+/* 环岛专用闭环 PID 子页（RUNNING 开始到出环 OUT 期间自动生效；按第一/二圈独立保存至 Flash v7）。 */
+enum {
+    RING_ITEM_YAW_KP = 0,     /* 环岛角速度 Kp (不限上限，>=0) */
+    RING_ITEM_YAW_KI,         /* 环岛角速度 Ki (0.00..500.00) */
+    RING_ITEM_YAW_KD,         /* 环岛陀螺阻尼 Kd (0.00..100.00) */
+    RING_ITEM_K_PSI,          /* 环岛航向增益 Kpsi (不限上限，>=0) */
+    RING_ITEM_K_Y,            /* 环岛横向增益 Ky (0.00..15.00) */
+    RING_ITEM_SAVE,           /* 保存参数到Flash */
+    RING_ITEM_COUNT
+};
+
+/* 数独区参数子页（调参页 -> 第二圈 -> 数独，第二圈识别到数独自动切换）。 */
+enum {
+    SUDOKU_ITEM_RPM = 0,       /* 数独轮速 (20..900 rpm) */
+    SUDOKU_ITEM_LOOKAHEAD,     /* 数独预瞄距离 (50..220 px) */
+    SUDOKU_ITEM_SAVE,          /* 保存参数到Flash */
+    SUDOKU_ITEM_COUNT
 };
 
 /* 排错速查页的项号：7 类高频实车现象，按 OK 直达对应调节项。 */
@@ -164,18 +266,35 @@ typedef struct {
     uint8_t count;         /* 已连续确认的帧数 */
 } MenuRoadConfirm;
 
+#define MENU_NAV_STACK_MAX 4U
+
 typedef struct {
     uint8_t depth, group, item[MENU_GROUPS], feedback; /* 光标层级/组/项/反馈 */
-    uint8_t parent;                                    /* 子页返回组：MENU_LOOP 或 0 */
+    uint8_t parent;                                    /* 当前直接父组（nav_stack 栈顶镜像） */
+    uint8_t nav_stack[MENU_NAV_STACK_MAX];             /* 多级菜单返回栈 */
+    uint8_t nav_sp;                                    /* 返回栈深度 (0..MENU_NAV_STACK_MAX) */
     uint8_t node;                                      /* 当前链表节点（组节点或项节点） */
     uint8_t race_armed;                                /* 1=已预备，视觉就绪后自动发车 */
     uint8_t fault_page;                                /* 故障记录页：0=0..5，1=6..8 */
     unsigned candidate;                                /* 正在编辑的增益(×100)/转速/曲率参数 */
-    uint16_t race_rpm;                                 /* 菜单设定的比赛转速，rpm */
-    TrackCurveParams curve;                            /* 转向限幅参数，发车时拷进 TrackState */
-    TrackNavParams nav;                                /* 角速度Kd与航向/横向参数，运行时拷进 TrackState */
+    uint16_t race_rpm;                                 /* 菜单设定的第一圈比赛转速，rpm */
+    uint16_t race_rpm_lap2;                            /* 菜单设定的第二圈比赛转速，rpm */
+    TrackCurveParams curve;                            /* 槽 0（一圈常态）转向限幅（兼容旧口径） */
+    TrackNavParams nav;                                /* 一圈常态：角速度Kd与航向/横向参数 */
+    TrackRingParams ring;                              /* 一圈环岛 RUNNING->OUT 专用 PID 与目标转速 */
+    TrackLapProfile lap;                               /* 第一圈 / 第二圈 / 数独 / 黄障转速与预瞄配置 */
     uint8_t curve_enable;                              /* 曲率滤波开关，发车时拷进 TrackState */
     CarParamsStatus params_status;                     /* 最近一次保存结果 */
+    /* ---- v7 四态独立 PID / 转向限幅 / 二圈常态 / 二圈环岛参数 ---- */
+    float speed_pid[TRACK_SLOT_COUNT][3];              /* 四态独立双轮速度环 [slot][Kp,Ki,Kd] */
+    uint8_t speed_pid_init;                            /* 1=speed_pid 已初始化 */
+    TrackCurveParams curve_slot[TRACK_SLOT_COUNT];     /* 四态独立转向限幅（slot 0 与 curve 同步） */
+    uint8_t curve_slot_init;                           /* 1=curve_slot 已初始化 */
+    TrackNavParams nav_lap2;                           /* 二圈常态独立航向与横向环全部 15 项 */
+    TrackRingParams ring_lap2;                         /* 二圈环岛独立闭环 PID */
+    float yaw_kp_lap2, yaw_ki_lap2;                    /* 二圈常态独立角速度环 Kp/Ki */
+    uint8_t yaw_enable_lap2;                           /* 二圈常态独立角速度环开关 */
+    uint8_t yaw_lap2_configured;                       /* 1=二圈常态角速度环已配置 */
 } MenuState;
 
 /* 一屏数据快照：平台层在临界区一次性填好，主循环逐行渲染。 */
@@ -183,10 +302,13 @@ typedef struct {
     MenuState menu;
     StartCondition start;
     uint8_t state, fault, motion, lap, phase, fresh, degraded; /* 整车/赛段/视觉状态 */
-    uint8_t zebra_active, obs_approach, bypass_stage;          /* 斑马线减速/路障预减速/绕障子阶段 */
+    uint8_t zebra_cross_count;                                 /* 斑马线完全过线计数 */
+    uint8_t zebra_active, sudoku_zone_active, ring_active, obs_approach, bypass_stage; /* 斑马线/数独区限速/环岛中/路障预减速/绕障子阶段 */
     uint8_t fault_derate;                                      /* 1=当前处于故障降额（参考轮速 90%） */
     uint8_t imu_present, gyro_ok;                              /* 陀螺在位/数据新鲜 */
+    uint8_t launch_calibrating;                                /* 1=发车前正在重置并校零 MPU6050 */
     uint16_t samples;                                          /* 零偏标定已采样本数 */
+    uint16_t samples_target;                                   /* 本轮标定目标样本数（0=默认 2000） */
     uint8_t tile_mask;                                         /* 已收到的数独子块位图 */
     uint8_t params_dirty, params_saved;                        /* 参数是否与 Flash 一致 */
     uint8_t launch_road_count;                                 /* 发车已连续确认的有效赛道帧数 */
@@ -197,13 +319,15 @@ typedef struct {
     uint8_t session_valid;                                     /* 是否已绑定视觉会话 */
     uint8_t vision_phase;                                      /* VisionHandshakePhase 快照 */
     uint8_t vision_reject;                                     /* 最近一次业务拒绝原因 */
-    uint16_t race_rpm;                                         /* 当前比赛转速，rpm */
+    uint16_t race_rpm;                                         /* 第一圈比赛转速，rpm */
+    uint16_t race_rpm_lap2;                                    /* 第二圈比赛转速，rpm */
     uint32_t uptime_s;                                         /* 上电运行时间，秒 */
     uint32_t timing_fault_us;                                  /* 首次故障 5 的控制周期 */
     TrackFaultReason race_fault_reason;                        /* 故障 7 的赛段原因 */
     CarFaultRecord fault_log[CAR_FAULT_CODES];                 /* 每个故障码的计数/首末时间 */
     float distance, yaw_deg, gyro_dps, gyro_angle_deg, bias_dps;
     float speed[2], reference[2], pwm[2], gains[3];
+    float race_cmd_rpm; /* 平均速度环收到的目标，包含赛段限速和加减速斜坡 */
     float yaw_kp, yaw_ki;                                      /* 偏航率环有效增益 */
     uint8_t yaw_enable, yaw_configured;                        /* 开关 / 是否已写入 */
     CarVisionObservation obs;
@@ -257,6 +381,16 @@ StartCondition Menu_StartCondition(MenuRoadConfirm *confirm, const Car_Core *car
  * 返回参数：Menu_GetRaceRpm 返回夹紧后的转速，rpm。
  */
 uint16_t Menu_GetRaceRpm(const MenuState *m);
+uint16_t Menu_GetRaceRpmLap2(const MenuState *m);
+void Menu_GetLapProfile(const MenuState *m, TrackLapProfile *out);
+void Menu_LoadParams(MenuState *m, const CarParams *params);
+void Menu_FillParams(const MenuState *m, const Car_Core *car, CarParams *out);
+void Menu_GetSpeedPid(const MenuState *m, const Car_Core *car, uint8_t slot, float out_pid[3]);
+void Menu_GetCurveSlots(const MenuState *m, TrackCurveParams out[TRACK_SLOT_COUNT]);
+void Menu_GetNavForLap(const MenuState *m, uint8_t lap2, TrackNavParams *out);
+void Menu_GetRingForLap(const MenuState *m, uint8_t lap2, TrackRingParams *out);
+void Menu_GetYawForLap(const MenuState *m, const Car_Core *car, uint8_t lap2,
+                       uint8_t *enable, float *kp, float *ki);
 void Menu_Disarm(MenuState *m);
 
 /*

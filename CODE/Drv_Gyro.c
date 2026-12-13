@@ -37,7 +37,7 @@
 #define GYRO_RAD_TO_DEG_F   57.2957795f
 
 /* 1 表示 MPU6050 初始化成功。 */
-static uint8_t s_present;
+static volatile uint8_t s_present;
 
 /* 1 表示 s_rate / s_angle_out 是有效快照（控制中断和菜单读它）。 */
 static volatile uint8_t s_valid;
@@ -55,9 +55,11 @@ static double s_sum;
 static double s_angle_rad;
 static double s_prev_angle_rate;
 
-/* 预热计数与已累计的标定样本数。 */
+/* 预热计数、已累计与目标标定样本数，以及连续 I²C 失败计数。 */
 static unsigned s_warmup;
-static unsigned s_samples;
+static volatile unsigned s_samples;
+static volatile unsigned s_target_samples;
+static unsigned s_i2c_fail_streak;
 
 /* 上一次采样与角度积分时间，单位毫秒（仅主循环访问）。 */
 static uint32_t s_last_ms;
@@ -87,8 +89,60 @@ void Gyro_Init(void)
     s_prev_angle_rate = 0.0;
     s_warmup = 0U;
     s_samples = 0U;
+    s_target_samples = GYRO_BIAS_SAMPLES;
+    s_i2c_fail_streak = 0U;
     s_last_ms = now;
     s_angle_stamp_ms = now;
+}
+
+void Gyro_Recalibrate(unsigned target_samples)
+{
+    uint32_t mask;
+    uint32_t now;
+    uint8_t ok;
+
+    if (target_samples == 0U)
+    {
+        target_samples = GYRO_LAUNCH_BIAS_SAMPLES;
+    }
+
+    /* 先原子置为“未就绪/校零中”，防止 PIT 中断在硬件复位期间读到旧脏数据。 */
+    mask = __get_PRIMASK();
+    __disable_irq();
+    s_valid = 0U;
+    s_rate = 0.0f;
+    s_angle_out = 0.0f;
+    s_samples = 0U;
+    s_target_samples = target_samples;
+    __set_PRIMASK(mask);
+
+    /* 开中断执行 I²C 总线解锁 + MPU6050 软复位唤醒 + 量程/DLPF 重写（撞击掉电/锁死后彻底自愈）；
+     * 若首次总线残留未完全释放，立即重试一次。 */
+    ok = NEUQ_MPU6050_init();
+    if (!ok)
+    {
+        ok = NEUQ_MPU6050_init();
+    }
+    now = HAL_GetTick();
+
+    mask = __get_PRIMASK();
+    __disable_irq();
+    s_present = ok;
+    s_valid = 0U;
+    s_rate = 0.0f;
+    s_angle_out = 0.0f;
+    s_stamp = 0U;
+    s_bias = 0.0;
+    s_sum = 0.0;
+    s_angle_rad = 0.0;
+    s_prev_angle_rate = 0.0;
+    s_warmup = 0U;
+    s_samples = 0U;
+    s_target_samples = target_samples;
+    s_i2c_fail_streak = 0U;
+    s_last_ms = now;
+    s_angle_stamp_ms = now;
+    __set_PRIMASK(mask);
 }
 
 /*
@@ -107,7 +161,8 @@ void Gyro_Poll(uint8_t chassis_still)
     double rate;             /* 本次双精度读数，rad/s */
     float rate_f;            /* 本次单精度读数，供静止门限判断 */
     uint32_t now = HAL_GetTick();
-    uint32_t poll_ms = (s_samples < GYRO_BIAS_SAMPLES) ? GYRO_CALIB_POLL_MS : GYRO_POLL_MS;
+    unsigned target = s_target_samples ? s_target_samples : GYRO_BIAS_SAMPLES;
+    uint32_t poll_ms = (s_samples < target) ? GYRO_CALIB_POLL_MS : GYRO_POLL_MS;
 
     if (!s_present || (uint32_t)(now - s_last_ms) < poll_ms)
     {
@@ -121,15 +176,25 @@ void Gyro_Poll(uint8_t chassis_still)
         s_valid = 0U;
         s_prev_angle_rate = 0.0;
         s_angle_stamp_ms = now;
+        if (s_i2c_fail_streak < 0xFFFFU)
+        {
+            s_i2c_fail_streak++;
+        }
+        /* 撞击导致 I²C 挂死后，只要小车已停稳，自动在主循环重初始化并校零自愈。 */
+        if (chassis_still && s_i2c_fail_streak >= GYRO_I2C_RECOVER_FAILS)
+        {
+            Gyro_Recalibrate(GYRO_LAUNCH_BIAS_SAMPLES);
+        }
         return;
     }
+    s_i2c_fail_streak = 0U;
 
     raw_z = (int16_t)(((uint16_t)raw[0] << 8) | (uint16_t)raw[1]);
     rate = (double)GYRO_SIGN * (double)MPU6050_gyro_transition(raw_z) * GYRO_DEG_TO_RAD_D;
     rate_f = (float)rate;
 
-    /* 标定阶段：先丢弃唤醒初期预热样本，再采满 2000 个静止样本（约 2.0 s）。 */
-    if (s_samples < GYRO_BIAS_SAMPLES)
+    /* 标定阶段：先丢弃唤醒初期预热样本，再采满目标静止样本（冷启动 2.0 s / 发车前 1.0 s）。 */
+    if (s_samples < target)
     {
         if (!chassis_still || fabsf(rate_f) > GYRO_STILL_ABS_MAX_RAD_S)
         {
@@ -152,10 +217,10 @@ void Gyro_Poll(uint8_t chassis_still)
         }
 
         s_sum += rate;
-        if (++s_samples == GYRO_BIAS_SAMPLES)
+        if (++s_samples == target)
         {
             uint32_t mask = __get_PRIMASK();
-            s_bias = s_sum / (double)GYRO_BIAS_SAMPLES;
+            s_bias = s_sum / (double)target;
             s_angle_rad = 0.0;
             s_prev_angle_rate = 0.0;
             s_angle_stamp_ms = now;
@@ -275,6 +340,17 @@ void Gyro_ResetAngle(void)
 unsigned Gyro_Samples(void)
 {
     return s_samples;
+}
+
+unsigned Gyro_TargetSamples(void)
+{
+    return s_target_samples ? s_target_samples : GYRO_BIAS_SAMPLES;
+}
+
+uint8_t Gyro_Calibrated(void)
+{
+    unsigned target = s_target_samples ? s_target_samples : GYRO_BIAS_SAMPLES;
+    return (s_present && s_valid && s_samples >= target) ? 1U : 0U;
 }
 
 /*

@@ -63,83 +63,183 @@ typedef struct {
 #define MENU_LIST_ROWS 7U
 
 enum {
-    NODE_RACE_BASE    = MENU_GROUPS,             /* 9：Race 第一项 */
-    NODE_SENSORS_BASE = NODE_RACE_BASE + 4,      /* 13：Sensors 第一项 */
-    NODE_LOOP_BASE    = NODE_SENSORS_BASE + 4,   /* 17：闭环子页入口第一项 */
-    NODE_LEFT_BASE    = NODE_LOOP_BASE + 5,      /* 22：左轮速度环第一项 */
-    NODE_RIGHT_BASE   = NODE_LEFT_BASE + 4,      /* 26：右轮速度环第一项 */
-    NODE_YAW_BASE     = NODE_RIGHT_BASE + 4,     /* 30：角速度环第一项 */
-    NODE_CURVE_BASE   = NODE_YAW_BASE + YAW_ITEM_COUNT, /* 35：转向限幅第一项 */
-    NODE_NAV_BASE     = NODE_CURVE_BASE + 3,     /* 38：航向与横向环第一项 */
-    NODE_GUIDE_BASE   = NODE_NAV_BASE + NAV_ITEM_COUNT, /* 50：排错速查第一项 */
-    MENU_NODE_COUNT   = NODE_GUIDE_BASE + GUIDE_ITEM_COUNT /* 57：节点总数 */
+    NODE_RACE_BASE        = MENU_GROUPS,
+    NODE_TUNE_BASE        = NODE_RACE_BASE + RACE_ITEM_COUNT,
+    NODE_SENSORS_BASE     = NODE_TUNE_BASE + TUNE_ITEM_COUNT,
+    NODE_LAUNCH_CTRL_BASE = NODE_SENSORS_BASE + 4,
+    NODE_TUNE_LAP1_BASE   = NODE_LAUNCH_CTRL_BASE + LAUNCH_ITEM_COUNT,
+    NODE_TUNE_LAP2_BASE   = NODE_TUNE_LAP1_BASE + TUNE_LAP1_ITEM_COUNT,
+    NODE_LAP1_NORMAL_BASE = NODE_TUNE_LAP2_BASE + TUNE_LAP2_ITEM_COUNT,
+    NODE_LAP1_RING_BASE   = NODE_LAP1_NORMAL_BASE + NORMAL_ITEM_COUNT,
+    NODE_LAP2_NORMAL_BASE = NODE_LAP1_RING_BASE + RING_CFG_ITEM_COUNT,
+    NODE_LAP2_RING_BASE   = NODE_LAP2_NORMAL_BASE + NORMAL_ITEM_COUNT,
+    NODE_SUDOKU_CFG_BASE  = NODE_LAP2_RING_BASE + RING_CFG_ITEM_COUNT,
+    NODE_LEFT_BASE        = NODE_SUDOKU_CFG_BASE + SUDOKU_ITEM_COUNT,
+    NODE_RIGHT_BASE       = NODE_LEFT_BASE + 4,
+    NODE_YAW_BASE         = NODE_RIGHT_BASE + 4,
+    NODE_NAV_BASE         = NODE_YAW_BASE + YAW_ITEM_COUNT,
+    NODE_RING_BASE        = NODE_NAV_BASE + NAV_ITEM_COUNT,
+    NODE_RING_LAP2_BASE   = NODE_RING_BASE + RING_ITEM_COUNT,
+    NODE_CURVE_BASE       = NODE_RING_LAP2_BASE + RING_ITEM_COUNT,
+    NODE_GUIDE_BASE       = NODE_CURVE_BASE + CURVE_ITEM_COUNT,
+    MENU_NODE_COUNT       = NODE_GUIDE_BASE + GUIDE_ITEM_COUNT
 };
 
 static MenuNode s_nodes[MENU_NODE_COUNT] = {
-    /* 组节点（0..8），first/count 指向该组第一项和项数 */
-    {"比赛控制",       MENU_RACE,      0, NODE_RACE_BASE,    4, 0, 0},
-    {"传感器监控",     MENU_SENSORS,   0, NODE_SENSORS_BASE, 4, 0, 0},
-    {"闭环",           MENU_LOOP,      0, NODE_LOOP_BASE,    5, 0, 0},
-    {"左轮速度环",     MENU_LEFT_PID,  0, NODE_LEFT_BASE,    4, 0, 0},
-    {"右轮速度环",     MENU_RIGHT_PID, 0, NODE_RIGHT_BASE,   4, 0, 0},
-    {"角速度环",       MENU_YAW,       0, NODE_YAW_BASE,     YAW_ITEM_COUNT, 0, 0},
-    {"转向限幅",       MENU_CURVE,     0, NODE_CURVE_BASE,   3, 0, 0},
-    {"航向与横向环",   MENU_NAV,       0, NODE_NAV_BASE,     NAV_ITEM_COUNT, 0, 0},
-    {"排错速查",       MENU_GUIDE,     0, NODE_GUIDE_BASE,   GUIDE_ITEM_COUNT, 0, 0},
-    /* Race 项 */
-    {"发车启动",       MENU_RACE, 0, 0, 0, 0, 0},
-    {"比赛状态",       MENU_RACE, 1, 0, 0, 0, 0},
-    {"数独结果",       MENU_RACE, 2, 0, 0, 0, 0},
-    {"比赛转速设置",   MENU_RACE, 3, 0, 0, 0, 0},
-    /* Sensors 项 */
-    {"左右轮转速",     MENU_SENSORS, 0, 0, 0, 0, 0},
-    {"陀螺仪 MPU6050", MENU_SENSORS, 1, 0, 0, 0, 0},
-    {"视觉数据",       MENU_SENSORS, 2, 0, 0, 0, 0},
-    {"故障记录",       MENU_SENSORS, 3, 0, 0, 0, 0},
-    /* 闭环子页入口 */
-    {"左轮速度环",     MENU_LOOP, 0, 0, 0, 0, 0},
-    {"右轮速度环",     MENU_LOOP, 1, 0, 0, 0, 0},
-    {"角速度环",       MENU_LOOP, 2, 0, 0, 0, 0},
-    {"航向与横向环",   MENU_LOOP, 3, 0, 0, 0, 0},
-    {"排错速查 (OK直达)", MENU_LOOP, 4, 0, 0, 0, 0},
-    /* 左轮速度环项 */
+    /* 组节点（0..MENU_GROUPS-1），顺序严格与 MenuGroup 枚举一一对应 */
+    {"发车页",         MENU_RACE,        0, NODE_RACE_BASE,        RACE_ITEM_COUNT,      0, 0},
+    {"调参页",         MENU_TUNE,        0, NODE_TUNE_BASE,        TUNE_ITEM_COUNT,      0, 0},
+    {"传感器监控",     MENU_SENSORS,     0, NODE_SENSORS_BASE,     4,                    0, 0},
+    {"发车控制",       MENU_LAUNCH_CTRL, 0, NODE_LAUNCH_CTRL_BASE, LAUNCH_ITEM_COUNT,    0, 0},
+    {"第一圈",         MENU_TUNE_LAP1,   0, NODE_TUNE_LAP1_BASE,   TUNE_LAP1_ITEM_COUNT, 0, 0},
+    {"第二圈",         MENU_TUNE_LAP2,   0, NODE_TUNE_LAP2_BASE,   TUNE_LAP2_ITEM_COUNT, 0, 0},
+    {"一圈常态",       MENU_LAP1_NORMAL, 0, NODE_LAP1_NORMAL_BASE, NORMAL_ITEM_COUNT,    0, 0},
+    {"一圈环岛",       MENU_LAP1_RING,   0, NODE_LAP1_RING_BASE,   RING_CFG_ITEM_COUNT,  0, 0},
+    {"二圈常态",       MENU_LAP2_NORMAL, 0, NODE_LAP2_NORMAL_BASE, NORMAL_ITEM_COUNT,    0, 0},
+    {"二圈环岛",       MENU_LAP2_RING,   0, NODE_LAP2_RING_BASE,   RING_CFG_ITEM_COUNT,  0, 0},
+    {"数独区",         MENU_SUDOKU_CFG,  0, NODE_SUDOKU_CFG_BASE,  SUDOKU_ITEM_COUNT,    0, 0},
+    {"双轮速度环",     MENU_LEFT_PID,    0, NODE_LEFT_BASE,        4,                    0, 0},
+    {"双轮速度环",     MENU_RIGHT_PID,   0, NODE_RIGHT_BASE,       4,                    0, 0},
+    {"角速度环",       MENU_YAW,         0, NODE_YAW_BASE,         YAW_ITEM_COUNT,       0, 0},
+    {"航向与横向环",   MENU_NAV,         0, NODE_NAV_BASE,         NAV_ITEM_COUNT,       0, 0},
+    {"一圈环岛PID",    MENU_RING,        0, NODE_RING_BASE,        RING_ITEM_COUNT,      0, 0},
+    {"二圈环岛PID",    MENU_RING_LAP2,   0, NODE_RING_LAP2_BASE,   RING_ITEM_COUNT,      0, 0},
+    {"转向限幅",       MENU_CURVE,       0, NODE_CURVE_BASE,       CURVE_ITEM_COUNT,     0, 0},
+    {"排错速查",       MENU_GUIDE,       0, NODE_GUIDE_BASE,       GUIDE_ITEM_COUNT,     0, 0},
+
+    /* 发车页 (MENU_RACE) 项 */
+    {"发车控制",         MENU_RACE, RACE_ITEM_LAUNCH_CTRL, 0, 0, 0, 0},
+    {"数独显示(采集页)", MENU_RACE, RACE_ITEM_SUDOKU,      0, 0, 0, 0},
+
+    /* 调参页 (MENU_TUNE) 项 */
+    {"第一圈",           MENU_TUNE, TUNE_ITEM_LAP1, 0, 0, 0, 0},
+    {"第二圈",           MENU_TUNE, TUNE_ITEM_LAP2, 0, 0, 0, 0},
+
+    /* 传感器监控 (MENU_SENSORS) 项 */
+    {"左右轮转速",       MENU_SENSORS, 0, 0, 0, 0, 0},
+    {"陀螺仪 MPU6050",   MENU_SENSORS, 1, 0, 0, 0, 0},
+    {"视觉数据",         MENU_SENSORS, 2, 0, 0, 0, 0},
+    {"故障记录",         MENU_SENSORS, 3, 0, 0, 0, 0},
+
+    /* 发车控制页 (MENU_LAUNCH_CTRL) 项：发车启动/比赛状态 + 一二圈轮速与预瞄距离 + 黄障轮速 + 保存 */
+    {"发车启动",         MENU_LAUNCH_CTRL, LAUNCH_ITEM_START,      0, 0, 0, 0},
+    {"比赛状态",         MENU_LAUNCH_CTRL, LAUNCH_ITEM_STATUS,     0, 0, 0, 0},
+    {"一圈轮速",         MENU_LAUNCH_CTRL, LAUNCH_ITEM_LAP1_RPM,   0, 0, 0, 0},
+    {"一圈预瞄距离",     MENU_LAUNCH_CTRL, LAUNCH_ITEM_LAP1_LA,    0, 0, 0, 0},
+    {"二圈轮速",         MENU_LAUNCH_CTRL, LAUNCH_ITEM_LAP2_RPM,   0, 0, 0, 0},
+    {"二圈预瞄距离",     MENU_LAUNCH_CTRL, LAUNCH_ITEM_LAP2_LA,    0, 0, 0, 0},
+    {"黄障轮速",         MENU_LAUNCH_CTRL, LAUNCH_ITEM_YELLOW_RPM, 0, 0, 0, 0},
+    {"保存参数到Flash",  MENU_LAUNCH_CTRL, LAUNCH_ITEM_SAVE,       0, 0, 0, 0},
+
+    /* 调参页 -> 第一圈 (MENU_TUNE_LAP1) 项 */
+    {"常态",             MENU_TUNE_LAP1, TUNE_LAP1_ITEM_NORMAL, 0, 0, 0, 0},
+    {"环岛",             MENU_TUNE_LAP1, TUNE_LAP1_ITEM_RING,   0, 0, 0, 0},
+
+    /* 调参页 -> 第二圈 (MENU_TUNE_LAP2) 项 */
+    {"常态",             MENU_TUNE_LAP2, TUNE_LAP2_ITEM_NORMAL, 0, 0, 0, 0},
+    {"环岛",             MENU_TUNE_LAP2, TUNE_LAP2_ITEM_RING,   0, 0, 0, 0},
+    {"数独",             MENU_TUNE_LAP2, TUNE_LAP2_ITEM_SUDOKU, 0, 0, 0, 0},
+
+    /* 第一圈 -> 常态 (MENU_LAP1_NORMAL) 项：轮速/预瞄 + 闭环页 + 限幅 */
+    {"一圈常态轮速",     MENU_LAP1_NORMAL, NORMAL_ITEM_RPM,       0, 0, 0, 0},
+    {"一圈预瞄距离",     MENU_LAP1_NORMAL, NORMAL_ITEM_LOOKAHEAD, 0, 0, 0, 0},
+    {"双轮速度环",       MENU_LAP1_NORMAL, NORMAL_ITEM_SPEED_PID, 0, 0, 0, 0},
+    {"角速度环",         MENU_LAP1_NORMAL, NORMAL_ITEM_YAW,       0, 0, 0, 0},
+    {"航向与横向环",     MENU_LAP1_NORMAL, NORMAL_ITEM_NAV,       0, 0, 0, 0},
+    {"转向限幅",         MENU_LAP1_NORMAL, NORMAL_ITEM_CURVE,      0, 0, 0, 0},
+    {"排错速查 (OK直达)",MENU_LAP1_NORMAL, NORMAL_ITEM_GUIDE,      0, 0, 0, 0},
+    {"黄障轮速",         MENU_LAP1_NORMAL, NORMAL_ITEM_YELLOW_RPM, 0, 0, 0, 0},
+
+    /* 第一圈 -> 环岛 (MENU_LAP1_RING) 项：一圈环岛轮速/预瞄 + 一圈环岛PID + 速度环 + 限幅 + 保存 */
+    {"一圈环岛轮速",     MENU_LAP1_RING, RING_CFG_ITEM_RPM,       0, 0, 0, 0},
+    {"一圈环岛预瞄",     MENU_LAP1_RING, RING_CFG_ITEM_LOOKAHEAD, 0, 0, 0, 0},
+    {"一圈环岛PID",      MENU_LAP1_RING, RING_CFG_ITEM_PID,       0, 0, 0, 0},
+    {"一圈环速度环",     MENU_LAP1_RING, RING_CFG_ITEM_SPEED_PID, 0, 0, 0, 0},
+    {"一圈环限幅",       MENU_LAP1_RING, RING_CFG_ITEM_CURVE,     0, 0, 0, 0},
+    {"保存参数到Flash",  MENU_LAP1_RING, RING_CFG_ITEM_SAVE,      0, 0, 0, 0},
+
+    /* 第二圈 -> 常态 (MENU_LAP2_NORMAL) 项：轮速/预瞄 + 闭环页 + 限幅 */
+    {"二圈常态轮速",     MENU_LAP2_NORMAL, NORMAL_ITEM_RPM,       0, 0, 0, 0},
+    {"二圈预瞄距离",     MENU_LAP2_NORMAL, NORMAL_ITEM_LOOKAHEAD, 0, 0, 0, 0},
+    {"双轮速度环",       MENU_LAP2_NORMAL, NORMAL_ITEM_SPEED_PID, 0, 0, 0, 0},
+    {"角速度环",         MENU_LAP2_NORMAL, NORMAL_ITEM_YAW,       0, 0, 0, 0},
+    {"航向与横向环",     MENU_LAP2_NORMAL, NORMAL_ITEM_NAV,       0, 0, 0, 0},
+    {"转向限幅",         MENU_LAP2_NORMAL, NORMAL_ITEM_CURVE,      0, 0, 0, 0},
+    {"排错速查 (OK直达)",MENU_LAP2_NORMAL, NORMAL_ITEM_GUIDE,      0, 0, 0, 0},
+    {"黄障轮速",         MENU_LAP2_NORMAL, NORMAL_ITEM_YELLOW_RPM, 0, 0, 0, 0},
+
+    /* 第二圈 -> 环岛 (MENU_LAP2_RING) 项：二圈环岛轮速/预瞄 + 二圈环岛PID + 速度环 + 限幅 + 保存 */
+    {"二圈环岛轮速",     MENU_LAP2_RING, RING_CFG_ITEM_RPM,       0, 0, 0, 0},
+    {"二圈环岛预瞄",     MENU_LAP2_RING, RING_CFG_ITEM_LOOKAHEAD, 0, 0, 0, 0},
+    {"二圈环岛PID",      MENU_LAP2_RING, RING_CFG_ITEM_PID,       0, 0, 0, 0},
+    {"二圈环速度环",     MENU_LAP2_RING, RING_CFG_ITEM_SPEED_PID, 0, 0, 0, 0},
+    {"二圈环限幅",       MENU_LAP2_RING, RING_CFG_ITEM_CURVE,     0, 0, 0, 0},
+    {"保存参数到Flash",  MENU_LAP2_RING, RING_CFG_ITEM_SAVE,      0, 0, 0, 0},
+
+    /* 第二圈 -> 数独 (MENU_SUDOKU_CFG) 项：数独轮速 + 预瞄距离 + 保存 */
+    {"数独轮速",         MENU_SUDOKU_CFG, SUDOKU_ITEM_RPM,       0, 0, 0, 0},
+    {"数独预瞄距离",     MENU_SUDOKU_CFG, SUDOKU_ITEM_LOOKAHEAD, 0, 0, 0, 0},
+    {"保存参数到Flash",  MENU_SUDOKU_CFG, SUDOKU_ITEM_SAVE,      0, 0, 0, 0},
+
+    /* 双轮速度环 (MENU_LEFT_PID) 项 */
     {"比例 Kp",           MENU_LEFT_PID, 0, 0, 0, 0, 0},
     {"积分 Ki",           MENU_LEFT_PID, 1, 0, 0, 0, 0},
     {"微分 Kd",           MENU_LEFT_PID, 2, 0, 0, 0, 0},
     {"保存参数到Flash",   MENU_LEFT_PID, 3, 0, 0, 0, 0},
-    /* 右轮速度环项 */
+
+    /* 兼容保留速度环槽位 (MENU_RIGHT_PID) 项 */
     {"比例 Kp",           MENU_RIGHT_PID, 0, 0, 0, 0, 0},
     {"积分 Ki",           MENU_RIGHT_PID, 1, 0, 0, 0, 0},
     {"微分 Kd",           MENU_RIGHT_PID, 2, 0, 0, 0, 0},
     {"保存参数到Flash",   MENU_RIGHT_PID, 3, 0, 0, 0, 0},
-    /* 角速度环项 */
+
+    /* 角速度环 (MENU_YAW) 项 */
     {"闭环开关",          MENU_YAW, YAW_ITEM_ENABLE, 0, 0, 0, 0},
     {"比例 Kp",           MENU_YAW, YAW_ITEM_KP,     0, 0, 0, 0},
     {"积分 Ki",           MENU_YAW, YAW_ITEM_KI,     0, 0, 0, 0},
     {"微分阻尼 Kd",       MENU_YAW, YAW_ITEM_KD,     0, 0, 0, 0},
     {"保存参数到Flash",   MENU_YAW, YAW_ITEM_SAVE,   0, 0, 0, 0},
-    /* 转向限幅项 */
-    {"曲率限幅",          MENU_CURVE, CURVE_ITEM_LIMIT_KAPPA,  0, 0, 0, 0},
-    {"角速度限幅",        MENU_CURVE, CURVE_ITEM_LIMIT_OMEGA,  0, 0, 0, 0},
-    {"保存参数到Flash",   MENU_CURVE, CURVE_ITEM_SAVE,         0, 0, 0, 0},
-    /* 航向与横向环项 */
-    {"复合导航开关",      MENU_NAV, NAV_ITEM_ENABLE,     0, 0, 0, 0},
-    {"航向增益 Kpsi",     MENU_NAV, NAV_ITEM_K_PSI,      0, 0, 0, 0},
-    {"横向增益 Ky",       MENU_NAV, NAV_ITEM_K_Y,        0, 0, 0, 0},
-    {"曲率前馈系数",      MENU_NAV, NAV_ITEM_FF_GAIN,    0, 0, 0, 0},
-    {"视觉融合权重",      MENU_NAV, NAV_ITEM_VIS_ALPHA,  0, 0, 0, 0},
-    {"视觉延迟补偿",      MENU_NAV, NAV_ITEM_LAG_MS,     0, 0, 0, 0},
-    {"低速软化 V0",       MENU_NAV, NAV_ITEM_V0,         0, 0, 0, 0},
-    {"向心加速度 ay",     MENU_NAV, NAV_ITEM_AY_MAX,     0, 0, 0, 0},
-    {"回退航向锁 Kp",     MENU_NAV, NAV_ITEM_HEADING_KP, 0, 0, 0, 0},
-    {"入弯减速率",        MENU_NAV, NAV_ITEM_DECEL,      0, 0, 0, 0},
-    {"出弯加速率",        MENU_NAV, NAV_ITEM_ACCEL,      0, 0, 0, 0},
-    {"急弯降速开关",      MENU_NAV, NAV_ITEM_CURVE_SLOW, 0, 0, 0, 0},
+
+    /* 航向与横向环 (MENU_NAV) 项 */
+    {"复合导航开关",      MENU_NAV, NAV_ITEM_ENABLE,       0, 0, 0, 0},
+    {"航向增益 Kpsi",     MENU_NAV, NAV_ITEM_K_PSI,        0, 0, 0, 0},
+    {"横向增益 Ky",       MENU_NAV, NAV_ITEM_K_Y,          0, 0, 0, 0},
+    {"曲率前馈系数",      MENU_NAV, NAV_ITEM_FF_GAIN,      0, 0, 0, 0},
+    {"视觉融合权重",      MENU_NAV, NAV_ITEM_VIS_ALPHA,    0, 0, 0, 0},
+    {"视觉延迟补偿",      MENU_NAV, NAV_ITEM_LAG_MS,       0, 0, 0, 0},
+    {"低速软化 V0",       MENU_NAV, NAV_ITEM_V0,           0, 0, 0, 0},
+    {"向心加速度 ay",     MENU_NAV, NAV_ITEM_AY_MAX,       0, 0, 0, 0},
+    {"回退航向锁 Kp",     MENU_NAV, NAV_ITEM_HEADING_KP,   0, 0, 0, 0},
+    {"入弯减速率",        MENU_NAV, NAV_ITEM_DECEL,        0, 0, 0, 0},
+    {"出弯加速率",        MENU_NAV, NAV_ITEM_ACCEL,        0, 0, 0, 0},
+    {"急弯降速开关",      MENU_NAV, NAV_ITEM_CURVE_SLOW,   0, 0, 0, 0},
     {"弯道最低速",        MENU_NAV, NAV_ITEM_MIN_V,        0, 0, 0, 0},
     {"降速惩罚倍率",      MENU_NAV, NAV_ITEM_ERR_SLOW,     0, 0, 0, 0},
     {"纯斯坦利开关",      MENU_NAV, NAV_ITEM_PURE_STANLEY, 0, 0, 0, 0},
     {"保存参数到Flash",   MENU_NAV, NAV_ITEM_SAVE,         0, 0, 0, 0},
-    /* 排错速查项 (7 类高频现象，OK 直达对应调节项) */
+
+    /* 一圈环岛闭环PID (MENU_RING) 项 */
+    {"1圈环角 Kp",        MENU_RING, RING_ITEM_YAW_KP, 0, 0, 0, 0},
+    {"1圈环角 Ki",        MENU_RING, RING_ITEM_YAW_KI, 0, 0, 0, 0},
+    {"1圈环阻尼 Kd",      MENU_RING, RING_ITEM_YAW_KD, 0, 0, 0, 0},
+    {"1圈环航 Kpsi",      MENU_RING, RING_ITEM_K_PSI,  0, 0, 0, 0},
+    {"1圈环横 Ky",        MENU_RING, RING_ITEM_K_Y,    0, 0, 0, 0},
+    {"保存参数到Flash",   MENU_RING, RING_ITEM_SAVE,   0, 0, 0, 0},
+
+    /* 二圈环岛闭环PID (MENU_RING_LAP2) 项 */
+    {"2圈环角 Kp",        MENU_RING_LAP2, RING_ITEM_YAW_KP, 0, 0, 0, 0},
+    {"2圈环角 Ki",        MENU_RING_LAP2, RING_ITEM_YAW_KI, 0, 0, 0, 0},
+    {"2圈环阻尼 Kd",      MENU_RING_LAP2, RING_ITEM_YAW_KD, 0, 0, 0, 0},
+    {"2圈环航 Kpsi",      MENU_RING_LAP2, RING_ITEM_K_PSI,  0, 0, 0, 0},
+    {"2圈环横 Ky",        MENU_RING_LAP2, RING_ITEM_K_Y,    0, 0, 0, 0},
+    {"保存参数到Flash",   MENU_RING_LAP2, RING_ITEM_SAVE,   0, 0, 0, 0},
+
+    /* 转向限幅 (MENU_CURVE) 项 */
+    {"曲率限幅",          MENU_CURVE, CURVE_ITEM_LIMIT_KAPPA, 0, 0, 0, 0},
+    {"角速度限幅",        MENU_CURVE, CURVE_ITEM_LIMIT_OMEGA, 0, 0, 0, 0},
+    {"保存参数到Flash",   MENU_CURVE, CURVE_ITEM_SAVE,        0, 0, 0, 0},
+
+    /* 排错速查 (MENU_GUIDE) 项 */
     {"1.高频细颤/电机响", MENU_GUIDE, GUIDE_ITEM_HF_SHAKE,    0, 0, 0, 0},
     {"2.直道1-3Hz画龙",   MENU_GUIDE, GUIDE_ITEM_WEAVE,       0, 0, 0, 0},
     {"3.沿中线一侧偏跑",  MENU_GUIDE, GUIDE_ITEM_OFFSET,      0, 0, 0, 0},
@@ -173,8 +273,8 @@ enum { FB_NONE, FB_APPLIED, FB_STOP, FB_INVALID, FB_VISION };
 
 static uint8_t s_linked;
 
-/* 顶层组顺序：闭环的子页组只通过 MENU_LOOP 进入，不排在顶层环里。 */
-static const uint8_t s_top_groups[] = { MENU_RACE, MENU_SENSORS, MENU_LOOP, MENU_CURVE };
+/* 顶层组顺序（仅 3 项，清晰对应 发车 / 调参 / 监控；子页经多级导航栈进入）。 */
+static const uint8_t s_top_groups[] = { MENU_RACE, MENU_TUNE, MENU_SENSORS };
 #define MENU_TOP_GROUPS ((unsigned)(sizeof s_top_groups / sizeof s_top_groups[0]))
 
 static int is_top_group(unsigned g)
@@ -186,20 +286,84 @@ static int is_top_group(unsigned g)
     return 0;
 }
 
-static int is_subpage_group(unsigned g)
+/* 查询某组某项是否指向下级子菜单；返回 1 并写入 *child，否则为叶子页返回 0。 */
+static int menu_child_group(unsigned group, unsigned item, uint8_t *child)
 {
-    return g == MENU_LEFT_PID || g == MENU_RIGHT_PID ||
-           g == MENU_YAW || g == MENU_NAV || g == MENU_GUIDE;
+    uint8_t next = MENU_GROUPS;
+    switch (group) {
+    case MENU_RACE:
+        if (item == RACE_ITEM_LAUNCH_CTRL) next = MENU_LAUNCH_CTRL;
+        break;
+    case MENU_TUNE:
+        if (item == TUNE_ITEM_LAP1) next = MENU_TUNE_LAP1;
+        else if (item == TUNE_ITEM_LAP2) next = MENU_TUNE_LAP2;
+        break;
+    case MENU_TUNE_LAP1:
+        if (item == TUNE_LAP1_ITEM_NORMAL) next = MENU_LAP1_NORMAL;
+        else if (item == TUNE_LAP1_ITEM_RING) next = MENU_LAP1_RING;
+        break;
+    case MENU_TUNE_LAP2:
+        if (item == TUNE_LAP2_ITEM_NORMAL) next = MENU_LAP2_NORMAL;
+        else if (item == TUNE_LAP2_ITEM_RING) next = MENU_LAP2_RING;
+        else if (item == TUNE_LAP2_ITEM_SUDOKU) next = MENU_SUDOKU_CFG;
+        break;
+    case MENU_LAP1_NORMAL:
+    case MENU_LAP2_NORMAL:
+        if (item == NORMAL_ITEM_SPEED_PID) next = MENU_LEFT_PID;
+        else if (item == NORMAL_ITEM_YAW) next = MENU_YAW;
+        else if (item == NORMAL_ITEM_NAV) next = MENU_NAV;
+        else if (item == NORMAL_ITEM_CURVE) next = MENU_CURVE;
+        else if (item == NORMAL_ITEM_GUIDE) next = MENU_GUIDE;
+        break;
+    case MENU_LAP1_RING:
+        if (item == RING_CFG_ITEM_PID) next = MENU_RING;
+        else if (item == RING_CFG_ITEM_SPEED_PID) next = MENU_LEFT_PID;
+        else if (item == RING_CFG_ITEM_CURVE) next = MENU_CURVE;
+        break;
+    case MENU_LAP2_RING:
+        if (item == RING_CFG_ITEM_PID) next = MENU_RING_LAP2;
+        else if (item == RING_CFG_ITEM_SPEED_PID) next = MENU_LEFT_PID;
+        else if (item == RING_CFG_ITEM_CURVE) next = MENU_CURVE;
+        break;
+    default:
+        break;
+    }
+    if (next < MENU_GROUPS) {
+        if (child != NULL) *child = next;
+        return 1;
+    }
+    return 0;
 }
 
-/* 闭环页第 0..4 项分别对应左轮、右轮、角速度、航向与横向、排错速查子页。 */
-static uint8_t sub_group_for_item(unsigned item)
+static void menu_push_subpage(MenuState *m, uint8_t child)
 {
-    if (item == 0U) return MENU_LEFT_PID;
-    if (item == 1U) return MENU_RIGHT_PID;
-    if (item == 2U) return MENU_YAW;
-    if (item == 3U) return MENU_NAV;
-    return MENU_GUIDE;
+    if (m->nav_sp < MENU_NAV_STACK_MAX) {
+        m->nav_stack[m->nav_sp++] = m->group;
+    }
+    m->parent = (m->nav_sp > 0U) ? m->nav_stack[m->nav_sp - 1U] : 0U;
+    m->group = child;
+    m->depth = 1U;
+    if (child == MENU_RING || child == MENU_RING_LAP2 || child == MENU_LEFT_PID ||
+        child == MENU_YAW || child == MENU_NAV || child == MENU_CURVE) {
+        m->item[child] = 0U;
+    }
+    m->node = (uint8_t)(s_nodes[child].first + m->item[child]);
+}
+
+static void menu_pop_subpage(MenuState *m)
+{
+    if (m->nav_sp > 0U) {
+        uint8_t prev = m->nav_stack[--m->nav_sp];
+        m->group = prev;
+        m->parent = (m->nav_sp > 0U) ? m->nav_stack[m->nav_sp - 1U] : 0U;
+        m->depth = 1U;
+        m->node = (uint8_t)(s_nodes[prev].first + m->item[prev]);
+    } else {
+        m->depth = 0U;
+        m->parent = 0U;
+        if (!is_top_group(m->group)) m->group = MENU_RACE;
+        m->node = m->group;
+    }
 }
 
 //-------------------------------------------------------------------------------------------------------------------
@@ -278,13 +442,23 @@ static void menu_sanitize(MenuState *m)
     if (m->group >= MENU_GROUPS) {
         m->group = MENU_RACE;
     }
-    if (m->depth == 0U && !is_top_group(m->group)) {
-        m->group = MENU_RACE;              /* 子页组不能出现在顶层 */
-    }
-    if (m->depth != 0U && is_subpage_group(m->group)) {
-        m->parent = MENU_LOOP;             /* 子页的返回目标固定为闭环页 */
-    } else {
+    if (m->depth == 0U) {
+        if (!is_top_group(m->group)) {
+            m->group = MENU_RACE;              /* 子页组不能出现在顶层 */
+        }
+        m->nav_sp = 0U;
         m->parent = 0U;
+    } else {
+        if (m->nav_sp > MENU_NAV_STACK_MAX) {
+            m->nav_sp = 0U;
+        }
+        for (g = 0; g < m->nav_sp; g++) {
+            if (m->nav_stack[g] >= MENU_GROUPS) {
+                m->nav_sp = 0U;
+                break;
+            }
+        }
+        m->parent = (m->nav_sp > 0U) ? m->nav_stack[m->nav_sp - 1U] : 0U;
     }
     if (m->fault_page > 1U) {
         m->fault_page = 0U;
@@ -296,6 +470,19 @@ static void menu_sanitize(MenuState *m)
     }
     if (m->nav.ay_max_x100 == 0U) {
         Track_NavDefaults(&m->nav);
+    }
+    if (m->ring.rpm == 0U) {
+        Track_RingDefaults(&m->ring);
+    }
+    if (m->ring.rpm_lap2 == 0U) {
+        m->ring.rpm_lap2 = TRACK_RING_LAP2_DEFAULT_RPM;
+    }
+    if (m->lap.lap1_lookahead_px == 0U || m->lap.sudoku_rpm == 0U) {
+        Track_LapDefaults(&m->lap);
+        if (m->race_rpm != 0U) m->lap.lap1_rpm = m->race_rpm;
+        if (m->race_rpm_lap2 != 0U) m->lap.lap2_rpm = m->race_rpm_lap2;
+        if (m->ring.rpm != 0U) m->lap.lap1_ring_rpm = m->ring.rpm;
+        if (m->ring.rpm_lap2 != 0U) m->lap.lap2_ring_rpm = m->ring.rpm_lap2;
     }
     m->node = (m->depth == 0U) ? m->group
                                : (uint8_t)(s_nodes[m->group].first + m->item[m->group]);
@@ -329,6 +516,10 @@ void Menu_Init(MenuState *m)
     m->depth = 0U;
     m->group = MENU_RACE;
     m->parent = 0U;
+    m->nav_sp = 0U;
+    for (i = 0; i < MENU_NAV_STACK_MAX; i++) {
+        m->nav_stack[i] = 0U;
+    }
     m->node = MENU_RACE;
     for (i = 0; i < MENU_GROUPS; i++) {
         m->item[i] = 0U;
@@ -338,10 +529,60 @@ void Menu_Init(MenuState *m)
     m->race_armed = 0U;
     m->fault_page = 0U;
     m->race_rpm = TRACK_DEFAULT_RPM;
+    m->race_rpm_lap2 = TRACK_DEFAULT_LAP2_RPM;
     m->params_status = PARAMS_DEFAULTS;
     Track_CurveDefaults(&m->curve);
+    for (i = 0; i < TRACK_SLOT_COUNT; i++) {
+        m->speed_pid[i][0] = PID_DEFAULT_KP;
+        m->speed_pid[i][1] = PID_DEFAULT_KI;
+        m->speed_pid[i][2] = PID_DEFAULT_KD;
+        Track_CurveDefaults(&m->curve_slot[i]);
+    }
+    m->speed_pid_init = 1U;
+    m->curve_slot_init = 1U;
     Track_NavDefaults(&m->nav);
+    Track_NavDefaults(&m->nav_lap2);
+    Track_RingDefaults(&m->ring);
+    Track_RingDefaults(&m->ring_lap2);
+    m->ring_lap2.rpm = TRACK_RING_LAP2_DEFAULT_RPM;
+    m->yaw_enable_lap2 = 1U;
+    m->yaw_kp_lap2 = TRACK_YAW_KP;
+    m->yaw_ki_lap2 = TRACK_YAW_KI;
+    m->yaw_lap2_configured = 1U;
+    Track_LapDefaults(&m->lap);
     m->curve_enable = 0U;                              /* 曲率滤波已删除，固定直通 */
+}
+
+static int is_ring_group(unsigned group)
+{
+    return group == MENU_RING || group == MENU_RING_LAP2;
+}
+
+/* 根据当前组与导航栈判断正在编辑的四态参数槽（一圈常态/一圈环岛/二圈常态/二圈环岛）。 */
+static uint8_t menu_active_slot(const MenuState *m)
+{
+    unsigned i;
+    if (m == NULL) return TRACK_SLOT_LAP1_NORMAL;
+    if (m->group == MENU_RING || m->group == MENU_LAP1_RING) return TRACK_SLOT_LAP1_RING;
+    if (m->group == MENU_RING_LAP2 || m->group == MENU_LAP2_RING) return TRACK_SLOT_LAP2_RING;
+    if (m->group == MENU_LAP2_NORMAL) return TRACK_SLOT_LAP2_NORMAL;
+    if (m->group == MENU_LAP1_NORMAL) return TRACK_SLOT_LAP1_NORMAL;
+    for (i = m->nav_sp; i > 0U; --i) {
+        uint8_t g = m->nav_stack[i - 1U];
+        if (g == MENU_LAP1_RING)   return TRACK_SLOT_LAP1_RING;
+        if (g == MENU_LAP2_NORMAL) return TRACK_SLOT_LAP2_NORMAL;
+        if (g == MENU_LAP2_RING)   return TRACK_SLOT_LAP2_RING;
+        if (g == MENU_LAP1_NORMAL) return TRACK_SLOT_LAP1_NORMAL;
+    }
+    if (m->parent == MENU_LAP1_RING)   return TRACK_SLOT_LAP1_RING;
+    if (m->parent == MENU_LAP2_NORMAL) return TRACK_SLOT_LAP2_NORMAL;
+    if (m->parent == MENU_LAP2_RING)   return TRACK_SLOT_LAP2_RING;
+    return TRACK_SLOT_LAP1_NORMAL;
+}
+
+static uint8_t menu_active_lap(const MenuState *m)
+{
+    return (menu_active_slot(m) >= TRACK_SLOT_LAP2_NORMAL) ? 1U : 0U;
 }
 
 /* 视觉功能是否编译进固件：关闭视觉时不允许“预备”，也不能发车。 */
@@ -378,6 +619,29 @@ static uint16_t step_rpm(unsigned current, uint8_t key_id, uint8_t key_type)
     return (uint16_t)(current < TRACK_MIN_RPM + step ? TRACK_MIN_RPM : current - step);
 }
 
+static uint16_t clamp_lookahead(unsigned px, unsigned max_px)
+{
+    unsigned hi = (max_px >= TRACK_LOOKAHEAD_MIN_PX && max_px <= TRACK_LOOKAHEAD_MAX_PX)
+                ? max_px : TRACK_LOOKAHEAD_MAX_PX;
+    if (px < TRACK_LOOKAHEAD_MIN_PX) return (uint16_t)TRACK_LOOKAHEAD_MIN_PX;
+    if (px > hi) return (uint16_t)hi;
+    return (uint16_t)px;
+}
+
+static uint16_t step_lookahead(unsigned current, unsigned max_px, uint8_t key_id, uint8_t key_type)
+{
+    unsigned hi = (max_px >= TRACK_LOOKAHEAD_MIN_PX && max_px <= TRACK_LOOKAHEAD_MAX_PX)
+                ? max_px : TRACK_LOOKAHEAD_MAX_PX;
+    unsigned step = key_type == KEY_EVENT_REPEAT ? TRACK_LOOKAHEAD_STEP_COARSE : TRACK_LOOKAHEAD_STEP_FINE;
+
+    current = clamp_lookahead(current, hi);
+    if (key_id == KEY_UP) {
+        if (current < step && step <= hi) return (uint16_t)step;
+        return (uint16_t)(current + step > hi ? hi : current + step);
+    }
+    return (uint16_t)(current < TRACK_LOOKAHEAD_MIN_PX + step ? TRACK_LOOKAHEAD_MIN_PX : current - step);
+}
+
 /* 只有左右轮 PID 组使用 3 增益 + 保存页的布局；曲率组编号更大但语义不同。 */
 static int is_pid_group(unsigned group)
 {
@@ -402,34 +666,512 @@ static void yaw_current(const Car_Core *c, float *kp, float *ki, uint8_t *enable
     }
 }
 
-static TrackNavParams nav_effective(const MenuState *m)
+void Menu_GetYawForLap(const MenuState *m, const Car_Core *car, uint8_t lap2,
+                       uint8_t *enable, float *kp, float *ki)
+{
+    if (lap2) {
+        if (m != NULL && m->yaw_lap2_configured) {
+            if (enable) *enable = m->yaw_enable_lap2 ? 1U : 0U;
+            if (kp) *kp = m->yaw_kp_lap2;
+            if (ki) *ki = m->yaw_ki_lap2;
+            return;
+        }
+        if (enable) *enable = 1U;
+        if (kp) *kp = TRACK_YAW_KP;
+        if (ki) *ki = TRACK_YAW_KI;
+        return;
+    }
+    {
+        float k_p, k_i;
+        uint8_t en;
+        yaw_current(car, &k_p, &k_i, &en);
+        if (enable) *enable = en;
+        if (kp) *kp = k_p;
+        if (ki) *ki = k_i;
+    }
+}
+
+static TrackNavParams nav_effective_lap(const MenuState *m, uint8_t lap2)
 {
     TrackNavParams n;
 
-    if (m != NULL && m->nav.ay_max_x100 != 0U) {
-        return m->nav;
+    if (m != NULL) {
+        const TrackNavParams *src = lap2 ? &m->nav_lap2 : &m->nav;
+        if (src->ay_max_x100 != 0U) {
+            return *src;
+        }
     }
     Track_NavDefaults(&n);
     return n;
 }
 
-/* 菜单候选值统一放大 100 倍存成整数，和蓝牙命令 9 的编码一致。 */
+static TrackNavParams nav_effective(const MenuState *m)
+{
+    return nav_effective_lap(m, menu_active_lap(m));
+}
+
+void Menu_GetNavForLap(const MenuState *m, uint8_t lap2, TrackNavParams *out)
+{
+    if (out == NULL) return;
+    *out = nav_effective_lap(m, lap2);
+}
+
+static TrackRingParams ring_effective_lap(const MenuState *m, uint8_t lap2)
+{
+    TrackRingParams rp;
+
+    if (m != NULL) {
+        const TrackRingParams *src = lap2 ? &m->ring_lap2 : &m->ring;
+        if (src->rpm != 0U) {
+            rp = *src;
+            if (rp.rpm_lap2 == 0U) rp.rpm_lap2 = TRACK_RING_LAP2_DEFAULT_RPM;
+            return rp;
+        }
+    }
+    Track_RingDefaults(&rp);
+    if (lap2) {
+        rp.rpm = TRACK_RING_LAP2_DEFAULT_RPM;
+        rp.rpm_lap2 = TRACK_RING_LAP2_DEFAULT_RPM;
+    }
+    return rp;
+}
+
+static TrackRingParams ring_effective(const MenuState *m)
+{
+    return ring_effective_lap(m, menu_active_lap(m));
+}
+
+void Menu_GetRingForLap(const MenuState *m, uint8_t lap2, TrackRingParams *out)
+{
+    if (out == NULL) return;
+    *out = ring_effective_lap(m, lap2);
+}
+
+static TrackCurveParams curve_effective_slot(const MenuState *m, uint8_t slot)
+{
+    TrackCurveParams c;
+
+    if (slot >= TRACK_SLOT_COUNT) slot = TRACK_SLOT_LAP1_NORMAL;
+    if (m != NULL) {
+        if (slot == TRACK_SLOT_LAP1_NORMAL) {
+            if (m->curve.curve_limit_milli >= TRACK_CURVE_LIMIT_MIN_MILLI &&
+                m->curve.omega_limit_milli >= TRACK_OMEGA_LIMIT_MIN_MILLI) {
+                return m->curve;
+            }
+        }
+        if (m->curve_slot_init &&
+            m->curve_slot[slot].curve_limit_milli >= TRACK_CURVE_LIMIT_MIN_MILLI &&
+            m->curve_slot[slot].omega_limit_milli >= TRACK_OMEGA_LIMIT_MIN_MILLI) {
+            return m->curve_slot[slot];
+        }
+        if (m->curve.curve_limit_milli >= TRACK_CURVE_LIMIT_MIN_MILLI &&
+            m->curve.omega_limit_milli >= TRACK_OMEGA_LIMIT_MIN_MILLI) {
+            return m->curve;
+        }
+    }
+    Track_CurveDefaults(&c);
+    return c;
+}
+
+void Menu_GetCurveSlots(const MenuState *m, TrackCurveParams out[TRACK_SLOT_COUNT])
+{
+    unsigned s;
+    if (out == NULL) return;
+    for (s = 0U; s < TRACK_SLOT_COUNT; ++s) {
+        out[s] = curve_effective_slot(m, (uint8_t)s);
+    }
+}
+
+void Menu_GetSpeedPid(const MenuState *m, const Car_Core *car, uint8_t slot, float out_pid[3])
+{
+    if (out_pid == NULL) return;
+    if (slot >= TRACK_SLOT_COUNT) slot = TRACK_SLOT_LAP1_NORMAL;
+    if (slot == TRACK_SLOT_LAP1_NORMAL && car != NULL && car->motion != CAR_MOTION_RACE) {
+        out_pid[0] = car->pid_speed[0].kp;
+        out_pid[1] = car->pid_speed[0].ki;
+        out_pid[2] = car->pid_speed[0].kd;
+        return;
+    }
+    if (m != NULL && m->speed_pid_init) {
+        out_pid[0] = m->speed_pid[slot][0];
+        out_pid[1] = m->speed_pid[slot][1];
+        out_pid[2] = m->speed_pid[slot][2];
+        return;
+    }
+    if (car != NULL) {
+        out_pid[0] = car->pid_speed[0].kp;
+        out_pid[1] = car->pid_speed[0].ki;
+        out_pid[2] = car->pid_speed[0].kd;
+        return;
+    }
+    out_pid[0] = PID_DEFAULT_KP;
+    out_pid[1] = PID_DEFAULT_KI;
+    out_pid[2] = PID_DEFAULT_KD;
+}
+
+void Menu_LoadParams(MenuState *m, const CarParams *params)
+{
+    unsigned s;
+    if (m == NULL || params == NULL) return;
+    m->curve = params->curve;
+    for (s = 0U; s < TRACK_SLOT_COUNT; ++s) {
+        m->curve_slot[s] = params->curve_slot[s];
+        m->speed_pid[s][0] = params->speed_pid[s][0];
+        m->speed_pid[s][1] = params->speed_pid[s][1];
+        m->speed_pid[s][2] = params->speed_pid[s][2];
+    }
+    m->speed_pid[TRACK_SLOT_LAP1_NORMAL][0] = params->gain[0][0];
+    m->speed_pid[TRACK_SLOT_LAP1_NORMAL][1] = params->gain[0][1];
+    m->speed_pid[TRACK_SLOT_LAP1_NORMAL][2] = params->gain[0][2];
+    m->speed_pid_init = 1U;
+    m->curve_slot[TRACK_SLOT_LAP1_NORMAL] = params->curve;
+    m->curve_slot_init = 1U;
+    m->curve_enable = params->curve_enable;
+    m->nav = params->nav;
+    m->nav_lap2 = params->nav_lap2;
+    m->yaw_enable_lap2 = params->yaw_enable_lap2 ? 1U : 0U;
+    m->yaw_kp_lap2 = params->yaw_kp_lap2;
+    m->yaw_ki_lap2 = params->yaw_ki_lap2;
+    m->yaw_lap2_configured = 1U;
+    m->ring = params->ring_lap[0];
+    m->ring_lap2 = params->ring_lap[1];
+    m->lap = params->lap;
+    m->race_rpm = params->lap.lap1_rpm;
+    m->race_rpm_lap2 = params->lap.lap2_rpm;
+    m->ring.rpm = params->lap.lap1_ring_rpm;
+    m->ring.rpm_lap2 = params->lap.lap2_ring_rpm;
+    m->ring_lap2.rpm = params->lap.lap2_ring_rpm;
+    m->ring_lap2.rpm_lap2 = params->lap.lap2_ring_rpm;
+}
+
+void Menu_FillParams(const MenuState *m, const Car_Core *car, CarParams *out)
+{
+    unsigned s;
+    if (out == NULL) return;
+    if (car != NULL) {
+        CarParams_Capture(car, out);
+    } else {
+        CarParams_InitDefaults(out);
+    }
+    if (m == NULL) return;
+    for (s = 0U; s < TRACK_SLOT_COUNT; ++s) {
+        Menu_GetSpeedPid(m, car, (uint8_t)s, out->speed_pid[s]);
+        out->curve_slot[s] = curve_effective_slot(m, (uint8_t)s);
+    }
+    if (car != NULL && car->motion == CAR_MOTION_RACE) {
+        out->gain[0][0] = out->speed_pid[0][0];
+        out->gain[0][1] = out->speed_pid[0][1];
+        out->gain[0][2] = out->speed_pid[0][2];
+        out->gain[1][0] = out->speed_pid[0][0];
+        out->gain[1][1] = out->speed_pid[0][1];
+        out->gain[1][2] = out->speed_pid[0][2];
+    } else {
+        out->speed_pid[0][0] = out->gain[0][0];
+        out->speed_pid[0][1] = out->gain[0][1];
+        out->speed_pid[0][2] = out->gain[0][2];
+    }
+    out->curve = out->curve_slot[TRACK_SLOT_LAP1_NORMAL];
+    out->curve_enable = m->curve_enable;
+    out->nav = nav_effective_lap(m, 0U);
+    out->nav_lap2 = nav_effective_lap(m, 1U);
+    Menu_GetYawForLap(m, car, 1U, &out->yaw_enable_lap2, &out->yaw_kp_lap2, &out->yaw_ki_lap2);
+    out->ring_lap[0] = ring_effective_lap(m, 0U);
+    out->ring_lap[1] = ring_effective_lap(m, 1U);
+    Menu_GetLapProfile(m, &out->lap);
+    out->ring_lap[0].rpm = out->lap.lap1_ring_rpm;
+    out->ring_lap[0].rpm_lap2 = out->lap.lap2_ring_rpm;
+    out->ring_lap[1].rpm = out->lap.lap2_ring_rpm;
+    out->ring_lap[1].rpm_lap2 = out->lap.lap2_ring_rpm;
+}
+
+static unsigned ring_value(const TrackRingParams *rp, unsigned item)
+{
+    switch (item) {
+    case RING_ITEM_YAW_KP:   return rp->yaw_kp_x100;
+    case RING_ITEM_YAW_KI:   return rp->yaw_ki_x100;
+    case RING_ITEM_YAW_KD:   return rp->gyro_kd_x100;
+    case RING_ITEM_K_PSI:    return rp->k_psi_x100;
+    case RING_ITEM_K_Y:      return rp->k_y_x100;
+    default:                 return 0U;
+    }
+}
+
+/* 无上限 Kp 步进：单按固定 0.10（精细可调），长按连发按当前数量级自动加速。 */
+static unsigned kp_step_amount(unsigned current, uint8_t key_type)
+{
+    if (key_type != KEY_EVENT_REPEAT) return 10U;
+    if (current < 2000U) return 50U;
+    if (current < 10000U) return 200U;
+    if (current < 100000U) return 1000U;
+    return 5000U;
+}
+
+static unsigned ring_step(unsigned item, unsigned current, uint8_t key_id, uint8_t key_type)
+{
+    unsigned max, step;
+
+    if (item == RING_ITEM_YAW_KP || item == RING_ITEM_K_PSI) {
+        max = ~0U;
+        step = kp_step_amount(current, key_type);
+    } else if (item == RING_ITEM_YAW_KI) {
+        max = 50000U;
+        step = key_type == KEY_EVENT_REPEAT ? 10U : 1U;
+    } else if (item == RING_ITEM_YAW_KD) {
+        max = 10000U;
+        step = key_type == KEY_EVENT_REPEAT ? 500U : 100U;
+    } else {
+        max = 1500U;
+        step = key_type == KEY_EVENT_REPEAT ? 50U : 10U;
+    }
+    if (key_id == KEY_UP) {
+        return current > max - step ? max : current + step;
+    }
+    return current < step ? 0U : current - step;
+}
+
+static uint8_t ring_apply(MenuState *m, Car_Core *car, unsigned item, unsigned candidate)
+{
+    uint8_t lap2 = menu_active_lap(m);
+    TrackRingParams *dst = lap2 ? &m->ring_lap2 : &m->ring;
+
+    if (car->state != CAR_STOP) {
+        return FB_STOP;
+    }
+    if (dst->rpm == 0U) {
+        Track_RingDefaults(dst);
+        if (lap2) {
+            dst->rpm = TRACK_RING_LAP2_DEFAULT_RPM;
+            dst->rpm_lap2 = TRACK_RING_LAP2_DEFAULT_RPM;
+        }
+    }
+    switch (item) {
+    case RING_ITEM_YAW_KP:
+        dst->yaw_kp_x100 = (uint32_t)candidate;
+        return FB_APPLIED;
+    case RING_ITEM_YAW_KI:
+        if (candidate > 50000U) return FB_INVALID;
+        dst->yaw_ki_x100 = (uint16_t)candidate;
+        return FB_APPLIED;
+    case RING_ITEM_YAW_KD:
+        if (candidate > 10000U) return FB_INVALID;
+        dst->gyro_kd_x100 = (uint16_t)candidate;
+        return FB_APPLIED;
+    case RING_ITEM_K_PSI:
+        dst->k_psi_x100 = (uint32_t)candidate;
+        return FB_APPLIED;
+    case RING_ITEM_K_Y:
+        if (candidate > 1500U) return FB_INVALID;
+        dst->k_y_x100 = (uint16_t)candidate;
+        return FB_APPLIED;
+    default:
+        return FB_INVALID;
+    }
+}
+
+void Menu_GetLapProfile(const MenuState *m, TrackLapProfile *out)
+{
+    TrackLapProfile lp;
+
+    if (out == NULL) return;
+    Track_LapDefaults(&lp);
+    if (m != NULL) {
+        if (m->lap.lap1_lookahead_px != 0U && m->lap.sudoku_rpm != 0U) {
+            lp = m->lap;
+        }
+        if (m->race_rpm != 0U) lp.lap1_rpm = m->race_rpm;
+        if (m->race_rpm_lap2 != 0U) lp.lap2_rpm = m->race_rpm_lap2;
+        if (m->ring.rpm != 0U) lp.lap1_ring_rpm = m->ring.rpm;
+        if (m->ring.rpm_lap2 != 0U) lp.lap2_ring_rpm = m->ring.rpm_lap2;
+    }
+    lp.lap1_rpm               = clamp_rpm(lp.lap1_rpm);
+    lp.lap1_lookahead_px      = clamp_lookahead(lp.lap1_lookahead_px, TRACK_LOOKAHEAD_MAX_PX);
+    lp.lap1_ring_rpm          = clamp_rpm(lp.lap1_ring_rpm);
+    lp.lap1_ring_lookahead_px = clamp_lookahead(lp.lap1_ring_lookahead_px, TRACK_RING_LOOKAHEAD_MAX_PX);
+    lp.lap2_rpm               = clamp_rpm(lp.lap2_rpm);
+    lp.lap2_lookahead_px      = clamp_lookahead(lp.lap2_lookahead_px, TRACK_LOOKAHEAD_MAX_PX);
+    lp.lap2_ring_rpm          = clamp_rpm(lp.lap2_ring_rpm);
+    lp.lap2_ring_lookahead_px = clamp_lookahead(lp.lap2_ring_lookahead_px, TRACK_RING_LOOKAHEAD_MAX_PX);
+    lp.sudoku_rpm             = clamp_rpm(lp.sudoku_rpm);
+    lp.sudoku_lookahead_px    = clamp_lookahead(lp.sudoku_lookahead_px, TRACK_LOOKAHEAD_MAX_PX);
+    lp.yellow_rpm             = clamp_rpm(lp.yellow_rpm >= TRACK_MIN_RPM ? lp.yellow_rpm : TRACK_YELLOW_DEFAULT_RPM);
+    *out = lp;
+}
+
+/* 统一映射“发车控制 / 一二圈常态 / 一二圈环岛 / 数独”共用的 11 个轮速与预瞄字段，保证单一数据源零偏差。 */
+typedef enum {
+    LAP_PARAM_NONE = 0,
+    LAP_PARAM_LAP1_RPM,
+    LAP_PARAM_LAP1_LA,
+    LAP_PARAM_LAP1_RING_RPM,
+    LAP_PARAM_LAP1_RING_LA,
+    LAP_PARAM_LAP2_RPM,
+    LAP_PARAM_LAP2_LA,
+    LAP_PARAM_LAP2_RING_RPM,
+    LAP_PARAM_LAP2_RING_LA,
+    LAP_PARAM_SUDOKU_RPM,
+    LAP_PARAM_SUDOKU_LA,
+    LAP_PARAM_YELLOW_RPM
+} LapParamField;
+
+static LapParamField lap_param_for(unsigned group, unsigned item)
+{
+    if (group == MENU_LAUNCH_CTRL) {
+        if (item == LAUNCH_ITEM_LAP1_RPM)   return LAP_PARAM_LAP1_RPM;
+        if (item == LAUNCH_ITEM_LAP1_LA)    return LAP_PARAM_LAP1_LA;
+        if (item == LAUNCH_ITEM_LAP2_RPM)   return LAP_PARAM_LAP2_RPM;
+        if (item == LAUNCH_ITEM_LAP2_LA)    return LAP_PARAM_LAP2_LA;
+        if (item == LAUNCH_ITEM_YELLOW_RPM) return LAP_PARAM_YELLOW_RPM;
+    } else if (group == MENU_LAP1_NORMAL) {
+        if (item == NORMAL_ITEM_RPM)        return LAP_PARAM_LAP1_RPM;
+        if (item == NORMAL_ITEM_LOOKAHEAD)  return LAP_PARAM_LAP1_LA;
+        if (item == NORMAL_ITEM_YELLOW_RPM) return LAP_PARAM_YELLOW_RPM;
+    } else if (group == MENU_LAP1_RING) {
+        if (item == RING_CFG_ITEM_RPM)       return LAP_PARAM_LAP1_RING_RPM;
+        if (item == RING_CFG_ITEM_LOOKAHEAD) return LAP_PARAM_LAP1_RING_LA;
+    } else if (group == MENU_LAP2_NORMAL) {
+        if (item == NORMAL_ITEM_RPM)        return LAP_PARAM_LAP2_RPM;
+        if (item == NORMAL_ITEM_LOOKAHEAD)  return LAP_PARAM_LAP2_LA;
+        if (item == NORMAL_ITEM_YELLOW_RPM) return LAP_PARAM_YELLOW_RPM;
+    } else if (group == MENU_LAP2_RING) {
+        if (item == RING_CFG_ITEM_RPM)       return LAP_PARAM_LAP2_RING_RPM;
+        if (item == RING_CFG_ITEM_LOOKAHEAD) return LAP_PARAM_LAP2_RING_LA;
+    } else if (group == MENU_SUDOKU_CFG) {
+        if (item == SUDOKU_ITEM_RPM)       return LAP_PARAM_SUDOKU_RPM;
+        if (item == SUDOKU_ITEM_LOOKAHEAD) return LAP_PARAM_SUDOKU_LA;
+    }
+    return LAP_PARAM_NONE;
+}
+
+static unsigned lap_cfg_value(const MenuState *m, unsigned group, unsigned item)
+{
+    TrackLapProfile lp;
+    Menu_GetLapProfile(m, &lp);
+    switch (lap_param_for(group, item)) {
+    case LAP_PARAM_LAP1_RPM:      return lp.lap1_rpm;
+    case LAP_PARAM_LAP1_LA:       return lp.lap1_lookahead_px;
+    case LAP_PARAM_LAP1_RING_RPM: return lp.lap1_ring_rpm;
+    case LAP_PARAM_LAP1_RING_LA:  return lp.lap1_ring_lookahead_px;
+    case LAP_PARAM_LAP2_RPM:      return lp.lap2_rpm;
+    case LAP_PARAM_LAP2_LA:       return lp.lap2_lookahead_px;
+    case LAP_PARAM_LAP2_RING_RPM: return lp.lap2_ring_rpm;
+    case LAP_PARAM_LAP2_RING_LA:  return lp.lap2_ring_lookahead_px;
+    case LAP_PARAM_SUDOKU_RPM:    return lp.sudoku_rpm;
+    case LAP_PARAM_SUDOKU_LA:     return lp.sudoku_lookahead_px;
+    case LAP_PARAM_YELLOW_RPM:    return lp.yellow_rpm;
+    default:                      return 0U;
+    }
+}
+
+static int lap_cfg_is_lookahead(unsigned group, unsigned item)
+{
+    LapParamField f = lap_param_for(group, item);
+    return f == LAP_PARAM_LAP1_LA || f == LAP_PARAM_LAP1_RING_LA ||
+           f == LAP_PARAM_LAP2_LA || f == LAP_PARAM_LAP2_RING_LA ||
+           f == LAP_PARAM_SUDOKU_LA;
+}
+
+static unsigned lap_cfg_max_px(unsigned group, unsigned item)
+{
+    LapParamField f = lap_param_for(group, item);
+    if (f == LAP_PARAM_LAP1_RING_LA || f == LAP_PARAM_LAP2_RING_LA) {
+        return TRACK_RING_LOOKAHEAD_MAX_PX;
+    }
+    return TRACK_LOOKAHEAD_MAX_PX;
+}
+
+static unsigned lap_cfg_step(unsigned group, unsigned item, unsigned current, uint8_t key_id, uint8_t key_type)
+{
+    if (lap_cfg_is_lookahead(group, item)) {
+        return step_lookahead(current ? current : TRACK_LAP1_LOOKAHEAD_DEFAULT_PX,
+                              lap_cfg_max_px(group, item), key_id, key_type);
+    }
+    return step_rpm(current ? current : TRACK_DEFAULT_RPM, key_id, key_type);
+}
+
+static uint8_t lap_cfg_apply(MenuState *m, Car_Core *car, unsigned group, unsigned item, unsigned candidate)
+{
+    TrackLapProfile lp;
+
+    if (car->state != CAR_STOP || m->race_armed) {
+        return FB_STOP;
+    }
+    Menu_GetLapProfile(m, &lp);
+    switch (lap_param_for(group, item)) {
+    case LAP_PARAM_LAP1_RPM:
+        lp.lap1_rpm = clamp_rpm(candidate);
+        m->race_rpm = lp.lap1_rpm;
+        m->candidate = lp.lap1_rpm;
+        break;
+    case LAP_PARAM_LAP1_LA:
+        lp.lap1_lookahead_px = clamp_lookahead(candidate, TRACK_LOOKAHEAD_MAX_PX);
+        m->candidate = lp.lap1_lookahead_px;
+        break;
+    case LAP_PARAM_LAP1_RING_RPM:
+        lp.lap1_ring_rpm = clamp_rpm(candidate);
+        m->ring.rpm = lp.lap1_ring_rpm;
+        m->candidate = lp.lap1_ring_rpm;
+        break;
+    case LAP_PARAM_LAP1_RING_LA:
+        lp.lap1_ring_lookahead_px = clamp_lookahead(candidate, TRACK_RING_LOOKAHEAD_MAX_PX);
+        m->candidate = lp.lap1_ring_lookahead_px;
+        break;
+    case LAP_PARAM_LAP2_RPM:
+        lp.lap2_rpm = clamp_rpm(candidate);
+        m->race_rpm_lap2 = lp.lap2_rpm;
+        m->candidate = lp.lap2_rpm;
+        break;
+    case LAP_PARAM_LAP2_LA:
+        lp.lap2_lookahead_px = clamp_lookahead(candidate, TRACK_LOOKAHEAD_MAX_PX);
+        m->candidate = lp.lap2_lookahead_px;
+        break;
+    case LAP_PARAM_LAP2_RING_RPM:
+        lp.lap2_ring_rpm = clamp_rpm(candidate);
+        m->ring.rpm_lap2 = lp.lap2_ring_rpm;
+        m->ring_lap2.rpm = lp.lap2_ring_rpm;
+        m->ring_lap2.rpm_lap2 = lp.lap2_ring_rpm;
+        m->candidate = lp.lap2_ring_rpm;
+        break;
+    case LAP_PARAM_LAP2_RING_LA:
+        lp.lap2_ring_lookahead_px = clamp_lookahead(candidate, TRACK_RING_LOOKAHEAD_MAX_PX);
+        m->candidate = lp.lap2_ring_lookahead_px;
+        break;
+    case LAP_PARAM_SUDOKU_RPM:
+        lp.sudoku_rpm = clamp_rpm(candidate);
+        m->candidate = lp.sudoku_rpm;
+        break;
+    case LAP_PARAM_SUDOKU_LA:
+        lp.sudoku_lookahead_px = clamp_lookahead(candidate, TRACK_LOOKAHEAD_MAX_PX);
+        m->candidate = lp.sudoku_lookahead_px;
+        break;
+    case LAP_PARAM_YELLOW_RPM:
+        lp.yellow_rpm = clamp_rpm(candidate);
+        m->candidate = lp.yellow_rpm;
+        break;
+    default:
+        return FB_INVALID;
+    }
+    m->lap = lp;
+    return FB_APPLIED;
+}
+
+/* 菜单候选值统一放大 100 倍存成整数，和蓝牙命令 9 的编码一致；按第一/二圈自动隔离。 */
 static unsigned yaw_value(const MenuState *m, const Car_Core *car, unsigned item)
 {
+    uint8_t lap2 = menu_active_lap(m);
     float kp, ki;
     uint8_t enable;
 
     if (item == YAW_ITEM_KD) {
-        return nav_effective(m).gyro_kd_x100;
+        return nav_effective_lap(m, lap2).gyro_kd_x100;
     }
-    yaw_current(car, &kp, &ki, &enable);
+    Menu_GetYawForLap(m, car, lap2, &enable, &kp, &ki);
     if (item == YAW_ITEM_ENABLE) return enable ? 1U : 0U;
-    if (item == YAW_ITEM_KP) return (unsigned)(kp * 100.0f + 0.5f);
-    return (unsigned)(ki * 100.0f + 0.5f);
+    if (item == YAW_ITEM_KP) return (unsigned)((double)kp * 100.0 + 0.5);
+    return (unsigned)((double)ki * 100.0 + 0.5);
 }
 
 /*
- * 偏航率参数步进与闭环页一致：Kp 单按 0.10、连发 0.50（上限 20.00）；
+ * 偏航率参数步进：Kp 去掉上限（单按 0.10、连发自适应加速）；
  * Ki 单按 0.01、连发 0.10（上限 500.00）；Kd 单按 1.00、连发 5.00（上限 100.00）；
  * 开关项只接受 0/1。
  */
@@ -441,8 +1183,8 @@ static unsigned yaw_step(unsigned item, unsigned current, uint8_t key_id, uint8_
         return key_id == KEY_UP ? 1U : 0U;
     }
     if (item == YAW_ITEM_KP) {
-        max = 2000U;
-        step = key_type == KEY_EVENT_REPEAT ? 50U : 10U;
+        max = ~0U;
+        step = kp_step_amount(current, key_type);
     } else if (item == YAW_ITEM_KI) {
         max = 50000U;
         step = key_type == KEY_EVENT_REPEAT ? 10U : 1U;
@@ -456,9 +1198,10 @@ static unsigned yaw_step(unsigned item, unsigned current, uint8_t key_id, uint8_
     return current < step ? 0U : current - step;
 }
 
-/* 把候选值写进 Car_Core 或 m->nav；返回菜单反馈码。只在 STOP 状态接受。 */
+/* 把候选值写进 Car_Core（第一圈）或 m->yaw_*_lap2（第二圈）及对应圈 nav.gyro_kd；只在 STOP 状态接受。 */
 static uint8_t yaw_apply(MenuState *m, Car_Core *car, unsigned item, unsigned candidate)
 {
+    uint8_t lap2 = menu_active_lap(m);
     float kp, ki;
     uint8_t enable, result;
 
@@ -466,24 +1209,31 @@ static uint8_t yaw_apply(MenuState *m, Car_Core *car, unsigned item, unsigned ca
         return FB_STOP;
     }
     if (item == YAW_ITEM_KD) {
+        TrackNavParams *dst = lap2 ? &m->nav_lap2 : &m->nav;
         if (candidate > 10000U) {
             return FB_INVALID;
         }
-        if (m->nav.ay_max_x100 == 0U) {
-            Track_NavDefaults(&m->nav);
+        if (dst->ay_max_x100 == 0U) {
+            Track_NavDefaults(dst);
         }
-        m->nav.gyro_kd_x100 = (uint16_t)candidate;
+        dst->gyro_kd_x100 = (uint16_t)candidate;
         return FB_APPLIED;
     }
-    yaw_current(car, &kp, &ki, &enable);
+    Menu_GetYawForLap(m, car, lap2, &enable, &kp, &ki);
     if (item == YAW_ITEM_ENABLE) {
         enable = candidate ? 1U : 0U;
     } else if (item == YAW_ITEM_KP) {
-        if (candidate > 2000U) candidate = 2000U;
-        kp = candidate / 100.0f;
+        kp = (float)((double)candidate / 100.0);
     } else {
         if (candidate > 50000U) candidate = 50000U;
         ki = candidate / 100.0f;
+    }
+    if (lap2) {
+        m->yaw_enable_lap2 = enable;
+        m->yaw_kp_lap2 = kp;
+        m->yaw_ki_lap2 = ki;
+        m->yaw_lap2_configured = 1U;
+        return FB_APPLIED;
     }
     result = Car_SetYaw(car, enable, kp, ki);
     return result == 0U ? FB_APPLIED : (result == 1U ? FB_STOP : FB_INVALID);
@@ -498,7 +1248,7 @@ static const char *const s_yaw_desc[YAW_ITEM_SAVE] = {
 
 typedef struct {
     uint16_t lo;
-    uint16_t hi;
+    uint32_t hi;
     uint16_t step_fine;
     uint16_t step_coarse;
     const char *range_hint;
@@ -506,21 +1256,21 @@ typedef struct {
 } NavItemSpec;
 
 static const NavItemSpec s_nav_specs[NAV_ITEM_SAVE] = {
-    {  0U,    1U,  1U,  1U, "关闭后仅跑曲率+航向锁", "关=仅曲率+航向锁,便调内环" }, /* NAV_ITEM_ENABLE */
-    {  0U, 2000U, 10U, 50U, "范围 0.00..20.00",       "环3航向纠偏 | 画龙大减小" }, /* NAV_ITEM_K_PSI */
-    {  0U, 1500U, 10U, 50U, "范围 0.00..15.00",       "环4回中 | 偏跑增/画龙减半" }, /* NAV_ITEM_K_Y */
-    {  0U,  200U,  5U, 20U, "范围 0.00..2.00",        "曲率前馈 | 猛扎弯心降0.1" }, /* NAV_ITEM_FF_GAIN */
-    {  5U,  100U,  5U, 10U, "范围 0.05..1.00",        "视觉融合权重 | 抖动调小" }, /* NAV_ITEM_VIS_ALPHA */
-    {  0U,   80U,  1U,  5U, "范围 0..80 ms",          "延迟补偿 | 过转向内切降5" }, /* NAV_ITEM_LAG_MS */
-    {  5U,  100U,  5U, 10U, "范围 0.05..1.00",        "低速软化偏置 | 防低速猛摆" }, /* NAV_ITEM_V0 */
-    { 50U,  600U, 10U, 50U, "范围 0.50..6.00",        "弯道抓地极限 | 冲外线调小" }, /* NAV_ITEM_AY_MAX */
-    {  0U, 2000U, 10U, 50U, "范围 0.00..20.00",       "单边航向锁 | 切单边抖调小" }, /* NAV_ITEM_HEADING_KP */
-    { 50U, 1000U, 10U, 50U, "范围 0.50..10.00",         "入弯刹车率 | 冲外线增大" }, /* NAV_ITEM_DECEL */
-    { 50U, 1000U, 10U, 50U, "范围 0.50..10.00",         "出弯加速率 | 出弯猛窜调小" }, /* NAV_ITEM_ACCEL */
-    {  0U,    1U,  1U,  1U, "关则单环/四环均不弯道减速", "关=恒速过弯,防U弯降速卡死" }, /* NAV_ITEM_CURVE_SLOW */
-    { 20U,   95U,  5U, 10U, "范围 0.20..0.95 m/s",       "急弯保底速,卡弯调至0.45+" }, /* NAV_ITEM_MIN_V */
-    {  0U,    3U,  1U,  1U, "档位 0% / 30% / 60% / 100%", "误差/急弯降速力度,0%关闭" }, /* NAV_ITEM_ERR_SLOW */
-    {  0U,    1U,  1U,  1U, "开=屏蔽曲率,仅横偏+航向角", "纯Stanley(关曲率) | 关=默认" }, /* NAV_ITEM_PURE_STANLEY */
+    {  0U,          1U,  1U,  1U, "关闭后仅跑曲率+航向锁", "关=仅曲率+航向锁,便调内环" }, /* NAV_ITEM_ENABLE */
+    {  0U, 0xFFFFFFFFU, 10U, 50U, "范围 不限上限 (>=0)",    "环3航向纠偏 | 画龙大减小" }, /* NAV_ITEM_K_PSI */
+    {  0U,       1500U, 10U, 50U, "范围 0.00..15.00",       "环4回中 | 偏跑增/画龙减半" }, /* NAV_ITEM_K_Y */
+    {  0U,        200U,  5U, 20U, "范围 0.00..2.00",        "曲率前馈 | 猛扎弯心降0.1" }, /* NAV_ITEM_FF_GAIN */
+    {  5U,        100U,  5U, 10U, "范围 0.05..1.00",        "视觉融合权重 | 抖动调小" }, /* NAV_ITEM_VIS_ALPHA */
+    {  0U,         80U,  1U,  5U, "范围 0..80 ms",          "延迟补偿 | 过转向内切降5" }, /* NAV_ITEM_LAG_MS */
+    {  5U,        100U,  5U, 10U, "范围 0.05..1.00",        "低速软化偏置 | 防低速猛摆" }, /* NAV_ITEM_V0 */
+    { 50U,        600U, 10U, 50U, "范围 0.50..6.00",        "弯道抓地极限 | 冲外线调小" }, /* NAV_ITEM_AY_MAX */
+    {  0U, 0xFFFFFFFFU, 10U, 50U, "范围 不限上限 (>=0)",    "角度环航向锁 | 抖则调小" }, /* NAV_ITEM_HEADING_KP */
+    { 50U,       1000U, 10U, 50U, "范围 0.50..10.00",       "入弯刹车率 | 冲外线增大" }, /* NAV_ITEM_DECEL */
+    { 50U,       1000U, 10U, 50U, "范围 0.50..10.00",       "出弯加速率 | 出弯猛窜调小" }, /* NAV_ITEM_ACCEL */
+    {  0U,          1U,  1U,  1U, "关则单环/四环均不弯道减速", "关=恒速过弯,防U弯降速卡死" }, /* NAV_ITEM_CURVE_SLOW */
+    { 20U,         95U,  5U, 10U, "范围 0.20..0.95 m/s",    "急弯保底速,卡弯调至0.45+" }, /* NAV_ITEM_MIN_V */
+    {  0U,          3U,  1U,  1U, "档位 0% / 30% / 60% / 100%", "误差/急弯降速力度,0%关闭" }, /* NAV_ITEM_ERR_SLOW */
+    {  0U,          1U,  1U,  1U, "开=屏蔽曲率,仅横偏+航向角", "纯Stanley(关曲率) | 关=默认" }, /* NAV_ITEM_PURE_STANLEY */
 };
 
 static const uint8_t s_err_slow_levels[4] = { 0U, 30U, 60U, 100U };
@@ -559,7 +1309,11 @@ static int is_save_item(unsigned group, unsigned item)
     return (is_pid_group(group) && item == 3U) ||
            (group == MENU_CURVE && item == CURVE_ITEM_SAVE) ||
            (group == MENU_YAW && item == YAW_ITEM_SAVE) ||
-           (group == MENU_NAV && item == NAV_ITEM_SAVE);
+           (group == MENU_NAV && item == NAV_ITEM_SAVE) ||
+           (is_ring_group(group) && item == RING_ITEM_SAVE) ||
+           (group == MENU_LAUNCH_CTRL && item == LAUNCH_ITEM_SAVE) ||
+           ((group == MENU_LAP1_RING || group == MENU_LAP2_RING) && item == RING_CFG_ITEM_SAVE) ||
+           (group == MENU_SUDOKU_CFG && item == SUDOKU_ITEM_SAVE);
 }
 
 static unsigned nav_value(const TrackNavParams *n, unsigned item)
@@ -597,11 +1351,15 @@ static unsigned nav_step(unsigned item, unsigned current, uint8_t key_id, uint8_
         return key_id == KEY_UP ? 1U : 0U;
     }
     sp = &s_nav_specs[item];
-    step = key_type == KEY_EVENT_REPEAT ? sp->step_coarse : sp->step_fine;
+    if (item == NAV_ITEM_K_PSI || item == NAV_ITEM_HEADING_KP) {
+        step = kp_step_amount(current, key_type);
+    } else {
+        step = key_type == KEY_EVENT_REPEAT ? sp->step_coarse : sp->step_fine;
+    }
     if (current < sp->lo) current = sp->lo;
     if (current > sp->hi) current = sp->hi;
     if (key_id == KEY_UP) {
-        return current + step > sp->hi ? sp->hi : current + step;
+        return current > sp->hi - step ? sp->hi : current + step;
     }
     return current < (unsigned)sp->lo + step ? sp->lo : current - step;
 }
@@ -609,6 +1367,8 @@ static unsigned nav_step(unsigned item, unsigned current, uint8_t key_id, uint8_
 static uint8_t nav_apply(MenuState *m, Car_Core *car, unsigned item, unsigned candidate)
 {
     const NavItemSpec *sp;
+    uint8_t lap2 = menu_active_lap(m);
+    TrackNavParams *dst = lap2 ? &m->nav_lap2 : &m->nav;
 
     if (car->state != CAR_STOP) {
         return FB_STOP;
@@ -620,25 +1380,25 @@ static uint8_t nav_apply(MenuState *m, Car_Core *car, unsigned item, unsigned ca
     if (candidate < sp->lo || candidate > sp->hi) {
         return FB_INVALID;
     }
-    if (m->nav.ay_max_x100 == 0U) {
-        Track_NavDefaults(&m->nav);
+    if (dst->ay_max_x100 == 0U) {
+        Track_NavDefaults(dst);
     }
     switch (item) {
-    case NAV_ITEM_ENABLE:     m->nav.stanley_enable  = candidate ? 1U : 0U; break;
-    case NAV_ITEM_K_PSI:      m->nav.k_psi_x100      = (uint16_t)candidate; break;
-    case NAV_ITEM_K_Y:        m->nav.k_y_x100        = (uint16_t)candidate; break;
-    case NAV_ITEM_FF_GAIN:    m->nav.ff_gain_x100    = (uint16_t)candidate; break;
-    case NAV_ITEM_VIS_ALPHA:  m->nav.vis_alpha_x100  = (uint16_t)candidate; break;
-    case NAV_ITEM_LAG_MS:     m->nav.vision_lag_ms   = (uint8_t)candidate;  break;
-    case NAV_ITEM_V0:         m->nav.v0_x100         = (uint16_t)candidate; break;
-    case NAV_ITEM_AY_MAX:     m->nav.ay_max_x100     = (uint16_t)candidate; break;
-    case NAV_ITEM_HEADING_KP: m->nav.heading_kp_x100 = (uint16_t)candidate; break;
-    case NAV_ITEM_DECEL:      m->nav.decel_x100      = (uint16_t)candidate; break;
-    case NAV_ITEM_ACCEL:      m->nav.accel_x100      = (uint16_t)candidate; break;
-    case NAV_ITEM_CURVE_SLOW:   m->nav.curve_slow_enable = candidate ? 1U : 0U; break;
-    case NAV_ITEM_MIN_V:        m->nav.curve_min_v_x100  = (uint16_t)candidate; break;
-    case NAV_ITEM_ERR_SLOW:     m->nav.err_slow_pct      = s_err_slow_levels[candidate]; break;
-    case NAV_ITEM_PURE_STANLEY: m->nav.pure_stanley_enable = candidate ? 1U : 0U; break;
+    case NAV_ITEM_ENABLE:     dst->stanley_enable  = candidate ? 1U : 0U; break;
+    case NAV_ITEM_K_PSI:      dst->k_psi_x100      = (uint32_t)candidate; break;
+    case NAV_ITEM_K_Y:        dst->k_y_x100        = (uint16_t)candidate; break;
+    case NAV_ITEM_FF_GAIN:    dst->ff_gain_x100    = (uint16_t)candidate; break;
+    case NAV_ITEM_VIS_ALPHA:  dst->vis_alpha_x100  = (uint16_t)candidate; break;
+    case NAV_ITEM_LAG_MS:     dst->vision_lag_ms   = (uint8_t)candidate;  break;
+    case NAV_ITEM_V0:         dst->v0_x100         = (uint16_t)candidate; break;
+    case NAV_ITEM_AY_MAX:     dst->ay_max_x100     = (uint16_t)candidate; break;
+    case NAV_ITEM_HEADING_KP: dst->heading_kp_x100 = (uint32_t)candidate; break;
+    case NAV_ITEM_DECEL:      dst->decel_x100      = (uint16_t)candidate; break;
+    case NAV_ITEM_ACCEL:      dst->accel_x100      = (uint16_t)candidate; break;
+    case NAV_ITEM_CURVE_SLOW:   dst->curve_slow_enable = candidate ? 1U : 0U; break;
+    case NAV_ITEM_MIN_V:        dst->curve_min_v_x100  = (uint16_t)candidate; break;
+    case NAV_ITEM_ERR_SLOW:     dst->err_slow_pct      = s_err_slow_levels[candidate]; break;
+    case NAV_ITEM_PURE_STANLEY: dst->pure_stanley_enable = candidate ? 1U : 0U; break;
     default:                    return FB_INVALID;
     }
     return FB_APPLIED;
@@ -673,19 +1433,31 @@ static unsigned curve_step(const MenuState *m, unsigned item, unsigned current,
     return current < lo + step ? lo : current - step;
 }
 
-/* 把转向限幅编辑值写回 menu.curve。 */
+/* 把转向限幅编辑值写回当前态对应的 curve_slot[slot]（槽 0 同步镜像到 menu.curve）。 */
 static int curve_apply(MenuState *m, unsigned item, unsigned value)
 {
-    TrackCurveParams *c = &m->curve;
+    uint8_t slot = menu_active_slot(m);
+    TrackCurveParams *c;
 
+    if (!m->curve_slot_init) {
+        unsigned s;
+        TrackCurveParams base = curve_effective_slot(m, TRACK_SLOT_LAP1_NORMAL);
+        for (s = 0U; s < TRACK_SLOT_COUNT; ++s) {
+            m->curve_slot[s] = base;
+        }
+        m->curve_slot_init = 1U;
+    }
+    c = &m->curve_slot[slot];
     if (item == CURVE_ITEM_LIMIT_KAPPA) {
         if (value < TRACK_CURVE_LIMIT_MIN_MILLI || value > TRACK_CURVE_LIMIT_MAX_MILLI) return 0;
         c->curve_limit_milli = (uint16_t)value;
+        if (slot == TRACK_SLOT_LAP1_NORMAL) m->curve.curve_limit_milli = c->curve_limit_milli;
         return 1;
     }
     if (item == CURVE_ITEM_LIMIT_OMEGA) {
         if (value < TRACK_OMEGA_LIMIT_MIN_MILLI || value > TRACK_OMEGA_LIMIT_MAX_MILLI) return 0;
         c->omega_limit_milli = (uint16_t)value;
+        if (slot == TRACK_SLOT_LAP1_NORMAL) m->curve.omega_limit_milli = c->omega_limit_milli;
         return 1;
     }
     return 0;
@@ -831,11 +1603,18 @@ StartCondition Menu_StartCondition(MenuRoadConfirm *confirm, const Car_Core *car
 #endif
 }
 
-/* 读取比赛转速；0 或未初始化时回退到默认值，并夹到允许范围。 */
+/* 读取第一圈比赛转速；0 或未初始化时回退到默认值，并夹到允许范围。 */
 uint16_t Menu_GetRaceRpm(const MenuState *m)
 {
     if (m == NULL || m->race_rpm == 0U) return clamp_rpm(TRACK_DEFAULT_RPM);
     return clamp_rpm(m->race_rpm);
+}
+
+/* 读取第二圈比赛转速；0 或未初始化时沿用第一圈转速，并夹到允许范围。 */
+uint16_t Menu_GetRaceRpmLap2(const MenuState *m)
+{
+    if (m == NULL || m->race_rpm_lap2 == 0U) return Menu_GetRaceRpm(m);
+    return clamp_rpm(m->race_rpm_lap2);
 }
 
 /* 取消“预备自动发车”；任何停车/故障/离开页面路径都可以调用。 */
@@ -856,8 +1635,8 @@ void Menu_Disarm(MenuState *m)
 MenuAction Menu_PollArmed(MenuState *m, StartCondition start)
 {
     if (m == NULL || !m->race_armed) return MENU_IDLE;
-    if (!vision_compiled() || m->depth != 2U || m->group != MENU_RACE ||
-        m->item[MENU_RACE] != 0U || start == START_STOP_FIRST ||
+    if (!vision_compiled() || m->depth != 2U || m->group != MENU_LAUNCH_CTRL ||
+        m->item[MENU_LAUNCH_CTRL] != LAUNCH_ITEM_START || start == START_STOP_FIRST ||
         start == START_MOVING || start == START_RESULT ||
         start == START_VISION_ERROR) {
         m->race_armed = 0U;
@@ -866,7 +1645,7 @@ MenuAction Menu_PollArmed(MenuState *m, StartCondition start)
     if (start == START_READY) {
         m->race_rpm = Menu_GetRaceRpm(m);
         m->race_armed = 0U;
-        m->item[MENU_RACE] = 1U;
+        m->item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_STATUS;
         return MENU_LAUNCH;
     }
     return MENU_IDLE;
@@ -899,26 +1678,30 @@ static void load_edit_candidate(MenuState *m, const Car_Core *car)
     uint8_t group = m->group;
     uint8_t item = m->item[group];
 
-    if (group == MENU_RACE && item == 3U) {
-        m->candidate = Menu_GetRaceRpm(m);
+    if (lap_param_for(group, item) != LAP_PARAM_NONE) {
+        m->candidate = lap_cfg_value(m, group, item);
     } else if (group == MENU_CURVE && item < CURVE_ITEM_SAVE) {
-        m->candidate = curve_value(&m->curve, item);
+        TrackCurveParams c = curve_effective_slot(m, menu_active_slot(m));
+        m->candidate = curve_value(&c, item);
     } else if (is_pid_group(group) && item < 3U) {
-        const Car_PidInc_Struct *p = &car->pid_speed[group - MENU_LEFT_PID];
-        float gains[] = {p->kp, p->ki, p->kd};
-        m->candidate = (unsigned)(gains[item] * 100.0f + 0.5f);
+        float gains[3];
+        Menu_GetSpeedPid(m, car, menu_active_slot(m), gains);
+        m->candidate = (unsigned)((double)gains[item] * 100.0 + 0.5);
     } else if (group == MENU_YAW && item < YAW_ITEM_SAVE) {
         m->candidate = yaw_value(m, car, item);
     } else if (group == MENU_NAV && item < NAV_ITEM_SAVE) {
         TrackNavParams n = nav_effective(m);
         m->candidate = nav_value(&n, item);
+    } else if (is_ring_group(group) && item < RING_ITEM_SAVE) {
+        TrackRingParams rp = ring_effective(m);
+        m->candidate = ring_value(&rp, item);
     }
 }
 
 MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCondition start)
 {
-    uint8_t item, pid, yaw, nav_page, guide_page, next;
-    int start_page, rpm_page, curve_page;
+    uint8_t item, pid, yaw, nav_page, ring_page, guide_page, is_lap_param, next;
+    int start_page, curve_page;
 
     if (m == NULL || car == NULL || key.id >= KEY_NUM) {
         return MENU_IDLE;
@@ -934,9 +1717,10 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
     pid = (uint8_t)is_pid_group(m->group);
     yaw = (uint8_t)(m->group == MENU_YAW);
     nav_page = (uint8_t)(m->group == MENU_NAV);
+    ring_page = (uint8_t)is_ring_group(m->group);
     guide_page = (uint8_t)(m->group == MENU_GUIDE);
-    start_page = (m->group == MENU_RACE && item == 0U);
-    rpm_page = (m->group == MENU_RACE && item == 3U);
+    is_lap_param = (uint8_t)(lap_param_for(m->group, item) != LAP_PARAM_NONE);
+    start_page = (m->group == MENU_LAUNCH_CTRL && item == LAUNCH_ITEM_START);
     curve_page = (m->group == MENU_CURVE);
 
     /* 车动、故障或正在收尾时一律取消预备，避免误自动发车。 */
@@ -954,16 +1738,7 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
             m->node = (uint8_t)(s_nodes[m->group].first + m->item[m->group]);
         } else if (m->depth == 1U) {
             m->race_armed = 0U;
-            if (m->parent == MENU_LOOP && is_subpage_group(m->group)) {
-                /* 子页返回闭环页的同一行，而不是直接跳回顶层。 */
-                m->group = MENU_LOOP;
-                m->parent = 0U;
-                m->depth = 1U;
-                m->node = (uint8_t)(s_nodes[MENU_LOOP].first + m->item[MENU_LOOP]);
-            } else {
-                m->depth = 0U;
-                m->node = m->group;
-            }
+            menu_pop_subpage(m);
         }
     } else if (key.id == KEY_UP || key.id == KEY_DOWN) {
         if (m->depth < 2U) {
@@ -975,35 +1750,40 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
             if (m->depth == 0U) {
                 m->group = next;                    /* 组节点号就是组号 */
                 m->parent = 0U;
+                m->nav_sp = 0U;
             } else {
                 m->item[m->group] = s_nodes[next].item;
             }
         } else if (start_page) {
-            /* 发车页可直接调速；已预备时 UP 先取消等待，避免误改。 */
+            /* 发车启动页可直接微调第一圈速；已预备时 UP 先取消等待，避免误改。 */
             if (m->race_armed) {
                 if (key.id == KEY_UP) m->race_armed = 0U;
             } else if (car->state == CAR_STOP) {
                 m->race_rpm = step_rpm(Menu_GetRaceRpm(m), key.id, key.type);
+                m->lap.lap1_rpm = m->race_rpm;
             }
-        } else if (rpm_page) {
-            unsigned base = m->candidate ? m->candidate : Menu_GetRaceRpm(m);
-            m->candidate = step_rpm(base, key.id, key.type);
+        } else if (is_lap_param) {
+            unsigned base = m->candidate ? m->candidate : lap_cfg_value(m, m->group, item);
+            m->candidate = lap_cfg_step(m->group, item, base, key.id, key.type);
         } else if (m->group == MENU_SENSORS && item == 3U) {
             /* 故障记录页：UP 第 1 页（0..5），DOWN 第 2 页（6..8）。 */
             m->fault_page = (key.id == KEY_UP) ? 0U : 1U;
         } else if (curve_page && item < CURVE_ITEM_SAVE) {
             m->candidate = curve_step(m, item, m->candidate, key.id, key.type);
         } else if (pid && item < 3U) {
-            /* Kp 单按 0.10、连发 0.50；Ki/Kd 保持单按 0.01、连发 0.10。 */
-            unsigned step;
-            if (item == 0U)
-                step = key.type == KEY_EVENT_REPEAT ? 50U : 10U;
-            else
+            /* 速度环 Kp 去掉上限（单按 0.10、连发自适应加速）；Ki/Kd 保持 0..655.35。 */
+            unsigned step, max;
+            if (item == 0U) {
+                step = kp_step_amount(m->candidate, key.type);
+                max = ~0U;
+            } else {
                 step = key.type == KEY_EVENT_REPEAT ? 10U : 1U;
+                max = 65535U;
+            }
             if (key.id == KEY_UP)
-                m->candidate = m->candidate > 65535U-step ? 65535U : m->candidate+step;
+                m->candidate = m->candidate > max - step ? max : m->candidate + step;
             else
-                m->candidate = m->candidate < step ? 0U : m->candidate-step;
+                m->candidate = m->candidate < step ? 0U : m->candidate - step;
         } else if (guide_page && item < GUIDE_ITEM_COUNT) {
             /* 排错速查详情页：UP/DOWN 直接切换 7 类现象卡片。 */
             item = (uint8_t)(key.id == KEY_UP ? (item + GUIDE_ITEM_COUNT - 1U) % GUIDE_ITEM_COUNT
@@ -1014,28 +1794,27 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
             m->candidate = yaw_step(item, m->candidate, key.id, key.type);
         } else if (nav_page && item < NAV_ITEM_SAVE) {
             m->candidate = nav_step(item, m->candidate, key.id, key.type);
+        } else if (ring_page && item < RING_ITEM_SAVE) {
+            m->candidate = ring_step(item, m->candidate, key.id, key.type);
         }
     } else if (key.id == KEY_OK && key.type == KEY_EVENT_PRESS) {
         if (m->depth == 0U) {
             m->depth = 1U;
+            m->nav_sp = 0U;
             m->parent = 0U;
             m->node = (uint8_t)(s_nodes[m->group].first + m->item[m->group]);
         } else if (m->depth == 1U) {
-            if (m->group == MENU_LOOP) {
-                /* 闭环页：OK 进入选中的子页，仍停在项列表层。 */
-                uint8_t sub = sub_group_for_item(item);
-                m->group = sub;
-                m->parent = MENU_LOOP;
-                m->node = (uint8_t)(s_nodes[sub].first + m->item[sub]);
+            uint8_t sub = 0U;
+            if (menu_child_group(m->group, item, &sub)) {
+                menu_push_subpage(m, sub);
             } else {
                 m->depth = 2U;
                 load_edit_candidate(m, car);
             }
         } else if (guide_page && item < GUIDE_ITEM_COUNT) {
-            /* 排错速查页按 OK：一键直达对应参数编辑页（BACK 仍可退回闭环总页）。 */
+            /* 排错速查页按 OK：一键直达对应参数编辑页（保持原导航栈，BACK 可逐层退回原常态页）。 */
             const GuideCard *card = &s_guide_cards[item];
             m->group = card->jump_group;
-            m->parent = MENU_LOOP;
             m->item[m->group] = card->jump_item;
             m->depth = 2U;
             m->node = (uint8_t)(s_nodes[m->group].first + card->jump_item);
@@ -1049,55 +1828,80 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
                 return MENU_SAVE_PARAMS;
             }
         } else if (pid) {
-            /* 第 2 级第 0..2 项：按 OK 把候选值写进速度环。wheel 由“当前组”换算：
-             * MENU_LEFT_PID -> 0、MENU_RIGHT_PID -> 1。 */
-            unsigned wheel = m->group - MENU_LEFT_PID;
-            Car_PidInc_Struct *p = &car->pid_speed[wheel];
-            float gains[] = {p->kp,p->ki,p->kd};
-            uint8_t result;
-            gains[item] = m->candidate / 100.0f;
-            /* 先组装完整增益再一次性提交；失败只影响本次，不破坏已生效参数。 */
-            result = Car_SetPid(car,wheel,gains[0],gains[1],gains[2]);
-            m->feedback = result == 0 ? FB_APPLIED : (result == 1 ? FB_STOP : FB_INVALID);
+            /* 按当前所在态（1圈常态/1圈环岛/2圈常态/2圈环岛）独立应用双轮速度环 PID。 */
+            uint8_t slot = menu_active_slot(m);
+            float gains[3];
+            if (car->state != CAR_STOP) {
+                m->feedback = FB_STOP;
+            } else {
+                Menu_GetSpeedPid(m, car, slot, gains);
+                gains[item] = (float)((double)m->candidate / 100.0);
+                if (!isfinite(gains[item]) || gains[item] < 0.0f ||
+                    (item > 0U && gains[item] > 655.35f)) {
+                    m->feedback = FB_INVALID;
+                } else {
+                    if (!m->speed_pid_init) {
+                        unsigned s;
+                        for (s = 0U; s < TRACK_SLOT_COUNT; ++s) {
+                            m->speed_pid[s][0] = car->pid_speed[0].kp;
+                            m->speed_pid[s][1] = car->pid_speed[0].ki;
+                            m->speed_pid[s][2] = car->pid_speed[0].kd;
+                        }
+                        m->speed_pid_init = 1U;
+                    }
+                    if (slot == TRACK_SLOT_LAP1_NORMAL) {
+                        uint8_t r0 = Car_SetPid(car, 0U, gains[0], gains[1], gains[2]);
+                        uint8_t r1 = (r0 == 0U) ? Car_SetPid(car, 1U, gains[0], gains[1], gains[2]) : r0;
+                        if (r0 == 0U && r1 == 0U) {
+                            m->speed_pid[0][0] = gains[0];
+                            m->speed_pid[0][1] = gains[1];
+                            m->speed_pid[0][2] = gains[2];
+                            m->feedback = FB_APPLIED;
+                        } else {
+                            m->feedback = (r0 == 1U || r1 == 1U) ? FB_STOP : FB_INVALID;
+                        }
+                    } else {
+                        m->speed_pid[slot][0] = gains[0];
+                        m->speed_pid[slot][1] = gains[1];
+                        m->speed_pid[slot][2] = gains[2];
+                        m->feedback = FB_APPLIED;
+                    }
+                }
+            }
         } else if (yaw && item < YAW_ITEM_SAVE) {
             /* 偏航率子页：停车时应用开关/Kp/Ki/Kd，立即生效。 */
             m->feedback = yaw_apply(m, car, item, m->candidate);
         } else if (nav_page && item < NAV_ITEM_SAVE) {
             /* 航向与横向环子页：停车时按 OK 应用到内存，BACK 丢弃。 */
             m->feedback = nav_apply(m, car, item, m->candidate);
+        } else if (ring_page && item < RING_ITEM_SAVE) {
+            /* 环岛闭环 PID 子页：按一/二圈独立应用到内存，BACK 丢弃。 */
+            m->feedback = ring_apply(m, car, item, m->candidate);
+        } else if (is_lap_param) {
+            /* 轮速 / 预瞄参数：停车时按 OK 应用到内存并经 STATUS v4 实时同步视觉端。 */
+            m->feedback = lap_cfg_apply(m, car, m->group, item, m->candidate);
         } else if (curve_page) {
-            /* 第 2 级第 0..5 项：停车时按 OK 写回菜单参数；BACK 丢弃。
-             * 与 PID 页一致，运行中只允许改候选值、不允许生效。 */
             if (car->state != CAR_STOP) {
                 m->feedback = FB_STOP;
             } else {
                 m->feedback = curve_apply(m, item, m->candidate) ? FB_APPLIED : FB_INVALID;
             }
-        } else if (rpm_page) {
-            /* 转速页：停车且未预备才允许应用；BACK 直接丢弃候选值。 */
-            if (car->state != CAR_STOP || m->race_armed) {
-                m->feedback = FB_STOP;
-            } else {
-                m->race_rpm = clamp_rpm(m->candidate ? m->candidate : Menu_GetRaceRpm(m));
-                m->candidate = m->race_rpm;
-                m->feedback = FB_APPLIED;
-            }
         } else if (start_page) {
-            /* 发车页：就绪立即发车；视觉未就绪则切换“预备”，就绪后自动开跑。 */
+            /* 发车启动页：就绪立即发车；视觉未就绪则切换“预备”，就绪后自动开跑。 */
             m->race_rpm = Menu_GetRaceRpm(m);
+            m->race_rpm_lap2 = Menu_GetRaceRpmLap2(m);
             if (!vision_compiled()) {
                 m->race_armed = 0U;
                 m->feedback = FB_INVALID;
             } else if (start == START_READY) {
                 m->race_armed = 0U;
-                m->item[MENU_RACE] = 1U;
+                m->item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_STATUS;
                 return MENU_LAUNCH;
             } else if (start == START_NO_VISION || start == START_NO_SESSION ||
                        start == START_NO_FRAME || start == START_NO_ROAD ||
                        start == START_NEW_SESSION) {
                 m->race_armed = (uint8_t)!m->race_armed;
             } else if (start == START_VISION_ERROR) {
-                /* 协议错误通常需要重启图像端或复位 F407 才会恢复，不允许预备。 */
                 m->race_armed = 0U;
                 m->feedback = FB_VISION;
             } else {
@@ -1115,11 +1919,7 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
 
 /*
  * 函数名称：Menu_ShowResult
- * 函数功能：把菜单位置跳到 “Race -> Sudoku result” 页。
- * 参数说明：m —— 菜单状态；NULL 时直接返回。
- * 返回参数：无。
- * 备注信息：完赛或求解完成时调用；直接把 depth 设成 2、组设为 RACE、项设为 2，
- *           用户不用再手动翻页。feedback 清零，避免上一次的“已应用”提示残留。
+ * 函数功能：把菜单位置跳到 “发车页 -> 数独显示(采集页)”。
  */
 void Menu_ShowResult(MenuState *m)
 {
@@ -1129,7 +1929,9 @@ void Menu_ShowResult(MenuState *m)
     menu_ensure_linked();
     m->depth = 2U;
     m->group = MENU_RACE;
-    m->item[MENU_RACE] = 2U;
+    m->item[MENU_RACE] = RACE_ITEM_SUDOKU;
+    m->nav_sp = 0U;
+    m->parent = 0U;
     m->race_armed = 0U;
     m->feedback = FB_NONE;
     menu_sanitize(m);
@@ -1165,7 +1967,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
     const MenuState *m;
     UI_Style_Enum style = UI_STYLE_NORMAL;
     char s[LCD_LINE_BYTES] = "";
-    unsigned group, item, count, depth, start, status, phase_count, rpm, hs_phase;
+    unsigned group, item, count, depth, start, status, phase_count, rpm, rpm2, hs_phase;
 
     if (v == NULL || row >= LCD_ROWS) {
         return;
@@ -1193,11 +1995,28 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         hs_phase = (unsigned)VISION_HS_OFF;
     }
     rpm = v->race_rpm ? clamp_rpm(v->race_rpm) : Menu_GetRaceRpm(m);
+    rpm2 = v->race_rpm_lap2 ? clamp_rpm(v->race_rpm_lap2) : Menu_GetRaceRpmLap2(m);
 
     if (row == 0) {
+        char title_buf[32];
         const char *title = depth == 0U ? "智能车菜单" : s_nodes[group].name;
+        if (depth > 0U && (is_pid_group(group) || group == MENU_CURVE)) {
+            static const char *const slot_tags[TRACK_SLOT_COUNT] = {"1圈", "1环", "2圈", "2环"};
+            snprintf(title_buf, sizeof title_buf, "%s%s", slot_tags[menu_active_slot(m)], s_nodes[group].name);
+            title = title_buf;
+        } else if (depth > 0U && (group == MENU_YAW || group == MENU_NAV)) {
+            snprintf(title_buf, sizeof title_buf, "%s%s", menu_active_lap(m) ? "2圈" : "1圈", s_nodes[group].name);
+            title = title_buf;
+        } else if (depth > 0U && is_ring_group(group)) {
+            snprintf(title_buf, sizeof title_buf, "%s环岛PID", (group == MENU_RING_LAP2) ? "2圈" : "1圈");
+            title = title_buf;
+        }
         style = UI_STYLE_TITLE;
-        snprintf(s,sizeof s,"%s  T%07lus",title,(unsigned long)v->uptime_s);
+        if (v->lap > 0U || v->zebra_cross_count > 0U) {
+            snprintf(s,sizeof s,"%s L%u/2 过%u",title,(unsigned)v->lap,(unsigned)v->zebra_cross_count);
+        } else {
+            snprintf(s,sizeof s,"%s  T%07lus",title,(unsigned long)v->uptime_s);
+        }
     } else if (row == 9) {
         style = UI_STYLE_HINT;
         if (v->state != CAR_STOP) {
@@ -1208,14 +2027,15 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             snprintf(s,sizeof s,"上下移动  OK进入  返回上级");
         } else if (group == MENU_SENSORS && item == 3U) {
             snprintf(s,sizeof s,"OK清空 上下翻页  返回");
-        } else if (group == MENU_RACE && item == 0U) {
-            snprintf(s,sizeof s,"上下调RPM  OK发车  返回");
+        } else if (group == MENU_LAUNCH_CTRL && item == LAUNCH_ITEM_START) {
+            snprintf(s,sizeof s,"上下调1圈RPM OK发车 返回");
         } else if (group == MENU_GUIDE) {
             snprintf(s,sizeof s,"上下翻条  OK直达调参  返回");
-        } else if ((group == MENU_RACE && item == 3U) ||
+        } else if (lap_param_for(group, item) != LAP_PARAM_NONE ||
                    (is_pid_group(group) && item < 3U) ||
                    (group == MENU_YAW && item < YAW_ITEM_SAVE) ||
                    (group == MENU_NAV && item < NAV_ITEM_SAVE) ||
+                   (is_ring_group(group) && item < RING_ITEM_SAVE) ||
                    (group == MENU_CURVE && item < CURVE_ITEM_SAVE)) {
             snprintf(s,sizeof s,"上下调节  OK应用  返回放弃");
         } else if (is_save_item(group, item)) {
@@ -1243,9 +2063,14 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         } else {
             style = (v->state == CAR_FAULT || v->degraded) ? UI_STYLE_WARN :
                     (v->state == CAR_RUN && v->motion == CAR_MOTION_RACE) ? UI_STYLE_GOOD : UI_STYLE_HINT;
-            snprintf(s,sizeof s,"%s%s  故障 %u%s",v->state == CAR_STOP ? "停车" :
-                     (v->state == CAR_FAULT ? "故障" : (v->motion == CAR_MOTION_RACE ? "比赛" : "手动")),
-                     v->degraded ? " 视觉丢失" : "", (unsigned)v->fault,lim);
+            if (v->state == CAR_RUN && v->motion == CAR_MOTION_RACE && !v->degraded) {
+                snprintf(s,sizeof s,"比赛 %u/2圈 过%u 故障%u%s",
+                         (unsigned)v->lap,(unsigned)v->zebra_cross_count,(unsigned)v->fault,lim);
+            } else {
+                snprintf(s,sizeof s,"%s%s  故障 %u%s",v->state == CAR_STOP ? "停车" :
+                         (v->state == CAR_FAULT ? "故障" : (v->motion == CAR_MOTION_RACE ? "比赛" : "手动")),
+                         v->degraded ? " 视觉丢失" : "", (unsigned)v->fault,lim);
+            }
         }
     } else if (depth < 2U) {
         unsigned n = row-1;
@@ -1262,21 +2087,27 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             unsigned selected = depth ? item : group;
             if ((depth ? index : entry) == selected) style = UI_STYLE_SELECT;
             snprintf(s,sizeof s,"%s %s",style == UI_STYLE_SELECT ? ">" : " ",name);
-        } else if (depth == 1U && group == MENU_LOOP && row == 7U) {
+        } else if (depth == 1U && (group == MENU_TUNE || group == MENU_TUNE_LAP1 || group == MENU_TUNE_LAP2) && row == 7U) {
             style = (v->params_saved && v->params_dirty) ? UI_STYLE_WARN
                   : ((v->params_saved && !v->params_dirty) ? UI_STYLE_GOOD : UI_STYLE_HINT);
             snprintf(s,sizeof s,"%s", (v->params_saved && v->params_dirty)
                                       ? "*有未保存修改,请写Flash"
                                       : "全部参数支持Flash掉电保存");
+        } else if (depth == 0U && row == 4U && v->params_saved && v->params_dirty) {
+            style = UI_STYLE_WARN;
+            snprintf(s,sizeof s,"*有未保存修改,请写Flash");
         } else if (depth == 0U && row == 5U) {
-            /* 首页第 5 行：开机/复位后直接显示 MPU6050 2 秒校零进度与 Z 轴角度/角速度。 */
-            if (!v->imu_present) {
+            /* 首页第 5 行：开机/复位与发车重校期间显示 MPU6050 校零进度，完成后显示 Z 轴角度/角速度。 */
+            unsigned target = v->samples_target ? v->samples_target : (unsigned)GYRO_BIAS_SAMPLES;
+            if (v->launch_calibrating) {
+                style = UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"发车校零 %u/%u",(unsigned)v->samples,target);
+            } else if (!v->imu_present) {
                 style = UI_STYLE_WARN;
                 snprintf(s,sizeof s,"MPU6050不可用");
-            } else if (v->samples < GYRO_BIAS_SAMPLES) {
+            } else if (v->samples < target) {
                 style = UI_STYLE_WARN;
-                snprintf(s,sizeof s,"MPU校零 %u/%u",
-                         (unsigned)v->samples,(unsigned)GYRO_BIAS_SAMPLES);
+                snprintf(s,sizeof s,"MPU校零 %u/%u",(unsigned)v->samples,target);
             } else if (v->gyro_ok) {
                 float ang = clamp_display(v->gyro_angle_deg, 9999.9f);
                 float dps = clamp_display(v->gyro_dps, 999.9f);
@@ -1333,13 +2164,28 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         if (group == MENU_SENSORS && item == 3U) {
             unsigned page = m->fault_page ? 1U : 0U;
             snprintf(s,sizeof s,"故障记录 P%u/2",page + 1U);
+        } else if (group == MENU_RACE && item == RACE_ITEM_SUDOKU) {
+            unsigned cnt = (unsigned)((v->tile_mask&1)+((v->tile_mask>>1)&1)+((v->tile_mask>>2)&1)+((v->tile_mask>>3)&1));
+            if (result == SUDOKU_SOLVED) {
+                style = UI_STYLE_GOOD;
+                snprintf(s,sizeof s,"数独已解 (%u/4)",cnt ? cnt : 4U);
+            } else if (result == SUDOKU_COLLECTING && v->tile_mask != 0U) {
+                style = UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"数独实时 (%u/4)",cnt);
+            } else {
+                snprintf(s,sizeof s,"%s",node_name((uint8_t)(s_nodes[group].first + item)));
+            }
         } else {
             snprintf(s,sizeof s,"%s",node_name((uint8_t)(s_nodes[group].first + item)));
         }
-    } else if (group == MENU_RACE && item == 0U) {
+    } else if (group == MENU_LAUNCH_CTRL && item == LAUNCH_ITEM_START) {
+        TrackLapProfile lp_view;
+        Menu_GetLapProfile(m, &lp_view);
         if (row == 2) {
             style = (!m->race_armed && v->state == CAR_STOP) ? UI_STYLE_EDIT : UI_STYLE_NORMAL;
-            snprintf(s,sizeof s,"目标 %3u rpm (%.2f m/s)",rpm,(double)TRACK_RPM_TO_MPS(rpm));
+            snprintf(s,sizeof s,"1圈%3u/%upx 2圈%3u/%upx",
+                     rpm,(unsigned)lp_view.lap1_lookahead_px,
+                     rpm2,(unsigned)lp_view.lap2_lookahead_px);
         } else if (row == 3) {
             if (!v->vision_enabled || hs_phase == (unsigned)VISION_HS_OFF) {
                 style = UI_STYLE_WARN;
@@ -1388,7 +2234,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                 snprintf(s,sizeof s,"OK/返回: 取消等待发车");
             } else if (v->vision_enabled && start == (unsigned)START_READY) {
                 style = UI_STYLE_EDIT;
-                snprintf(s,sizeof s,"OK: 立即发车 (%u rpm)",rpm);
+                snprintf(s,sizeof s,"OK: 立即发车 (%u/%u rpm)",rpm,rpm2);
             } else if (v->vision_enabled && hs_phase != (unsigned)VISION_HS_OFF &&
                        (start == (unsigned)START_NO_VISION ||
                         start == (unsigned)START_NO_SESSION ||
@@ -1417,17 +2263,33 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             }
         } else if (row == 7) {
             style = UI_STYLE_HINT;
-            snprintf(s,sizeof s,"发车页也可直接上下调速");
+            snprintf(s,sizeof s,"上下调1圈RPM,返回调2圈预瞄");
         }
-    } else if (group == MENU_RACE && item == 1U) {
+    } else if (group == MENU_LAUNCH_CTRL && item == LAUNCH_ITEM_STATUS) {
+        TrackLapProfile lp_st;
+        Menu_GetLapProfile(m, &lp_st);
+        if (v->launch_calibrating) {
+            unsigned target = v->samples_target ? v->samples_target : (unsigned)GYRO_LAUNCH_BIAS_SAMPLES;
+            if (row == 2) { style = UI_STYLE_EDIT; snprintf(s,sizeof s,"发车校零中: 请保持静止"); }
+            if (row == 3) snprintf(s,sizeof s,"零偏采样 %u/%u",(unsigned)v->samples,target);
+            if (row == 4) { style = UI_STYLE_GOOD; snprintf(s,sizeof s,"校零完成自动发车"); }
+            if (row == 5) snprintf(s,sizeof s,"1圈%3u/%upx 2圈%3u/%upx",
+                                   rpm,(unsigned)lp_st.lap1_lookahead_px,
+                                   rpm2,(unsigned)lp_st.lap2_lookahead_px);
+            if (row == 6) { style = UI_STYLE_HINT; snprintf(s,sizeof s,"电机已锁停,请保持静止"); }
+            if (row == 7) { style = UI_STYLE_WARN; snprintf(s,sizeof s,"按返回键或UP取消发车"); }
+        } else {
         phase_count = (unsigned)(sizeof phases / sizeof phases[0]);
         if (row == 2) {
             unsigned phase = v->phase;
             if (phase >= phase_count) phase = phase_count - 1U;
-            snprintf(s,sizeof s,"第%u圈  %s",(unsigned)v->lap,v->lap ? phases[phase] : "空闲");
+            snprintf(s,sizeof s,"第%u/2圈 过线%u %s",
+                     (unsigned)v->lap,(unsigned)v->zebra_cross_count,
+                     v->lap ? phases[phase] : "空闲");
         }
-        if (row == 3) snprintf(s,sizeof s,"里程 %.2f m",v->distance);
-        if (row == 4) snprintf(s,sizeof s,"航向 %.1f deg",v->yaw_deg);
+        if (row == 3) snprintf(s,sizeof s,"里程%.2fm CMD%.0f",v->distance,(double)v->race_cmd_rpm);
+        if (row == 4) snprintf(s,sizeof s,"航向%.0f PWM%+.0f/%+.0f",v->yaw_deg,
+                               (double)v->pwm[0],(double)v->pwm[1]);
         if (row == 5) snprintf(s,sizeof s,"数独子块 %u/4",
             (unsigned)((v->tile_mask&1)+((v->tile_mask>>1)&1)+((v->tile_mask>>2)&1)+((v->tile_mask>>3)&1)));
         if (row == 6) {
@@ -1435,16 +2297,26 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                 static const char *const stages[] = {"", "外切变道", "平行越障", "回正接管"};
                 unsigned st = v->bypass_stage < 4U ? v->bypass_stage : 0U;
                 style = UI_STYLE_EDIT;
-                snprintf(s,sizeof s,"绕障: %s",stages[st]);
+                snprintf(s,sizeof s,"绕障:%s %urpm",stages[st],(unsigned)lp_st.yellow_rpm);
             } else if (v->obs_approach == TRACK_APPROACH_RED) {
                 style = UI_STYLE_WARN;
                 snprintf(s,sizeof s,"红障预减速: 准备停5s");
             } else if (v->obs_approach == TRACK_APPROACH_YELLOW) {
                 style = UI_STYLE_WARN;
-                snprintf(s,sizeof s,"发现黄障: 准备绕障");
+                snprintf(s,sizeof s,"黄障降速:%urpm",(unsigned)lp_st.yellow_rpm);
+            } else if (v->sudoku_zone_active) {
+                style = UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"数独区限速%urpm %upx",
+                         (unsigned)lp_st.sudoku_rpm,(unsigned)lp_st.sudoku_lookahead_px);
+            } else if (v->ring_active) {
+                unsigned ring_lap = (v->lap >= 2U) ? 2U : 1U;
+                unsigned ring_rpm_cur = (ring_lap == 2U) ? lp_st.lap2_ring_rpm : lp_st.lap1_ring_rpm;
+                unsigned ring_la_cur = (ring_lap == 2U) ? lp_st.lap2_ring_lookahead_px : lp_st.lap1_ring_lookahead_px;
+                style = UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"环岛%u圈:%urpm %upx",ring_lap,ring_rpm_cur,ring_la_cur);
             } else if (v->zebra_active) {
                 style = UI_STYLE_EDIT;
-                snprintf(s,sizeof s,"斑马线减速中");
+                snprintf(s,sizeof s,"斑马线过线中");
             } else if (v->degraded) {
                 style = UI_STYLE_WARN;
                 snprintf(s,sizeof s,"视觉丢失: 保持上次曲率");
@@ -1454,28 +2326,51 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             }
         }
         if (row == 7) {
+            unsigned cur_rpm = (v->lap >= 2U) ? rpm2 : rpm;
+            unsigned cur_la = (v->lap >= 2U) ? lp_st.lap2_lookahead_px : lp_st.lap1_lookahead_px;
             float spd0 = isfinite(v->speed[0]) ? v->speed[0] : 0.0f;
             float spd1 = isfinite(v->speed[1]) ? v->speed[1] : 0.0f;
             spd0 = fmaxf(-999.0f, fminf(999.0f, spd0));
             spd1 = fmaxf(-999.0f, fminf(999.0f, spd1));
-            snprintf(s,sizeof s,"设%3u L%4.0f R%4.0f rpm",rpm,(double)spd0,(double)spd1);
+            snprintf(s,sizeof s,"设%3u/%upx L%4.0f R%4.0f",cur_rpm,cur_la,(double)spd0,(double)spd1);
         }
-    } else if (group == MENU_RACE && item == 3U) {
-        unsigned edit_rpm = clamp_rpm(m->candidate ? m->candidate : rpm);
-        if (row == 2) snprintf(s,sizeof s,"当前 %3u rpm (%.2f m/s)",rpm,(double)TRACK_RPM_TO_MPS(rpm));
-        if (row == 3) {
-            style = UI_STYLE_EDIT;
-            snprintf(s,sizeof s,"编辑 %3u rpm (%.2f m/s)",edit_rpm,(double)TRACK_RPM_TO_MPS(edit_rpm));
         }
-        if (row == 4) snprintf(s,sizeof s,"范围 %u..%u rpm",(unsigned)TRACK_MIN_RPM,(unsigned)TRACK_MAX_RPM);
-        if (row == 5) snprintf(s,sizeof s,"上下+-5(连发+-20)  OK确认");
+    } else if (lap_param_for(group, item) != LAP_PARAM_NONE) {
+        unsigned cur_val = lap_cfg_value(m, group, item);
+        int is_la = lap_cfg_is_lookahead(group, item);
+        const char *flash_row7 = !v->params_saved ? "调好后进保存页写Flash"
+                               : (v->params_dirty ? "*有未存修改,进保存页写Flash" : "已与Flash保存一致");
+        UI_Style_Enum flash_style = (!v->params_saved) ? UI_STYLE_HINT
+                                  : (v->params_dirty ? UI_STYLE_WARN : UI_STYLE_GOOD);
+        if (is_la) {
+            unsigned max_px = lap_cfg_max_px(group, item);
+            unsigned edit_px = clamp_lookahead(m->candidate ? m->candidate : cur_val, max_px);
+            if (row == 2) snprintf(s,sizeof s,"当前 %3u px",cur_val);
+            if (row == 3) {
+                style = UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"编辑 %3u px",edit_px);
+            }
+            if (row == 4) snprintf(s,sizeof s,"范围 %u..%u px  实时同步",
+                                   (unsigned)TRACK_LOOKAHEAD_MIN_PX,max_px);
+            if (row == 5) snprintf(s,sizeof s,"上下+-5(连发+-10)  OK确认");
+        } else {
+            unsigned edit_rpm = clamp_rpm(m->candidate ? m->candidate : cur_val);
+            if (row == 2) snprintf(s,sizeof s,"当前 %3u rpm (%.2f m/s)",cur_val,(double)TRACK_RPM_TO_MPS(cur_val));
+            if (row == 3) {
+                style = UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"编辑 %3u rpm (%.2f m/s)",edit_rpm,(double)TRACK_RPM_TO_MPS(edit_rpm));
+            }
+            if (row == 4) snprintf(s,sizeof s,"范围 %u..%u rpm",(unsigned)TRACK_MIN_RPM,(unsigned)TRACK_MAX_RPM);
+            if (row == 5) snprintf(s,sizeof s,"上下+-5(连发+-20)  OK确认");
+        }
         if (row == 6) snprintf(s,sizeof s,"%s", m->feedback == FB_APPLIED ? "已生效" :
                                (v->state != CAR_STOP || m->feedback == FB_STOP ? "请先停车再应用" :
                                 "按返回键放弃修改"));
-        if (row == 7) snprintf(s,sizeof s,"发车页也可直接上下调速");
-    } else if (group == MENU_RACE) {
-        if (row == 2 && result != SUDOKU_SOLVED) {
-            const char *status_text = "采集中: 完赛后自动求解";
+        if (row == 7) { style = flash_style; snprintf(s,sizeof s,"%s",flash_row7); }
+    } else if (group == MENU_RACE && item == RACE_ITEM_SUDOKU) {
+        int live_grid = (result == SUDOKU_COLLECTING && v->tile_mask != 0U);
+        if (row == 2 && result != SUDOKU_SOLVED && !live_grid) {
+            const char *status_text = "采集中: 识别后直接显示";
             switch (result) {
             case SUDOKU_WAITING: status_text = "已停车: 等待末尾子块"; break;
             case SUDOKU_MISSING: status_text = "缺少子块,无法求解"; break;
@@ -1486,13 +2381,24 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             }
             snprintf(s,sizeof s,"%s",status_text);
         }
-        if (result != SUDOKU_SOLVED && row >= 3 && row <= 6) {
+        if (result != SUDOKU_SOLVED && !live_grid && row >= 3 && row <= 6) {
             const char *const names[] = {"左上(Tag0/1)","右上(Tag2/3)","左下(Tag4/5)","右下(Tag6/7)"};
             unsigned t = row-3;
             snprintf(s,sizeof s,"%s  %s",names[t],(v->tile_mask & (1U<<t)) ? "已收" : "缺失");
         }
-        if (result == SUDOKU_SOLVED && row >= 2 && row <= 7) {
+        if (live_grid && board && row >= 2 && row <= 7) {
             const uint8_t *b = board+6*(row-2);
+            char c0 = (b[0] >= 1U && b[0] <= 6U) ? (char)('0' + b[0]) : '.';
+            char c1 = (b[1] >= 1U && b[1] <= 6U) ? (char)('0' + b[1]) : '.';
+            char c2 = (b[2] >= 1U && b[2] <= 6U) ? (char)('0' + b[2]) : '.';
+            char c3 = (b[3] >= 1U && b[3] <= 6U) ? (char)('0' + b[3]) : '.';
+            char c4 = (b[4] >= 1U && b[4] <= 6U) ? (char)('0' + b[4]) : '.';
+            char c5 = (b[5] >= 1U && b[5] <= 6U) ? (char)('0' + b[5]) : '.';
+            snprintf(s,sizeof s,"  %c  %c  %c | %c  %c  %c", c0,c1,c2,c3,c4,c5);
+        }
+        if (result == SUDOKU_SOLVED && board && row >= 2 && row <= 7) {
+            const uint8_t *b = board+6*(row-2);
+            style = UI_STYLE_GOOD;
             snprintf(s,sizeof s,"  %u  %u  %u | %u  %u  %u", b[0],b[1],b[2],b[3],b[4],b[5]);
         }
     } else if (is_save_item(group, item)) {
@@ -1521,8 +2427,13 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         }
         if (row == 6) snprintf(s,sizeof s,"仅保存已按OK生效的参数");
     } else if (group == MENU_CURVE && item < CURVE_ITEM_SAVE) {
-        unsigned cur = curve_value(&m->curve, item);
+        TrackCurveParams c_eff = curve_effective_slot(m, menu_active_slot(m));
+        unsigned cur = curve_value(&c_eff, item);
         unsigned edit = m->candidate ? m->candidate : cur;
+        const char *flash_row7 = !v->params_saved ? "调好后进保存页写Flash"
+                               : (v->params_dirty ? "*有未存修改,进保存页写Flash" : "已与Flash保存一致");
+        UI_Style_Enum flash_style = (!v->params_saved) ? UI_STYLE_HINT
+                                  : (v->params_dirty ? UI_STYLE_WARN : UI_STYLE_GOOD);
 
         if (row == 2) {
             if (item == CURVE_ITEM_LIMIT_OMEGA)
@@ -1547,8 +2458,12 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         if (row == 6) snprintf(s,sizeof s,"%s",m->feedback == FB_APPLIED ? "已生效" :
                                (m->feedback == FB_STOP || v->state != CAR_STOP) ? "请先停车再应用" :
                                (m->feedback == FB_INVALID ? "参数非法" : "按返回键放弃修改"));
-        if (row == 7) snprintf(s,sizeof s,"调好后请进保存页写Flash");
+        if (row == 7) { style = flash_style; snprintf(s,sizeof s,"%s",flash_row7); }
     } else if (group == MENU_YAW && item < YAW_ITEM_SAVE) {
+        uint8_t lap2 = menu_active_lap(m);
+        uint8_t cur_en = lap2 ? (m->yaw_lap2_configured ? m->yaw_enable_lap2 : 1U) : v->yaw_enable;
+        float cur_kp = lap2 ? (m->yaw_lap2_configured ? m->yaw_kp_lap2 : TRACK_YAW_KP) : v->yaw_kp;
+        float cur_ki = lap2 ? (m->yaw_lap2_configured ? m->yaw_ki_lap2 : TRACK_YAW_KI) : v->yaw_ki;
         const char *desc4 = s_yaw_desc[item];
         const char *flash_row7 = !v->params_saved ? "调好后进保存页写Flash"
                                : (v->params_dirty ? "*有未存修改,进保存页写Flash" : "已与Flash保存一致");
@@ -1556,17 +2471,17 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                                   : (v->params_dirty ? UI_STYLE_WARN : UI_STYLE_GOOD);
 
         if (item == YAW_ITEM_ENABLE) {
-            if (row == 2) snprintf(s,sizeof s,"当前 %s", v->yaw_enable ? "启用" : "旁路");
+            if (row == 2) snprintf(s,sizeof s,"当前 %s", cur_en ? "启用" : "旁路");
             if (row == 3) {
                 style = UI_STYLE_EDIT;
                 snprintf(s,sizeof s,"编辑 %s", m->candidate ? "启用" : "旁路");
             }
             if (row == 4) { style = UI_STYLE_HINT; snprintf(s,sizeof s,"%s",desc4); }
         } else {
-            unsigned cur = item == YAW_ITEM_KP ? (unsigned)(v->yaw_kp * 100.0f + 0.5f)
-                         : (item == YAW_ITEM_KI ? (unsigned)(v->yaw_ki * 100.0f + 0.5f)
-                                                : nav_effective(m).gyro_kd_x100);
-            const char *range_txt = item == YAW_ITEM_KP ? "0.00..20.00"
+            unsigned cur = item == YAW_ITEM_KP ? (unsigned)((double)cur_kp * 100.0 + 0.5)
+                         : (item == YAW_ITEM_KI ? (unsigned)((double)cur_ki * 100.0 + 0.5)
+                                                : nav_effective_lap(m, lap2).gyro_kd_x100);
+            const char *range_txt = item == YAW_ITEM_KP ? "不限上限 (>=0)"
                                   : (item == YAW_ITEM_KI ? "0.00..500.00" : "0.00..100.00");
             if (row == 2) snprintf(s,sizeof s,"当前 %.2f",cur / 100.0);
             if (row == 3) {
@@ -1633,6 +2548,27 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                                (v->state != CAR_STOP || m->feedback == FB_STOP ? "请先停车再应用" :
                                (m->feedback == FB_INVALID ? "参数无效" : "按返回键放弃修改")));
         if (row == 7) { style = flash_style; snprintf(s,sizeof s,"%s",flash_row7); }
+    } else if (is_ring_group(group) && item < RING_ITEM_SAVE) {
+        TrackRingParams rp = ring_effective(m);
+        unsigned cur = ring_value(&rp, item);
+        const char *range_txt = (item == RING_ITEM_YAW_KP || item == RING_ITEM_K_PSI) ? "不限上限 (>=0)"
+                              : (item == RING_ITEM_YAW_KI ? "0.00..500.00"
+                              : (item == RING_ITEM_YAW_KD ? "0.00..100.00" : "0.00..15.00"));
+        const char *flash_row7 = !v->params_saved ? "调好后进保存页写Flash"
+                               : (v->params_dirty ? "*有未存修改,进保存页写Flash" : "已与Flash保存一致");
+        UI_Style_Enum flash_style = (!v->params_saved) ? UI_STYLE_HINT
+                                  : (v->params_dirty ? UI_STYLE_WARN : UI_STYLE_GOOD);
+        if (row == 2) snprintf(s,sizeof s,"当前 %.2f",cur / 100.0);
+        if (row == 3) {
+            style = UI_STYLE_EDIT;
+            snprintf(s,sizeof s,"编辑 %.2f",m->candidate / 100.0);
+        }
+        if (row == 4) { style = UI_STYLE_HINT; snprintf(s,sizeof s,"第%u圈入环RUNNING生效", (group == MENU_RING_LAP2) ? 2U : 1U); }
+        if (row == 5) snprintf(s,sizeof s,"范围 %s",range_txt);
+        if (row == 6) snprintf(s,sizeof s,"%s",m->feedback == FB_APPLIED ? "已生效" :
+                               (v->state != CAR_STOP || m->feedback == FB_STOP ? "请先停车再应用" :
+                               (m->feedback == FB_INVALID ? "参数无效" : "按返回键放弃修改")));
+        if (row == 7) { style = flash_style; snprintf(s,sizeof s,"%s",flash_row7); }
     } else if (group == MENU_GUIDE && item < GUIDE_ITEM_COUNT) {
         const GuideCard *card = &s_guide_cards[item];
         if (row == 2) { style = UI_STYLE_WARN;   snprintf(s,sizeof s,"%s",card->loop); }
@@ -1641,13 +2577,22 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         if (row == 5) { style = UI_STYLE_HINT;   snprintf(s,sizeof s,"%s",card->note); }
         if (row == 7) { style = UI_STYLE_EDIT;   snprintf(s,sizeof s,"%s",card->cta); }
     } else if (is_pid_group(group)) {
-        if (row == 2) snprintf(s,sizeof s,"当前 %.2f",v->gains[item]);
+        uint8_t slot = menu_active_slot(m);
+        float cur_gain = (slot == TRACK_SLOT_LAP1_NORMAL && v->motion != CAR_MOTION_RACE)
+                       ? v->gains[item]
+                       : (m->speed_pid_init ? m->speed_pid[slot][item] : v->gains[item]);
+        const char *flash_row7 = !v->params_saved ? "调好后进保存页写Flash"
+                               : (v->params_dirty ? "*有未存修改,进保存页写Flash" : "已与Flash保存一致");
+        UI_Style_Enum flash_style = (!v->params_saved) ? UI_STYLE_HINT
+                                  : (v->params_dirty ? UI_STYLE_WARN : UI_STYLE_GOOD);
+        if (row == 2) snprintf(s,sizeof s,"当前 %.2f",cur_gain);
         if (row == 3) { style = UI_STYLE_EDIT; snprintf(s,sizeof s,"编辑 %.2f",m->candidate/100.0); }
-        if (row == 4) snprintf(s,sizeof s,"上下+-  OK应用到内存");
+        if (row == 4) snprintf(s,sizeof s,"左右轮同步  OK应用到内存");
+        if (row == 5) snprintf(s,sizeof s,"范围 %s", item == 0U ? "不限上限 (>=0)" : "0.00..655.35");
         if (row == 6) snprintf(s,sizeof s,"%s",m->feedback == FB_APPLIED ? "已生效" :
                                (v->state != CAR_STOP || m->feedback == FB_STOP ? "请先停车再应用" :
                                (m->feedback == FB_INVALID ? "参数无效" : "按返回键放弃修改")));
-        if (row == 7) snprintf(s,sizeof s,"调好后请进保存页写Flash");
+        if (row == 7) { style = flash_style; snprintf(s,sizeof s,"%s",flash_row7); }
     } else if (group == MENU_SENSORS && item == 3U) {
         unsigned page = m->fault_page ? 1U : 0U;
         unsigned idx = page * 6U + (row - 2U);
@@ -1669,18 +2614,18 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             snprintf(s,sizeof s,"%s %6.1f %6.1f %6.1f", w ? "右" : "左",v->reference[w],v->speed[w],v->pwm[w]);
         }
     } else if (item == 1U) {
+        unsigned target = v->samples_target ? v->samples_target : (unsigned)GYRO_BIAS_SAMPLES;
         if (row == 2) {
-            style = (!v->imu_present || v->samples < GYRO_BIAS_SAMPLES || !v->gyro_ok)
+            style = (!v->imu_present || v->samples < target || !v->gyro_ok)
                     ? UI_STYLE_WARN : UI_STYLE_GOOD;
             snprintf(s,sizeof s,"%s",!v->imu_present ? "MPU6050不可用" :
-                     (v->samples < GYRO_BIAS_SAMPLES ? "校零中: 请保持静止" :
+                     (v->samples < target ? "校零中: 请保持静止" :
                       (v->gyro_ok ? "陀螺仪数据正常" : "陀螺仪过期/不可用")));
         }
         if (row == 3) {
-            snprintf(s,sizeof s,"零偏采样 %u/%u",
-                     (unsigned)v->samples,(unsigned)GYRO_BIAS_SAMPLES);
+            snprintf(s,sizeof s,"零偏采样 %u/%u",(unsigned)v->samples,target);
         }
-        if (row == 4 && v->samples >= GYRO_BIAS_SAMPLES) {
+        if (row == 4 && v->samples >= target) {
             float bias = clamp_display(v->bias_dps, 999.999f);
             snprintf(s,sizeof s,"Z轴零偏 %+.3f deg/s",(double)bias);
         }
@@ -1694,7 +2639,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         }
         if (row == 7) {
             style = UI_STYLE_HINT;
-            snprintf(s,sizeof s,"复位自动校零(2s)");
+            snprintf(s,sizeof s,"复位2s / 发车1s自动校零");
         }
     } else if (!v->fresh) {
         if (row == 2) snprintf(s,sizeof s,"无新鲜视觉帧");

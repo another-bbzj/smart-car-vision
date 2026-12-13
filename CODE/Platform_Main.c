@@ -56,8 +56,9 @@ static Car_Core car;
 /* 巡线状态：里程、航向、赛段。 */
 static TrackState track;
 
-/* 偏航率台架：进入沿时初始化一次 TrackState，退出时清标志。 */
+/* 偏航率台架与自主比赛状态沿：用于退出比赛后自动恢复槽 0（一圈常态）速度环。 */
 static uint8_t bench_was_on;
+static uint8_t race_was_on;
 
 /* 视觉协议解析器：只维护观测与数独缓存，不直接控制电机。 */
 static CarVision vision;
@@ -79,9 +80,12 @@ static uint32_t bt_last_ms;
 static CarParams saved_params;
 static uint8_t params_saved;
 
-/* 数独显示缓冲与求解状态。 */
+/* 数独显示缓冲与求解状态（含行进间实时子块缓存）。 */
 static uint8_t result_board[36];
 static uint8_t result_status;
+static uint8_t live_tile_mask;
+static uint8_t live_tiles_cache[4][9];
+static volatile uint8_t live_reset_pending;
 
 /* 完赛收尾：等车停稳、给最后一帧数独最多 1 s，然后求解。 */
 static uint8_t finish_tiles[4][9];
@@ -94,17 +98,44 @@ static uint8_t finish_timing, finish_tile_mask;
 static volatile uint8_t chassis_still;
 
 #if BOARD_VISION_ENABLE
-/* F407 -> Pi STATUS 帧调度状态：周期发送 + 状态变化立即发送。 */
+/* F407 -> Pi STATUS 帧调度状态：周期发送 + 状态变化立即发送；
+ * s_motion_epoch 独立于清零的 TrackState，每次里程/航向基准重置递增。 */
 static uint16_t status_seq;
 static uint32_t status_last_ms;
 static uint8_t status_valid;
 static uint8_t status_prev_state;
 static uint8_t status_prev_flags;
 static uint32_t status_prev_session;
+static uint8_t status_prev_lap;
+static uint8_t status_prev_active;
+static uint16_t status_prev_la[5];
+static uint8_t s_motion_epoch;
+static uint32_t status_busy_drops;
+static uint32_t pit_dt_us_max;
+
+typedef struct
+{
+    uint32_t now_ms;
+    float gyro_rate;
+    uint8_t gyro_fresh;
+    uint8_t valid;
+} PitMotionSnapshot;
+
+static PitMotionSnapshot s_pit_motion;
 #endif
 
 /* 平台层请求标志：写参数、时基重挂、菜单整屏重画。 */
 static volatile uint8_t params_pending, params_rebase, menu_refresh;
+
+/* 发车前陀螺仪硬件重初始化与静止校零状态机：每次发车必重校，防撞击后 I²C 锁死或零偏漂移。 */
+typedef enum {
+    LAUNCH_CALIB_IDLE = 0U,
+    LAUNCH_CALIB_REQ  = 1U, /* PIT 已收到发车请求，等待主循环执行 MPU6050 硬件复位并开启校零 */
+    LAUNCH_CALIB_WAIT = 2U  /* 主循环已完成硬件重初始化，1 kHz 静止校零中，完成后自动发车 */
+} LaunchCalibState;
+static volatile uint8_t launch_calib;
+static uint32_t launch_calib_start_ms;
+static uint32_t launch_calib_session;
 
 /* ---------------------------------------------------------------------------
  * 独立看门狗
@@ -200,6 +231,29 @@ static uint8_t copy_tiles(uint8_t tiles[4][9], uint32_t now)
 }
 
 /*
+ * 函数名称：merge_tiles_to_board
+ * 函数功能：把当前已收到的数独子块拼进 6×6 棋盘，未收到位置填 0。
+ * 参数说明：tiles     —— 四个 3×3 子块缓存；
+ *           tile_mask —— bit0..bit3 对应左上/右上/左下/右下；
+ *           board     —— 输出 36 格棋盘（1..6 或 0）。
+ * 返回参数：无。
+ * 备注信息：与 Sudoku_SolveDetailed() 采用完全一致的坐标展开。
+ */
+static void merge_tiles_to_board(const uint8_t tiles[4][9], uint8_t tile_mask, uint8_t board[36])
+{
+    unsigned i;
+
+    for (i = 0; i < 36U; ++i)
+    {
+        unsigned r = i / 6U;
+        unsigned c = i % 6U;
+        unsigned t = (r / 3U) * 2U + (c / 3U);
+        uint8_t d = (tile_mask & (1U << t)) ? tiles[t][(r % 3U) * 3U + (c % 3U)] : 0U;
+        board[i] = (d <= 6U) ? d : 0U;
+    }
+}
+
+/*
  * 函数名称：finish_tick
  * 函数功能：完赛后等车停稳，再收齐最后一帧数独块，最多等 1 s。
  * 参数说明：now —— 当前毫秒时间。
@@ -261,24 +315,87 @@ static int16_t chassis_speed_mmps(void)
 }
 
 #if BOARD_VISION_ENABLE
+static uint8_t pack_i32_scaled(float val, float scale, int32_t *out)
+{
+    float scaled;
+    if (!isfinite(val))
+    {
+        *out = 0;
+        return 0U;
+    }
+    scaled = val * scale;
+    if (!isfinite(scaled) || scaled > 2147483000.0f || scaled < -2147483000.0f)
+    {
+        *out = 0;
+        return 0U;
+    }
+    *out = (int32_t)(scaled >= 0.0f ? (scaled + 0.5f) : (scaled - 0.5f));
+    return 1U;
+}
+
+static uint8_t pack_i16_scaled(float val, float scale, int16_t *out)
+{
+    float scaled;
+    if (!isfinite(val))
+    {
+        *out = 0;
+        return 0U;
+    }
+    scaled = val * scale;
+    if (!isfinite(scaled) || scaled > 32767.0f || scaled < -32768.0f)
+    {
+        *out = 0;
+        return 0U;
+    }
+    *out = (int16_t)(scaled >= 0.0f ? (scaled + 0.5f) : (scaled - 0.5f));
+    return 1U;
+}
+
 /*
  * 函数名称：vision_status_tick
- * 函数功能：组装并调度 F407 -> Pi 的 STATUS 帧。
- * 参数说明：now —— 当前毫秒时间。
+ * 函数功能：组装并调度 F407 -> Pi 的 STATUS 帧（默认 v5 62 B，VISION_STATUS_USE_V5=0 回退 v4 50 B）。
+ * 参数说明：now —— 本拍统一采样毫秒时间（与 Track_Step 同拍快照）。
  * 返回参数：无。
- * 备注信息：100 ms 周期；state/flags/bound_session 变化立即发送，
- *           但两次立即发送至少间隔 20 ms。发送走非阻塞 UART 接口，
- *           忙时丢帧，不影响控制节拍。
+ * 备注信息：非比赛 100 ms 周期；比赛期间 v5 采用 20 ms 周期（50 Hz）；
+ *           state/flags/bound_session 变化立即发送，最小间隔 20 ms。
+ *           发送走非阻塞 UART 接口，忙时丢帧并统计 status_busy_drops，不影响 5 ms 控制节拍。
  */
 static void vision_status_tick(uint32_t now)
 {
     VisionStatus s;
     CarVisionObservation obs;
-    uint8_t frame[VISION_STATUS_FRAME_SIZE];
+    uint8_t frame[VISION_STATUS_MAX_FRAME_SIZE];
     uint8_t flags = 0U;
     uint8_t state = car.state;
     uint32_t session = vision.session_valid ? vision.session : 0U;
+    uint8_t active_flags = 0U;
+    TrackLapProfile lp;
+    uint16_t cur_la[5];
     uint8_t changed;
+    uint32_t period_ms;
+    uint16_t frame_len;
+    uint8_t motion_flags = 0U;
+    int32_t odom_mm = 0;
+    int32_t yaw_mrad = 0;
+    int16_t gyro_mrad_s = 0;
+    int16_t omega_ref_mrad_s = 0;
+    int16_t speed_cmd_mmps = 0;
+
+    memset(&s, 0, sizeof s);
+    Menu_GetLapProfile(&menu, &lp);
+    cur_la[0] = lp.lap1_lookahead_px;
+    cur_la[1] = lp.lap1_ring_lookahead_px;
+    cur_la[2] = lp.lap2_lookahead_px;
+    cur_la[3] = lp.lap2_ring_lookahead_px;
+    cur_la[4] = lp.sudoku_lookahead_px;
+    if (car.motion == CAR_MOTION_RACE && track.sudoku_zone_active)
+    {
+        active_flags |= VISION_STATUS_ACTIVE_SUDOKU;
+    }
+    if (car.motion == CAR_MOTION_RACE && track.ring_active)
+    {
+        active_flags |= VISION_STATUS_ACTIVE_RING;
+    }
 
     if (state == CAR_STOP && !finish_pending)
     {
@@ -309,10 +426,20 @@ static void vision_status_tick(uint32_t now)
         flags |= VISION_STATUS_FLAG_LINK_ALIVE;
     }
 
+#if VISION_STATUS_USE_V5
+    period_ms = (car.motion == CAR_MOTION_RACE || car.bench_enable)
+              ? VISION_STATUS_RACE_PERIOD_MS : VISION_STATUS_PERIOD_MS;
+#else
+    period_ms = VISION_STATUS_PERIOD_MS;
+#endif
+
     changed = (uint8_t)(!status_valid || state != status_prev_state ||
                         flags != status_prev_flags ||
-                        session != status_prev_session);
-    if (!changed && (uint32_t)(now - status_last_ms) < VISION_STATUS_PERIOD_MS)
+                        session != status_prev_session ||
+                        track.lap != status_prev_lap ||
+                        active_flags != status_prev_active ||
+                        memcmp(cur_la, status_prev_la, sizeof cur_la) != 0);
+    if (!changed && (uint32_t)(now - status_last_ms) < period_ms)
     {
         return;
     }
@@ -344,28 +471,76 @@ static void vision_status_tick(uint32_t now)
     }
     s.uptime_ms = now;
     s.speed_mmps = chassis_speed_mmps();   /* STATUS v2：车体实测速度 */
-    /* STATUS v3：圈数、已收到的数独块、编码器累计里程。
-     * copy_tiles 只读缓存（4 次索引访问），在 5 ms 节拍里开销可忽略。 */
     s.lap = track.lap;
     s.tile_mask = copy_tiles(NULL, now);
-    {
-        float odom = track.distance * 1000.0f;
-        if (!isfinite(odom)) odom = 0.0f;
-        if (odom > 2147483000.0f) odom = 2147483000.0f;
-        if (odom < -2147483000.0f) odom = -2147483000.0f;
-        s.odom_mm = (int32_t)(odom >= 0.0f ? (odom + 0.5f) : (odom - 0.5f));
-    }
 
-    if (VisionStatus_Encode(&s, frame) == VISION_STATUS_FRAME_SIZE &&
-        Uart_SendVisionStatus(frame, VISION_STATUS_FRAME_SIZE))
+    /* 里程、航向与采样时刻取自同一控制拍快照；字段写入前逐项校验有限性与范围，失效清有效位。 */
+    if (pack_i32_scaled(track.distance, 1000.0f, &odom_mm))
+    {
+        motion_flags |= VISION_STATUS_MOTION_ODOM_VALID;
+    }
+    s.odom_mm = odom_mm;
+
+    if (pack_i32_scaled(track.yaw, 1000.0f, &yaw_mrad))
+    {
+        /* 无陀螺时轮差航向仍可置 YAW_VALID，同时清 GYRO_FRESH 供视觉端明确识别降级来源。 */
+        motion_flags |= VISION_STATUS_MOTION_YAW_VALID;
+    }
+    s.yaw_mrad = yaw_mrad;
+
+    if (s_pit_motion.valid && s_pit_motion.gyro_fresh &&
+        pack_i16_scaled(s_pit_motion.gyro_rate, 1000.0f, &gyro_mrad_s))
+    {
+        motion_flags |= VISION_STATUS_MOTION_GYRO_FRESH;
+    }
+    else
+    {
+        gyro_mrad_s = 0;
+    }
+    s.gyro_mrad_s = gyro_mrad_s;
+
+    if (car.motion == CAR_MOTION_RACE || car.bench_enable)
+    {
+        if (isfinite(track.turn_pwm) && fabsf(track.turn_pwm) >= (TRACK_GYRO_PWM_LIMIT - 1.0f))
+        {
+            motion_flags |= VISION_STATUS_MOTION_PWM_SAT;
+        }
+        (void)pack_i16_scaled(track.omega_ref, 1000.0f, &omega_ref_mrad_s);
+        (void)pack_i16_scaled(track.speed_cmd, 1000.0f, &speed_cmd_mmps);
+    }
+    s.motion_flags = motion_flags;
+    s.motion_epoch = s_motion_epoch;
+    s.omega_ref_mrad_s = omega_ref_mrad_s;
+    s.speed_cmd_mmps = speed_cmd_mmps;
+
+    s.lap1_lookahead_px = cur_la[0];
+    s.lap1_ring_lookahead_px = cur_la[1];
+    s.lap2_lookahead_px = cur_la[2];
+    s.lap2_ring_lookahead_px = cur_la[3];
+    s.sudoku_lookahead_px = cur_la[4];
+    s.active_flags = active_flags;
+
+#if VISION_STATUS_USE_V5
+    frame_len = VisionStatus_EncodeV5(&s, frame);
+#else
+    frame_len = VisionStatus_Encode(&s, frame);
+#endif
+    if (frame_len > 0U && Uart_SendVisionStatus(frame, frame_len))
     {
         status_seq++;   /* 只有真正启动发送才推进序号 */
+    }
+    else if (frame_len > 0U)
+    {
+        status_busy_drops++;
     }
 
     status_last_ms = now;
     status_prev_state = state;
     status_prev_flags = flags;
     status_prev_session = session;
+    status_prev_lap = track.lap;
+    status_prev_active = active_flags;
+    memcpy(status_prev_la, cur_la, sizeof cur_la);
     status_valid = 1U;
 }
 #endif
@@ -407,6 +582,7 @@ static void vision_handshake_snapshot(VisionHandshake *hs, uint32_t now, uint8_t
 static void poll_menu(void)
 {
     static MenuView view;
+    static uint8_t shown_board[36];
     static unsigned row = LCD_ROWS;
     static uint32_t last;
     static uint8_t shown_result;
@@ -419,15 +595,102 @@ static void poll_menu(void)
         last = now - MENU_REFRESH_MS;
     }
 
+    if (live_reset_pending)
+    {
+        mask = __get_PRIMASK();
+        __disable_irq();
+        live_reset_pending = 0U;
+        memset(result_board, 0, sizeof result_board);
+        __set_PRIMASK(mask);
+        live_tile_mask = 0U;
+        memset(live_tiles_cache, 0, sizeof live_tiles_cache);
+    }
+
+    /* 行进间/台架实时数独上屏：收到任意子块立即切到数独页并绘制已识别数字，
+     * 收齐 4/4 子块后直接在主循环求解并立即显示完整 6×6 答案（不阻塞 5 ms PIT）。 */
+    {
+        uint8_t cur_tiles[4][9];
+        uint8_t cur_mask = 0U;
+        uint8_t cur_finish_pending;
+
+        memset(cur_tiles, 0, sizeof cur_tiles);
+        mask = __get_PRIMASK();
+        __disable_irq();
+        cur_finish_pending = finish_pending;
+        if (!cur_finish_pending)
+        {
+            cur_mask = copy_tiles(cur_tiles, now);
+        }
+        __set_PRIMASK(mask);
+
+        if (!cur_finish_pending && cur_mask == 0U && live_tile_mask != 0U)
+        {
+            live_tile_mask = 0U;
+            memset(live_tiles_cache, 0, sizeof live_tiles_cache);
+        }
+        else if (!cur_finish_pending && cur_mask != 0U &&
+                 (cur_mask != live_tile_mask ||
+                  memcmp(cur_tiles, live_tiles_cache, sizeof cur_tiles) != 0))
+        {
+            live_tile_mask = cur_mask;
+            memcpy(live_tiles_cache, cur_tiles, sizeof cur_tiles);
+
+            if (cur_mask == 15U)
+            {
+                uint8_t solved_board[36];
+                SudokuStatus solved = Sudoku_SolveDetailed((const uint8_t (*)[9])cur_tiles, solved_board);
+                if (solved != SUDOKU_SOLVED)
+                {
+                    merge_tiles_to_board((const uint8_t (*)[9])cur_tiles, cur_mask, solved_board);
+                }
+                mask = __get_PRIMASK();
+                __disable_irq();
+                if (!finish_pending)
+                {
+                    memcpy(result_board, solved_board, sizeof result_board);
+                    result_status = (uint8_t)solved;
+                    finish_tile_mask = 15U;
+                    Menu_ShowResult(&menu);
+                }
+                __set_PRIMASK(mask);
+            }
+            else
+            {
+                uint8_t partial_board[36];
+                merge_tiles_to_board((const uint8_t (*)[9])cur_tiles, cur_mask, partial_board);
+                mask = __get_PRIMASK();
+                __disable_irq();
+                if (!finish_pending && result_status != SUDOKU_SOLVED)
+                {
+                    memcpy(result_board, partial_board, sizeof result_board);
+                    result_status = SUDOKU_COLLECTING;
+                    Menu_ShowResult(&menu);
+                }
+                __set_PRIMASK(mask);
+            }
+            row = LCD_ROWS;
+            last = now - MENU_REFRESH_MS;
+        }
+    }
+
     if (finish_ready && finish_pending)
     {
         /* PIT 在 finish_pending 期间禁止新车，求解时数独块是稳定的。 */
+        uint8_t solved_board[36];
         SudokuStatus solved = (finish_tile_mask == 15U) ?
-            Sudoku_SolveDetailed((const uint8_t (*)[9])finish_tiles, result_board) : SUDOKU_MISSING;
+            Sudoku_SolveDetailed((const uint8_t (*)[9])finish_tiles, solved_board) : SUDOKU_MISSING;
 
         mask = __get_PRIMASK();
         __disable_irq();
-        result_status = (uint8_t)solved;
+        if (solved == SUDOKU_SOLVED)
+        {
+            memcpy(result_board, solved_board, sizeof result_board);
+            result_status = (uint8_t)SUDOKU_SOLVED;
+        }
+        else if (result_status != SUDOKU_SOLVED)
+        {
+            result_status = (uint8_t)solved;
+        }
         Menu_ShowResult(&menu);
         finish_ready = finish_pending = 0;
         __set_PRIMASK(mask);
@@ -452,16 +715,16 @@ static void poll_menu(void)
         view.menu = menu;
         {
             CarParams current;
-            CarParams_Capture(&car, &current);
-            current.curve = menu.curve;   /* 与保存时一致：曲率/导航参数来自菜单 */
-            current.curve_enable = menu.curve_enable;
-            current.nav = menu.nav;
+            Menu_FillParams(&menu, &car, &current);
             view.params_saved = params_saved;
             view.params_dirty = !params_saved || !CarParams_Equal(&current, &saved_params);
         }
         view.start = menu_start;
         view.launch_road_count = launch_road.count;
         view.race_rpm = Menu_GetRaceRpm(&menu);
+        view.race_cmd_rpm = car.target_avg_rpm * (car.fault_derate_us ?
+            1.0f - (float)CAR_FAULT_DERATE_PERCENT / 100.0f : 1.0f);
+        view.race_rpm_lap2 = Menu_GetRaceRpmLap2(&menu);
         view.state = car.state;
         view.motion = car.motion;
         view.fault = car.fault;
@@ -473,9 +736,12 @@ static void poll_menu(void)
         view.phase = (uint8_t)track.phase;
         view.degraded = (car.motion == CAR_MOTION_RACE) ? track.degraded : 0;
         view.zebra_active = (car.motion == CAR_MOTION_RACE) ? track.zebra_active : 0;
+        view.sudoku_zone_active = (car.motion == CAR_MOTION_RACE) ? track.sudoku_zone_active : 0;
+        view.ring_active = (car.motion == CAR_MOTION_RACE) ? track.ring_active : 0;
         view.obs_approach = (car.motion == CAR_MOTION_RACE) ? track.obs_approach : 0;
         view.bypass_stage = (car.motion == CAR_MOTION_RACE) ? track.bypass_stage : 0;
         view.lap = track.lap;
+        view.zebra_cross_count = track.zebra_cross_count;
         view.distance = track.distance;
         view.yaw_deg = track.yaw * 57.29578f;
         for (i = 0; i < 2; ++i)
@@ -484,7 +750,7 @@ static void poll_menu(void)
             view.reference[i] = car.reference[i];
             view.pwm[i] = car.output[i] / 100.0f;
         }
-        pid = &car.pid_speed[menu.group == MENU_RIGHT_PID];
+        pid = &car.pid_speed[0]; /* 左右轮速度环 PID 已合并同步，取统一增益 */
         view.gains[0] = pid->kp;
         view.gains[1] = pid->ki;
         view.gains[2] = pid->kd;
@@ -511,11 +777,14 @@ static void poll_menu(void)
             (uint32_t)(now - bt_last_ms) <= BT_STATUS_TIMEOUT_MS);
         view.tile_mask = (result_status == SUDOKU_COLLECTING || result_status == SUDOKU_WAITING) ?
             copy_tiles(NULL, now) : finish_tile_mask;
+        memcpy(shown_board, result_board, sizeof shown_board);
         shown_result = result_status;
         __set_PRIMASK(mask);
 
         view.imu_present = Gyro_Present();
+        view.launch_calibrating = (uint8_t)(launch_calib != LAUNCH_CALIB_IDLE);
         view.samples = (uint16_t)Gyro_Samples();
+        view.samples_target = (uint16_t)Gyro_TargetSamples();
         view.gyro_ok = Gyro_Fresh();
         view.bias_dps = Gyro_BiasRad() * 57.2957795f;
         view.gyro_dps = Gyro_RateRad() * 57.2957795f;
@@ -523,7 +792,74 @@ static void poll_menu(void)
         row = 0;
     }
 
-    Menu_DrawRow(&view, row++, result_board, shown_result);
+    Menu_DrawRow(&view, row++, shown_board, shown_result);
+}
+
+/*
+ * 函数名称：poll_launch_calib
+ * 函数功能：主循环响应发车前校零请求：解锁 I²C、软复位并唤醒 MPU6050，启动 1 s 静止零偏标定。
+ * 参数说明：无。
+ * 返回参数：无。
+ * 备注信息：必须在主循环调用（内含 ~220 ms 硬件复位延时），前后喂狗防 IWDG 误复位。
+ */
+static void poll_launch_calib(void)
+{
+    uint32_t mask;
+
+    if (launch_calib != LAUNCH_CALIB_REQ)
+    {
+        return;
+    }
+    iwdg_feed();
+    Gyro_Recalibrate(GYRO_LAUNCH_BIAS_SAMPLES);
+    iwdg_feed();
+
+    mask = __get_PRIMASK();
+    __disable_irq();
+    if (launch_calib == LAUNCH_CALIB_REQ)
+    {
+        launch_calib = LAUNCH_CALIB_WAIT;
+        launch_calib_start_ms = HAL_GetTick();
+    }
+    __set_PRIMASK(mask);
+}
+
+/* 把一/二圈常态与双环岛全部独立参数同步进巡线状态机。 */
+static void sync_track_all_slots(void)
+{
+    TrackCurveParams curve_slots[TRACK_SLOT_COUNT];
+    TrackNavParams nav1, nav2;
+    TrackRingParams ring1, ring2;
+    TrackLapProfile lp;
+    uint8_t y1_en, y2_en;
+    float y1_kp, y1_ki, y2_kp, y2_ki;
+
+    Menu_GetCurveSlots(&menu, curve_slots);
+    Menu_GetNavForLap(&menu, 0U, &nav1);
+    Menu_GetNavForLap(&menu, 1U, &nav2);
+    Menu_GetRingForLap(&menu, 0U, &ring1);
+    Menu_GetRingForLap(&menu, 1U, &ring2);
+    Menu_GetLapProfile(&menu, &lp);
+    Menu_GetYawForLap(&menu, &car, 0U, &y1_en, &y1_kp, &y1_ki);
+    Menu_GetYawForLap(&menu, &car, 1U, &y2_en, &y2_kp, &y2_ki);
+
+    Track_SetCurveSlots(&track, curve_slots);
+    Track_SetNavParams(&track, &nav1);
+    Track_SetNavParamsLap2(&track, &nav2);
+    Track_SetRingParams(&track, &ring1);
+    Track_SetRingParamsLap2(&track, &ring2);
+    Track_SetLapProfile(&track, &lp);
+    track.yaw_enable = y1_en;
+    track.yaw_kp = y1_kp;
+    track.yaw_ki = y1_ki;
+    Track_SetYawLap2(&track, y2_en, y2_kp, y2_ki);
+}
+
+static void apply_active_speed_slot(uint8_t slot)
+{
+    float pid_g[3];
+    Menu_GetSpeedPid(&menu, &car, slot, pid_g);
+    Car_ApplySpeedPidLive(&car, pid_g[0], pid_g[1], pid_g[2]);
 }
 
 /*
@@ -544,7 +880,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
     uint32_t now = HAL_GetTick();
     uint8_t fresh = CarVision_GetObservation(&vision, now, &o);
     uint8_t still = (fabsf(car.speed[0]) < 2 && fabsf(car.speed[1]) < 2);
-    uint8_t up, launch = 0;
+    uint8_t up, launch = 0, start_race_now = 0;
 
     chassis_still = still && car.state == CAR_STOP;
     up = (NEUQ_GPIO_read(KEY_UP_PIN) == GPIO_Low) ? 1U : 0U;
@@ -557,11 +893,19 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         scan_ms = 0;
     }
 
-    /* 停车优先于排队的 OK，也优先于本拍收到的蓝牙 ARM；整段按住都算停车。 */
-    if (up && (car.state != CAR_STOP || stop_release_ms))
+    /* 停车优先于排队的 OK，也优先于本拍收到的蓝牙 ARM 与发车前校零；整段按住都算停车/取消。 */
+    if (up && (car.state != CAR_STOP || stop_release_ms || launch_calib != LAUNCH_CALIB_IDLE))
     {
         Car_LocalStop(&car);
         Menu_Disarm(&menu);
+        if (launch_calib != LAUNCH_CALIB_IDLE)
+        {
+            launch_calib = LAUNCH_CALIB_IDLE;
+            if (menu.group == MENU_LAUNCH_CTRL && menu.item[MENU_LAUNCH_CTRL] == LAUNCH_ITEM_STATUS)
+            {
+                menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_START;
+            }
+        }
         stop_release_ms = KEY_DEBOUNCE_COUNT * KEY_SCAN_PERIOD_MS;
     }
     else if (stop_release_ms)
@@ -575,12 +919,14 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         car.bt_stop_req = 0U;
         Car_LocalStop(&car);
         Menu_Disarm(&menu);
+        launch_calib = LAUNCH_CALIB_IDLE;
     }
 
     if (finish_pending)
     {
         Car_LocalStop(&car);
         Menu_Disarm(&menu);
+        launch_calib = LAUNCH_CALIB_IDLE;
     }
 
     /* 停车且收尾完成后结束本轮视觉会话：发送端不必重启，下一次 HELLO
@@ -615,6 +961,20 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
             continue;
         }
 
+        if (key.type == KEY_EVENT_PRESS && key.id == KEY_BACK && launch_calib != LAUNCH_CALIB_IDLE)
+        {
+            launch_calib = LAUNCH_CALIB_IDLE;
+            if (menu.group == MENU_LAUNCH_CTRL && menu.item[MENU_LAUNCH_CTRL] == LAUNCH_ITEM_STATUS)
+            {
+                menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_START;
+                continue;
+            }
+        }
+        if (launch_calib != LAUNCH_CALIB_IDLE)
+        {
+            continue;
+        }
+
         action = Menu_Key(&menu, key, &car, menu_start);
         if (action == MENU_SAVE_PARAMS)
         {
@@ -629,14 +989,14 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
     }
 
     /* 预备发车：视觉就绪后自动触发，和按 OK 走同一条发车通路。 */
-    if (Menu_PollArmed(&menu, menu_start) == MENU_LAUNCH)
+    if (launch_calib == LAUNCH_CALIB_IDLE && Menu_PollArmed(&menu, menu_start) == MENU_LAUNCH)
     {
         launch = 1;
     }
 
     /* 网页自动发车：复用 menu_start（同一套 3 帧/会话/曲率/元素判定）。
      * 与菜单预备相同的取消条件；START_READY 时只发一次。 */
-    if (car.web_auto_launch)
+    if (launch_calib == LAUNCH_CALIB_IDLE && car.web_auto_launch)
     {
         if (menu_start == START_READY)
         {
@@ -651,16 +1011,60 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         }
     }
 
-    if (launch && Car_StartRace(&car))
+    /* 每次启动发车必先重初始化并静止校零 MPU6050（约 1.2 s），防止撞击后陀螺锁死或零偏漂移。 */
+    if (launch && car.state == CAR_STOP && !finish_pending && launch_calib == LAUNCH_CALIB_IDLE)
     {
+        Car_LocalStop(&car);
+        launch_calib = LAUNCH_CALIB_REQ;
+        launch_calib_start_ms = now;
+        launch_calib_session = o.session;
+    }
+
+    if (launch_calib != LAUNCH_CALIB_IDLE)
+    {
+        Car_LocalStop(&car);
+        if (launch_calib == LAUNCH_CALIB_WAIT)
+        {
+            if (Gyro_Calibrated() || !Gyro_Present())
+            {
+                launch_calib = LAUNCH_CALIB_IDLE;
+                start_race_now = 1;
+            }
+            else if ((uint32_t)(now - launch_calib_start_ms) >= GYRO_LAUNCH_CALIB_TIMEOUT_MS)
+            {
+                launch_calib = LAUNCH_CALIB_IDLE;
+                if (menu.group == MENU_LAUNCH_CTRL && menu.item[MENU_LAUNCH_CTRL] == LAUNCH_ITEM_STATUS)
+                {
+                    menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_START;
+                }
+            }
+        }
+    }
+
+    if (start_race_now && Car_StartRace(&car))
+    {
+        TrackLapProfile lp_launch;
+        uint32_t sess = o.session ? o.session : launch_calib_session;
+        /* 发车前先把停车状态下可能经蓝牙改过的槽 0 速度环镜像到菜单槽 0。 */
+        menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][0] = car.pid_speed[0].kp;
+        menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][1] = car.pid_speed[0].ki;
+        menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][2] = car.pid_speed[0].kd;
+        menu.speed_pid_init = 1U;
+        Menu_GetLapProfile(&menu, &lp_launch);
         /* 新比赛从空数独缓存开始；Pi 会在 STATUS 进入自主 RUN 时同步 reset。 */
         CarVision_ClearTiles(&vision);
-        Track_StartWithRpm(&track, (float)Menu_GetRaceRpm(&menu));
-        Track_SetCurveParams(&track, &menu.curve);   /* 发车时把菜单转向限幅拷进巡线状态 */
-        Track_SetNavParams(&track, &menu.nav);       /* 发车时把菜单角速度Kd与航向/横向参数拷进巡线状态 */
-        display_session = o.session;
-        race_session = o.session;
+        Track_StartWithRpm(&track, (float)lp_launch.lap1_rpm);
+#if BOARD_VISION_ENABLE
+        s_motion_epoch++;
+#endif
+        sync_track_all_slots();
+        apply_active_speed_slot(Track_ActiveSlot(&track));
+        race_was_on = 1U;
+        display_session = sess;
+        race_session = sess;
         result_status = SUDOKU_COLLECTING;
+        finish_tile_mask = 0U;
+        live_reset_pending = 1U;
         menu_start = START_STOP_FIRST;
     }
 
@@ -673,6 +1077,9 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         if (!bench_was_on)
         {
             Track_Start(&track);
+#if BOARD_VISION_ENABLE
+            s_motion_epoch++;
+#endif
             Track_SetCurveParams(&track, &menu.curve);
             Track_SetNavParams(&track, &menu.nav);
             bench_was_on = 1U;
@@ -698,18 +1105,21 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
     if (car.motion == CAR_MOTION_RACE)
     {
         float metres = 6.2831853f * TRACK_RADIUS_M / ENCODER_CPR;
-        /* 命令 9 与菜单可在比赛/暂停期间修改参数；每拍同步进巡线状态。 */
-        Track_SetNavParams(&track, &menu.nav);
-        if (car.yaw_configured)
-        {
-            track.yaw_kp = car.yaw_kp;
-            track.yaw_ki = car.yaw_ki;
-            track.yaw_enable = car.yaw_enable;
-        }
+        float gyro_rate_snap = Gyro_RateRad();
+        uint8_t gyro_fresh_snap = Gyro_Fresh();
+#if BOARD_VISION_ENABLE
+        s_pit_motion.now_ms = now;
+        s_pit_motion.gyro_rate = gyro_rate_snap;
+        s_pit_motion.gyro_fresh = gyro_fresh_snap;
+        s_pit_motion.valid = 1U;
+#endif
+        /* 每拍同步四态独立参数并在切圈/进出环岛时无扰切换速度环 PID。 */
+        sync_track_all_slots();
         TrackDrive cmd = Track_Step(&track,
                                     (fresh && !Uart_VisionFault()) ? &o : NULL,
                                     l * metres, r * metres, dt_us * 0.000001f,
-                                    Gyro_RateRad(), Gyro_Fresh(), still, now);
+                                    gyro_rate_snap, gyro_fresh_snap, still, now);
+        apply_active_speed_slot(Track_ActiveSlot(&track));
 
         if (track.phase == TRACK_SEGMENT_FAULT)
         {
@@ -721,11 +1131,22 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
             finish_pending = 1;
             finish_ready = finish_timing = 0;
             finish_started_ms = now;
-            result_status = SUDOKU_WAITING;
+            if (result_status != SUDOKU_SOLVED)
+            {
+                result_status = SUDOKU_WAITING;
+            }
             Menu_ShowResult(&menu);
             Car_LocalStop(&car);
+            if (menu.speed_pid_init)
+            {
+                Car_ApplySpeedPidLive(&car,
+                                      menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][0],
+                                      menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][1],
+                                      menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][2]);
+            }
+            race_was_on = 0U;
         }
-        else if (!track.yaw_enable)
+        else if (!Track_ActiveYawEnable(&track))
         {
             /* 旁路陀螺角速度环（仅跑速度环）时切回左右轮独立速度环 PID 闭环差速，
              * 避免 Car_RaceDirect 的纯开环前馈 PWM 被电机死区和万向轮摩擦吞掉。 */
@@ -735,6 +1156,18 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         {
             Car_RaceDirect(&car, cmd.target_rpm, cmd.turn_pwm, cmd.rpm);
         }
+    }
+    else if (race_was_on)
+    {
+        /* 急停/手动中断比赛后把底盘速度环恢复到槽 0（一圈常态），避免停车后菜单与蓝牙读到二圈/环岛临时增益。 */
+        if (menu.speed_pid_init)
+        {
+            Car_ApplySpeedPidLive(&car,
+                                  menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][0],
+                                  menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][1],
+                                  menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][2]);
+        }
+        race_was_on = 0U;
     }
 }
 
@@ -768,10 +1201,7 @@ static void poll_params(void)
         __set_PRIMASK(mask);
         return;
     }
-    CarParams_Capture(&car, &current);
-    current.curve = menu.curve;   /* 曲率与导航参数不在 Car_Core 里，从菜单取当前值 */
-    current.curve_enable = menu.curve_enable;
-    current.nav = menu.nav;
+    Menu_FillParams(&menu, &car, &current);
     Motor_Apply(0, 0);
     Motor_Apply(1, 0);
     __set_PRIMASK(mask);
@@ -1317,6 +1747,16 @@ void Car_PIT_Handler(void)
     VisionHandshake hs;             /* 本拍视觉握手快照 */
 
     dt_us = Clock_PeriodUs();
+#if BOARD_VISION_ENABLE
+    if (dt_us > pit_dt_us_max)
+    {
+        pit_dt_us_max = dt_us;
+    }
+    s_pit_motion.now_ms = HAL_GetTick();
+    s_pit_motion.gyro_rate = Gyro_RateRad();
+    s_pit_motion.gyro_fresh = Gyro_Fresh();
+    s_pit_motion.valid = 1U;
+#endif
 
     l = Encoder_Delta(0);
     r = Encoder_Delta(1);
@@ -1426,6 +1866,8 @@ void Car_PIT_Handler(void)
     {
         display_session = vision.session;
         result_status = SUDOKU_COLLECTING;
+        finish_tile_mask = 0U;
+        live_reset_pending = 1U;
     }
 
     /* 用实测周期更新控制器，并把双轮输出应用到电机。 */
@@ -1494,10 +1936,22 @@ void Car_PIT_Handler(void)
     }
 
 #if BOARD_VISION_ENABLE
-    /* F407 -> Pi 状态帧：放在视觉解析之后，保证本拍统计已更新。 */
-    vision_status_tick(HAL_GetTick());
+    /* F407 -> Pi 状态帧：与本拍 Track_Step 使用同一采样时刻与传感器快照。 */
+    vision_status_tick(s_pit_motion.valid ? s_pit_motion.now_ms : HAL_GetTick());
 #endif
 }
+
+#if BOARD_VISION_ENABLE
+uint32_t Car_GetStatusBusyDrops(void)
+{
+    return status_busy_drops;
+}
+
+uint32_t Car_GetPitMaxPeriodUs(void)
+{
+    return pit_dt_us_max;
+}
+#endif
 
 /*
  * 函数名称：Car_HoldMotorsOff
@@ -1592,9 +2046,7 @@ void Car_Main(void)
     /* v1/v2/v3 记录加载时 saved_params.curve/nav 与开关已被解码器填成默认值。 */
     if (params_saved)
     {
-        menu.curve = saved_params.curve;
-        menu.curve_enable = saved_params.curve_enable;
-        menu.nav = saved_params.nav;
+        Menu_LoadParams(&menu, &saved_params);
     }
     menu.params_status = params_saved ? PARAMS_LOADED :
                          (loaded == 0 ? PARAMS_DEFAULTS : PARAMS_ERROR);
@@ -1645,6 +2097,7 @@ void Car_Main(void)
     for (;;)
     {
         poll_params();
+        poll_launch_calib();
         poll_bt_text();
         Vofa_Poll();
         Gyro_Poll(chassis_still);

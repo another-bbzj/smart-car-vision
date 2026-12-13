@@ -60,8 +60,8 @@ static volatile uint8_t s_vis_fault;
 static volatile uint8_t s_gate;
 
 #if BOARD_VISION_ENABLE
-/* STATUS 发送缓冲与忙标志：中断发送，忙时丢帧，不阻塞控制中断。 */
-static uint8_t s_vis_tx_buffer[VISION_STATUS_FRAME_SIZE];
+/* STATUS 发送缓冲与忙标志：中断发送，忙时丢帧，不阻塞控制中断。容纳 v4 (50 B) 与 v5 (62 B)。 */
+static uint8_t s_vis_tx_buffer[VISION_STATUS_MAX_FRAME_SIZE];
 static volatile uint8_t s_vis_tx_busy;
 #endif
 
@@ -205,8 +205,8 @@ void Uart_ClearVisionFault(void)
 
 /*
  * 函数名称：Uart_SendVisionStatus
- * 函数功能：非阻塞启动一帧 STATUS 发送。
- * 参数说明：data —— 完整帧；len —— 帧长，必须为 36。
+ * 函数功能：非阻塞启动一帧 STATUS 发送（支持 v4 50 B 与 v5 62 B）。
+ * 参数说明：data —— 完整帧；len —— 帧长，必须为 50 或 62。
  * 返回参数：1 已启动；0 忙、参数无效或视觉关闭。
  * 备注信息：HAL_UART_Transmit_IT 只登记发送，不在调用点等待；
  *           完成回调清忙标志，忙时上层直接丢弃本帧。
@@ -214,7 +214,9 @@ void Uart_ClearVisionFault(void)
 uint8_t Uart_SendVisionStatus(const uint8_t *data, uint16_t len)
 {
 #if BOARD_VISION_ENABLE
-    if (data == NULL || len != VISION_STATUS_FRAME_SIZE || s_vis_tx_busy)
+    if (data == NULL ||
+        (len != VISION_STATUS_FRAME_SIZE && len != VISION_STATUS_V5_FRAME_SIZE) ||
+        s_vis_tx_busy)
     {
         return 0U;
     }

@@ -1,13 +1,12 @@
-# 图像端正式跑启动指令（协议 v3 / 第二圈数独）
+# 图像端正式跑启动指令（协议 v4 / 分圈预瞄屏幕实时同步）
 
 > 适用：香橙派 + 640×480 UVC 相机 + F407 UART4（115200）。
-> 本版本已包含：STATUS v3（圈数/数独块掩码/里程）、F407 完全过线计圈、
-> 数独块免 200 ms 时效与周期重发、第二圈数独区距离、斑马线只计圈不减速，
+> 本版本已包含：STATUS v4（50 字节：圈数/数独块掩码/里程 + 第一/二圈普通预瞄、环岛预瞄、数独预瞄与活跃区位图，F407 屏幕修改后 20 ms 内自动同步到香橙派并支持 Flash v5 掉电保存）、**纯斑马线 3 次过线计圈与完赛**（已彻底删除里程判二圈与里程判完赛：识别到斑马线全程不减速，刚识别即锁存车体到斑马线最前端距离，第 1 次过线保持第一圈、第 2 次车尾越过最前端切入第二圈速度与预瞄、第 3 次车尾越过最前端立即完赛停车）、
+> 数独块免 200 ms 时效与周期重发、第二圈数独区独立转速与预瞄，
 > 以及图像端航向/横向误差（TYPE=1 bit0/bit1）与赛道曲率（bit5）。
 > 默认 `publishPose=true`；只想跑纯跟踪时加 `--no-pose`。
 >
-> **F407 与图像端必须同版烧录**：F407 现在发 44 字节 STATUS v3，旧图像端只认
-> v1/v2 会把 STATUS 全部丢掉、永远不握手。回退时两端一起回退。
+> **F407 与图像端必须同版烧录/编译**：F407 现在发 50 字节 STATUS v4，新版图像端兼容 v1/v2/v3/v4，但旧图像端不认 v4 会丢掉 STATUS 导致无法握手。请两端同步更新。
 
 ## 正式跑
 
@@ -20,7 +19,6 @@
   --race \
   --publish-curvature \
   --publish-elements \
-  --cross-fill \
   --obstacle-every 1 \
   --sudoku-every 2 \
   --single-edge-trusted \
@@ -41,9 +39,9 @@
 | `--race` | 开 | 等价于曲率 + 数独 + 路障检测全开 |
 | `--publish-curvature` | 开 | 控制端发车要求曲率有效位，不能关 |
 | `--publish-elements` | 开 | 环岛/十字等元素段继续发曲率（默认开） |
-| `--cross-fill` | 开 | 十字补线（默认开） |
+| `--no-cross-fill` | 不传 | 十字补线默认开启；仅排查时传 `--no-cross-fill` 关闭（无 `--cross-fill` 开关） |
 | `--obstacle-every 1` | 1 | 每帧做三色路障；想省 CPU 可改 2 |
-| `--yellow-bezier-steer` | 按需 | 视觉直接把贝塞尔绕障中线作为选中中线并输出曲率；不写则只显示补线、由 F407 绕障 |
+| `--yellow-bezier-steer` | 不传（实车关闭） | 实车 UART 模式默认由 F407 200Hz 陀螺仪固定角度 + 编码器里程三段式闭环右绕接管；视觉保持直道巡线并只上报 `element=5` + 距离，防止提前扭头破坏入障航向基准或被邻道/十字劫持 |
 | `--sudoku-every 2` | 2 | 每 2 帧做一次数独识别；识别吃力可改 3 |
 | `--single-edge-trusted` | 开 | 单边补线按“实测曲率”发（不带 bit4）；不想让单边参与控制就去掉 |
 | `--status` | 开 | 终端打印握手、帧率、数独块状态；正式跑也建议保留 |
@@ -68,11 +66,12 @@ echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governo
 
 sudo nice -n -10 ./vision \
   --camera 0 --camera-mjpg --camera-fps 60 \
+  --camera-exposure 100 --camera-gain 6 \
   --vision-uart /dev/ttyS5 \
   --publish-curvature \
   --single-edge-trusted --single-edge-arc-extend \
   --vehicle-point 285 510 --lookahead 108 \
-  --obstacle-every 2 --yellow-bezier-steer \
+  --obstacle-every 2 \
   --sudoku --sudoku-every 2 --status
 ```
 
@@ -113,9 +112,9 @@ sleep 0.5
 sudo nice -n -10 ./vision \
   --camera 0 --camera-mjpg --camera-fps 60 \
   --mode hsv --single-edge-trusted \
-  --publish-curvature --obstacle-every 2 --yellow-bezier-steer \
+  --publish-curvature --obstacle-every 2 \
   --sudoku --sudoku-every 4 \
-  --vision-uart /dev/ttyS3 \
+  --vision-uart /dev/ttyS5 \
   --vehicle-point 285 510 --lookahead 130 \
   --opencv-threads 1 --status
 '
@@ -124,29 +123,16 @@ sudo nice -n -10 ./vision \
 确认稳定 60 后，正式跑可以把 `--status` 去掉（它每秒打印一次，开销很小，但比赛不需要）。
 `--opencv-threads 1` 需要重新编译后的二进制；它默认 0（OpenCV 自己决定），不影响旧命令。
 
-### 黄障补线
+### 黄障避障（F407 200Hz 陀螺仪固定角度 + 编码器里程三段式闭环右绕）
 
-`--yellow-bezier-steer` 让图像端**直接把三阶贝塞尔绕障中线作为选中中线**：
+为彻底根除视觉绕障在离开赛道后被左侧相邻环岛/十字劫持以及顶灯反光漏检碾盘的问题，实车正式采用 **F407 硬件惯导+编码器固定角度右绕**（`CODE/Track_Fsm.h` 默认 `TRACK_YELLOW_BYPASS_ENABLE=1U`、`TRACK_BYPASS_SIDE=-1.0f`）：
 
-- 用 `frenetYellowBypass` 把黄障绕障车道投影到当前可见赛道法向，生成
-  `bypassCenter / leftVirtualEdge / rightVirtualEdge`；
-- `selectedCenter`、Pure Pursuit 曲率、TYPE=1 横向/航向误差都跟着这条绕障线走；
-- 黄障滚出画面、双白边短暂出画时，用 SE(2) 虚拟车道继续推进，不会突然回直道；
-- 不加这个开关时，图像端只计算 `yellowBypass` 用于显示，实际转向仍由 F407 的
-  `TRACK_SEGMENT_BYPASS` 接管。
-
-F407 自己的黄障绕障默认已关闭：`CODE/Track_Fsm.h` 里
-`TRACK_YELLOW_BYPASS_ENABLE=0`，黄障预减速和 `TRACK_SEGMENT_BYPASS` 都不再触发，
-车直接跟随 `--yellow-bezier-steer` 输出的绕障中线/曲率。
-
-要恢复 F407 自己绕障，编译时加：
-
-```bash
--DTRACK_YELLOW_BYPASS_ENABLE=1
-```
-
-或把 `Track_Fsm.h` 的默认值改成 1。注意：恢复后 F407 会在 `element=5` 稳定后
-（约 0.8 m）接管，图像端绕障线只覆盖入障前。
+- 视觉端（只需传 `--obstacle` 或 `--obstacle-every 2`，**不要传** `--yellow-bezier-steer`）全程只做高抗反光黄色圆盘识别与逆透视距离标定，保持正常巡线零干扰，连续稳定上报 `element=5` + 距离；
+- F407 在距黄障 `<= 0.72 m` 且车身拉直连续确认 2 帧后，**全程不降速**，直接以纯陀螺当前直道零位依次执行：
+  1. **OUT**：固定右偏航 `-30°` 精准切出至右侧 `-0.25 m`（彻底远离左侧仅 16 cm 的紧邻环岛）；
+  2. **PASS**：陀螺锁 `0°` 平行清尾越障 `+0.18 m`，**完全无视视觉**，绝不会被任何邻道或十字拐跑；
+  3. **RETURN**：固定左偏航 `+25°` 精准回正至原赛道中线 `0.0 m` 与 `0°` 航向（到中线自动归零，绝不左冲）后再交回视觉巡线。
+- 即使老启动脚本里残留了 `--yellow-bezier-steer`，实车 `--vision-uart` 模式也会自动忽略它以防入障前提前扭头；仅当你手动用 `-DTRACK_YELLOW_BYPASS_ENABLE=0` 编译 F407 且确实要用纯视觉绕障时，才传 `--force-yellow-bezier-steer`。
 
 `v4l2-ctl` 的 `auto_exposure=1 + exposure_time_absolute=100` 是**手动 10 ms**。
 程序现在**没传 `--camera-exposure` 时不再改驱动曝光**，所以这个手动设置会保留。
@@ -167,18 +153,19 @@ v4l2-ctl -d /dev/video0 -c auto_exposure=1 -c exposure_dynamic_framerate=0 \
 echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor > /dev/null
 sudo nice -n -10 ./vision \
   --camera 0 --camera-mjpg --camera-fps 60 \
+  --camera-exposure 100 --camera-gain 6 \
   --mode hsv --single-edge-trusted --single-edge-arc-extend \
-  --publish-curvature --obstacle --yellow-bezier-steer \
+  --publish-curvature --obstacle \
   --sudoku --sudoku-every 2 \
-  --vision-uart /dev/ttyS3 \
-  --vehicle-point 285 510 --lookahead 130 \
+  --vision-uart /dev/ttyS5 \
+  --vehicle-point 285 510 --lookahead 130 --ring-lookahead 95 \
   --status --tcp
 '
 ```
 
 - `bash -c` 是**一条命令**，不是 `.sh` 文件。
-- `v4l2-ctl ... auto_exposure=1 ...` 锁定手动 10 ms + gain 6；
-  程序没传 `--camera-exposure`，不会覆盖。启动行应显示 `auto_exp=1, exp=100, gain=6`。
+- `v4l2-ctl ... auto_exposure=1 ...` 叠加 `--camera-exposure 100 --camera-gain 6` 双保险锁定手动 10 ms + gain 6 + `exposure_dynamic_framerate=0`；
+  程序在首次打开相机时还会自动快照 V4L2 寄存器，若行车途中 USB 瞬断（`errno=19 No such device`）重连，会自动通过 `VIDIOC_S_CTRL` 恢复手动曝光/增益并强制关闭动态降帧（日志打印 `dyn_fps=0, v4l2_restored=1`），不会再被相机重置成 `auto_exp=3` 跌到 8 fps。启动行应显示 `auto_exp=1, exp=100, gain=6, dyn_fps=0`。
 - `echo performance | sudo tee .../scaling_governor` 把所有 CPU 调到 performance，
   避免 A53 降频。
 - `sudo pkill -9 -x vision` 终止其他所有 vision 实例；`sleep 0.5` 后再启动。
@@ -202,15 +189,14 @@ sudo nice -n -10 ./vision \
 `./vision` 命令；退出后手动跑一次 `v4l2-ctl -d /dev/video0 -c auto_exposure=3`
 作为回调。
 
-### 数独限速的触发条件
+### 数独限速与实时上屏
 
 当前行为（`--sudoku` 开启时）：
 
-- 图像端 `lap >= 2` 且 Tag 可见 → 发 `element=8 + 距离`；
-- F407 在 Tag 距离 ≤ `TRACK_SUDOKU_TRIGGER_DIST_M`（2.2 m）时进入数独区，
-  限速 `TRACK_SUDOKU_SPEED_MPS`（0.35 m/s）；
-- **Tag 还在视野里就不断刷新保持窗口**；Tag 消失后再保持
-  `TRACK_SUDOKU_HOLD_DIST_M`（1 m）或 `HOLD_MS`（6 s），保证整个板子通过期间都在低速；
+- 图像端 `lap >= 2` 且任意数独 Tag（0..7）可见（且 4/4 子块尚未全部获 F407 ACK）→ 立即发 `element=8`（优先附带前向距离，远端越出地面映射表时仍发 `element=8`）；
+- F407 在第二圈收到 `element=8`（无距离字段或距离 ≤ `TRACK_SUDOKU_TRIGGER_DIST_M = 2.2 m`）立即进入数独区，限速 **`TRACK_SUDOKU_SPEED_RPM = 100 rpm`**（`0.34 m/s`）；
+- **Tag 还在视野里就不断刷新保持窗口**；4/4 子块 ACK 后图像端停止发射 `element=8`，Tag 消失后再保持 `TRACK_SUDOKU_HOLD_DIST_M`（1 m）或 `HOLD_MS`（6 s）平滑退出；
+- **数独实时上屏**：图像端（TCP `maze`/`dashboard` 与本地 `--show` `"Dashboard"` 窗口）收到单帧定位即青色预览、确认即白色上盘、4/4 自动绿字求解；F407 LCD 收到任意 `TYPE=2` 子块即刻自动切到数独页实时渲染 6×6 棋盘，收齐 4/4 后主循环立即求解并绿字显示完整 6×6 答案（无需等到终点停车）；
 - 与 GAP/BYPASS/RED 冲突时，赛段限速优先（取更低速度）。
 
 如果想**第一圈也限速**：把 `CODE/Track_Fsm.h` 的 `TRACK_SUDOKU_LAP_MIN` 改成 1，
@@ -285,7 +271,7 @@ fps=30 capture_ms=... processing_ms=... sudoku_ms=...
 | `TRACK_START_LINE_OFFSET_M` | 0.0 | 起步点到起跑斑马线的距离 d0，米；终点里程兜底用 |
 | `TRACK_ZEBRA_REAR_M` | 0.20 | 参考点到车尾最外沿，米；卷尺量 |
 | `TRACK_ZEBRA_CROSS_MARGIN_M` | 0.05 | 完全过线余量，米 |
-| `TRACK_ZEBRA_LAP2_RATIO` | 0.90 | 第二/第三次过线的最小圈长比例 |
+| `TRACK_ZEBRA_LAP2_RATIO` | 0.75 | 第二/第三次过线的最小圈长比例（约 41.3 m） |
 | `TRACK_ZEBRA_SLOW_ENABLE` | 0 | 默认 0：斑马线只计圈，不减速 |
 | `TRACK_SUDOKU_TRIGGER_DIST_M` | 2.20 | Tag 距离小于该值进入数独区，米 |
 | `TRACK_SUDOKU_SPEED_MPS` | 0.35 | 数独区限速，m/s |
@@ -304,3 +290,14 @@ fps=30 capture_ms=... processing_ms=... sudoku_ms=...
 # 远程看图（占带宽/CPU，正式跑别开）
 ./vision --camera 0 --camera-mjpg --vision-uart /dev/ttyS5 --race --tcp --status
 ```
+
+Orange Pi Zero 3 的 26 针排针使用 UART5（物理 8 脚 TX、10 脚 RX）。使用官方 Linux 6.1 镜像时，运行前先用 `stty -F /dev/ttyS5 -a` 确认串口可用。如果出现 `Input/output error`，在 `sudo orangepi-config` 的 System → Hardware 中启用 `ph-uart5`，保存并重启。[Orange Pi Zero 3 用户手册](https://uelectronics.com/wp-content/uploads/2026/01/OrangePi_Zero3_H618_user-manual_v1.3.pdf#page=142)
+
+### TCP 图传窗口名称对照（端口 9000）
+
+| 窗口名称 | 分辨率 | 显示内容 |
+|---|---|---|
+| `maze` / `dashboard` / `hud` / `sim` | `1000×528` | **默认仿真级复合仪表盘**：顶部全宽遥测栏 + 左 640×480 真彩色原视角（含补线/路障/斑马线/AprilTag）+ 右上鸟瞰 IPM 与虚拟车道 + 右下 6×6 实时数独盘面与控制条形仪 |
+| `pov` | `640×480` | 纯真彩色原视角叠加画面（更低带宽） |
+| `bird` | `640×640` | 单独鸟瞰 IPM 画面 |
+| `Camera` / `mask` / `blue` / `obstacles` | `640×480` | 原始彩色图 / 白路掩膜 / 蓝底掩膜 / 路障检测图 |

@@ -7,21 +7,133 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include "track_config.hpp"
+#include "bird_view.hpp"
+#include "vision_link.hpp"
 #include "img_handle.hpp"
 #include "gap_state.hpp"
 #include "obstacle_task.hpp"
 #include "vision_serial.hpp"
+#include "ring_motion.hpp"
 #include "sudoku_reader.hpp"
 #include "frame_freshness.hpp"
 #include <cstdlib>
 #include <optional>
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <mutex>
 #include <thread>
+#ifdef __linux__
+#include <fcntl.h>
+#include <linux/videodev2.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
+
+#ifdef __linux__
+namespace {
+
+struct V4l2ControlSnapshot {
+    bool captured = false;
+    bool hasAutoExposure = false;
+    int autoExposure = 0;
+    bool hasDynamicFramerate = false;
+    int dynamicFramerate = 0;
+    bool hasExposureAbs = false;
+    int exposureAbs = 0;
+    bool hasGain = false;
+    int gain = 0;
+};
+
+bool v4l2GetCtrl(int fd, std::uint32_t id, int& value) {
+    v4l2_control ctrl{};
+    ctrl.id = id;
+    if (::ioctl(fd, VIDIOC_G_CTRL, &ctrl) != 0) return false;
+    value = ctrl.value;
+    return true;
+}
+
+bool v4l2SetCtrl(int fd, std::uint32_t id, int value) {
+    v4l2_control ctrl{};
+    ctrl.id = id;
+    ctrl.value = value;
+    if (::ioctl(fd, VIDIOC_S_CTRL, &ctrl) == 0) return true;
+    if (errno == EAGAIN || errno == EBUSY || errno == EIO) {
+        // 部分 UVC 摄像头刚重新枚举或刚切手动曝光时需要短暂稳定窗口。
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return ::ioctl(fd, VIDIOC_S_CTRL, &ctrl) == 0;
+    }
+    return false;
+}
+
+V4l2ControlSnapshot readV4l2Controls(int cameraIndex) {
+    V4l2ControlSnapshot snap;
+    const std::string dev = "/dev/video" + std::to_string(cameraIndex);
+    const int fd = ::open(dev.c_str(), O_RDWR | O_NONBLOCK);
+    if (fd < 0) return snap;
+#ifdef V4L2_CID_EXPOSURE_AUTO
+    snap.hasAutoExposure = v4l2GetCtrl(fd, V4L2_CID_EXPOSURE_AUTO, snap.autoExposure);
+#endif
+#ifdef V4L2_CID_EXPOSURE_AUTO_PRIORITY
+    snap.hasDynamicFramerate = v4l2GetCtrl(fd, V4L2_CID_EXPOSURE_AUTO_PRIORITY, snap.dynamicFramerate);
+#endif
+#ifdef V4L2_CID_EXPOSURE_ABSOLUTE
+    snap.hasExposureAbs = v4l2GetCtrl(fd, V4L2_CID_EXPOSURE_ABSOLUTE, snap.exposureAbs);
+#endif
+#ifdef V4L2_CID_GAIN
+    snap.hasGain = v4l2GetCtrl(fd, V4L2_CID_GAIN, snap.gain);
+#endif
+    ::close(fd);
+    snap.captured = snap.hasAutoExposure || snap.hasDynamicFramerate ||
+                    snap.hasExposureAbs || snap.hasGain;
+    return snap;
+}
+
+void applyV4l2Controls(int cameraIndex, const V4l2ControlSnapshot& snap) {
+    if (!snap.captured) return;
+    const std::string dev = "/dev/video" + std::to_string(cameraIndex);
+    const int fd = ::open(dev.c_str(), O_RDWR | O_NONBLOCK);
+    if (fd < 0) return;
+    // 先在当前模式（USB 重枚举后默认为自动曝光）尝试关掉动态降帧，再切手动曝光并写快门与增益；
+    // 若切回自动曝光则再补写一次 exposure_dynamic_framerate，防止 60fps 被 UVC 拖成 8fps。
+#ifdef V4L2_CID_EXPOSURE_AUTO_PRIORITY
+    if (snap.hasDynamicFramerate) {
+        v4l2SetCtrl(fd, V4L2_CID_EXPOSURE_AUTO_PRIORITY, snap.dynamicFramerate);
+    }
+#endif
+#ifdef V4L2_CID_EXPOSURE_AUTO
+    if (snap.hasAutoExposure) {
+        v4l2SetCtrl(fd, V4L2_CID_EXPOSURE_AUTO, snap.autoExposure);
+    }
+#endif
+#ifdef V4L2_CID_EXPOSURE_ABSOLUTE
+    const bool manualMode = !snap.hasAutoExposure ||
+        snap.autoExposure == static_cast<int>(V4L2_EXPOSURE_MANUAL);
+    if (snap.hasExposureAbs && manualMode) {
+        v4l2SetCtrl(fd, V4L2_CID_EXPOSURE_ABSOLUTE, snap.exposureAbs);
+    }
+#endif
+#ifdef V4L2_CID_GAIN
+    if (snap.hasGain) {
+        v4l2SetCtrl(fd, V4L2_CID_GAIN, snap.gain);
+    }
+#endif
+#ifdef V4L2_CID_EXPOSURE_AUTO_PRIORITY
+    if (snap.hasDynamicFramerate && snap.hasAutoExposure &&
+        snap.autoExposure != static_cast<int>(V4L2_EXPOSURE_MANUAL)) {
+        v4l2SetCtrl(fd, V4L2_CID_EXPOSURE_AUTO_PRIORITY, snap.dynamicFramerate);
+    }
+#endif
+    ::close(fd);
+}
+
+} // namespace
+#endif
 
 // 命令行参数：选择图像/视频/摄像头输入、前端模式、日志目录和显示方式。
 struct Arguments {
@@ -29,12 +141,20 @@ struct Arguments {
     TrackMode mode = TrackMode::Hsv;
     cv::Point2f vehiclePoint{config::kVehicleX, config::kVehicleY};
     float lookaheadPx = config::kLookahead; // --lookahead 覆盖；单位鸟瞰像素。
+    float ringLookaheadPx = 95.f; // --ring-lookahead 覆盖；环岛进/跑/出专用近预瞄，防弦割内切。
+    float ringEntryLeadMs = 65.f; // --ring-entry-lead-ms 覆盖；入环提前量（ms）。
+    float ringBezierHandleRatio = 0.34f; // --ring-bezier-handle 覆盖；环岛双边贝塞尔控制柄比例。
+    float ringExitHandoffM = 0.20f; // --ring-exit-handoff-m 覆盖；出环交接距离（m）。
+    float cameraDelayMs = 0.f; // --camera-delay-ms：相机曝光到到达延迟标定值（ms），用于曝光时刻与到达时刻分离记录。
     int obstacleEvery = 1; // --obstacle-every：路障检测帧间隔，>1 时按跳帧省算力。
     bool enableObstacle = false; // 路障检测默认关闭；--obstacle 打开。
-    bool yellowBezierSteer = false; // --yellow-bezier-steer：视觉直接用三阶贝塞尔绕障中线输出曲率。
+    bool yellowBezierSteer = false; // --yellow-bezier-steer：视觉直接用三阶贝塞尔绕障中线输出曲率（离线/回放用）。
+    bool forceYellowBezierSteer = false; // --force-yellow-bezier-steer：实车 UART 模式强制视觉绕障（仅当 F407 关闭绕障时使用）。
     bool tcp = false, show = false, sendHello = false, status = false;
     bool publishCurvature = false; // 显式开启曲率观测，默认关闭。
     bool publishPose = true; // 开启曲率上报时，默认同时发道路横偏 (bit0)、航向 (bit1) 与赛道曲率 (bit5, TYPE=1 v2)。
+    bool enableMpc = true; // Step 2 默认开启 10 步盲区记忆约束 LTV-MPC（--no-mpc 可切回 Step 1 Frenet LQR）。
+    float mpcInnerCorridorM = 0.06f; // --mpc-inner-corridor M：环岛内侧安全走廊硬上限（米）。
     bool singleEdgePreview = false; // 显式允许普通赛道单边内推，仅作本地预瞄。
     // 单边推算曲率按“实测”发布（不带 bit4）。控制端将不再对它做 200 ms 衰减兜底，
     // 属于安全语义变更，默认关闭，需与 F407 侧一起确认后再开。
@@ -72,10 +192,16 @@ void usage() {
         "  --config FILE         HSV thresholds (otherwise built-in defaults)\n"
         "  --vehicle-point X Y   vehicle reference in bird-view pixels (default 320 513)\n"
         "  --lookahead PX        preview distance in bird-view pixels (default 120)\n"
+        "  --ring-lookahead PX   independent preview distance inside roundabouts (default 95)\n"
+        "  --ring-entry-lead-ms MS  roundabout entry lead compensation in ms (default 65)\n"
+        "  --ring-bezier-handle R   roundabout dual-edge cubic Bezier handle ratio (default 0.34)\n"
+        "  --ring-exit-handoff-m M  roundabout exit virtual-edge handoff distance in m (default 0.20)\n"
+        "  --camera-delay-ms MS  calibrated camera exposure-to-arrival delay in ms (default 0)\n"
         "  --obstacle-every N    run colour obstacle detection every Nth frame (default off)\n"
         "  --obstacle           enable colour obstacle detection (default OFF)\n"
         "  --no-obstacle        keep colour obstacle detection off\n"
-        "  --yellow-bezier-steer  steer Pure Pursuit along cubic-Bezier yellow bypass path (default OFF: F407 handles bypass)\n"
+        "  --yellow-bezier-steer        offline/replay cubic-Bezier yellow bypass (ignored in live --vision-uart where F407 IMU+odom bypass owns avoidance)\n"
+        "  --force-yellow-bezier-steer  force visual yellow bypass even with --vision-uart (only if F407 built with -DTRACK_YELLOW_BYPASS_ENABLE=0)\n"
         "  --output NEW_DIR      CSV and diagnostic PNGs; directory must not exist\n"
         "  --save-every N        save every Nth frame, default 1 (CSV keeps all)\n"
         "  --max-frames N        stop after N frames, 0 means unlimited\n"
@@ -97,6 +223,8 @@ void usage() {
         "  --publish-elements   publish curvature during ring/cross elements (default ON)\n"
         "  --no-publish-elements  block curvature in ring/cross elements (bench only)\n"
         "  --no-pose            disable TYPE=1 v2 road pose (bit0/bit1) and track curvature (bit5)\n"
+        "  --mpc / --no-mpc     enable (default on Step 2) or disable 10-step constrained LTV-MPC\n"
+        "  --mpc-inner-corridor M  roundabout inner-side hard corridor bound in meters (default 0.06)\n"
         "No actuator commands are transmitted. Inputs must be 640x480.\n";
 }
 
@@ -150,14 +278,45 @@ Arguments parse(int argc, char** argv) {
         }
         else if (key == "--lookahead") {
             const float px = vehicleCoordinate(value());
-            if (!(px > 10.f && px < 460.f))
-                throw std::invalid_argument("--lookahead must be within (10, 460) bird-view pixels");
+            if (!(px > 0.f && px <= 1000.f))
+                throw std::invalid_argument("--lookahead must be within (0, 1000] bird-view pixels");
             a.lookaheadPx = px;
+        }
+        else if (key == "--ring-lookahead") {
+            const float px = vehicleCoordinate(value());
+            if (!(px > 0.f && px <= 1000.f))
+                throw std::invalid_argument("--ring-lookahead must be within (0, 1000] bird-view pixels");
+            a.ringLookaheadPx = px;
+        }
+        else if (key == "--ring-entry-lead-ms") {
+            const float v = vehicleCoordinate(value());
+            if (!(v >= 0.f && v <= 200.f))
+                throw std::invalid_argument("--ring-entry-lead-ms must be within [0, 200]");
+            a.ringEntryLeadMs = v;
+        }
+        else if (key == "--ring-bezier-handle") {
+            const float v = vehicleCoordinate(value());
+            if (!(v >= 0.10f && v <= 0.60f))
+                throw std::invalid_argument("--ring-bezier-handle must be within [0.10, 0.60]");
+            a.ringBezierHandleRatio = v;
+        }
+        else if (key == "--ring-exit-handoff-m") {
+            const float v = vehicleCoordinate(value());
+            if (!(v >= 0.05f && v <= 0.60f))
+                throw std::invalid_argument("--ring-exit-handoff-m must be within [0.05, 0.60]");
+            a.ringExitHandoffM = v;
+        }
+        else if (key == "--camera-delay-ms") {
+            const float v = vehicleCoordinate(value());
+            if (!(v >= 0.f && v <= 200.f))
+                throw std::invalid_argument("--camera-delay-ms must be within [0, 200]");
+            a.cameraDelayMs = v;
         }
         else if (key == "--obstacle-every") { a.enableObstacle = true; a.obstacleEvery = integer(value(), "--obstacle-every", 1); }
         else if (key == "--obstacle") a.enableObstacle = true;
         else if (key == "--no-obstacle") a.enableObstacle = false;
         else if (key == "--yellow-bezier-steer") { a.enableObstacle = true; a.yellowBezierSteer = true; }
+        else if (key == "--force-yellow-bezier-steer") { a.enableObstacle = true; a.yellowBezierSteer = true; a.forceYellowBezierSteer = true; }
         else if (key == "--output") a.output = value();
         else if (key == "--max-frames") a.maxFrames = integer(value(), "--max-frames", 0);
         else if (key == "--save-every") a.saveEvery = integer(value(), "--save-every", 1);
@@ -187,6 +346,14 @@ Arguments parse(int argc, char** argv) {
         else if (key == "--publish-elements") { a.publishElements = true; a.publishCurvature = true; }
         else if (key == "--no-publish-elements") a.publishElements = false;
         else if (key == "--no-pose") a.publishPose = false;
+        else if (key == "--mpc") a.enableMpc = true;
+        else if (key == "--no-mpc") a.enableMpc = false;
+        else if (key == "--mpc-inner-corridor") {
+            const float m = vehicleCoordinate(value());
+            if (!(m >= 0.02f && m <= 0.20f))
+                throw std::invalid_argument("--mpc-inner-corridor must be within [0.02, 0.20] meters");
+            a.mpcInnerCorridorM = m;
+        }
         else throw std::invalid_argument("Unknown argument: " + key);
     }
     if (a.source.empty()) throw std::invalid_argument("An input source is required; use --help");
@@ -227,9 +394,23 @@ void printVisionStatus(int frame, const FrameResult& result, const ProcessOption
               << " stable=" << (obstacles.hasPrimary && obstacles.primary.stable)
               << " task=" << (options.obstacleTaskInputProvided ? obstacle_task::phaseName(result.obstacleEvent.phase) : "NOT_CONNECTED")
               << " pp_valid=" << result.pursuit.valid
+              << " mpc=" << result.mpcActive
+              << (result.mpcCorridorClamped ? "(CLAMP)" : "")
               << " zebra=" << result.zebra.lapCount << (result.zebra.earlyDecel ? "(DECEL)" : "")
               << " rec_v=" << result.recommendedSpeedMps
               << " wire_mask=" << wire.validMask;
+    if (result.ring != bird::RingState::None || result.ringBefore != bird::RingState::None ||
+        !result.ringRejectReason.empty()) {
+        std::cout << " ring_prev=" << bird::ringStateName(result.ringBefore)
+                  << " ring_yaw_deg=" << result.ringAccumYawDeg
+                  << " ring_yaw_src=" << result.ringYawSource
+                  << " ring_memory_ms=" << result.memoryAgeMs
+                  << " ring_memory_m=" << result.memoryTravelM
+                  << " ring_reject=" << (result.ringRejectReason.empty() ? "-" : result.ringRejectReason);
+    }
+    if (result.rememberedEntrySide)
+        std::cout << " entry_side=" << (result.rememberedEntrySide < 0 ? "L" : "R")
+                  << " entry_remaining_m=" << result.rememberedEntryM;
     if (wire.validMask & vision_link::CurvatureValid)
         std::cout << " wire_curvature_milli=" << wire.curvatureMilli;
     if (wire.validMask & vision_link::LateralValid)
@@ -256,16 +437,27 @@ int main(int argc, char** argv) {
         options.mode = args.mode;
         options.vehiclePoint = args.vehiclePoint;
         options.lookaheadPx = args.lookaheadPx;
+        options.ringLookaheadPx = args.ringLookaheadPx;
+        options.ringEntryLeadMs = args.ringEntryLeadMs;
+        options.ringBezierHandleRatio = args.ringBezierHandleRatio;
+        options.ringExitHandoffM = args.ringExitHandoffM;
         options.obstacleEvery = args.obstacleEvery;
         options.enableObstacle = args.enableObstacle;
-        options.yellowBezierSteer = args.yellowBezierSteer;
+        const bool liveUartBypassOwnedByF407 = !args.visionUart.empty() && !args.forceYellowBezierSteer;
+        options.yellowBezierSteer = args.yellowBezierSteer && !liveUartBypassOwnedByF407;
+        if (args.yellowBezierSteer && liveUartBypassOwnedByF407) {
+            std::cerr << "[yellow] Live --vision-uart mode uses F407 200Hz IMU+encoder fixed-angle RIGHT bypass; "
+                         "ignoring --yellow-bezier-steer to keep clean entry_yaw "
+                         "(pass --force-yellow-bezier-steer only if F407 bypass is disabled).\n";
+        }
         if (args.status)
             std::cerr << "[vision] obstacle_detection=" << (args.enableObstacle ? "on" : "off")
                       << " every=" << args.obstacleEvery
-                      << " yellow_bezier_steer=" << (args.yellowBezierSteer ? "on" : "off") << '\n';
+                      << " yellow_bezier_steer=" << (options.yellowBezierSteer ? "on" : "off") << '\n';
         if (args.status)
             std::cout << "[vision] vehicle_point_px=" << args.vehiclePoint.x << ',' << args.vehiclePoint.y
-                      << " lookahead_px=" << args.lookaheadPx << '\n';
+                      << " lookahead_px=" << args.lookaheadPx
+                      << " ring_lookahead_px=" << args.ringLookaheadPx << '\n';
         // 没有窗口订阅、--show 或输出图目录时跳过诊断绘图，保留数值处理结果。
         options.renderDiagnostics = args.show || !args.output.empty();
         options.curvature.enabled = args.publishCurvature;
@@ -276,6 +468,11 @@ int main(int argc, char** argv) {
         options.curvature.publishSingleEdge = args.singleEdgeSend;
         options.curvature.publishElements = args.publishElements;
         options.curvature.publishPose = args.publishPose;
+        options.enableMpc = args.enableMpc;
+        options.mpcConfig.ringInnerCorridorM = args.mpcInnerCorridorM;
+        if (args.status)
+            std::cout << "[vision] mpc=" << (options.enableMpc ? "on" : "off")
+                      << " inner_corridor_m=" << options.mpcConfig.ringInnerCorridorM << '\n';
         if (args.singleEdgeSend)
             std::cerr << "Single-edge estimates will be published as TYPE=1 bit4 with confidence 450; "
                          "F407 treats them as degraded (0.18 m/s, no restart, no gap recovery).\n";
@@ -294,7 +491,14 @@ int main(int argc, char** argv) {
         // 相机打开/配置抽成可重复调用的函数：启动失败也要保活并退避重试，
         // 否则拔了相机的车会表现为"香橙派不在线"而不是"相机无法确认"。
         const int cameraIndex = args.source == "--camera" ? integer(args.path, "--camera", 0) : -1;
-        const auto openCamera = [&]() -> bool {
+#ifdef __linux__
+        // 首次成功打开相机时自动快照当前 V4L2 曝光/增益/动态降帧参数；
+        // 若运行中发生 USB 瞬断（errno=19 No such device）重连，即使外部通过 v4l2-ctl 配置
+        // 且未传 --camera-exposure，也会在重开时自动恢复手动曝光与 dynamic_framerate=0，
+        // 彻底避免重枚举复位成 auto_exp=3 + 动态降帧后帧率永久锁死在 8 fps。
+        V4l2ControlSnapshot savedV4l2;
+#endif
+        const auto openCamera = [&](bool isReopen) -> bool {
             capture.release();
             if (!capture.open(cameraIndex, cv::CAP_V4L2)) return false;
             // 仅按需请求 MJPG；它不能修复 USB 降速或驱动本身不出帧的问题。
@@ -305,8 +509,8 @@ int main(int argc, char** argv) {
             capture.set(cv::CAP_PROP_FRAME_WIDTH, config::kInputWidth);
             capture.set(cv::CAP_PROP_FRAME_HEIGHT, config::kInputHeight);
             // 帧率与曝光控制：
-            // 未传 --camera-exposure 时不再改驱动曝光，保留 v4l2-ctl 设置（例如手动 10 ms + gain）。
-            // 显式传 --camera-exposure 0 才恢复自动曝光；>0 锁定手动快门（单位 0.1ms）。
+            // 未传 --camera-exposure 时保留首次打开前的 v4l2-ctl 设置，并在热重连时自动恢复快照；
+            // 显式传 --camera-exposure 0 恢复自动曝光，>0 锁定手动快门（单位 0.1ms）。
             if (args.cameraFps > 0) capture.set(cv::CAP_PROP_FPS, args.cameraFps);
             if (args.cameraExposureSpecified) {
                 if (args.cameraExposure > 0) {
@@ -323,6 +527,54 @@ int main(int argc, char** argv) {
             // uvcvideo 必定丢弃下一帧导致 60fps 被硬砍半成 30fps；双缓冲配合独立采集线程
             // 既让驱动永不断流（真 60fps），又通过覆盖最新帧槽把排队延迟压在 1 帧以内。
             const bool bufferAccepted = capture.set(cv::CAP_PROP_BUFFERSIZE, 2);
+            int dynFpsReported = -1;
+            bool restoredAfterReopen = false;
+#ifdef __linux__
+            {
+                V4l2ControlSnapshot toApply;
+                if (isReopen && savedV4l2.captured) {
+                    toApply = savedV4l2;
+                    restoredAfterReopen = true;
+                }
+                if (args.cameraExposureSpecified) {
+                    toApply.hasAutoExposure = true;
+                    toApply.autoExposure = (args.cameraExposure > 0)
+                        ? static_cast<int>(V4L2_EXPOSURE_MANUAL)
+                        : static_cast<int>(V4L2_EXPOSURE_APERTURE_PRIORITY);
+                    if (args.cameraExposure > 0) {
+                        toApply.hasExposureAbs = true;
+                        toApply.exposureAbs = args.cameraExposure;
+                        toApply.hasDynamicFramerate = true;
+                        toApply.dynamicFramerate = 0;
+                    }
+                    toApply.captured = true;
+                }
+                if (args.cameraGain >= 0) {
+                    toApply.hasGain = true;
+                    toApply.gain = args.cameraGain;
+                    toApply.captured = true;
+                }
+                if (args.cameraFps >= 30) {
+                    toApply.hasDynamicFramerate = true;
+                    toApply.dynamicFramerate = 0;
+                    toApply.captured = true;
+                }
+                if (toApply.captured) {
+                    applyV4l2Controls(cameraIndex, toApply);
+                }
+                const auto currentV4l2 = readV4l2Controls(cameraIndex);
+                if (currentV4l2.hasDynamicFramerate) dynFpsReported = currentV4l2.dynamicFramerate;
+                if (!savedV4l2.captured && currentV4l2.captured) {
+                    savedV4l2 = currentV4l2;
+                    if (args.cameraFps >= 30) {
+                        savedV4l2.hasDynamicFramerate = true;
+                        savedV4l2.dynamicFramerate = 0;
+                    }
+                }
+            }
+#else
+            (void)isReopen;
+#endif
             const auto format = static_cast<unsigned>(capture.get(cv::CAP_PROP_FOURCC));
             const char fourcc[] = {static_cast<char>(format & 0xff),
                 static_cast<char>((format >> 8) & 0xff), static_cast<char>((format >> 16) & 0xff),
@@ -334,7 +586,9 @@ int main(int argc, char** argv) {
                       << ", auto_exp=" << capture.get(cv::CAP_PROP_AUTO_EXPOSURE)
                       << ", exp=" << capture.get(cv::CAP_PROP_EXPOSURE)
                       << ", gain=" << capture.get(cv::CAP_PROP_GAIN)
-                      << ", buffer_size_2_accepted=" << bufferAccepted << '\n';
+                      << ", dyn_fps=" << dynFpsReported
+                      << ", buffer_size_2_accepted=" << bufferAccepted
+                      << (restoredAfterReopen ? ", v4l2_restored=1" : "") << '\n';
             return true;
         };
         if (args.source == "--image") {
@@ -342,7 +596,7 @@ int main(int argc, char** argv) {
             if (image.empty()) throw std::runtime_error("Cannot read image: " + args.path);
         } else if (args.source == "--video") {
             if (!capture.open(args.path)) throw std::runtime_error("Cannot open video: " + args.path);
-        } else if (!openCamera()) {
+        } else if (!openCamera(false)) {
             // 相机暂时不可用不退进程：主循环会继续发 CAMERA_STATUS=0 并周期重试。
             std::cerr << "[camera] cannot open camera " << cameraIndex
                       << " at startup; staying alive and retrying. Check v4l2-ctl --list-devices.\n";
@@ -389,12 +643,22 @@ int main(int argc, char** argv) {
         }
         std::array<std::string, 4> lastSudokuSignature; // 终端只在状态变化时打印
         std::string lastTagText;                         // 上次打印的 Tag 编号集合
-        bool sudokuPrinted = false;                      // 完整题面与答案只打印一次
+        bool sudokuPrinted = false;                      // 完整题面与答案（含近距升级变更）打印标记
+        sudoku::Grid6 lastPrintedBoard{};                // 最近一次打印的 6×6 题面，升级覆盖时重新打印
         // TYPE=2 重发、第二圈数独区与异步数独线程安全状态。
         std::array<std::uint32_t, 4> tileNextResendMs{};
         std::array<std::uint8_t, 4> tileResendCount{};
+        std::array<std::uint8_t, 4> tileUpgradeResends{}; // 近距升级覆写后额外补发 2 次，防单帧串口丢包
         std::array<bool, 4> tileLatchedFlag{};
+        std::array<bool, 4> tileLocalizedFlag{};
         std::array<sudoku::Grid3, 4> tileLatchedCopy{};
+        sudoku::Grid6 dashPuzzle{}, dashPreview{}, dashSolution{}, dashSolvedBoard{};
+        bool dashHasSolution = false;
+        std::vector<int> dashTagIds;
+        std::vector<std::vector<cv::Point2f>> dashTagCorners;
+        std::uint64_t dashTagsAtMs = 0;
+        double dashFps = 0.0;
+        double dashSudokuMs = 0.0;
         std::uint32_t lastLinkSession = 0;
         bool lastAutonomous = false;
         sudoku::TagZone lastTagZone{};
@@ -404,11 +668,15 @@ int main(int argc, char** argv) {
         std::atomic<std::uint32_t> sudokuGeneration{0};
         std::ofstream csv;
         std::ofstream sudokuCsv;
+        std::ofstream statusCsv;
         if (!args.output.empty()) {
             if (!fs::create_directory(args.output)) throw std::runtime_error("Output directory already exists");
             csv.open(fs::path(args.output) / "frames.csv");
             if (!csv) throw std::runtime_error("Cannot create frames.csv");
-            csv << "frame,source_ms,processing_ms,mode,seed_found,seed_y,blue_support,left_points,right_points,cross,ring,side,preview_found,pp_valid,lateral_m,curvature,steering_deg,gap_phase,gap_fault,gap_distance_m,gap_heading_hold,gap_hold_last_steering,gap_speed_mps,obstacle_count,obstacle_color,obstacle_x,obstacle_y,obstacle_area_px,obstacle_confidence,obstacle_stable,obstacle_event_id,obstacle_phase,obstacle_action,obstacle_event_color,obstacle_event_x,obstacle_event_y,obstacle_event_confidence,obstacle_command_valid,obstacle_fault,wire_valid_mask,wire_curvature_milli,wire_confidence,wire_element,wire_distance_mm,zebra_near_mm,zebra_far_mm,zebra_confirmed,sudoku_ms,tile_mask\n";
+            csv << "frame,source_ms,arrival_us,exposure_us,processing_ms,mode,seed_found,seed_y,blue_support,left_points,right_points,cross,ring,side,preview_found,pp_valid,lateral_m,curvature,steering_deg,gap_phase,gap_fault,gap_distance_m,gap_heading_hold,gap_hold_last_steering,gap_speed_mps,obstacle_count,obstacle_color,obstacle_x,obstacle_y,obstacle_area_px,obstacle_confidence,obstacle_stable,obstacle_event_id,obstacle_phase,obstacle_action,obstacle_event_color,obstacle_event_x,obstacle_event_y,obstacle_event_confidence,obstacle_command_valid,obstacle_fault,wire_valid_mask,wire_curvature_milli,wire_confidence,wire_element,wire_distance_mm,zebra_near_mm,zebra_far_mm,zebra_confirmed,sudoku_ms,tile_mask,yaw_source,accum_yaw_deg\n";
+            statusCsv.open(fs::path(args.output) / "status.csv");
+            if (!statusCsv) throw std::runtime_error("Cannot create status.csv");
+            statusCsv << "rx_us,seq,has_v5,uptime_ms,yaw_mrad,gyro_mrad_s,motion_flags,motion_epoch,omega_ref_mrad_s,speed_cmd_mmps,odom_mm,speed_mmps\n";
             if (tileReader) {
                 sudokuCsv.open(fs::path(args.output) / "sudoku.csv");
                 if (!sudokuCsv) throw std::runtime_error("Cannot create sudoku.csv");
@@ -416,6 +684,9 @@ int main(int argc, char** argv) {
             }
         }
         resetVisionState();
+        ring_motion::RingMotionBuffer ringMotionBuffer;
+        bool hasPrevExposureUs = false;
+        std::int64_t prevExposureUs = 0;
         auto previousRing = bird::RingState::None;
         int frames = 0, valid = 0;
         using Clock = std::chrono::steady_clock;
@@ -459,7 +730,7 @@ int main(int argc, char** argv) {
                         const auto nowMs = linkMs();
                         if (nowMs >= nextRetryMs) {
                             nextRetryMs = nowMs + 500;
-                            const bool reopened = openCamera();
+                            const bool reopened = openCamera(true);
                             std::cerr << "[camera] frame read failed; reopen "
                                       << (reopened ? "succeeded" : "failed") << '\n';
                         }
@@ -486,6 +757,7 @@ int main(int argc, char** argv) {
             int frameIndex = 0;
             double elapsedMs = 0.0;
             std::vector<int> ids;
+            std::vector<std::vector<cv::Point2f>> corners;
             std::vector<float> sizes;
             std::array<sudoku::TileReader::State, 4> states{};
             std::array<std::string, 4> signatures{};
@@ -547,6 +819,7 @@ int main(int argc, char** argv) {
                         batch.confirmed = tileReader->readAll(jobFrame);
                         batch.elapsedMs = std::chrono::duration<double, std::milli>(Clock::now() - tS0).count();
                         batch.ids = tileReader->lastIds();
+                        batch.corners = tileReader->lastCorners();
                         batch.sizes = tileReader->lastSizes();
                         for (int t = 0; t < 4; ++t) {
                             batch.states[static_cast<std::size_t>(t)] = tileReader->state(t);
@@ -591,12 +864,23 @@ int main(int argc, char** argv) {
             lastSudokuSignature.fill(std::string{});
             lastTagText.clear();
             sudokuPrinted = false;
+            lastPrintedBoard.fill(0);
             lastTagZone = {};
             lastTagZoneMs = 0;
             tileNextResendMs.fill(0U);
             tileResendCount.fill(0U);
+            tileUpgradeResends.fill(0U);
             tileLatchedFlag.fill(false);
+            tileLocalizedFlag.fill(false);
             for (auto& c : tileLatchedCopy) c.fill(0);
+            dashPuzzle.fill(0);
+            dashPreview.fill(0);
+            dashSolution.fill(0);
+            dashSolvedBoard.fill(0);
+            dashHasSolution = false;
+            dashTagIds.clear();
+            dashTagCorners.clear();
+            dashTagsAtMs = 0;
         };
         std::string lastPhaseText;
         double processTotalMs = 0;
@@ -612,6 +896,16 @@ int main(int argc, char** argv) {
                 const auto now = linkMs();
                 try {
                     visionSender->readStatus([&](const vision_link::F407Status& status) {
+                        const std::int64_t rxUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                            Clock::now() - start).count();
+                        ringMotionBuffer.push(status, rxUs);
+                        if (statusCsv.is_open()) {
+                            statusCsv << rxUs << ',' << status.seq << ',' << static_cast<int>(status.hasV5) << ','
+                                      << status.uptimeMs << ',' << status.yawMrad << ',' << status.gyroMradS << ','
+                                      << static_cast<int>(status.motionFlags) << ',' << static_cast<int>(status.motionEpoch) << ','
+                                      << status.omegaRefMradS << ',' << status.speedCmdMmps << ','
+                                      << status.odomMm << ',' << status.speedMmps << '\n';
+                        }
                         if (status.hasSpeed) lastSpeedAtMs = now;
                         handshake->observe(status, now, [](std::uint32_t, std::uint32_t) {
                             // 每次重绑必须换新会话；用随机数避免与上一轮相同。
@@ -712,13 +1006,60 @@ int main(int argc, char** argv) {
                 hasPrevFrameStamp = true;
             }
             options.ringSpeedMps = 0.f;
+            options.ringSpeedKnown = false;
+            options.gyroRateRadSec = 0.f;
+            options.gyroRateValid = false;
+            options.ringMotion = {};
+            const std::int64_t arrivalUs = (args.source == "--camera")
+                ? std::chrono::duration_cast<std::chrono::microseconds>(captureStart - start).count()
+                : static_cast<std::int64_t>(std::llround(sourceMs * 1000.0));
+            const std::int64_t camDelayUs = static_cast<std::int64_t>(std::llround(args.cameraDelayMs * 1000.0));
+            const std::int64_t exposureUs = std::max<std::int64_t>(0, arrivalUs - camDelayUs);
+            options.imageTimestampUs = (args.source == "--camera") ? exposureUs : -1;
+            if (args.source == "--camera" && !ringMotionBuffer.empty()) {
+                if (hasPrevExposureUs) {
+                    options.ringMotion = ringMotionBuffer.delta(prevExposureUs, exposureUs);
+                    if (options.ringMotion.valid) {
+                        options.ringSpeedMps = options.ringMotion.speedMps;
+                        options.ringSpeedKnown = true;
+                        options.gyroRateRadSec = options.ringMotion.gyroRateRadSec;
+                        options.gyroRateValid = options.ringMotion.gyroFresh;
+                    }
+                } else {
+                    // 首帧先锚定，不跨未知起点补算。
+                    (void)ringMotionBuffer.delta(exposureUs, exposureUs);
+                }
+            }
+            if (args.source == "--camera") {
+                prevExposureUs = exposureUs;
+                hasPrevExposureUs = true;
+            }
             options.lap = 0;
+            float activeLookahead = args.lookaheadPx;
+            float activeRingLookahead = args.ringLookaheadPx;
             if (handshake && handshake->status()) {
                 const auto& st = *handshake->status();
-                if (st.hasSpeed && linkMs() - lastSpeedAtMs <= 2 * vision_link::kStatusPeriodMs)
+                if (!options.ringSpeedKnown && st.hasSpeed && linkMs() - lastSpeedAtMs <= 2 * vision_link::kStatusPeriodMs) {
                     options.ringSpeedMps = static_cast<float>(st.speedMmps) * 0.001f;
+                    options.ringSpeedKnown = true;
+                }
                 if (st.hasV3) options.lap = st.lap;
+                if (st.hasV4) {
+                    const bool isLap2 = (st.lap >= 2);
+                    const std::uint16_t basePx = isLap2 ? st.lap2LookaheadPx : st.lap1LookaheadPx;
+                    const std::uint16_t ringPx = isLap2 ? st.lap2RingLookaheadPx : st.lap1RingLookaheadPx;
+                    if (basePx > 0) activeLookahead = static_cast<float>(basePx);
+                    if (ringPx > 0) activeRingLookahead = static_cast<float>(ringPx);
+                    const bool localSudokuVisible = (st.lap >= 2 && st.tileMask != 0x0FU &&
+                        lastTagZone.visible && linkMs() - lastTagZoneMs <= 350);
+                    const bool f407SudokuActive = (st.activeFlags & vision_link::ActiveSudokuZone) != 0;
+                    if ((f407SudokuActive || localSudokuVisible) && st.sudokuLookaheadPx > 0) {
+                        activeLookahead = static_cast<float>(st.sudokuLookaheadPx);
+                    }
+                }
             }
+            options.lookaheadPx = activeLookahead;
+            options.ringLookaheadPx = activeRingLookahead;
             /* 数独门控：
              * - 没有 --vision-uart（离线回放）：允许，便于台架测试；
              * - 接了 UART 但 F407 还没发 STATUS：不跑。Zero 3 上 ArUco+MLP 很吃 CPU，
@@ -729,11 +1070,18 @@ int main(int argc, char** argv) {
                  (!handshake->status()->hasV3 || options.lap >= 2));
             sudokuMsLast = 0.0;
             auto result = img_handle(current, false, options);
-            // 第二圈数独区：把上一批 Tag 底部中心反投影成前向距离，灌进本帧 TYPE=1。
-            // 必须在 sendTrack 之前；只在一帧真正看到 Tag 后延迟到下一帧生效，避免多发一帧覆盖曲率观测。
-            if (options.lap >= 2 && lastTagZone.visible &&
-                linkMs() - lastTagZoneMs <= 200 &&
+            // 第二圈数独区：看到任意数独 Tag（0..7）即向 F407 发 Element::Tag 触发 100 rpm 限速；
+            // 优先附带地面反投影前向距离，远端超出鸟瞰表时仍发 Element::Tag（不置 DistanceValid）以第一时间限速；
+            // 全部 4/4 子块均获 F407 ACK 后停止发射 Tag，使车辆平滑恢复巡航。
+            const std::uint8_t ackedMask =
+                (handshake && handshake->status() && handshake->status()->hasV3)
+                ? handshake->status()->tileMask : 0U;
+            if (options.lap >= 2 && ackedMask != 0x0FU && lastTagZone.visible &&
+                linkMs() - lastTagZoneMs <= 350 &&
                 result.wireObservation.element == vision_link::Element::None) {
+                result.wireObservation.element = vision_link::Element::Tag;
+                result.wireObservation.tagId = static_cast<std::uint8_t>(lastTagZone.id);
+                result.wireObservation.confidence = 800;
                 const int tx = std::clamp(static_cast<int>(std::lround(lastTagZone.bottomCenter.x)),
                                           0, config::kInputWidth - 1);
                 const int ty = std::clamp(static_cast<int>(std::lround(lastTagZone.bottomCenter.y)),
@@ -743,12 +1091,9 @@ int main(int argc, char** argv) {
                 if (std::isfinite(bx) && std::isfinite(by)) {
                     const float fwdMm = (options.vehiclePoint.y - by) * (config::kMetersPerPixel * 1000.f);
                     if (fwdMm >= -40.f && fwdMm <= 2500.f) {
-                        result.wireObservation.element = vision_link::Element::Tag;
-                        result.wireObservation.tagId = static_cast<std::uint8_t>(lastTagZone.id);
                         result.wireObservation.distanceMm = static_cast<std::uint16_t>(
                             std::clamp(std::lround(fwdMm), 0l, 65535l));
                         result.wireObservation.validMask |= vision_link::DistanceValid;
-                        result.wireObservation.confidence = 800;
                     }
                 }
             }
@@ -776,9 +1121,48 @@ int main(int argc, char** argv) {
                 // 主线程只使用批次快照，不直接读 tileReader，避免与异步 worker 竞争。
                 tileLatchedFlag = batch.latched;
                 tileLatchedCopy = batch.latchedCells;
+                dashPreview.fill(0);
+                for (int t = 0; t < 4; ++t) {
+                    const auto slot = static_cast<std::size_t>(t);
+                    const auto& st = batch.states[slot];
+                    tileLocalizedFlag[slot] = st.localized;
+                    const int baseR = t >= 2 ? 3 : 0;
+                    const int baseC = (t % 2 == 1) ? 3 : 0;
+                    if (tileLatchedFlag[slot]) {
+                        for (int r = 0; r < 3; ++r)
+                            for (int c = 0; c < 3; ++c)
+                                dashPuzzle[static_cast<std::size_t>((baseR + r) * 6 + baseC + c)] =
+                                    tileLatchedCopy[slot][static_cast<std::size_t>(r * 3 + c)];
+                    } else if (st.localized) {
+                        for (int r = 0; r < 3; ++r) {
+                            for (int c = 0; c < 3; ++c) {
+                                const auto ci = static_cast<std::size_t>(r * 3 + c);
+                                if (st.recognized[ci] && st.cells[ci] >= 1 && st.cells[ci] <= 6) {
+                                    dashPreview[static_cast<std::size_t>((baseR + r) * 6 + baseC + c)] = st.cells[ci];
+                                }
+                            }
+                        }
+                    }
+                }
+                if (batch.hasConfirmedBoard && (!dashHasSolution || batch.confirmedBoard != dashSolvedBoard)) {
+                    dashPuzzle = batch.confirmedBoard;
+                    dashSolvedBoard = batch.confirmedBoard;
+                    auto solved = batch.confirmedBoard;
+                    if (sudoku::solve(solved)) {
+                        dashSolution = solved;
+                        dashHasSolution = true;
+                    } else {
+                        dashSolution.fill(0);
+                        dashHasSolution = false;
+                    }
+                }
+                dashTagIds = batch.ids;
+                dashTagCorners = batch.corners;
+                dashTagsAtMs = linkMs();
                 lastTagZone = batch.zone;
-                lastTagZoneMs = linkMs();
+                lastTagZoneMs = dashTagsAtMs;
                 sudokuMsLast = batch.elapsedMs;
+                dashSudokuMs = batch.elapsedMs;
                 for (const auto& tile : batch.confirmed) {
                     const auto age = std::chrono::duration<double, std::milli>(Clock::now() - batch.capturedAt).count();
                     // TYPE=2 不受 200 ms 处理年龄限制；离线回放没有发送器时 sent 恒为 false。
@@ -789,7 +1173,8 @@ int main(int argc, char** argv) {
                                                tile.index, tile.cells);
                         const auto slot = static_cast<std::size_t>(tile.index);
                         tileResendCount[slot] = 1U;
-                        tileNextResendMs[slot] = static_cast<std::uint32_t>(linkMs()) + 500U;
+                        tileUpgradeResends[slot] = 2U;
+                        tileNextResendMs[slot] = static_cast<std::uint32_t>(linkMs()) + 250U;
                     }
                     if (args.status) {
                         std::cout << "[sudoku] tile=" << int(tile.index) << " cells=";
@@ -843,8 +1228,9 @@ int main(int argc, char** argv) {
                                   << (s.confirmed ? " confirmed" : "")
                                   << " [" << s.reason << "]" << std::endl;
                     }
-                    if (!sudokuPrinted && batch.hasConfirmedBoard) {
+                    if (batch.hasConfirmedBoard && (!sudokuPrinted || batch.confirmedBoard != lastPrintedBoard)) {
                         sudokuPrinted = true;
+                        lastPrintedBoard = batch.confirmedBoard;
                         std::cout << "[sudoku] puzzle:" << std::endl;
                         for (int r = 0; r < 6; ++r) {
                             std::cout << "  ";
@@ -895,6 +1281,7 @@ int main(int argc, char** argv) {
                 batch.confirmed = tileReader->readAll(current);
                 batch.elapsedMs = std::chrono::duration<double, std::milli>(Clock::now() - sudokuStart).count();
                 batch.ids = tileReader->lastIds();
+                batch.corners = tileReader->lastCorners();
                 batch.sizes = tileReader->lastSizes();
                 for (int t = 0; t < 4; ++t) {
                     batch.states[static_cast<std::size_t>(t)] = tileReader->state(t);
@@ -915,13 +1302,15 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < 4; ++i) {
                     const auto slot = static_cast<std::size_t>(i);
                     if (!tileLatchedFlag[slot]) continue;
-                    if (acked & (1U << i)) { tileNextResendMs[slot] = 0U; continue; }
+                    const bool isAcked = (acked & (1U << i)) != 0U;
+                    if (isAcked && tileUpgradeResends[slot] == 0U) { tileNextResendMs[slot] = 0U; continue; }
                     /* ack 丢失/对端重开后 tile_mask 会掉回 0；next=0 表示“立即补发”。 */
                     if (tileNextResendMs[slot] == 0U) tileNextResendMs[slot] = nowMs;
-                    if (nowMs >= tileNextResendMs[slot] && tileResendCount[slot] < 10U) {
+                    if (nowMs >= tileNextResendMs[slot] && (tileUpgradeResends[slot] > 0U || tileResendCount[slot] < 10U)) {
                         visionSender->sendTile(0U, static_cast<std::uint8_t>(i), tileLatchedCopy[slot]);
-                        ++tileResendCount[slot];
-                        tileNextResendMs[slot] = nowMs + 500U;
+                        if (tileUpgradeResends[slot] > 0U) --tileUpgradeResends[slot];
+                        if (!isAcked) ++tileResendCount[slot];
+                        tileNextResendMs[slot] = nowMs + (tileUpgradeResends[slot] > 0U ? 250U : 500U);
                     }
                 }
             }
@@ -930,10 +1319,65 @@ int main(int argc, char** argv) {
             reportCaptureMs += std::chrono::duration<double, std::milli>(frameReceived - waitStart).count();
             reportProcessingMs += ms;
             remote.imshow("Camera", current);
+            // 仅当上位机 TCP 订阅了 maze/dashboard/hud/sim 或本地开启 --show 时，合成 1000x528 仿真级复合仪表盘；
+            // 无客户端连接且无本地显示时零拷贝、零绘制开销，不影响正式 60fps 跑图。
+            const bool wantTcpDash = remote.wants("maze") || remote.wants("dashboard") ||
+                remote.wants("hud") || remote.wants("sim");
+            cv::Mat dash;
+            if (wantTcpDash || args.show) {
+                debug_draw::DashboardTelemetry dt;
+                dt.fps = (dashFps > 0.1) ? dashFps : (ms > 0.1 ? 1000.0 / ms : 0.0);
+                dt.processingMs = ms;
+                dt.sudokuAsyncMs = dashSudokuMs;
+                dt.linkPhase = handshake ? handshake->phase(linkMs()) : "STANDALONE";
+                dt.lap = options.lap;
+                if (handshake && handshake->status() && handshake->status()->hasV3) {
+                    dt.odomM = static_cast<float>(handshake->status()->odomMm) * 0.001f;
+                    dt.f407TileMask = handshake->status()->tileMask;
+                }
+                dt.speedMps = options.ringSpeedMps;
+                dt.speedKnown = options.ringSpeedKnown;
+                dt.recSpeedMps = result.recommendedSpeedMps;
+                dt.pathName = result.selectedSide;
+                dt.ring = result.ring;
+                dt.cross = result.cross;
+                dt.ppValid = result.pursuit.valid;
+                dt.ppCurvature = result.pursuit.curvature;
+                dt.ppSteerDeg = result.pursuit.steeringDegrees;
+                dt.wire = result.wireObservation;
+                dt.zebraLaps = result.zebra.lapCount;
+                dt.zebraConfirmed = result.zebra.confirmed;
+                dt.zebraEarlyDecel = result.zebra.earlyDecel;
+                dt.zebraFarMm = result.zebra.farDistanceValid
+                    ? result.zebra.farDistanceMm : result.zebra.forwardDistanceMm;
+                if (result.obstacles.hasPrimary) {
+                    dt.obsColor = obstacle::colorName(result.obstacles.primary.color);
+                    dt.obsStable = result.obstacles.primary.stable;
+                    dt.obsDistMm = result.obstacles.primary.forwardDistanceMm;
+                }
+                dt.sudokuEnabled = tileReader.has_value();
+                dt.tileLatched = tileLatchedFlag;
+                dt.tileLocalized = tileLocalizedFlag;
+                dt.puzzle = dashPuzzle;
+                dt.previewPuzzle = dashPreview;
+                dt.solution = dashSolution;
+                dt.hasSolution = dashHasSolution;
+                if (linkMs() - dashTagsAtMs <= 400) {
+                    dt.visibleTagIds = dashTagIds;
+                    dt.visibleTagCorners = dashTagCorners;
+                }
+                dash = debug_draw::composeSimDashboard(result.overlay, result.birdImage, dt);
+                if (wantTcpDash) {
+                    remote.imshow("maze", dash);
+                    remote.imshow("dashboard", dash);
+                    remote.imshow("hud", dash);
+                    remote.imshow("sim", dash);
+                }
+            }
             // 阶段 4：记录结构化逐帧指标并按指定间隔保存输入和中间结果，
             // 这样既能定位某帧误检，也能控制长录像占用空间。
             if (csv.is_open()) {
-                csv << frames << ',' << sourceMs << ',' << ms << ','
+                csv << frames << ',' << sourceMs << ',' << arrivalUs << ',' << exposureUs << ',' << ms << ','
                     << (args.mode == TrackMode::Hsv ? "hsv" : "gray") << ','
                     << result.seedFound << ',' << result.seedY << ',' << result.blueSupport << ','
                     << result.leftPoints << ',' << result.rightPoints << ','
@@ -964,7 +1408,8 @@ int main(int argc, char** argv) {
                     << ',' << static_cast<int>(wire.element) << ',' << wire.distanceMm
                     << ',' << result.zebra.forwardDistanceMm << ',' << result.zebra.farDistanceMm
                     << ',' << result.zebra.confirmed << ',' << sudokuMsLast
-                    << ',' << static_cast<int>(statusTileMask) << '\n';
+                    << ',' << static_cast<int>(statusTileMask)
+                    << ',' << result.ringYawSource << ',' << result.ringAccumYawDeg << '\n';
                 if (!csv) throw std::runtime_error("CSV write failed");
                 if (frames % args.saveEvery == 0) {
                     const std::string prefix = cv::format("%06d_", frames);
@@ -985,14 +1430,19 @@ int main(int argc, char** argv) {
                 printVisionStatus(frames - 1, result, options);
             previousRing = result.ring;
             if (periodicReport) {
-                std::cout << "fps=" << reportFrames / reportSeconds
+                dashFps = reportFrames / reportSeconds;
+                if (reportSudokuRuns > 0) dashSudokuMs = reportSudokuMs / reportSudokuRuns;
+                std::cout << "fps=" << dashFps
                           << " capture_ms=" << reportCaptureMs / reportFrames
                           << " processing_ms=" << reportProcessingMs / reportFrames
                           << " pp_valid=" << reportValid << '/' << reportFrames
                           << " uart_sent=" << uartSent << " uart_stale_dropped=" << uartStale
                           << (asyncSudokuEnabled ? " sudoku_async_ms=" : " sudoku_ms=")
                           << (reportSudokuRuns > 0 ? reportSudokuMs / reportSudokuRuns : 0.0)
-                          << " sudoku_runs=" << reportSudokuRuns;
+                          << " sudoku_runs=" << reportSudokuRuns
+                          << " lap=" << static_cast<int>(options.lap)
+                          << " la=" << static_cast<int>(std::lround(options.lookaheadPx))
+                          << '/' << static_cast<int>(std::lround(options.ringLookaheadPx));
                 if (handshake) std::cout << " link=" << handshake->phase(linkMs());
                 std::cout << std::endl;
                 reportFrames = reportValid = uartSent = uartStale = reportSudokuRuns = 0;
@@ -1001,6 +1451,7 @@ int main(int argc, char** argv) {
             }
             // 阶段 4：可选的交互预览。离线视频可暂停逐帧检查，ESC/q 结束。
             if (args.show) {
+                if (!dash.empty()) cv::imshow("Dashboard", dash);
                 cv::imshow("Camera", current); cv::imshow("edges", result.overlay); cv::imshow("bird", result.birdImage);
                 if (!result.mask.empty()) cv::imshow("mask", result.mask);
                 if (!result.blueMask.empty()) cv::imshow("blue", result.blueMask);
@@ -1016,6 +1467,7 @@ int main(int argc, char** argv) {
         }
         // 收尾阶段：显式刷新日志并汇总帧数、有效预瞄帧数和平均处理耗时。
         if (csv.is_open()) { csv.flush(); if (!csv) throw std::runtime_error("CSV flush failed"); }
+        if (statusCsv.is_open()) { statusCsv.flush(); if (!statusCsv) throw std::runtime_error("Status CSV flush failed"); }
         if (sudokuCsv.is_open()) { sudokuCsv.flush(); if (!sudokuCsv) throw std::runtime_error("Sudoku CSV flush failed"); }
         std::cout << "frames=" << frames << " pp_valid_frames=" << valid
                   << " mean_processing_ms=" << (frames ? processTotalMs / frames : 0)

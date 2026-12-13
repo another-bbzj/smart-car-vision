@@ -574,7 +574,8 @@ flowchart TD
    ```bash
    cd vision_inspection/vision
    bash build.sh vision
-   bash build.sh test_sudoku && ./test_sudoku
+   # 如需跑视觉单测（产物输出到 vision_inspection/tests/bin/，不污染 vision/）：
+   bash ../tests/build_tests.sh --run test_sudoku
    ```
 4. **打包分享清理中间产物**：双击 [clean_build.bat](../clean_build.bat)（会同时删掉 `.hex`/`.axf`；如需保留固件请在脚本里去掉对应后缀）。
 

@@ -161,10 +161,10 @@ test('bench start sends stream + curvature, stop sends the disable frame', async
 
 test('out-of-range yaw gains are rejected before sending', async () => {
   const h = harness();
-  h.run("$('yawKp').value = '25'; $('yawKi').value = '22';");
+  h.run("$('yawKp').value = '700'; $('yawKi').value = '22';");
   await h.run('writeYaw(false)');
   assert.equal(h.run('sent.length'), 0);
-  assert.equal(h.nodes.get('log').children.some(n => /Kp 0~20/.test(n.textContent)), true);
+  assert.equal(h.nodes.get('log').children.some(n => /Kp 0~655\.35/.test(n.textContent)), true);
 });
 
 test('left Kd telemetry is never interpreted as a direction scan result', () => {

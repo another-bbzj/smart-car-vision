@@ -36,15 +36,18 @@
  *   GYRO_STALE_MS            40 ms：超过它认为陀螺数据过期，巡线不再信任；
  *   GYRO_SIGN                1.0：车体逆时针为正；若装反改成 -1.0。
  * ------------------------------------------------------------------------- */
-#define GYRO_POLL_MS               5U       /* 正常运行采样间隔，毫秒（200 Hz） */
-#define GYRO_CALIB_POLL_MS         1U       /* 零偏标定采样间隔，毫秒（1000 Hz） */
-#define GYRO_WARMUP_SAMPLES        25U      /* 标定前丢弃的唤醒预热样本数 */
-#define GYRO_BIAS_SAMPLES          2000U    /* 2 秒零偏标定样本个数（1000 Hz × 2 s） */
-#define GYRO_STILL_RATE_RAD_S      0.12f    /* 标定期间相对均值允许的最大抖动，rad/s */
-#define GYRO_STILL_ABS_MAX_RAD_S   0.50f    /* 标定期间允许的原始角速度绝对上限，rad/s */
-#define GYRO_ANGLE_DEADBAND_RAD_S  0.003f   /* 显示用 Z 轴角度静止积分死区，rad/s */
-#define GYRO_STALE_MS              40U      /* 数据过期门限，单位毫秒 */
-#define GYRO_SIGN                  1.0f     /* 车体逆时针为正；装反改为 -1.0f */
+#define GYRO_POLL_MS                 5U     /* 正常运行采样间隔，毫秒（200 Hz） */
+#define GYRO_CALIB_POLL_MS           1U     /* 零偏标定采样间隔，毫秒（1000 Hz） */
+#define GYRO_WARMUP_SAMPLES          25U    /* 标定前丢弃的唤醒预热样本数 */
+#define GYRO_BIAS_SAMPLES            2000U  /* 冷启动 2 秒零偏标定样本个数（1000 Hz × 2 s） */
+#define GYRO_LAUNCH_BIAS_SAMPLES     1000U  /* 每次发车前 1 秒零偏标定样本个数（1000 Hz × 1 s） */
+#define GYRO_LAUNCH_CALIB_TIMEOUT_MS 6000U  /* 发车前校零超时上限（车身持续晃动超时取消），毫秒 */
+#define GYRO_I2C_RECOVER_FAILS       10U    /* 静止时连续 I²C 读失败达到该次数自动重启 MPU6050 */
+#define GYRO_STILL_RATE_RAD_S        0.12f  /* 标定期间相对均值允许的最大抖动，rad/s */
+#define GYRO_STILL_ABS_MAX_RAD_S     0.50f  /* 标定期间允许的原始角速度绝对上限，rad/s */
+#define GYRO_ANGLE_DEADBAND_RAD_S    0.003f /* 显示用 Z 轴角度静止积分死区，rad/s */
+#define GYRO_STALE_MS                40U    /* 数据过期门限，单位毫秒 */
+#define GYRO_SIGN                    1.0f   /* 车体逆时针为正；装反改为 -1.0f */
 
 /*
  * 函数名称：Gyro_Init
@@ -55,6 +58,22 @@
  *           不在位时 Gyro_Present() 返回 0，上层自动退回轮速推算 yaw。
  */
 void Gyro_Init(void);
+
+/*
+ * 函数名称：Gyro_Recalibrate
+ * 函数功能：在主循环中安全执行 MPU6050 硬件重初始化（解锁 I²C 总线、软复位、唤醒并重写量程/DLPF）
+ *           并启动新一轮 1 kHz 静止零偏标定与 Z 轴角度清零；专用于每次发车前及撞击失灵自恢复。
+ * 参数说明：target_samples —— 本轮标定样本数（0 时默认 GYRO_LAUNCH_BIAS_SAMPLES = 1000）。
+ * 返回参数：无。
+ * 备注信息：只能在主循环调用（内含 ~220 ms 硬件复位延时），禁止在 PIT 中断中调用。
+ */
+void Gyro_Recalibrate(unsigned target_samples);
+
+/* 查询当前校零目标样本数（冷启动 2000 / 发车重校 1000）。 */
+unsigned Gyro_TargetSamples(void);
+
+/* 查询本轮校零是否已圆满完成且数据有效（1=已完成，0=校零中或硬件不在位）。 */
+uint8_t Gyro_Calibrated(void);
 
 /*
  * 函数名称：Gyro_Poll

@@ -190,6 +190,136 @@ int main() {
                       r.wireObservation.element != vision_link::Element::Gap,
                       "off-camera blind-zone blue coast keeps publishing bypass curvature and never false-triggers Gap");
             }
+
+            // 6. 静止摆车抗抽风回归测试（复现现场 4.4s 静止视频：v=0 + obstacleEvery=2 + dt=48ms 连跑 90 帧）：
+            //    紫线绕障曲率必须稳如磐石，绝不允许假车速盲推导致 1.5s 周期跳变到 4.0/m 再复位穿盘！
+            {
+                ProcessOptions statOpt;
+                statOpt.mode = TrackMode::Hsv;
+                statOpt.enableObstacle = true;
+                statOpt.obstacleEvery = 2;
+                statOpt.yellowBezierSteer = true;
+                statOpt.renderDiagnostics = false;
+                statOpt.curvature.enabled = true;
+                statOpt.vehiclePoint = {285.f, 510.f};
+                statOpt.lookaheadPx = 120.f;
+                statOpt.ringSpeedKnown = true;
+                statOpt.ringSpeedMps = 0.0f;
+                statOpt.frameDtSec = 0.048f;
+                resetVisionState();
+                float refK = 0.f;
+                bool refSet = false;
+                float maxDriftK = 0.f;
+                bool anySpasmSide = false;
+                for (int f = 0; f < 90; ++f) {
+                    const auto sr = img_handle(yellowFrame, false, statOpt);
+                    if (f >= 8) {
+                        if (sr.selectedSide != std::string("YELLOW_BEZIER_LEFT")) anySpasmSide = true;
+                        if (!refSet) { refK = sr.pursuit.curvature; refSet = true; }
+                        maxDriftK = std::max(maxDriftK, std::abs(sr.pursuit.curvature - refK));
+                    }
+                }
+                check(refSet && !anySpasmSide && maxDriftK < 0.02f && std::abs(refK) <= 4.01f,
+                      "stationary yellow bypass holds rock-solid curve for 90 frames (4.3s) with zero spasm/reset");
+                // 同样验证未接 F407 车速遥测（ringSpeedKnown=false）时，在台架静止面对黄障也绝不抽风重置！
+                statOpt.ringSpeedKnown = false;
+                resetVisionState();
+                refSet = false; maxDriftK = 0.f; anySpasmSide = false;
+                for (int f = 0; f < 90; ++f) {
+                    const auto sr = img_handle(yellowFrame, false, statOpt);
+                    if (f >= 8) {
+                        if (sr.selectedSide != std::string("YELLOW_BEZIER_LEFT")) anySpasmSide = true;
+                        if (!refSet) { refK = sr.pursuit.curvature; refSet = true; }
+                        maxDriftK = std::max(maxDriftK, std::abs(sr.pursuit.curvature - refK));
+                    }
+                }
+                check(refSet && !anySpasmSide && maxDriftK < 0.02f,
+                      "standalone bench stationary yellow bypass (no speed telemetry) also has zero spasm/reset");
+            }
+
+            // 7. 记住黄色障碍坐标抗丢失测试（复现实车：看到黄障 5 帧后突然看不到黄障，画面变成干净双边线，
+            //    持续 >1.5 s 期间紫线必须始终坚持绕过记住的黄障坐标，绝不直接回退到双边中线，直到物理越障清尾！）：
+            {
+                const auto cleanDualRoad = makeTrackFrame({0, 0}, 0, cv::Scalar(240, 240, 240));
+                ProcessOptions memOpt;
+                memOpt.mode = TrackMode::Hsv;
+                memOpt.enableObstacle = true;
+                memOpt.yellowBezierSteer = true;
+                memOpt.renderDiagnostics = false;
+                memOpt.curvature.enabled = true;
+                memOpt.vehiclePoint = {285.f, 510.f};
+                memOpt.lookaheadPx = 135.f;
+                memOpt.ringSpeedKnown = true;
+                memOpt.ringSpeedMps = 0.25f;
+                memOpt.frameDtSec = 0.030f;
+                resetVisionState();
+                FrameResult mr;
+                for (int f = 0; f < 5; ++f) mr = img_handle(yellowFrame, false, memOpt);
+                check(mr.selectedSide == std::string("YELLOW_BEZIER_LEFT") && mr.yellowBypass.valid,
+                      "yellow obstacle commits and remembers road coordinate");
+
+                // 突然完全丢失黄障（变成双边白线），以 0.25 m/s 持续推进 50 帧（1.5 秒，走 0.375 m < sEndM）：
+                // 每一帧都必须维持绕障紫线（YELLOW_BEZIER_VEDGE_L），绝不允许回退成双边中线！
+                bool droppedPrematurely = false;
+                for (int f = 0; f < 50; ++f) {
+                    mr = img_handle(cleanDualRoad, false, memOpt);
+                    if (mr.selectedSide != std::string("YELLOW_BEZIER_VEDGE_L") || !mr.yellowBypass.valid) {
+                        droppedPrematurely = true;
+                        break;
+                    }
+                }
+                check(!droppedPrematurely,
+                      "remembered yellow obstacle keeps purple bypass curve alive >1.5s even when dual white edges reappear");
+
+                // 加速走完整个清尾 + 回切距离（sEndM ~ 1.1 m）后，自然退出绕障并恢复普通双边循迹。
+                memOpt.ringSpeedMps = 0.90f;
+                for (int f = 0; f < 60; ++f) mr = img_handle(cleanDualRoad, false, memOpt);
+                check(mr.selectedSide != std::string("YELLOW_BEZIER_VEDGE_L") &&
+                      mr.selectedSide != std::string("YELLOW_BEZIER_LEFT") && mr.seedFound,
+                      "remembered yellow bypass cleanly hands back to dual-edge centerline once physically cleared");
+
+                // 同样验证无 F407 速度遥测（ringSpeedKnown=false）时，丢失黄障 >1.2 s 也不会提前消失！
+                memOpt.ringSpeedKnown = false;
+                memOpt.ringSpeedMps = 0.f;
+                memOpt.frameDtSec = 0.030f;
+                resetVisionState();
+                for (int f = 0; f < 5; ++f) mr = img_handle(yellowFrame, false, memOpt);
+                bool droppedNoSpeed = false;
+                for (int f = 0; f < 42; ++f) {
+                    mr = img_handle(cleanDualRoad, false, memOpt);
+                    if (mr.selectedSide != std::string("YELLOW_BEZIER_VEDGE_L") || !mr.yellowBypass.valid) {
+                        droppedNoSpeed = true;
+                        break;
+                    }
+                }
+                check(!droppedNoSpeed,
+                      "standalone yellow obstacle memory (no speed telemetry) persists >1.26s after yellow drops out");
+            }
+
+            // 8. 跑飞后全图视觉寻回回归（修复“跑着跑着跑飞了就一点赛道都不识别”）：
+            //    车体完全冲入蓝区，仅在画面上半区右上方 (y=60..190, x=410..620) 露出白路（远高于 seedTopRatio=0.55），
+            //    即使不开启 singleEdgeTrusted，也必须立即输出向右回正的 DRIFT_RECOVER 曲率而非盲飞 BLOCKED！
+            {
+                cv::Mat offTrack(480, 640, CV_8UC3, cv::Scalar(180, 50, 20)); // 纯蓝底
+                cv::rectangle(offTrack, cv::Rect(420, 60, 190, 125), cv::Scalar(225, 225, 225), cv::FILLED);
+                ProcessOptions recOpt;
+                recOpt.mode = TrackMode::Hsv;
+                recOpt.renderDiagnostics = false;
+                recOpt.curvature.enabled = true;
+                recOpt.singleEdgeTrusted = false;
+                recOpt.vehiclePoint = {285.f, 510.f};
+                recOpt.lookaheadPx = 108.f;
+                resetVisionState();
+                // 先喂 1 帧正常道路模拟已发车运行中，再切入跑飞画面。
+                const auto goodRoad = makeTrackFrame({0, 0}, 0, cv::Scalar(225, 225, 225));
+                (void)img_handle(goodRoad, false, recOpt);
+                const auto recRes = img_handle(offTrack, false, recOpt);
+                check(recRes.pursuit.valid && recRes.pursuit.curvature > 0.3f &&
+                      (recRes.wireObservation.validMask & vision_link::CurvatureValid) != 0 &&
+                      (recRes.wireObservation.validMask & vision_link::EstimatedCurvature) == 0 &&
+                      recRes.selectedSide.rfind("DRIFT_RECOVER", 0) == 0,
+                      "off-track frame with white road only in upper-right quadrant recovers rightward steering instead of going blind");
+            }
         }
         std::cout << "All obstacle tests passed. Color thresholds need venue calibration.\n";
         return 0;

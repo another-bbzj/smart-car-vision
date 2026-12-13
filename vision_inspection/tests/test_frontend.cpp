@@ -59,6 +59,63 @@ int main(int argc, char** argv) {
         const auto lost = img_handle(blue, false, options);
         check(!lost.seedFound && !lost.previewFound && !lost.pursuit.valid && lost.leftPoints == 0 && lost.rightPoints == 0,
               "valid-looking previous frame does not leak output into a lost-track frame");
+        resetVisionState();
+        auto turnOptions = options;
+        turnOptions.renderDiagnostics = false;
+        turnOptions.frameDtSec = 1.f / 60.f;
+        turnOptions.curvature.enabled = true;
+        cv::Mat turn(480,640,CV_8UC3,cv::Scalar(180,50,20));
+        cv::fillConvexPoly(turn, std::vector<cv::Point>{{520,0},{639,0},{639,230},{505,479},
+                                                       {177,479},{245,305},{347,146}}, cv::Scalar(220,220,220));
+        const auto bending = img_handle(turn, false, turnOptions);
+        check(bending.pursuit.valid && bending.pursuit.curvature > 1.f,
+              "turn-loss fixture starts with a measured right turn");
+        const auto blindTurn = img_handle(blue, false, turnOptions);
+        check(blindTurn.wireObservation.element != vision_link::Element::Gap && !blindTurn.pursuit.valid,
+              "all blue immediately after a sharp turn cannot claim a straight gap");
+        cv::Mat partial = blue.clone();
+        cv::rectangle(partial, {432,110,160,135}, cv::Scalar(220,220,220), cv::FILLED);
+        cv::rectangle(partial, {20,35,250,110}, cv::Scalar(220,220,220), cv::FILLED);
+        const auto reacquired = img_handle(partial, false, turnOptions);
+        check(!reacquired.seedFound && reacquired.previewFound && reacquired.pursuit.curvature > 0.f &&
+                  reacquired.wireObservation.element != vision_link::Element::Gap,
+              "recovery follows the nearer right road instead of averaging it with a distant left branch");
+        cv::flip(turn, turn, 1);
+        cv::flip(partial, partial, 1);
+        resetVisionState();
+        (void)img_handle(turn, false, turnOptions);
+        const auto leftRecovery = img_handle(partial, false, turnOptions);
+        check(leftRecovery.pursuit.valid && leftRecovery.pursuit.curvature < 0.f,
+              "the mirrored recovery follows the nearer left road");
+        (void)img_handle(straight, false, turnOptions);
+        const auto realGap = img_handle(blue, false, turnOptions);
+        check(realGap.wireObservation.element == vision_link::Element::Gap && !realGap.pursuit.valid,
+              "reacquiring straight banks re-arms the actual gap without a stale turn");
+        // 现场断路：右上方围挡露白，右边缘有小块白色支脚。
+        cv::Mat roadside = blue.clone();
+        cv::fillConvexPoly(roadside, std::vector<cv::Point>{{470,0},{639,0},{623,117}},
+                           cv::Scalar(220,220,220));
+        cv::fillConvexPoly(roadside, std::vector<cv::Point>{{598,168},{639,170},{639,228}},
+                           cv::Scalar(220,220,220));
+        const auto board = img_handle(roadside, false, turnOptions);
+        check(board.selectedSide == "GAP_BLIND" && !board.pursuit.valid &&
+                  board.wireObservation.element == vision_link::Element::Gap,
+              "edge fragments beside a blue gap cannot create a drift target");
+        cv::Mat wedge = blue.clone();
+        cv::fillConvexPoly(wedge, std::vector<cv::Point>{{208,479},{420,352},{545,479}},
+                           cv::Scalar(220,220,220));
+        cv::fillConvexPoly(wedge, std::vector<cv::Point>{{300,94},{374,76},{639,212},{639,314}},
+                           cv::Scalar(220,220,220));
+        const auto tip = img_handle(wedge, false, turnOptions);
+        check(!tip.pursuit.valid && tip.wireObservation.element == vision_link::Element::Gap &&
+                  tip.selectedSide == "GAP_END_EDGE" && tip.wireObservation.validMask == 0,
+              "the triangular end of the incoming track cannot produce a saturated steering command");
+        resetVisionState();
+        (void)img_handle(turn, false, turnOptions);
+        const auto missed = img_handle(wedge, false, turnOptions);
+        check(missed.wireObservation.element != vision_link::Element::Gap &&
+                  !missed.pursuit.valid, "an unfinished turn does not arm blind gap travel from a pointed edge");
+        resetVisionState();
         // 参考点移到画面外仍可预瞄；主链路计算不得偷偷使用旧的固定坐标。
         ProcessOptions customVehicle = options;
         customVehicle.vehiclePoint = {325.f, 513.f};

@@ -19,6 +19,7 @@
  */
 #include "Task_Fsm.h"
 
+#include <float.h>
 #include <string.h>
 
 static float absolute(float x)
@@ -318,10 +319,38 @@ uint8_t Car_SetPid(Car_Core *c, unsigned wheel, float kp, float ki, float kd)
     return 0U;
 }
 
+/* 行进间无扰切换速度环 PID 增益：保留积分/微分与上一拍输出，切圈或进出环岛零顿挫。 */
+void Car_ApplySpeedPidLive(Car_Core *c, float kp, float ki, float kd)
+{
+    unsigned i;
+
+    if (c == NULL || !(kp >= 0.0f && kp <= FLT_MAX) ||
+        !(ki >= 0.0f && ki <= 655.35f) ||
+        !(kd >= 0.0f && kd <= 655.35f))
+    {
+        return;
+    }
+    if (c->pid_speed[0].kp == kp && c->pid_speed[0].ki == ki && c->pid_speed[0].kd == kd &&
+        c->pid_speed[1].kp == kp && c->pid_speed[1].ki == ki && c->pid_speed[1].kd == kd &&
+        c->pid_avg.kp == kp && c->pid_avg.ki == ki && c->pid_avg.kd == kd)
+    {
+        return;
+    }
+    for (i = 0U; i < 2U; i++)
+    {
+        c->pid_speed[i].kp = kp;
+        c->pid_speed[i].ki = ki;
+        c->pid_speed[i].kd = kd;
+    }
+    c->pid_avg.kp = kp;
+    c->pid_avg.ki = ki;
+    c->pid_avg.kd = kd;
+}
+
 uint8_t Car_SetYaw(Car_Core *c, uint8_t enable, float kp, float ki)
 {
-    if (enable > 1U || kp != kp || ki != ki ||
-        kp < 0.0f || kp > 20.0f || ki < 0.0f || ki > 500.0f)
+    if (enable > 1U || !(kp >= 0.0f && kp <= FLT_MAX) ||
+        !(ki >= 0.0f && ki <= 500.0f))
     {
         return 2U;
     }
@@ -594,14 +623,15 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
                 if (abs_turn > pwm_base)
                 {
                     float rev = abs_turn - pwm_base;
-                    if (rev <= TASK_INNER_REV_DEADBAND_PWM)
+                    if (avg_ref > TASK_INNER_REV_MAX_RPM || rev <= TASK_INNER_REV_DEADBAND_PWM)
                     {
-                        /* 轻度越零死区：内轮钳 0，防方向脚频繁翻转带来 5 ms 换向死区抖动。 */
+                        /* 高速巡航（>260 rpm）或轻度越零死区：内轮钳 0 不反转，
+                         * 彻底消除高速下 H 桥方向引脚反复切换触发 5 ms 死区造成的剧烈抽搐。 */
                         turn = (turn >= 0.0f) ? pwm_base : -pwm_base;
                     }
                     else
                     {
-                        /* 扣除死区后从 0 连续起步，消除 0 ↔ -300 PWM 阶跃抽搐。 */
+                        /* 低速急弯扣除死区后从 0 连续起步反刹，消除 0 <-> -300 PWM 阶跃抽搐。 */
                         float eff_rev = rev - TASK_INNER_REV_DEADBAND_PWM;
                         float eff_turn;
                         if (eff_rev > TASK_INNER_REV_MAX_PWM) eff_rev = TASK_INNER_REV_MAX_PWM;
@@ -622,15 +652,17 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
                 {
                     pwm_base = -BOARD_PWM_LIMIT + absolute(turn);
                 }
+                /* 平滑反算退饱和（时间常数 80 ms）：避免高速偶发转向毛刺在单拍 5 ms 内
+                 * 把速度环稳态积分一次性清零，引发车速跌落与前后顿挫抽搐。 */
                 if (pwm_base < pwm_base_raw && c->pid_avg.integral > 0.0f)
                 {
-                    float excess = pwm_base_raw - pwm_base;
+                    float excess = (pwm_base_raw - pwm_base) * (dt / 0.080f);
                     c->pid_avg.integral = (c->pid_avg.integral > excess)
                                         ? (c->pid_avg.integral - excess) : 0.0f;
                 }
                 else if (pwm_base > pwm_base_raw && c->pid_avg.integral < 0.0f)
                 {
-                    float excess = pwm_base - pwm_base_raw;
+                    float excess = (pwm_base - pwm_base_raw) * (dt / 0.080f);
                     c->pid_avg.integral = (c->pid_avg.integral < -excess)
                                         ? (c->pid_avg.integral + excess) : 0.0f;
                 }

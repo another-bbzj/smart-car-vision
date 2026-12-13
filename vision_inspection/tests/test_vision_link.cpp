@@ -95,10 +95,89 @@ int main() {
             0x00,0x00,0x00,0x01,0x00,0x14,0x12,0x34,0x56,0x78,0x04,0xd2,
             0x02,0x05,0x00,0x00,0xd4,0x31,0xd1,0x7d
         };
-        check(decodeStatus(statusV3.data(), statusV3.size(), s) && s.hasV3 && s.hasSpeed &&
+        check(decodeStatus(statusV3.data(), statusV3.size(), s) && s.hasV3 && s.hasSpeed && !s.hasV4 &&
               s.lap == 2 && s.tileMask == 5 && s.odomMm == 54321 && s.speedMmps == 1234,
               "STATUS v3 (44 bytes) carries lap/tile_mask/odom");
         check(decodeStatus(statusV3.data(), 43, s) == false, "v3 frame truncated to 43 bytes is rejected");
+        // STATUS v4：50 字节、version=4、载荷 40；一/二圈普通预瞄、环岛预瞄、数独预瞄与活跃区位图在 42..47。
+        const std::array<std::uint8_t, 50> statusV4 = {
+            0x5A,0xA5,0x04,0x01,0x00,0x28,0x00,0x01,0x01,0x00,0x20,0x03,
+            0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x07,
+            0x00,0x00,0x00,0x00,0xFF,0xFF,0x00,0x00,0x00,0x10,0xFF,0x06,
+            0x02,0x05,0x00,0x00,0xD4,0x31,0x87,0x5F,0x73,0x55,0x5A,0x01,
+            0x44,0x89
+        };
+        check(decodeStatus(statusV4.data(), statusV4.size(), s) && s.hasV4 && s.hasV3 && s.hasSpeed &&
+              s.lap == 2 && s.tileMask == 5 && s.odomMm == 54321 && s.speedMmps == -250 &&
+              s.lap1LookaheadPx == 135 && s.lap1RingLookaheadPx == 95 &&
+              s.lap2LookaheadPx == 115 && s.lap2RingLookaheadPx == 85 &&
+              s.sudokuLookaheadPx == 90 && s.activeFlags == ActiveSudokuZone,
+              "STATUS v4 (50 bytes) carries lap1/lap2/ring/sudoku lookaheads and active flags");
+        // STATUS v4 9 位去限幅编码（支持 0..511 px，高位打包在偏移 47 bit2..6，不改变 50 B 帧长）
+        {
+            auto wideV4 = statusV4;
+            wideV4[42] = 64;   // 320 & 0xFF
+            wideV4[43] = 20;   // 20
+            wideV4[44] = 194;  // 450 & 0xFF
+            wideV4[45] = 244;  // 500 & 0xFF
+            wideV4[46] = 44;   // 300 & 0xFF
+            wideV4[47] = static_cast<std::uint8_t>(0x03u | (1u << 2) | (1u << 4) | (1u << 5) | (1u << 6));
+            const std::uint16_t wideCrc = crc16(wideV4.data() + 2, 46);
+            wideV4[48] = static_cast<std::uint8_t>(wideCrc >> 8);
+            wideV4[49] = static_cast<std::uint8_t>(wideCrc & 0xff);
+            check(decodeStatus(wideV4.data(), wideV4.size(), s) && s.hasV4 &&
+                  s.lap1LookaheadPx == 320 && s.lap1RingLookaheadPx == 20 &&
+                  s.lap2LookaheadPx == 450 && s.lap2RingLookaheadPx == 500 &&
+                  s.sudokuLookaheadPx == 300 && s.activeFlags == (ActiveSudokuZone | ActiveRing),
+                  "STATUS v4 9-bit unclamped lookaheads (>255 px and <50 px) decode losslessly");
+        }
+        check(decodeStatus(statusV4.data(), 49, s) == false, "v4 frame truncated to 49 bytes is rejected");
+        // STATUS v5 黄金向量（62 字节）：与 Tests/test_car_vision.c 逐字节一致，覆盖负航向、正角速度、无效传感器与 CRC 错误。
+        {
+            const std::array<std::uint8_t, 62> statusV5_1 = {
+                0x5A,0xA5,0x05,0x01,0x00,0x34,0x00,0x42,0x01,0x00,0x72,0x00,
+                0x11,0x22,0x33,0x44,0x00,0x00,0x00,0xFA,0x00,0x00,0x00,0x03,
+                0x00,0x00,0x00,0x01,0x00,0x1C,0x00,0x01,0x23,0x45,0x04,0x9C,
+                0x01,0x03,0x00,0x00,0x30,0x39,0x82,0x5F,0x78,0x5A,0x64,0x02,
+                0xFF,0xFF,0xEE,0x29,0x04,0xE2,0x0F,0x03,0x05,0x14,0x04,0xB0,
+                0xF0,0xA5
+            };
+            const std::array<std::uint8_t, 62> statusV5_2 = {
+                0x5A,0xA5,0x05,0x01,0x00,0x34,0xFF,0xFF,0x00,0x00,0x01,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0xFF,0xFF,0x00,0x00,0x00,0x80,0x00,0x00,
+                0x02,0x0F,0xFF,0xFF,0xFE,0x0C,0x2C,0x5F,0x78,0x5A,0x64,0x05,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x04,0x07,0xFC,0xAE,0xFF,0x9C,
+                0xB9,0x84
+            };
+            check(decodeStatus(statusV5_1.data(), statusV5_1.size(), s) && s.hasV5 && s.hasV4 && s.hasV3 && s.hasSpeed &&
+                  s.seq == 0x0042 && s.state == F407State::Run && s.boundSession == 0x11223344u &&
+                  s.odomMm == 12345 && s.speedMmps == 1180 && s.activeFlags == ActiveRing &&
+                  s.yawMrad == -4567 && s.gyroMradS == 1250 &&
+                  s.motionFlags == (MotionYawValid | MotionGyroFresh | MotionOdomValid | MotionPwmSat) &&
+                  s.motionEpoch == 3 && s.omegaRefMradS == 1300 && s.speedCmdMmps == 1200,
+                  "STATUS v5 golden #1: negative yaw, positive gyro, all motion flags & CRC match C encoder");
+            check(decodeStatus(statusV5_2.data(), statusV5_2.size(), s) && s.hasV5 &&
+                  s.seq == 0xFFFF && s.odomMm == -500 && s.lap1LookaheadPx == 300 &&
+                  s.yawMrad == 0 && s.gyroMradS == 0 && s.motionFlags == MotionOdomValid &&
+                  !(s.motionFlags & MotionYawValid) && !(s.motionFlags & MotionGyroFresh) &&
+                  s.motionEpoch == 7 && s.omegaRefMradS == -850 && s.speedCmdMmps == -100,
+                  "STATUS v5 golden #2: invalid yaw/gyro flags, negative odom & speed_cmd match C encoder");
+            // CRC 错误不得覆盖上一份合法快照
+            auto badCrc = statusV5_1;
+            badCrc[61] ^= 0xFF;
+            check(!decodeStatus(badCrc.data(), badCrc.size(), s) && s.seq == 0xFFFF && s.motionEpoch == 7,
+                  "STATUS v5 bad CRC rejected without overwriting snapshot");
+            // 保留位 motion_flags bit4..7 非零必须拒绝
+            auto badFlags = statusV5_1;
+            badFlags[54] |= 0x10;
+            const auto c = crc16(badFlags.data() + 2, 58);
+            badFlags[60] = static_cast<std::uint8_t>(c >> 8);
+            badFlags[61] = static_cast<std::uint8_t>(c & 0xff);
+            check(!decodeStatus(badFlags.data(), badFlags.size(), s) && s.seq == 0xFFFF,
+                  "STATUS v5 nonzero reserved motion_flags rejected");
+            check(!decodeStatus(statusV5_1.data(), 61, s), "STATUS v5 truncated to 61 bytes rejected");
+        }
         for (bool streaming : {false, true}) {
             const auto camera = encodeCameraStatus(0x11223344, streaming);
             check(camera.size() == 17 && camera[0] == 0xa5 && camera[1] == 0x5a && camera[2] == 1 &&
