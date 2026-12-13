@@ -3415,9 +3415,10 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         pp.curvature = std::copysign(3.6f, pp.curvature);
         pp.steeringDegrees = std::atan(config::kWheelBaseMeters * pp.curvature) * 180.f /
                              static_cast<float>(CV_PI);
-    } else if (pp.valid && std::abs(pp.curvature) > 6.5f) {
-        // 急弯外漂/单边极限救车限幅：避免单边近端预瞄算出 |k| > 20 触发协议拒发(tx=0)导致弯心丢控直飞出界！
-        pp.curvature = std::copysign(6.5f, pp.curvature);
+    } else if (pp.valid && std::abs(pp.curvature) > 19.5f) {
+        // 放开原先 6.5 /m 的人为封顶，仅在串口协议硬上限 (±20.0 /m) 内侧 19.5 /m 兜底防拒发丢控(tx=0)；
+        // 实际急弯曲率上限交由 F407 屏幕“转向限幅 -> 曲率限幅”(默认 15.0 /m，可调 1..25 /m) 实时掌控。
+        pp.curvature = std::copysign(19.5f, pp.curvature);
         pp.steeringDegrees = std::atan(config::kWheelBaseMeters * pp.curvature) * 180.f /
                              static_cast<float>(CV_PI);
     }
@@ -3975,7 +3976,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
             axlePose, mpcSpeedMps, inRingMpc, options.mpcConfig, stateDt,
             measuredEntry ? -pp.curvature : 0.f);
         if (mpcRes.valid) {
-            const float kCap = inRingMpc ? options.mpcConfig.ringMaxCurvature : 6.5f;
+            const float kCap = inRingMpc ? options.mpcConfig.ringMaxCurvature : 19.5f;
             const float candK = std::clamp(mpcRes.curvatureRightPos, -kCap, kCap);
             // 防底部畸变/盲区记忆/内岛走廊误压：
             // 1) IN/RUNNING 中允许 MPC 轻度外推防内切（mpcInward 到 -1.5），只拒绝把强入环转弯压扁或反打飞轨（< -1.8）；
