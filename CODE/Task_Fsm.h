@@ -58,9 +58,10 @@
  *   - 轻度越零死区（300 PWM）：内轮先钳 0，防方向脚高频切换触发 5 ms 换向死区；
  *   - 超过死区的大差速：允许内轮主动反刹（上限 4500 PWM），显著收紧低速急弯半径。
  * ------------------------------------------------------------------------- */
-#define TASK_TURN_PWM_LIMIT         (BOARD_PWM_LIMIT * 0.70f) /* 差速半幅上限（6300 PWM） */
+#define TASK_TURN_PWM_LIMIT         (BOARD_PWM_LIMIT * 0.70f) /* 差速半幅上限 */
 #define TASK_INNER_REV_DEADBAND_PWM 300.0f  /* 内轮越零反刹死区，防方向引脚高频翻转 */
 #define TASK_INNER_REV_MAX_PWM      4500.0f /* 急弯内轮最大主动反刹 PWM（45% 占空比） */
+#define TASK_INNER_REV_MAX_RPM      260.0f  /* 仅低速急弯（<=260 rpm）允许内轮反刹，高速禁止换向抽搐 */
 
 /* 整车状态，枚举值同时用于遥测，顺序不可改。 */
 enum

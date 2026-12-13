@@ -488,7 +488,11 @@ static float gyro_turn_pwm(TrackState *r, float ref_raw, float gyro,
     r->omega_ref = ref;
     r->omega_gyro = (gyro_ok && isfinite(gyro)) ? gyro : 0.0f;
 
-    if (!Track_ActiveYawEnable(r) || !gyro_ok || !isfinite(gyro) || v < TRACK_YAW_MIN_SPEED_MPS)
+    /* 原地找线扫摆（ring_failsafe==2 && stage==2/3）时允许在 v=0 下启用陀螺闭环克服静摩擦精准转头。 */
+    if (!Track_ActiveYawEnable(r) || !gyro_ok || !isfinite(gyro) ||
+        (v < TRACK_YAW_MIN_SPEED_MPS &&
+         !(r->ring_failsafe == 2U &&
+           (r->ring_fs_recover_stage == 2U || r->ring_fs_recover_stage == 3U))))
     {
         r->yaw_integral = 0.0f;
         r->gyro_deriv = 0.0f;
@@ -502,8 +506,8 @@ static float gyro_turn_pwm(TrackState *r, float ref_raw, float gyro,
 
     e = ref - gyro;
 
-    /* 期望转向方向翻转时清积分，S 弯切换无历史拖尾。 */
-    if (ref * r->yaw_integral < 0.0f)
+    /* 真正 S 弯大幅反向（|ω_ref|>=0.45 rad/s）才清积分；直道零点附近微小噪声过零绝不硬清积分，消除直道阶跃抽搐。 */
+    if (fabsf(ref) >= 0.45f && ref * r->yaw_integral < 0.0f)
     {
         r->yaw_integral = 0.0f;
     }
@@ -531,6 +535,7 @@ static float gyro_turn_pwm(TrackState *r, float ref_raw, float gyro,
         d_term = -((float)np->gyro_kd_x100 * 0.01f) * r->gyro_deriv;
     }
     p_term = kp_pwm * e;
+    d_term = limit(d_term, TRACK_GYRO_PWM_LIMIT * 0.45f);
     integ = limit(r->yaw_integral + ki_pwm * e * dt, TRACK_GYRO_I_LIMIT_PWM);
 
     raw_pwm = pwm_ff + p_term + integ + d_term;
@@ -589,6 +594,53 @@ TrackDrive Track_BenchStep(TrackState *r, float v, float curvature,
     return make_drive(r, v, v * k, gyro, gyro_ok, dt);
 }
 
+static TrackDrive gap_line_drive(TrackState *r, float speed, float gyro, uint8_t gyro_ok, float dt)
+{
+    const float target = fminf(speed, 1.05f);
+    const float v = fmaxf(target, r->v_meas_mps);
+    const float look = fminf(0.68f, fmaxf(0.38f, v * 0.36f));
+    const float aim = atan2f(-r->gap_left_m, look);
+    const float heading = r->yaw - r->gap_axis_yaw;
+    const float omega = 2.0f * v * sinf(aim - heading) / look;
+    return make_drive(r, target, limit(omega, 4.0f), gyro, gyro_ok, dt);
+}
+
+static uint32_t obs_sample_ms(const CarVisionObservation *o, uint32_t now)
+{
+    uint32_t ref_ms = now;
+    if (o && o->received_ms != 0U && (uint32_t)(now - o->received_ms) <= VIS_MAX_AGE_MS)
+    {
+        ref_ms = o->received_ms;
+    }
+    if (o && o->processing_age_ms > 0U)
+    {
+        return (ref_ms >= (uint32_t)o->processing_age_ms)
+             ? (ref_ms - (uint32_t)o->processing_age_ms)
+             : 0U;
+    }
+    return ref_ms;
+}
+
+/* 只监测首段转向响应。左正右负，实际转角由融合航向给出，不能用指令积分代替。
+ * 普通直道包、重复序号和估计包都不能重新设定起点。 */
+static int entry_response_missed(TrackState *r, float ds)
+{
+    float actual, expected;
+    if (!r->entry_watch) return 0;
+    r->entry_travel_m += fmaxf(0.0f, ds);
+    actual = (r->yaw - r->entry_start_yaw) * (r->entry_k > 0.0f ? 1.0f : -1.0f);
+    if (actual >= TRACK_ENTRY_MIN_YAW_RAD)
+    {
+        r->entry_confirmed = 1U;
+        r->entry_watch = r->entry_recover = 0U;
+        return 0;
+    }
+    expected = fabsf(r->entry_k) * r->entry_travel_m;
+    if (r->entry_travel_m >= TRACK_ENTRY_RESPONSE_M && actual < 0.5f * expected)
+        r->entry_recover = 1U;
+    return r->entry_travel_m >= TRACK_ENTRY_MAX_M;
+}
+
 TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                       float dl, float dr, float dt,
                       float gyro, uint8_t gyro_ok, uint8_t stationary, uint32_t now)
@@ -601,6 +653,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     int road, measured_road, new_frame, in_window;
     int pure_stanley;
     int curve_lost = 0;
+    int gap_align = 0;
 
     if (r->phase == TRACK_SEGMENT_FINISHED || r->phase == TRACK_SEGMENT_FAULT)
     {
@@ -627,6 +680,21 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     if (gyro_ok && isfinite(gyro)) dyaw = 0.85f * gyro * dt + 0.15f * dyaw;
     r->yaw += dyaw;
     r->distance += ds;
+    if (r->phase == TRACK_SEGMENT_TRACK && entry_response_missed(r, ds))
+    {
+        r->fault_reason = TRACK_FAULT_RING_ENTRY;
+        r->phase = TRACK_SEGMENT_FAULT;
+        reset_gyro_loop(r);
+        return stop;
+    }
+    if (r->gap_edge_samples)
+    {
+        const float mid = r->yaw - 0.5f * dyaw - r->gap_axis_yaw;
+        r->gap_along_m += ds * cosf(mid);
+        r->gap_left_m += ds * sinf(mid);
+        if (r->phase != TRACK_SEGMENT_GAP && now - r->gap_edge_ms > TRACK_GAP_CONFIRM_TIMEOUT_MS)
+            r->gap_edge_samples = 0U;
+    }
 
     /* ---- 车尾完全越过斑马线最前端：纯斑马线计圈与完赛（无任何里程阈值强制切圈/完赛） ----
      * 摄像头首次确认斑马线即记录参考点到斑马线最前端的距离并锁存目标里程；
@@ -713,6 +781,10 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         r->last_zebra_ms = now;
         r->last_ring_ms = now;
         r->last_gap_ms = now;
+        r->ring_last_measured_ms = now;
+        r->ring_last_valid_cmd_ms = now;
+        r->ring_last_measured_odom = r->distance;
+        r->ring_last_valid_cmd_odom = r->distance;
     }
     new_frame = 0;
     road = 0;
@@ -733,13 +805,17 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
 
     if (o)
     {
+        uint32_t sample_ms = obs_sample_ms(o, now);
+        uint8_t obs_fresh_rx = (o->processing_age_ms < TRACK_RING_FS_BLIND_MAX_MS) &&
+                               (o->received_ms == 0U || (uint32_t)(now - o->received_ms) < TRACK_RING_FS_BLIND_MAX_MS);
         new_frame = !r->have_sequence || o->sequence != r->last_sequence;
         r->last_sequence = o->sequence;
         r->have_sequence = 1U;
 
         if (pure_stanley)
         {
-            road = ((o->valid_mask & VISION_LATERAL_VALID) != 0U) &&
+            road = o->element != VISION_ELEMENT_GAP &&
+                   ((o->valid_mask & VISION_LATERAL_VALID) != 0U) &&
                    ((o->valid_mask & VISION_HEADING_VALID) != 0U) &&
                    !(o->valid_mask & VISION_CURVATURE_ESTIMATED) &&
                    o->confidence >= 0.35f;
@@ -766,11 +842,11 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                     r->est_heading_rad += vis_alpha * (vis_hdg_now - r->est_heading_rad);
                     r->est_lateral_m += vis_alpha * (vis_lat_now - r->est_lateral_m);
                 }
-                r->last_pose_ms = now;
+                r->last_pose_ms = sample_ms;
             }
-            if (measured_road)
+            if (new_frame && measured_road)
             {
-                r->last_road_ms = now;
+                r->last_road_ms = sample_ms;
             }
         }
         else
@@ -778,19 +854,19 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             road = (o->valid_mask & VISION_CURVATURE_VALID) && o->confidence >= 0.35f;
             measured_road = road && !(o->valid_mask & VISION_CURVATURE_ESTIMATED);
 #if TRACK_ESTIMATED_CURVE_MAX_MS > 0
-            if (measured_road || (road && r->phase == TRACK_SEGMENT_TRACK &&
+            if (measured_road || (road && r->phase == TRACK_SEGMENT_TRACK && r->ring_failsafe < 2U &&
                                   (uint32_t)(now - r->last_road_ms) < TRACK_ESTIMATED_CURVE_MAX_MS))
 #else
-            if (measured_road || (road && r->phase == TRACK_SEGMENT_TRACK))
+            if (measured_road || (road && r->phase == TRACK_SEGMENT_TRACK && r->ring_failsafe < 2U))
 #endif
             {
                 r->curve_pp = o->curvature_inv_m;
                 r->last_curve = limit(o->curvature_inv_m, curve_limit_inv_m(r));
                 r->curve_estimated = (o->valid_mask & VISION_CURVATURE_ESTIMATED) ? 1U : 0U;
                 r->have_curve = 1U;
-                r->last_curve_ms = now;
                 if (new_frame)
                 {
+                    r->last_curve_ms = sample_ms;
                     anchor_from_history(r, o->processing_age_ms);
                 }
             }
@@ -834,23 +910,145 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                         r->est_heading_rad += vis_alpha * (vis_hdg_now - r->est_heading_rad);
                         r->est_lateral_m += vis_alpha * (vis_lat_now - r->est_lateral_m);
                     }
-                    r->last_pose_ms = now;
+                    r->last_pose_ms = sample_ms;
                 }
                 else if (road)
                 {
                     r->est_pose_valid = 0U;
                 }
             }
-            if (measured_road)
+            if (new_frame && measured_road)
             {
                 r->last_measured_curve = r->last_curve;
-                r->last_road_ms = now;
+                r->last_road_ms = sample_ms;
             }
         }
         if (new_frame && o->element == VISION_ELEMENT_RING)
         {
+            uint8_t was_armed = r->ring_fs_armed;
             r->ring_active = 1U;
             r->last_ring_ms = now;
+            if (obs_fresh_rx && measured_road && (o->valid_mask & VISION_DISTANCE_VALID) &&
+                o->distance_m > 0.0f && !r->entry_confirmed)
+                r->entry_braking = 1U;
+            /* Ring + 有效距离 0 表示已到转入点。仅新的实测曲率可启动监测。 */
+            if (!r->entry_watch && !r->entry_confirmed && r->phase == TRACK_SEGMENT_TRACK &&
+                obs_fresh_rx && measured_road && !pure_stanley &&
+                (o->valid_mask & VISION_DISTANCE_VALID) && o->distance_m == 0.0f &&
+                fabsf(o->curvature_inv_m) >= 0.65f && (r->entry_braking || ds >= TRACK_ENTRY_FAST_MPS * dt))
+            {
+                r->entry_watch = 1U;
+                r->entry_start_yaw = r->yaw;
+                r->entry_travel_m = 0.0f;
+                r->entry_k = o->curvature_inv_m;
+            }
+            r->ring_fs_armed = 1U;
+            if (!was_armed) r->ring_fs_recovery_frames = 0U;
+            if (!was_armed)
+            {
+                float anchor_d = r->anchor_valid ? r->anchor_dist : r->distance;
+                r->ring_last_measured_ms = measured_road ? sample_ms : (r->have_curve ? r->last_road_ms : sample_ms);
+                r->ring_last_measured_odom = measured_road ? anchor_d : r->distance;
+                r->ring_last_valid_cmd_ms = (road && obs_fresh_rx) ? now : (r->have_curve ? r->last_curve_ms : now);
+                r->ring_last_valid_cmd_odom = (road && obs_fresh_rx) ? r->distance : r->distance;
+            }
+        }
+        if (new_frame && r->ring_fs_armed)
+        {
+            float anchor_d = r->anchor_valid ? r->anchor_dist : r->distance;
+            if (measured_road && obs_fresh_rx)
+            {
+                if ((r->ring_active || o->element == VISION_ELEMENT_RING) &&
+                    fabsf(o->curvature_inv_m) >= 0.35f)
+                {
+                    r->ring_last_turn_sign = (o->curvature_inv_m > 0.0f) ? 1 : -1;
+                }
+                r->ring_last_measured_ms = sample_ms;
+                r->ring_last_measured_odom = anchor_d;
+                r->ring_last_valid_cmd_ms = now;
+                r->ring_last_valid_cmd_odom = r->distance;
+                if (r->ring_failsafe == 2U)
+                {
+                    if (r->ring_fs_recovery_frames < 0xFFU) r->ring_fs_recovery_frames++;
+                    if (r->ring_fs_recovery_frames >= TRACK_RING_FS_RECOVERY_FRAMES)
+                    {
+                        r->ring_failsafe = 0U;
+                        r->ring_fs_recovery_frames = 0U;
+                        r->ring_fs_recover_stage = 0U;
+                        r->ring_fs_stop_ms = 0U;
+                        r->ring_fs_recover_ms = 0U;
+                        r->ring_fs_hint_ms = 0U;
+                        if (o->element != VISION_ELEMENT_RING && !r->ring_active)
+                        {
+                            r->ring_fs_armed = 0U;
+                        }
+                    }
+                }
+                else
+                {
+                    r->ring_failsafe = 0U;
+                    r->ring_fs_recover_stage = 0U;
+                    r->ring_fs_stop_ms = 0U;
+                    r->ring_fs_recover_ms = 0U;
+                    r->ring_fs_hint_ms = 0U;
+                    if (o->element != VISION_ELEMENT_RING && !r->ring_active)
+                    {
+                        if (r->ring_fs_recovery_frames < 0xFFU) r->ring_fs_recovery_frames++;
+                        if (r->ring_fs_recovery_frames >= TRACK_RING_FS_RECOVERY_FRAMES)
+                        {
+                            r->ring_fs_armed = 0U;
+                            r->ring_fs_recovery_frames = 0U;
+                        }
+                    }
+                    else
+                    {
+                        r->ring_fs_recovery_frames = 0U;
+                    }
+                }
+            }
+            else
+            {
+                /* 估计包或无效包均不得刷新实测时钟/里程，也不得累加恢复计数。 */
+                r->ring_fs_recovery_frames = 0U;
+                if (road && obs_fresh_rx)
+                {
+                    if (r->ring_failsafe < 2U)
+                    {
+                        r->ring_last_valid_cmd_ms = now;
+                        r->ring_last_valid_cmd_odom = r->distance;
+                    }
+                    else
+                    {
+                        /* 失效停车后记录新鲜估计方向（如 DRIFT_RECOVER/单边），供静止后受控低速回正脱困。 */
+                        r->ring_fs_hint_curve = limit(o->curvature_inv_m, curve_limit_inv_m(r));
+                        r->ring_fs_hint_ms = now;
+                    }
+                }
+            }
+        }
+        /* 使用拍摄时刻的车体航向，减去车头相对赛道的夹角。只有近期直道帧可建立基准。 */
+        if (new_frame && r->phase == TRACK_SEGMENT_TRACK && measured_road)
+        {
+            if (o->element == VISION_ELEMENT_NONE && !r->ring_active &&
+                (o->valid_mask & VISION_HEADING_VALID) && isfinite(o->heading_rad) &&
+                fabsf(o->heading_rad) <= 0.22f && fabsf(r->last_measured_curve) < TRACK_GAP_STRAIGHT_CURVE_MAX &&
+                (!gyro_ok || !isfinite(gyro) || fabsf(gyro) < TRACK_GAP_MAX_ENTRY_GYRO))
+            {
+                const float road_yaw = r->anchor_yaw - o->heading_rad;
+                if (r->gap_road_samples == 0U || now - r->gap_road_ms > TRACK_GAP_CONFIRM_TIMEOUT_MS ||
+                    fabsf(road_yaw - r->gap_road_yaw) > 0.10f)
+                {
+                    r->gap_road_yaw = road_yaw;
+                    r->gap_road_samples = 1U;
+                }
+                else
+                {
+                    r->gap_road_yaw += 0.5f * (road_yaw - r->gap_road_yaw);
+                    r->gap_road_samples = 2U;
+                }
+                r->gap_road_ms = now;
+            }
+            else r->gap_road_samples = 0U;
         }
         if (new_frame && r->held_element != 0U && o->element != r->held_element)
         {
@@ -867,6 +1065,8 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     if (r->ring_active && (uint32_t)(now - r->last_ring_ms) > TRACK_RING_HOLD_MS)
     {
         r->ring_active = 0U;
+        r->entry_confirmed = 0U;
+        r->entry_braking = 0U;
     }
 
     /* ---- 斑马线信号确认、视觉过线计圈与低速窗口保持 ---- */
@@ -1087,9 +1287,32 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         }
         if (o && new_frame)
         {
+            const unsigned pose_bits = VISION_HEADING_VALID | VISION_LATERAL_VALID | VISION_DISTANCE_VALID;
+            if (in_window && !road && !r->ring_active && !r->ring_fs_armed && !r->zebra_active &&
+                r->distance - r->last_gap > TRACK_LAP_M * 0.75f &&
+                o->element == VISION_ELEMENT_GAP && o->valid_mask == pose_bits &&
+                o->confidence >= 0.8f && fabsf(o->heading_rad) <= 1.18f &&
+                fabsf(o->lateral_m) <= 0.34f && o->distance_m >= 0.09f && o->distance_m <= 0.60f)
+            {
+                anchor_from_history(r, o->processing_age_ms);
+                const float axis = r->anchor_yaw - o->heading_rad;
+                const float lag = r->distance - r->anchor_dist;
+                const float mid = o->heading_rad + 0.5f * (r->yaw - r->anchor_yaw);
+                const float x = -o->distance_m + lag * cosf(mid);
+                const float y = o->lateral_m + lag * sinf(mid);
+                const int matches = r->gap_edge_samples && fabsf(axis - r->gap_axis_yaw) < 0.12f &&
+                    fabsf(x - r->gap_along_m) < 0.08f && fabsf(y - r->gap_left_m) < 0.065f;
+                r->gap_edge_samples = matches ? 2U : 1U;
+                r->gap_edge_ms = now;
+                r->gap_axis_yaw = axis;
+                r->gap_along_m = x;
+                r->gap_left_m = y;
+                r->anchor_valid = 0U;
+            }
+            else r->gap_edge_samples = 0U;
             int gap_straight_ok = (!r->have_curve || fabsf(r->last_curve) < TRACK_GAP_MAX_ENTRY_CURVE) &&
                                   (!gyro_ok || !isfinite(gyro) || fabsf(gyro) < TRACK_GAP_MAX_ENTRY_GYRO);
-            int gap_seen = !road && !r->zebra_active && !r->ring_active &&
+            int gap_seen = !road && !r->zebra_active && !r->ring_active && !r->ring_fs_armed &&
                            o->element == VISION_ELEMENT_GAP && gap_straight_ok;
             if (gap_seen)
             {
@@ -1106,11 +1329,20 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             }
         }
 
-        if (r->gap_frames >= TRACK_GAP_CONFIRM_FRAMES && in_window &&
-            r->distance - r->last_gap > TRACK_LAP_M * 0.75f &&
-            (TRACK_GAP_ENTRY_M > 0.0f || r->straight_m >= TRACK_GAP_MIN_STRAIGHT_M))
+        const int gap_eligible = in_window && r->distance - r->last_gap > TRACK_LAP_M * 0.75f &&
+            (TRACK_GAP_ENTRY_M > 0.0f || r->straight_m >= TRACK_GAP_MIN_STRAIGHT_M);
+        gap_align = gap_eligible && !road && r->gap_frames > 0U && r->gap_road_samples >= 2U &&
+            now - r->gap_road_ms <= TRACK_GAP_CONFIRM_TIMEOUT_MS &&
+            fabsf(r->gap_road_yaw - r->yaw) <= 0.22f;
+        if (r->gap_edge_samples >= 2U || (r->gap_frames >= TRACK_GAP_CONFIRM_FRAMES && gap_eligible))
         {
             enter(r, TRACK_SEGMENT_GAP, now);
+            if (r->gap_edge_samples >= 2U) r->entry_yaw = r->gap_axis_yaw;
+            else {
+                r->gap_edge_samples = 0U;
+                if (gap_align) r->entry_yaw = r->gap_road_yaw;
+            }
+            r->gap_road_samples = 0U;
             r->last_gap = r->distance;
         }
 #if TRACK_YELLOW_BYPASS_ENABLE
@@ -1209,13 +1441,15 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
 
     heading = r->yaw - r->entry_yaw;
 
-    /* ---- GAP 段：盲走航向保持，复用同一套陀螺角速度直出差速 PWM（默认保持巡航不减速） ---- */
+    /* GAP：有端面坐标时跟踪虚拟直线，否则沿用直道航向保持。 */
     if (r->phase == TRACK_SEGMENT_GAP)
     {
+        if (r->gap_edge_samples >= 2U) s = r->gap_along_m;
         if (s > 2.20f || now - r->entered_ms > 8000U)
         {
             /* 断路超距/超时直接交回正常巡线重新抓线，绝不锁故障瘫痪！ */
             r->phase = TRACK_SEGMENT_TRACK;
+            r->gap_edge_samples = 0U;
             r->straight_m = 0.0f;
             r->est_pose_valid = 0U;
             r->anchor_valid = 0U;
@@ -1241,9 +1475,12 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                 {
                     gap_v = TRACK_GAP_SPEED_MPS;
                 }
+                if (r->gap_edge_samples >= 2U)
+                    return gap_line_drive(r, gap_v, gyro, gyro_ok, dt);
                 return make_drive(r, gap_v, limit(-3.5f * heading, 1.8f), gyro, gyro_ok, dt);
             }
             r->phase = TRACK_SEGMENT_TRACK;
+            r->gap_edge_samples = 0U;
             r->straight_m = 0.0f;
             r->est_pose_valid = 0U;
             r->anchor_valid = 0U;
@@ -1402,6 +1639,150 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         }
     }
 
+    /* ---- 独立环岛失效保护（仅覆盖环岛保护域，不打开全局丢线停车宏，不串入普通断路盲走） ---- */
+    if (r->phase == TRACK_SEGMENT_TRACK && r->ring_fs_armed)
+    {
+        uint32_t est_age_ms = (now >= r->ring_last_measured_ms) ? (now - r->ring_last_measured_ms) : 0U;
+        float est_dist_m = fmaxf(0.0f, r->distance - r->ring_last_measured_odom);
+        uint32_t blind_age_ms = (now >= r->ring_last_valid_cmd_ms) ? (now - r->ring_last_valid_cmd_ms) : 0U;
+        float blind_dist_m = fmaxf(0.0f, r->distance - r->ring_last_valid_cmd_odom);
+        int blind_expired = (blind_age_ms >= TRACK_RING_FS_BLIND_MAX_MS) ||
+                            (blind_dist_m >= TRACK_RING_FS_BLIND_MAX_M);
+        int est_expired = (est_age_ms >= TRACK_RING_FS_EST_MAX_MS) ||
+                          (est_dist_m >= TRACK_RING_FS_EST_MAX_M);
+        if (r->ring_failsafe == 2U || blind_expired || est_expired)
+        {
+            uint8_t link_fresh = (o != NULL &&
+                                  o->processing_age_ms < TRACK_RING_FS_BLIND_MAX_MS &&
+                                  (o->received_ms == 0U || (uint32_t)(now - o->received_ms) < TRACK_RING_FS_BLIND_MAX_MS) &&
+                                  o->element != VISION_ELEMENT_GAP) ? 1U : 0U;
+            if (r->ring_failsafe != 2U)
+            {
+                r->ring_failsafe = 2U;
+                r->ring_fs_recover_stage = 0U;
+                r->ring_fs_stop_ms = 0U;
+                r->ring_fs_recover_ms = 0U;
+                r->ring_fs_hint_ms = 0U;
+            }
+            r->degraded = 1U;
+            r->last_curve = 0.0f;
+            r->curve_target = 0.0f;
+            r->curve_cmd = 0.0f;
+            r->anchor_valid = 0U;
+            r->est_pose_valid = 0U;
+            r->heading_err = 0.0f;
+            if (!r->speed_ramp_init)
+            {
+                r->speed_cmd = fmaxf(0.0f, r->v_meas_mps);
+                r->speed_ramp_init = 1U;
+            }
+            if (r->ring_fs_stop_ms == 0U)
+            {
+                r->speed_cmd -= TRACK_RING_FS_DECEL_MPS2 * dt;
+                if (r->speed_cmd <= 0.01f)
+                {
+                    r->speed_cmd = 0.0f;
+                    r->ring_fs_stop_ms = (now != 0U) ? now : 1U;
+                    reset_gyro_loop(r);
+                    return stop;
+                }
+                return make_drive(r, r->speed_cmd, 0.0f, gyro, gyro_ok, dt);
+            }
+            /* 已完全刹停：若链路断开/过旧、正在等第 2~3 帧实测确认、未满静止确认窗或自救已耗尽，保持纯停车。 */
+            if (!link_fresh || r->ring_fs_recovery_frames > 0U ||
+                r->ring_fs_recover_stage >= 4U ||
+                (uint32_t)(now - r->ring_fs_stop_ms) < TRACK_RING_FS_SETTLE_MS)
+            {
+                r->speed_cmd = 0.0f;
+                reset_gyro_loop(r);
+                return stop;
+            }
+            /* 链路新鲜且车身停稳超过 350 ms：执行受控回正自救（杜绝出环未回正卡死不动需手拨）：
+             *   - 阶段 1（有视觉估计指引，如 DRIFT_RECOVER/单边）：0.18 m/s 低速回正爬行（限距 0.38 m / 1.8 s / ±55°）；
+             *   - 阶段 2/3（纯蓝无指引）：零前速（v=0）原地陀螺扫摆（先向末次环岛同向 +30°，再反向 -35°，限 2.4 s），
+             *     扫到白路即切回阶段 1 或直接连收 3 帧实测恢复巡航，超限进入阶段 4 彻底停稳绝不乱跑！ */
+            {
+                int has_fresh_hint = (r->ring_fs_hint_ms != 0U &&
+                                      (uint32_t)(now - r->ring_fs_hint_ms) <= TRACK_RING_FS_HINT_MAX_AGE_MS);
+                if (has_fresh_hint)
+                {
+                    float omega_rec;
+                    if (r->ring_fs_recover_stage != 1U)
+                    {
+                        r->ring_fs_recover_stage = 1U;
+                        r->ring_fs_recover_ms = now;
+                        r->ring_fs_recover_yaw0 = r->yaw;
+                        r->ring_fs_recover_odom0 = r->distance;
+                        reset_gyro_loop(r);
+                    }
+                    if ((uint32_t)(now - r->ring_fs_recover_ms) >= TRACK_RING_FS_CREEP_MAX_MS ||
+                        fabsf(r->distance - r->ring_fs_recover_odom0) >= TRACK_RING_FS_CREEP_MAX_M ||
+                        fabsf(r->yaw - r->ring_fs_recover_yaw0) >= 0.96f)
+                    {
+                        r->ring_fs_recover_stage = 4U;
+                        r->speed_cmd = 0.0f;
+                        reset_gyro_loop(r);
+                        return stop;
+                    }
+                    omega_rec = limit(r->ring_fs_hint_curve * 0.45f, TRACK_RING_FS_CREEP_OMEGA_MAX);
+                    return make_drive(r, TRACK_RING_FS_CREEP_V_MPS, omega_rec, gyro, gyro_ok, dt);
+                }
+                if (r->ring_fs_recover_stage == 0U || r->ring_fs_recover_stage == 1U)
+                {
+                    r->ring_fs_recover_stage = 2U;
+                    r->ring_fs_recover_ms = now;
+                    r->ring_fs_recover_yaw0 = r->yaw;
+                    r->ring_fs_recover_odom0 = r->distance;
+                    reset_gyro_loop(r);
+                }
+                if ((uint32_t)(now - r->ring_fs_recover_ms) >= TRACK_RING_FS_SWEEP_MAX_MS)
+                {
+                    r->ring_fs_recover_stage = 4U;
+                    r->speed_cmd = 0.0f;
+                    reset_gyro_loop(r);
+                    return stop;
+                }
+                {
+                    float dir1 = (r->ring_last_turn_sign != 0) ? (float)r->ring_last_turn_sign : -1.0f;
+                    float dyaw_rec = r->yaw - r->ring_fs_recover_yaw0;
+                    if (r->ring_fs_recover_stage == 2U)
+                    {
+                        if (dir1 * dyaw_rec >= TRACK_RING_FS_SWEEP_FIRST_RAD)
+                        {
+                            r->ring_fs_recover_stage = 3U;
+                            reset_gyro_loop(r);
+                        }
+                        else
+                        {
+                            return make_drive(r, 0.0f, dir1 * TRACK_RING_FS_SWEEP_OMEGA, gyro, gyro_ok, dt);
+                        }
+                    }
+                    if (r->ring_fs_recover_stage == 3U)
+                    {
+                        if (-dir1 * dyaw_rec >= TRACK_RING_FS_SWEEP_SECOND_RAD)
+                        {
+                            r->ring_fs_recover_stage = 4U;
+                            r->speed_cmd = 0.0f;
+                            reset_gyro_loop(r);
+                            return stop;
+                        }
+                        return make_drive(r, 0.0f, -dir1 * TRACK_RING_FS_SWEEP_OMEGA, gyro, gyro_ok, dt);
+                    }
+                }
+                r->speed_cmd = 0.0f;
+                reset_gyro_loop(r);
+                return stop;
+            }
+        }
+        else if ((blind_age_ms + TRACK_RING_FS_BRAKE_LEAD_MS >= TRACK_RING_FS_BLIND_MAX_MS) ||
+                 (est_age_ms + TRACK_RING_FS_BRAKE_LEAD_MS >= TRACK_RING_FS_EST_MAX_MS) ||
+                 (blind_age_ms >= 80U && blind_dist_m >= 0.70f * TRACK_RING_FS_BLIND_MAX_M) ||
+                 (est_age_ms >= 120U && est_dist_m >= 0.75f * TRACK_RING_FS_EST_MAX_M))
+        {
+            r->ring_failsafe = 1U;
+        }
+    }
+
     /* ---- 正常巡线：全圈按设定转速巡航（已删第二圈里程减速），叠加斑马线/路障预减速 ---- */
     r->degraded = (uint8_t)(r->phase == TRACK_SEGMENT_TRACK && !measured_road);
 #if TRACK_VISION_LOST_STOP_MS > 0
@@ -1430,9 +1811,18 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     v_target = active_lap_speed_mps(r);
     if (r->ring_active)
     {
-        v_target = active_ring_speed_mps(r);
+        float v_ring = active_ring_speed_mps(r);
+        /* 第 5 节铁律：环岛限速只允许向下限速，绝不得把原本更低的圈速抬高！ */
+        if (v_ring < v_target) v_target = v_ring;
     }
+    if (r->entry_braking && !r->entry_confirmed) v_target = fminf(v_target, TRACK_ENTRY_FAST_MPS);
+    if (r->entry_recover) v_target = fminf(v_target, TRACK_ENTRY_RECOVER_MPS);
     base_v = v_target;
+    if (r->ring_failsafe == 1U)
+    {
+        /* 环岛记忆预算即将耗尽前提前减速留出制动余量。 */
+        base_v *= 0.45f;
+    }
 
 #if TRACK_ZEBRA_SLOW_ENABLE
     /* 旧行为：斑马线可见即减速。默认关闭，斑马线只参与计圈。 */
@@ -1482,6 +1872,16 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
 #endif
 
     speed = curve_lost ? (base_v * TRACK_CURVE_LOST_SPEED_FACTOR) : base_v;
+    /* 首帧可见端面时先减速对正，第二帧空间一致才进入盲区控制。 */
+    if (r->phase == TRACK_SEGMENT_TRACK && r->gap_edge_samples == 1U &&
+        now - r->gap_edge_ms <= 100U && !road)
+        return gap_line_drive(r, speed, gyro, gyro_ok, dt);
+    /* 三帧确认期间已看不到路时，按最近实测直道纠偏，不延续上一弯的转向量。 */
+    if (gap_align && r->phase == TRACK_SEGMENT_TRACK)
+    {
+        r->heading_err = r->gap_road_yaw - r->yaw;
+        return make_drive(r, speed, limit(3.5f * r->heading_err, 1.8f), gyro, gyro_ok, dt);
+    }
 
     /*
      * 串级角度外环（延迟对齐航向锁）：
@@ -1527,6 +1927,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             decel_down = fmaxf(decel_down, TRACK_YELLOW_DECEL_MPS2);
         }
         decel_down = fmaxf(decel_down, sudoku_decel_floor(r));
+        if (r->ring_failsafe == 1U) decel_down = fmaxf(decel_down, TRACK_RING_FS_DECEL_MPS2);
 
         if (np->curve_slow_enable && err_scale > 0.0f && r->est_pose_valid)
         {
@@ -1621,6 +2022,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             decel_down = fmaxf(decel_down, TRACK_YELLOW_DECEL_MPS2);
         }
         decel_down = fmaxf(decel_down, sudoku_decel_floor(r));
+        if (r->ring_failsafe == 1U) decel_down = fmaxf(decel_down, TRACK_RING_FS_DECEL_MPS2);
 
         if (np->curve_slow_enable)
         {
@@ -1700,6 +2102,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             decel_down = fmaxf(decel_down, TRACK_YELLOW_DECEL_MPS2);
         }
         decel_down = fmaxf(decel_down, sudoku_decel_floor(r));
+        if (r->ring_failsafe == 1U) decel_down = fmaxf(decel_down, TRACK_RING_FS_DECEL_MPS2);
 
         if (np->curve_slow_enable && err_scale > 0.0f && abs_k > TRACK_CURVE_SLOW_START_INV_M)
         {

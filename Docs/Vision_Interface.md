@@ -117,33 +117,45 @@ HSV 普通巡线可短暂使用单侧边线，沿用最近一次双边测得的�
 
 仅用于 LCD 诊断，不要求绑定比赛会话。`LEN=1`、`SEQ=0`、`AGE_MS=0`；负载 `0` 表示相机近 1 秒没有画面，`1` 表示有画面。F407 收到后刷新摄像头状态，超过 1 秒没收到则显示“无法确认”；该帧不改变道路观测、比赛会话或业务序号。
 
-### F407 → 香橙派：STATUS，总长 36 字节
+### F407 → 香橙派：STATUS（v1 36 B / v2 38 B / v3 44 B / v4 50 B / v5 62 B）
 
-方向帧头 `5A A5`（与香橙派上行 `A5 5A` 相反），多字节字段为大端：
+方向帧头 `5A A5`（与香橙派上行 `A5 5A` 相反），多字节字段为大端。F407 默认发送 **v5（62 字节）**，编译期可通过 `-DVISION_STATUS_USE_V5=0` 一键回退 v4（50 字节）。**升级顺序铁律：先升级香橙派解析器支持 v1..v5，再启用 F407 的 v5，旧香橙派不认识 v5。**
 
-| 偏移 | 字段 | 说明 |
-|---:|---|---|
-| 0 | SYNC0=0x5A | 方向帧头 |
-| 1 | SYNC1=0xA5 | |
-| 2 | VERSION=1 | |
-| 3 | TYPE=0x01 | STATUS |
-| 4 | LEN=26 | |
-| 6 | SEQ u16 | 仅真正启动发送时递增，允许回绕 |
-| 8 | STATE u8 | 0 STOP、1 RUN、2 FAULT |
-| 9 | FAULT u8 | `CAR_*_FAULT` |
-| 10 | FLAGS u8 | 见下 |
-| 11 | REJECT u8 | 最近业务拒绝原因 0..8 |
-| 12 | BOUND_SESSION u32 | 0 表示未绑定 |
-| 16 | ACCEPTED u32 | 含 HELLO 的接受帧数；TYPE=3 不计入 |
-| 20 | REJECTED u32 | CRC 正确但业务拒绝的帧数 |
-| 24 | BAD u32 | 长度/CRC 错误帧数 |
-| 28 | OBS_AGE_MS u16 | 0xFFFF 表示无观测 |
-| 30 | UPTIME_MS u32 | F407 上电毫秒，回退视为复位 |
-| 34 | CRC16 u16 | CRC-16/CCITT-FALSE，覆盖偏移 2..33 |
+| 偏移 | 字段 | 版本 | 说明 |
+|---:|---|---|---|
+| 0 | SYNC0=0x5A | v1+ | 方向帧头 |
+| 1 | SYNC1=0xA5 | v1+ | |
+| 2 | VERSION | v1+ | 1/2/3/4/5 |
+| 3 | TYPE=0x01 | v1+ | STATUS |
+| 4 | LEN u16 | v1+ | v1=26、v2=28、v3=34、v4=40、v5=52 |
+| 6 | SEQ u16 | v1+ | 仅真正启动发送时递增，允许回绕 |
+| 8 | STATE u8 | v1+ | 0 STOP、1 RUN、2 FAULT |
+| 9 | FAULT u8 | v1+ | `CAR_*_FAULT` |
+| 10 | FLAGS u8 | v1+ | 见下 |
+| 11 | REJECT u8 | v1+ | 最近业务拒绝原因 0..8 |
+| 12 | BOUND_SESSION u32 | v1+ | 0 表示未绑定 |
+| 16 | ACCEPTED u32 | v1+ | 含 HELLO 的接受帧数；TYPE=3 不计入 |
+| 20 | REJECTED u32 | v1+ | CRC 正确但业务拒绝的帧数 |
+| 24 | BAD u32 | v1+ | 长度/CRC 错误帧数 |
+| 28 | OBS_AGE_MS u16 | v1+ | 0xFFFF 表示无观测 |
+| 30 | UPTIME_MS u32 | v1+ | F407 上电毫秒（32 位回绕解包），显著回退视为复位 |
+| 34 | SPEED_MMPS i16 | v2+ | 车体实测线速度，mm/s，前进为正 |
+| 36 | LAP u8 | v3+ | 当前圈数（1/2；0 未起步） |
+| 37 | TILE_MASK u8 | v3+ | bit0..3 已收到数独子块位图 |
+| 38 | ODOM_MM i32 | v3+ | 编码器累计前进里程，mm（与 `yaw_mrad` 同拍快照） |
+| 42..46 | LOOKAHEAD[5] u8 | v4+ | 一圈普通/一圈环岛/二圈普通/二圈环岛/数独预瞄低 8 位（px） |
+| 47 | ACTIVE_FLAGS u8 | v4+ | bit0 数独限速区、bit1 环岛激活；bit2..6 打包 5 个预瞄 bit8（0..511 px） |
+| 48..51 | YAW_MRAD i32 | v5 | `track.yaw × 1000`，连续累计航向（左正，不对 2π 取模） |
+| 52..53 | GYRO_MRAD_S i16 | v5 | `Gyro_RateRad() × 1000`（左正；陀螺不新鲜时清 bit1 并写 0，绝不冒充实测为零） |
+| 54 | MOTION_FLAGS u8 | v5 | bit0 航向有效、bit1 陀螺新鲜、bit2 里程有效、bit3 转向 PWM 饱和；bit4..7 必须为 0 |
+| 55 | MOTION_EPOCH u8 | v5 | 独立于 `TrackState` 存放，每次里程或航向基准重置时递增 |
+| 56..57 | OMEGA_REF_MRAD_S i16 | v5 | `track.omega_ref × 1000`，诊断用 |
+| 58..59 | SPEED_CMD_MMPS i16 | v5 | `track.speed_cmd × 1000`，诊断用 |
+| 末 2 字节 | CRC16 u16 | v1+ | CRC-16/CCITT-FALSE，覆盖偏移 2..CRC 前（v5 为 2..59） |
 
 FLAGS：bit0 `ALLOW_HELLO`、bit1 `SESSION_VALID`、bit2 `FINISH_PENDING`、
 bit3 `UART_FAULT`、bit4 `OBS_FRESH`、bit5 `AUTONOMOUS`、bit6 `LINK_ALIVE`。
-周期 100 ms；state/flags/bound_session 变化立即发送，但两次发送最小间隔 20 ms。
+非比赛周期 100 ms；v5 比赛期间周期 20 ms（50 Hz）；state/flags/bound_session/预瞄变化立即发送，最小间隔 20 ms；发送走非阻塞中断发送，忙时丢帧并递增 `status_busy_drops`，不阻塞 5 ms 控制节拍。
 
 图像端自动握手完全由这些字段驱动：没有 STATUS 不自动 HELLO；只在
 `STOP + ALLOW_HELLO + !FINISH_PENDING` 重绑；`UPTIME_MS` 回退视为 F407 复位；
@@ -223,3 +235,14 @@ UART 溢出或错误使道路观测失效，比赛状态机不再直接停车：
 没有反向线（PC10 -> 香橙派 RX）时才临时使用 `--legacy-hello`，且必须人工确认 F407 在 STOP。
 `--publish-curvature` 不再是发车前提：控制端已简化为只要视觉握手 BOUND 即可发车；
 但巡线转向仍需要它。`--single-edge-send` 的 bit4 只作降级转向，不用于发车判断。
+### 环岛转入点与距离标志
+
+TYPE=1 保持原有长度、版本和 CRC。只有 `element=Ring` 且实测曲率有效时使用以下约定。bit3 未置位的旧环岛包继续沿用原策略。
+
+| bit3 | distance_mm | 含义 |
+|---|---|---|
+| 1 | 1～65535 | 高速 BEGIN 已进入制动窗口，按估计剩余距离取整，最小 1 mm |
+| 1 | 0 | 已到达 IN 转向点，同向实测曲率至少 0.65 /m |
+| 0 | 忽略 | 无距离提示，不能据此启动转向监测 |
+
+F407 不用估计、过期或重复包启动监测，速度门槛和超程处置见 [环岛补线说明](Ring_Lane_Logic.md)。其他元素的距离语义不变。需同步更新视觉端和控制端才能使用这项保护。

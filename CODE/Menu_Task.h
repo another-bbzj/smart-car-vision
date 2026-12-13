@@ -327,6 +327,7 @@ typedef struct {
     CarFaultRecord fault_log[CAR_FAULT_CODES];                 /* 每个故障码的计数/首末时间 */
     float distance, yaw_deg, gyro_dps, gyro_angle_deg, bias_dps;
     float speed[2], reference[2], pwm[2], gains[3];
+    float race_cmd_rpm; /* 平均速度环收到的目标，包含赛段限速和加减速斜坡 */
     float yaw_kp, yaw_ki;                                      /* 偏航率环有效增益 */
     uint8_t yaw_enable, yaw_configured;                        /* 开关 / 是否已写入 */
     CarVisionObservation obs;

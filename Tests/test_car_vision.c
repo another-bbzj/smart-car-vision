@@ -215,6 +215,94 @@ static void test_status_golden(void)
     assert(VisionStatus_Encode(&s, out) == VISION_STATUS_FRAME_SIZE);
     assert(out[42] == 64U && out[43] == 20U && out[44] == 194U && out[45] == 244U && out[46] == 44U);
     assert(out[47] == (uint8_t)(0x03U | (1U << 2) | (1U << 4) | (1U << 5) | (1U << 6)));
+
+    /* STATUS v5 黄金向量（62 B，ver=5，len=52，CRC 覆盖 2..59）：与 C++ test_vision_link.cpp 逐字节一致。 */
+    {
+        static const uint8_t golden_v5_1[VISION_STATUS_V5_FRAME_SIZE] = {
+            0x5A,0xA5,0x05,0x01,0x00,0x34,0x00,0x42,0x01,0x00,0x72,0x00,
+            0x11,0x22,0x33,0x44,0x00,0x00,0x00,0xFA,0x00,0x00,0x00,0x03,
+            0x00,0x00,0x00,0x01,0x00,0x1C,0x00,0x01,0x23,0x45,0x04,0x9C,
+            0x01,0x03,0x00,0x00,0x30,0x39,0x82,0x5F,0x78,0x5A,0x64,0x02,
+            0xFF,0xFF,0xEE,0x29,0x04,0xE2,0x0F,0x03,0x05,0x14,0x04,0xB0,
+            0xF0,0xA5
+        };
+        static const uint8_t golden_v5_2[VISION_STATUS_V5_FRAME_SIZE] = {
+            0x5A,0xA5,0x05,0x01,0x00,0x34,0xFF,0xFF,0x00,0x00,0x01,0x00,
+            0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+            0x00,0x00,0x00,0x00,0xFF,0xFF,0x00,0x00,0x00,0x80,0x00,0x00,
+            0x02,0x0F,0xFF,0xFF,0xFE,0x0C,0x2C,0x5F,0x78,0x5A,0x64,0x05,
+            0x00,0x00,0x00,0x00,0x00,0x00,0x04,0x07,0xFC,0xAE,0xFF,0x9C,
+            0xB9,0x84
+        };
+        uint8_t out5[VISION_STATUS_V5_FRAME_SIZE];
+        uint16_t crc;
+        unsigned k;
+
+        /* 向量 1：负航向 (-4567 mrad)、正角速度 (+1250 mrad/s)、全有效+PWM饱和、epoch=3。 */
+        memset(&s, 0, sizeof s);
+        s.seq = 0x0042U;
+        s.state = 1U;
+        s.fault = 0U;
+        s.flags = 0x72U;
+        s.reject = 0U;
+        s.bound_session = 0x11223344U;
+        s.accepted = 250U;
+        s.rejected = 3U;
+        s.bad = 1U;
+        s.obs_age_ms = 28U;
+        s.uptime_ms = 0x00012345U;
+        s.speed_mmps = 1180;
+        s.lap = 1U;
+        s.tile_mask = 0x03U;
+        s.odom_mm = 12345;
+        s.lap1_lookahead_px = 130U;
+        s.lap1_ring_lookahead_px = 95U;
+        s.lap2_lookahead_px = 120U;
+        s.lap2_ring_lookahead_px = 90U;
+        s.sudoku_lookahead_px = 100U;
+        s.active_flags = VISION_STATUS_ACTIVE_RING;
+        s.yaw_mrad = -4567;
+        s.gyro_mrad_s = 1250;
+        s.motion_flags = (uint8_t)(VISION_STATUS_MOTION_YAW_VALID | VISION_STATUS_MOTION_GYRO_FRESH |
+                                   VISION_STATUS_MOTION_ODOM_VALID | VISION_STATUS_MOTION_PWM_SAT | 0xF0U);
+        s.motion_epoch = 3U;
+        s.omega_ref_mrad_s = 1300;
+        s.speed_cmd_mmps = 1200;
+        assert(VisionStatus_EncodeV5(&s, out5) == VISION_STATUS_V5_FRAME_SIZE);
+        assert(memcmp(out5, golden_v5_1, sizeof golden_v5_1) == 0);
+        /* 验证 CRC 翻转必被检测 */
+        out5[60] ^= 0x01U;
+        crc = 0xFFFFU;
+        for (k = 2U; k < 60U; ++k) crc = CarVision_Crc16(crc, out5[k]);
+        assert(crc != (uint16_t)(((uint16_t)out5[60] << 8) | out5[61]));
+
+        /* 向量 2：失效传感器（仅 odom 有效，yaw/gyro 清零且无效）、seq=0xFFFF、负目标速。 */
+        memset(&s, 0, sizeof s);
+        s.seq = 0xFFFFU;
+        s.state = 0U;
+        s.flags = VISION_STATUS_FLAG_ALLOW_HELLO;
+        s.obs_age_ms = 0xFFFFU;
+        s.uptime_ms = 0x00000080U;
+        s.lap = 2U;
+        s.tile_mask = 0x0FU;
+        s.odom_mm = -500;
+        s.lap1_lookahead_px = 300U;
+        s.lap1_ring_lookahead_px = 95U;
+        s.lap2_lookahead_px = 120U;
+        s.lap2_ring_lookahead_px = 90U;
+        s.sudoku_lookahead_px = 100U;
+        s.active_flags = VISION_STATUS_ACTIVE_SUDOKU;
+        s.yaw_mrad = 0;
+        s.gyro_mrad_s = 0;
+        s.motion_flags = VISION_STATUS_MOTION_ODOM_VALID;
+        s.motion_epoch = 7U;
+        s.omega_ref_mrad_s = -850;
+        s.speed_cmd_mmps = -100;
+        assert(VisionStatus_EncodeV5(&s, out5) == VISION_STATUS_V5_FRAME_SIZE);
+        assert(memcmp(out5, golden_v5_2, sizeof golden_v5_2) == 0);
+        assert(VisionStatus_EncodeV5(NULL, out5) == 0U);
+        assert(VisionStatus_EncodeV5(&s, NULL) == 0U);
+    }
 }
 
 /* TYPE=1 v2：bit5=TrackCurvatureValid，trackCurvature 占用原 v1 保留的偏移 14。 */

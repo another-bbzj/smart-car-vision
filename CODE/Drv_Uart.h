@@ -117,9 +117,9 @@ void Car_Vision_UART_RX_Handler(uint8_t byte);
 
 /*
  * 函数名称：Uart_SendVisionStatus
- * 函数功能：非阻塞发送一帧 F407 -> Pi 的 STATUS 帧。
- * 参数说明：data —— 至少 36 字节的完整帧；
- *           len  —— 帧长，必须为 VISION_STATUS_FRAME_SIZE。
+ * 函数功能：非阻塞发送一帧 F407 -> Pi 的 STATUS 帧（支持 v4 50 B 与 v5 62 B）。
+ * 参数说明：data —— 完整 STATUS 帧；
+ *           len  —— 帧长，必须为 VISION_STATUS_FRAME_SIZE (50) 或 VISION_STATUS_V5_FRAME_SIZE (62)。
  * 返回参数：1 已启动发送；0 忙、参数无效或视觉功能关闭。
  * 备注信息：发送忙时直接丢弃本帧，不等待；不得在 5 ms 控制中断里阻塞。
  *           完成中断只清忙标志，不影响 UART4 接收。

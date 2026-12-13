@@ -2287,8 +2287,9 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                      (unsigned)v->lap,(unsigned)v->zebra_cross_count,
                      v->lap ? phases[phase] : "空闲");
         }
-        if (row == 3) snprintf(s,sizeof s,"里程 %.2f m",v->distance);
-        if (row == 4) snprintf(s,sizeof s,"航向 %.1f deg",v->yaw_deg);
+        if (row == 3) snprintf(s,sizeof s,"里程%.2fm CMD%.0f",v->distance,(double)v->race_cmd_rpm);
+        if (row == 4) snprintf(s,sizeof s,"航向%.0f PWM%+.0f/%+.0f",v->yaw_deg,
+                               (double)v->pwm[0],(double)v->pwm[1]);
         if (row == 5) snprintf(s,sizeof s,"数独子块 %u/4",
             (unsigned)((v->tile_mask&1)+((v->tile_mask>>1)&1)+((v->tile_mask>>2)&1)+((v->tile_mask>>3)&1)));
         if (row == 6) {

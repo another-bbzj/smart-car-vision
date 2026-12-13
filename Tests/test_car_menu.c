@@ -1095,6 +1095,11 @@ int main(void)
     assert(strstr(rows[2],"第2/2圈") && strstr(rows[2],"过线2"));
     Menu_DrawRow(&view,7,board,0);
     assert(strstr(rows[7],"设200"));
+    view.race_cmd_rpm = 165.0f;
+    view.pwm[0] = 90.0f; view.pwm[1] = 24.0f;
+    Menu_DrawRow(&view,3,board,0);
+    Menu_DrawRow(&view,4,board,0);
+    assert(strstr(rows[3],"CMD165") && strstr(rows[4],"PWM+90/+24"));
     Menu_DrawRow(&view,8,board,0);
     assert(strstr(rows[8],"2/2圈") && strstr(rows[8],"过2"));
 

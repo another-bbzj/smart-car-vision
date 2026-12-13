@@ -40,6 +40,28 @@
 #define TRACK_RING_DEFAULT_RPM          220U     /* 第一圈环岛 RUNNING->OUT 默认目标转速，rpm */
 #define TRACK_RING_LAP2_DEFAULT_RPM     200U     /* 第二圈环岛 RUNNING->OUT 默认目标转速，rpm */
 #define TRACK_RING_HOLD_MS              220U     /* 环岛标志短时丢帧保持时间，毫秒 */
+#define TRACK_RING_FS_EST_MAX_MS        460U     /* 环岛连续估计上限（400 ms 预算 + 60 ms 单帧处理余量），毫秒 */
+#define TRACK_RING_FS_EST_MAX_M         0.45f    /* 环岛连续估计里程上限，米 */
+#define TRACK_RING_FS_BLIND_MAX_MS      160U     /* 环岛完全无有效命令/串口断流上限，毫秒 */
+#define TRACK_RING_FS_BLIND_MAX_M       0.20f    /* 环岛盲行里程上限，米 */
+#define TRACK_RING_FS_BRAKE_LEAD_MS     60U      /* 预算耗尽前提前降速留出制动余量，毫秒 */
+#define TRACK_RING_FS_RECOVERY_FRAMES   3U       /* 环岛保护解除所需连续实测新帧数 */
+#define TRACK_RING_FS_DECEL_MPS2        5.0f     /* 环岛失效保护主动制动减速度，m/s² */
+#define TRACK_RING_FS_SETTLE_MS         350U     /* 环岛失效刹停后静止确认窗，毫秒（超时且链路新鲜时启动受控回正自救） */
+#define TRACK_RING_FS_CREEP_V_MPS       0.18f    /* 视觉引导回正脱困低速爬行线速度（>0.12保陀螺闭环），m/s */
+#define TRACK_RING_FS_CREEP_OMEGA_MAX   2.2f     /* 视觉引导回正脱困转向角速度上限，rad/s */
+#define TRACK_RING_FS_CREEP_MAX_M       0.38f    /* 视觉引导回正脱困最大爬行距离上限，米 */
+#define TRACK_RING_FS_CREEP_MAX_MS      1800U    /* 视觉引导回正脱困最长时间上限，毫秒 */
+#define TRACK_RING_FS_HINT_MAX_AGE_MS   200U     /* 视觉回正引导曲率有效期，毫秒 */
+#define TRACK_RING_FS_SWEEP_OMEGA       1.25f    /* 零前速原地陀螺找线角速度，rad/s */
+#define TRACK_RING_FS_SWEEP_FIRST_RAD   0.52f    /* 原地找线首段（沿末次环岛同向修正欠转）扫摆上限（约 30°），rad */
+#define TRACK_RING_FS_SWEEP_SECOND_RAD  0.61f    /* 原地找线二段（反向修正过转）扫摆上限（约 35°），rad */
+#define TRACK_RING_FS_SWEEP_MAX_MS      2400U    /* 原地找线最长保护时间（超限锁停不无限旋转），毫秒 */
+#define TRACK_ENTRY_FAST_MPS            1.25f
+#define TRACK_ENTRY_RECOVER_MPS         0.90f
+#define TRACK_ENTRY_RESPONSE_M          0.10f
+#define TRACK_ENTRY_MAX_M               0.30f
+#define TRACK_ENTRY_MIN_YAW_RAD         0.10472f  /* 约 6°，只确认转向有响应 */
 #define TRACK_LOOKAHEAD_MIN_PX          1U       /* 屏幕可调预瞄点下限（去掉 50px 人为下限），鸟瞰像素 */
 #define TRACK_LOOKAHEAD_MAX_PX          500U     /* 屏幕可调预瞄点上限（去掉 220px 限幅，覆盖整幅 480px 鸟瞰画布），鸟瞰像素 */
 #define TRACK_RING_LOOKAHEAD_MAX_PX     500U     /* 环岛预瞄点上限（去掉 200px 限幅），鸟瞰像素 */
@@ -215,7 +237,7 @@
 #define TRACK_YAW_KP                6.0f     /* 默认角速度环比例增益（= 600 PWM/(rad/s)） */
 #define TRACK_YAW_KI                2.5f     /* 默认角速度环积分增益（= 250 PWM/(rad/s·s)） */
 #define TRACK_GYRO_KD_PWM           10.0f    /* 陀螺实测微分阻尼，PWM/(rad/s²)，抑制甩尾同时减少噪声放大 */
-#define TRACK_GYRO_D_TAU_S          0.025f   /* 陀螺微分一阶低通时间常数，秒（25 ms） */
+#define TRACK_GYRO_D_TAU_S          0.035f   /* 陀螺微分一阶低通时间常数，秒（35 ms，抑制主循环 I2C 采样台阶毛刺） */
 #define TRACK_GYRO_I_LIMIT_PWM      2000.0f  /* 角速度环积分限幅，PWM（±20% 占空比） */
 #define TRACK_GYRO_PWM_LIMIT        6000.0f  /* 差速 PWM 输出上限，PWM（±60% 占空比） */
 #define TRACK_YAW_MIN_SPEED_MPS     0.12f    /* 低于该速度仅用运动学前馈，避免静止放大零漂 */
@@ -388,7 +410,8 @@ typedef enum {
     TRACK_FAULT_VISION,         /* 视觉丢失超时 */
     TRACK_FAULT_GAP,            /* 断路超限 */
     TRACK_FAULT_BYPASS,         /* 绕障超限 */
-    TRACK_FAULT_RED             /* 红障超时 */
+    TRACK_FAULT_RED,            /* 红障超时 */
+    TRACK_FAULT_RING_ENTRY      /* 入环窗口内没有形成有效同向转角 */
 } TrackFaultReason;
 
 /* 绕障三段式子状态（外切 -> 平行越障清尾 -> 平滑回切）。 */
@@ -416,6 +439,13 @@ typedef struct {
     float offset, obstacle_m, goal_m;
     float last_gap, last_action;
     float straight_m;
+    float gap_road_yaw;
+    uint32_t gap_road_ms;
+    uint8_t gap_road_samples;
+    /* 原点为断口中点，沿过断路方向为正，车在基准线左侧为正。 */
+    float gap_axis_yaw, gap_along_m, gap_left_m;
+    uint32_t gap_edge_ms;
+    uint8_t gap_edge_samples;
     float last_curve;           /* 最后一次接受的曲率，1/m（允许单边估计） */
     float last_measured_curve;  /* 最后一次实测曲率，1/m（不含单边估计） */
     float target_rpm;           /* 第一圈巡航转速，rpm；<=0 时回退到 0.55 m/s */
@@ -430,6 +460,9 @@ typedef struct {
     uint8_t red_frames, red_approach_frames;
     uint8_t zebra_frames, zebra_active, zebra_latched;
     uint8_t ring_active, gap_frames;
+    uint8_t entry_watch, entry_recover, entry_confirmed;
+    float entry_start_yaw, entry_travel_m, entry_k;
+    uint8_t entry_braking;
     uint8_t bypass_stage, obs_approach;
     uint8_t degraded, have_curve, have_step_time;
     float yellow_dist_m;        /* 滤波后的黄障距离估计，m */
@@ -500,6 +533,23 @@ typedef struct {
     uint32_t last_pose_ms;      /* 最近一次收到 bit0|bit1 道路位姿帧的时间，ms */
     uint8_t est_pose_valid;     /* 1=已有有效道路系位姿融合状态 */
     uint8_t speed_ramp_init;    /* 1=速度斜坡已初始化 */
+
+    /* 独立环岛失效保护状态（不依赖全局 TRACK_VISION_LOST_STOP_MS，不串入普通断路盲走） */
+    uint8_t ring_fs_armed;            /* 1=已进入环岛保护域（220 ms 后 ring_active 清除仍保持直到实测恢复） */
+    uint8_t ring_failsafe;            /* 0=正常，1=预降速警告，2=失效制动锁存（清旧转向，车速斜坡刹停；停稳后可受控回正自救） */
+    uint8_t ring_fs_recovery_frames;  /* 连续收到实测非估计道路新帧数 */
+    uint8_t ring_fs_recover_stage;    /* 0=未启动/刹停静止，1=视觉引导低速回正，2=原地首向找线，3=原地反向找线，4=自救耗尽锁停 */
+    int8_t  ring_last_turn_sign;      /* 末次有效环岛转向符号 (+1左转, -1右转)，决定原地找线首扫方向 */
+    uint32_t ring_last_measured_ms;   /* 最后一次实测道路帧采集时刻，ms */
+    uint32_t ring_last_valid_cmd_ms;  /* 最后一次有效命令（含受限估计）采集时刻，ms */
+    uint32_t ring_fs_stop_ms;         /* 失效完全刹停时刻，ms */
+    uint32_t ring_fs_recover_ms;      /* 回正自救启动时刻，ms */
+    uint32_t ring_fs_hint_ms;         /* 失效期间最新估计回正引导接收时刻，ms */
+    float ring_last_measured_odom;    /* 最后一次实测道路帧里程，m */
+    float ring_last_valid_cmd_odom;   /* 最后一次有效命令里程，m */
+    float ring_fs_recover_yaw0;       /* 回正自救起始航向，rad */
+    float ring_fs_recover_odom0;      /* 回正自救起始里程，m */
+    float ring_fs_hint_curve;         /* 失效期间最新估计回正引导曲率（DRIFT_RECOVER/单边），1/m */
 } TrackState;
 
 /* 巡线输出：解耦模式（target_rpm + turn_pwm）与运动学等效左右轮 rpm。 */

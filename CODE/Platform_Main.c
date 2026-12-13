@@ -98,7 +98,8 @@ static uint8_t finish_timing, finish_tile_mask;
 static volatile uint8_t chassis_still;
 
 #if BOARD_VISION_ENABLE
-/* F407 -> Pi STATUS 帧调度状态：周期发送 + 状态变化立即发送。 */
+/* F407 -> Pi STATUS 帧调度状态：周期发送 + 状态变化立即发送；
+ * s_motion_epoch 独立于清零的 TrackState，每次里程/航向基准重置递增。 */
 static uint16_t status_seq;
 static uint32_t status_last_ms;
 static uint8_t status_valid;
@@ -108,6 +109,19 @@ static uint32_t status_prev_session;
 static uint8_t status_prev_lap;
 static uint8_t status_prev_active;
 static uint16_t status_prev_la[5];
+static uint8_t s_motion_epoch;
+static uint32_t status_busy_drops;
+static uint32_t pit_dt_us_max;
+
+typedef struct
+{
+    uint32_t now_ms;
+    float gyro_rate;
+    uint8_t gyro_fresh;
+    uint8_t valid;
+} PitMotionSnapshot;
+
+static PitMotionSnapshot s_pit_motion;
 #endif
 
 /* 平台层请求标志：写参数、时基重挂、菜单整屏重画。 */
@@ -301,20 +315,56 @@ static int16_t chassis_speed_mmps(void)
 }
 
 #if BOARD_VISION_ENABLE
+static uint8_t pack_i32_scaled(float val, float scale, int32_t *out)
+{
+    float scaled;
+    if (!isfinite(val))
+    {
+        *out = 0;
+        return 0U;
+    }
+    scaled = val * scale;
+    if (!isfinite(scaled) || scaled > 2147483000.0f || scaled < -2147483000.0f)
+    {
+        *out = 0;
+        return 0U;
+    }
+    *out = (int32_t)(scaled >= 0.0f ? (scaled + 0.5f) : (scaled - 0.5f));
+    return 1U;
+}
+
+static uint8_t pack_i16_scaled(float val, float scale, int16_t *out)
+{
+    float scaled;
+    if (!isfinite(val))
+    {
+        *out = 0;
+        return 0U;
+    }
+    scaled = val * scale;
+    if (!isfinite(scaled) || scaled > 32767.0f || scaled < -32768.0f)
+    {
+        *out = 0;
+        return 0U;
+    }
+    *out = (int16_t)(scaled >= 0.0f ? (scaled + 0.5f) : (scaled - 0.5f));
+    return 1U;
+}
+
 /*
  * 函数名称：vision_status_tick
- * 函数功能：组装并调度 F407 -> Pi 的 STATUS 帧。
- * 参数说明：now —— 当前毫秒时间。
+ * 函数功能：组装并调度 F407 -> Pi 的 STATUS 帧（默认 v5 62 B，VISION_STATUS_USE_V5=0 回退 v4 50 B）。
+ * 参数说明：now —— 本拍统一采样毫秒时间（与 Track_Step 同拍快照）。
  * 返回参数：无。
- * 备注信息：100 ms 周期；state/flags/bound_session 变化立即发送，
- *           但两次立即发送至少间隔 20 ms。发送走非阻塞 UART 接口，
- *           忙时丢帧，不影响控制节拍。
+ * 备注信息：非比赛 100 ms 周期；比赛期间 v5 采用 20 ms 周期（50 Hz）；
+ *           state/flags/bound_session 变化立即发送，最小间隔 20 ms。
+ *           发送走非阻塞 UART 接口，忙时丢帧并统计 status_busy_drops，不影响 5 ms 控制节拍。
  */
 static void vision_status_tick(uint32_t now)
 {
     VisionStatus s;
     CarVisionObservation obs;
-    uint8_t frame[VISION_STATUS_FRAME_SIZE];
+    uint8_t frame[VISION_STATUS_MAX_FRAME_SIZE];
     uint8_t flags = 0U;
     uint8_t state = car.state;
     uint32_t session = vision.session_valid ? vision.session : 0U;
@@ -322,7 +372,16 @@ static void vision_status_tick(uint32_t now)
     TrackLapProfile lp;
     uint16_t cur_la[5];
     uint8_t changed;
+    uint32_t period_ms;
+    uint16_t frame_len;
+    uint8_t motion_flags = 0U;
+    int32_t odom_mm = 0;
+    int32_t yaw_mrad = 0;
+    int16_t gyro_mrad_s = 0;
+    int16_t omega_ref_mrad_s = 0;
+    int16_t speed_cmd_mmps = 0;
 
+    memset(&s, 0, sizeof s);
     Menu_GetLapProfile(&menu, &lp);
     cur_la[0] = lp.lap1_lookahead_px;
     cur_la[1] = lp.lap1_ring_lookahead_px;
@@ -367,13 +426,20 @@ static void vision_status_tick(uint32_t now)
         flags |= VISION_STATUS_FLAG_LINK_ALIVE;
     }
 
+#if VISION_STATUS_USE_V5
+    period_ms = (car.motion == CAR_MOTION_RACE || car.bench_enable)
+              ? VISION_STATUS_RACE_PERIOD_MS : VISION_STATUS_PERIOD_MS;
+#else
+    period_ms = VISION_STATUS_PERIOD_MS;
+#endif
+
     changed = (uint8_t)(!status_valid || state != status_prev_state ||
                         flags != status_prev_flags ||
                         session != status_prev_session ||
                         track.lap != status_prev_lap ||
                         active_flags != status_prev_active ||
                         memcmp(cur_la, status_prev_la, sizeof cur_la) != 0);
-    if (!changed && (uint32_t)(now - status_last_ms) < VISION_STATUS_PERIOD_MS)
+    if (!changed && (uint32_t)(now - status_last_ms) < period_ms)
     {
         return;
     }
@@ -405,17 +471,48 @@ static void vision_status_tick(uint32_t now)
     }
     s.uptime_ms = now;
     s.speed_mmps = chassis_speed_mmps();   /* STATUS v2：车体实测速度 */
-    /* STATUS v3：圈数、已收到的数独块、编码器累计里程。
-     * copy_tiles 只读缓存（4 次索引访问），在 5 ms 节拍里开销可忽略。 */
     s.lap = track.lap;
     s.tile_mask = copy_tiles(NULL, now);
+
+    /* 里程、航向与采样时刻取自同一控制拍快照；字段写入前逐项校验有限性与范围，失效清有效位。 */
+    if (pack_i32_scaled(track.distance, 1000.0f, &odom_mm))
     {
-        float odom = track.distance * 1000.0f;
-        if (!isfinite(odom)) odom = 0.0f;
-        if (odom > 2147483000.0f) odom = 2147483000.0f;
-        if (odom < -2147483000.0f) odom = -2147483000.0f;
-        s.odom_mm = (int32_t)(odom >= 0.0f ? (odom + 0.5f) : (odom - 0.5f));
+        motion_flags |= VISION_STATUS_MOTION_ODOM_VALID;
     }
+    s.odom_mm = odom_mm;
+
+    if (pack_i32_scaled(track.yaw, 1000.0f, &yaw_mrad))
+    {
+        /* 无陀螺时轮差航向仍可置 YAW_VALID，同时清 GYRO_FRESH 供视觉端明确识别降级来源。 */
+        motion_flags |= VISION_STATUS_MOTION_YAW_VALID;
+    }
+    s.yaw_mrad = yaw_mrad;
+
+    if (s_pit_motion.valid && s_pit_motion.gyro_fresh &&
+        pack_i16_scaled(s_pit_motion.gyro_rate, 1000.0f, &gyro_mrad_s))
+    {
+        motion_flags |= VISION_STATUS_MOTION_GYRO_FRESH;
+    }
+    else
+    {
+        gyro_mrad_s = 0;
+    }
+    s.gyro_mrad_s = gyro_mrad_s;
+
+    if (car.motion == CAR_MOTION_RACE || car.bench_enable)
+    {
+        if (isfinite(track.turn_pwm) && fabsf(track.turn_pwm) >= (TRACK_GYRO_PWM_LIMIT - 1.0f))
+        {
+            motion_flags |= VISION_STATUS_MOTION_PWM_SAT;
+        }
+        (void)pack_i16_scaled(track.omega_ref, 1000.0f, &omega_ref_mrad_s);
+        (void)pack_i16_scaled(track.speed_cmd, 1000.0f, &speed_cmd_mmps);
+    }
+    s.motion_flags = motion_flags;
+    s.motion_epoch = s_motion_epoch;
+    s.omega_ref_mrad_s = omega_ref_mrad_s;
+    s.speed_cmd_mmps = speed_cmd_mmps;
+
     s.lap1_lookahead_px = cur_la[0];
     s.lap1_ring_lookahead_px = cur_la[1];
     s.lap2_lookahead_px = cur_la[2];
@@ -423,10 +520,18 @@ static void vision_status_tick(uint32_t now)
     s.sudoku_lookahead_px = cur_la[4];
     s.active_flags = active_flags;
 
-    if (VisionStatus_Encode(&s, frame) == VISION_STATUS_FRAME_SIZE &&
-        Uart_SendVisionStatus(frame, VISION_STATUS_FRAME_SIZE))
+#if VISION_STATUS_USE_V5
+    frame_len = VisionStatus_EncodeV5(&s, frame);
+#else
+    frame_len = VisionStatus_Encode(&s, frame);
+#endif
+    if (frame_len > 0U && Uart_SendVisionStatus(frame, frame_len))
     {
         status_seq++;   /* 只有真正启动发送才推进序号 */
+    }
+    else if (frame_len > 0U)
+    {
+        status_busy_drops++;
     }
 
     status_last_ms = now;
@@ -617,6 +722,8 @@ static void poll_menu(void)
         view.start = menu_start;
         view.launch_road_count = launch_road.count;
         view.race_rpm = Menu_GetRaceRpm(&menu);
+        view.race_cmd_rpm = car.target_avg_rpm * (car.fault_derate_us ?
+            1.0f - (float)CAR_FAULT_DERATE_PERCENT / 100.0f : 1.0f);
         view.race_rpm_lap2 = Menu_GetRaceRpmLap2(&menu);
         view.state = car.state;
         view.motion = car.motion;
@@ -947,6 +1054,9 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         /* 新比赛从空数独缓存开始；Pi 会在 STATUS 进入自主 RUN 时同步 reset。 */
         CarVision_ClearTiles(&vision);
         Track_StartWithRpm(&track, (float)lp_launch.lap1_rpm);
+#if BOARD_VISION_ENABLE
+        s_motion_epoch++;
+#endif
         sync_track_all_slots();
         apply_active_speed_slot(Track_ActiveSlot(&track));
         race_was_on = 1U;
@@ -967,6 +1077,9 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         if (!bench_was_on)
         {
             Track_Start(&track);
+#if BOARD_VISION_ENABLE
+            s_motion_epoch++;
+#endif
             Track_SetCurveParams(&track, &menu.curve);
             Track_SetNavParams(&track, &menu.nav);
             bench_was_on = 1U;
@@ -992,12 +1105,20 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
     if (car.motion == CAR_MOTION_RACE)
     {
         float metres = 6.2831853f * TRACK_RADIUS_M / ENCODER_CPR;
+        float gyro_rate_snap = Gyro_RateRad();
+        uint8_t gyro_fresh_snap = Gyro_Fresh();
+#if BOARD_VISION_ENABLE
+        s_pit_motion.now_ms = now;
+        s_pit_motion.gyro_rate = gyro_rate_snap;
+        s_pit_motion.gyro_fresh = gyro_fresh_snap;
+        s_pit_motion.valid = 1U;
+#endif
         /* 每拍同步四态独立参数并在切圈/进出环岛时无扰切换速度环 PID。 */
         sync_track_all_slots();
         TrackDrive cmd = Track_Step(&track,
                                     (fresh && !Uart_VisionFault()) ? &o : NULL,
                                     l * metres, r * metres, dt_us * 0.000001f,
-                                    Gyro_RateRad(), Gyro_Fresh(), still, now);
+                                    gyro_rate_snap, gyro_fresh_snap, still, now);
         apply_active_speed_slot(Track_ActiveSlot(&track));
 
         if (track.phase == TRACK_SEGMENT_FAULT)
@@ -1626,6 +1747,16 @@ void Car_PIT_Handler(void)
     VisionHandshake hs;             /* 本拍视觉握手快照 */
 
     dt_us = Clock_PeriodUs();
+#if BOARD_VISION_ENABLE
+    if (dt_us > pit_dt_us_max)
+    {
+        pit_dt_us_max = dt_us;
+    }
+    s_pit_motion.now_ms = HAL_GetTick();
+    s_pit_motion.gyro_rate = Gyro_RateRad();
+    s_pit_motion.gyro_fresh = Gyro_Fresh();
+    s_pit_motion.valid = 1U;
+#endif
 
     l = Encoder_Delta(0);
     r = Encoder_Delta(1);
@@ -1805,10 +1936,22 @@ void Car_PIT_Handler(void)
     }
 
 #if BOARD_VISION_ENABLE
-    /* F407 -> Pi 状态帧：放在视觉解析之后，保证本拍统计已更新。 */
-    vision_status_tick(HAL_GetTick());
+    /* F407 -> Pi 状态帧：与本拍 Track_Step 使用同一采样时刻与传感器快照。 */
+    vision_status_tick(s_pit_motion.valid ? s_pit_motion.now_ms : HAL_GetTick());
 #endif
 }
+
+#if BOARD_VISION_ENABLE
+uint32_t Car_GetStatusBusyDrops(void)
+{
+    return status_busy_drops;
+}
+
+uint32_t Car_GetPitMaxPeriodUs(void)
+{
+    return pit_dt_us_max;
+}
+#endif
 
 /*
  * 函数名称：Car_HoldMotorsOff
