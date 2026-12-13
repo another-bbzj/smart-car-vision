@@ -36,6 +36,7 @@
  *     其余二进制命令回 result=1，不改变车轮。
  *
  *   手机文本指令（ASCII，不区分大小写；收到 C3 3C 合法二进制帧自动切回 PC 二进制遥测）：
+ *     START / GO / RUN / 1  启动发车（收到连续 "START" 不等回车立即触发；自动执行 1 s 陀螺校零并按屏幕当前参数发车）
  *     STOP / S / 0   急停（收到连续 "STOP" 不等回车立即停车），自动行驶期间亦有效
  *     STAT / STATUS / ?  立即输出一条当前识别元素与曲率状态
  *     TEXT / T / ON  恢复实时文本状态推送（~4 Hz + 元素/状态变化立即推送）
@@ -87,6 +88,9 @@
 #define BT_EVT_HELP              4U       /* 输出手机指令帮助 */
 #define BT_EVT_TEXT_ON           8U       /* 回复：已恢复实时文本状态 */
 #define BT_EVT_TEXT_OFF          16U      /* 回复：已暂停周期文本状态 */
+#define BT_EVT_START_CAL         32U      /* 回复：已受理蓝牙发车（校零中/预备等待视觉） */
+#define BT_EVT_START_GO          64U      /* 回复：蓝牙发车校零完成，已启动跑车 */
+#define BT_EVT_START_FAIL        128U     /* 回复：蓝牙发车被拒绝（附具体原因） */
 
 #define BT_TEXT_TIMEOUT_MS       1000U    /* 手机 ASCII 命令输入超时，毫秒 */
 

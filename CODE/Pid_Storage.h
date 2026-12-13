@@ -119,9 +119,9 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io, const CarParams *params);
 
 /* ---------------------------------------------------------------------------
  * 蓝牙参数索引 (CMD 11/12)
- * 功能：覆盖 LCD 菜单全部 79 个可调参数，支持逐项读取/写入。
+ * 功能：覆盖 LCD 菜单全部 82 个可调参数，支持逐项读取/写入。
  * 索引布局：
- *   0-10  圈速/预瞄（TrackLapProfile 11 项）
+ *   0-10  圈速/预瞄（TrackLapProfile 前 11 项）
  *   11-22 四槽速度 PID（Kp/Ki/Kd × 4 槽）
  *   23-26 一圈偏航率（enable/Kp/Ki/Kd）
  *   27-30 二圈偏航率（enable/Kp/Ki/Kd）
@@ -130,8 +130,11 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io, const CarParams *params);
  *   61-68 四槽转向限幅（kappa/omega × 4 槽）
  *   69-73 一圈环岛 PID（5 项）
  *   74-78 二圈环岛 PID（5 项）
+ *   79    断路目标转速 gap_rpm（0=随圈速）
+ *   80    外轮差速系数 diff_out_pct（0..200）
+ *   81    内轮差速系数 diff_in_pct（0..200）
  * ------------------------------------------------------------------------- */
-#define CAR_PARAM_COUNT 79U
+#define CAR_PARAM_COUNT 82U
 
 int32_t CarParams_ReadIndex(const CarParams *p, uint8_t index);
 int CarParams_WriteIndex(CarParams *p, uint8_t index, int32_t value);

@@ -129,6 +129,9 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"二圈轮速",         MENU_LAUNCH_CTRL, LAUNCH_ITEM_LAP2_RPM,   0, 0, 0, 0},
     {"二圈预瞄距离",     MENU_LAUNCH_CTRL, LAUNCH_ITEM_LAP2_LA,    0, 0, 0, 0},
     {"黄障轮速",         MENU_LAUNCH_CTRL, LAUNCH_ITEM_YELLOW_RPM, 0, 0, 0, 0},
+    {"断路轮速",         MENU_LAUNCH_CTRL, LAUNCH_ITEM_GAP_RPM,    0, 0, 0, 0},
+    {"外轮增速系数",     MENU_LAUNCH_CTRL, LAUNCH_ITEM_DIFF_OUT,   0, 0, 0, 0},
+    {"内轮减速系数",     MENU_LAUNCH_CTRL, LAUNCH_ITEM_DIFF_IN,    0, 0, 0, 0},
     {"保存参数到Flash",  MENU_LAUNCH_CTRL, LAUNCH_ITEM_SAVE,       0, 0, 0, 0},
 
     /* 调参页 -> 第一圈 (MENU_TUNE_LAP1) 项 */
@@ -149,6 +152,9 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"转向限幅",         MENU_LAP1_NORMAL, NORMAL_ITEM_CURVE,      0, 0, 0, 0},
     {"排错速查 (OK直达)",MENU_LAP1_NORMAL, NORMAL_ITEM_GUIDE,      0, 0, 0, 0},
     {"黄障轮速",         MENU_LAP1_NORMAL, NORMAL_ITEM_YELLOW_RPM, 0, 0, 0, 0},
+    {"断路轮速",         MENU_LAP1_NORMAL, NORMAL_ITEM_GAP_RPM,    0, 0, 0, 0},
+    {"外轮增速系数",     MENU_LAP1_NORMAL, NORMAL_ITEM_DIFF_OUT,   0, 0, 0, 0},
+    {"内轮减速系数",     MENU_LAP1_NORMAL, NORMAL_ITEM_DIFF_IN,    0, 0, 0, 0},
 
     /* 第一圈 -> 环岛 (MENU_LAP1_RING) 项：一圈环岛轮速/预瞄 + 一圈环岛PID + 速度环 + 限幅 + 保存 */
     {"一圈环岛轮速",     MENU_LAP1_RING, RING_CFG_ITEM_RPM,       0, 0, 0, 0},
@@ -167,6 +173,9 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"转向限幅",         MENU_LAP2_NORMAL, NORMAL_ITEM_CURVE,      0, 0, 0, 0},
     {"排错速查 (OK直达)",MENU_LAP2_NORMAL, NORMAL_ITEM_GUIDE,      0, 0, 0, 0},
     {"黄障轮速",         MENU_LAP2_NORMAL, NORMAL_ITEM_YELLOW_RPM, 0, 0, 0, 0},
+    {"断路轮速",         MENU_LAP2_NORMAL, NORMAL_ITEM_GAP_RPM,    0, 0, 0, 0},
+    {"外轮增速系数",     MENU_LAP2_NORMAL, NORMAL_ITEM_DIFF_OUT,   0, 0, 0, 0},
+    {"内轮减速系数",     MENU_LAP2_NORMAL, NORMAL_ITEM_DIFF_IN,    0, 0, 0, 0},
 
     /* 第二圈 -> 环岛 (MENU_LAP2_RING) 项：二圈环岛轮速/预瞄 + 二圈环岛PID + 速度环 + 限幅 + 保存 */
     {"二圈环岛轮速",     MENU_LAP2_RING, RING_CFG_ITEM_RPM,       0, 0, 0, 0},
@@ -619,6 +628,47 @@ static uint16_t step_rpm(unsigned current, uint8_t key_id, uint8_t key_type)
     return (uint16_t)(current < TRACK_MIN_RPM + step ? TRACK_MIN_RPM : current - step);
 }
 
+static uint16_t clamp_gap_rpm(unsigned rpm)
+{
+    if (rpm < TRACK_MIN_RPM) return 0U;
+    return clamp_rpm(rpm);
+}
+
+static uint16_t step_gap_rpm(unsigned current, uint8_t key_id, uint8_t key_type)
+{
+    unsigned hi = (unsigned)TRACK_MAX_RPM;
+    unsigned step = key_type == KEY_EVENT_REPEAT ? TRACK_RPM_STEP_COARSE : TRACK_RPM_STEP_FINE;
+
+    if ((float)hi > BOARD_RPM_LIMIT) hi = (unsigned)BOARD_RPM_LIMIT;
+    current = clamp_gap_rpm(current);
+    if (key_id == KEY_UP) {
+        if (current == 0U) {
+            return (uint16_t)(TRACK_GAP_FIRST_STEP_RPM <= hi ? TRACK_GAP_FIRST_STEP_RPM : hi);
+        }
+        return (uint16_t)(current + step > hi ? hi : current + step);
+    }
+    if (current == 0U || current < TRACK_MIN_RPM + step) {
+        return 0U;
+    }
+    return (uint16_t)(current - step);
+}
+
+static uint16_t clamp_diff_pct(unsigned pct)
+{
+    if (pct > TRACK_DIFF_MAX_PCT) return (uint16_t)TRACK_DIFF_MAX_PCT;
+    return (uint16_t)pct;
+}
+
+static uint16_t step_diff_pct(unsigned current, uint8_t key_id, uint8_t key_type)
+{
+    unsigned step = (key_type == KEY_EVENT_REPEAT) ? 10U : 2U; /* 单按 ±0.02，连发 ±0.10 */
+    current = clamp_diff_pct(current);
+    if (key_id == KEY_UP) {
+        return (uint16_t)(current + step > TRACK_DIFF_MAX_PCT ? TRACK_DIFF_MAX_PCT : current + step);
+    }
+    return (uint16_t)(current < step ? 0U : current - step);
+}
+
 static uint16_t clamp_lookahead(unsigned px, unsigned max_px)
 {
     unsigned hi = (max_px >= TRACK_LOOKAHEAD_MIN_PX && max_px <= TRACK_LOOKAHEAD_MAX_PX)
@@ -906,6 +956,14 @@ static unsigned kp_step_amount(unsigned current, uint8_t key_type)
     return 5000U;
 }
 
+/* 陀螺微分阻尼 Kd（0..10000.00）自适应步进：低段保持 ±1/±5 精细可调，高段加速便于快速调至数千。 */
+static unsigned kd_step_amount(unsigned current, uint8_t key_type)
+{
+    if (current < 10000U)  return (key_type == KEY_EVENT_REPEAT) ? 500U   : 100U;
+    if (current < 100000U) return (key_type == KEY_EVENT_REPEAT) ? 5000U  : 1000U;
+    return (key_type == KEY_EVENT_REPEAT) ? 20000U : 5000U;
+}
+
 static unsigned ring_step(unsigned item, unsigned current, uint8_t key_id, uint8_t key_type)
 {
     unsigned max, step;
@@ -917,8 +975,8 @@ static unsigned ring_step(unsigned item, unsigned current, uint8_t key_id, uint8
         max = 50000U;
         step = key_type == KEY_EVENT_REPEAT ? 10U : 1U;
     } else if (item == RING_ITEM_YAW_KD) {
-        max = 10000U;
-        step = key_type == KEY_EVENT_REPEAT ? 500U : 100U;
+        max = TRACK_GYRO_KD_MAX_X100;
+        step = kd_step_amount(current, key_type);
     } else {
         max = 1500U;
         step = key_type == KEY_EVENT_REPEAT ? 50U : 10U;
@@ -953,8 +1011,8 @@ static uint8_t ring_apply(MenuState *m, Car_Core *car, unsigned item, unsigned c
         dst->yaw_ki_x100 = (uint16_t)candidate;
         return FB_APPLIED;
     case RING_ITEM_YAW_KD:
-        if (candidate > 10000U) return FB_INVALID;
-        dst->gyro_kd_x100 = (uint16_t)candidate;
+        if (candidate > TRACK_GYRO_KD_MAX_X100) return FB_INVALID;
+        dst->gyro_kd_x100 = (uint32_t)candidate;
         return FB_APPLIED;
     case RING_ITEM_K_PSI:
         dst->k_psi_x100 = (uint32_t)candidate;
@@ -994,10 +1052,17 @@ void Menu_GetLapProfile(const MenuState *m, TrackLapProfile *out)
     lp.sudoku_rpm             = clamp_rpm(lp.sudoku_rpm);
     lp.sudoku_lookahead_px    = clamp_lookahead(lp.sudoku_lookahead_px, TRACK_LOOKAHEAD_MAX_PX);
     lp.yellow_rpm             = clamp_rpm(lp.yellow_rpm >= TRACK_MIN_RPM ? lp.yellow_rpm : TRACK_YELLOW_DEFAULT_RPM);
+    lp.gap_rpm                = clamp_gap_rpm(lp.gap_rpm);
+    lp.diff_out_pct           = clamp_diff_pct(lp.diff_out_pct);
+    lp.diff_in_pct            = clamp_diff_pct(lp.diff_in_pct);
+    if (lp.diff_out_pct == 0U && lp.diff_in_pct == 0U) {
+        lp.diff_out_pct = TRACK_DIFF_DEFAULT_PCT;
+        lp.diff_in_pct  = TRACK_DIFF_DEFAULT_PCT;
+    }
     *out = lp;
 }
 
-/* 统一映射“发车控制 / 一二圈常态 / 一二圈环岛 / 数独”共用的 11 个轮速与预瞄字段，保证单一数据源零偏差。 */
+/* 统一映射“发车控制 / 一二圈常态 / 一二圈环岛 / 数独”共用的 14 个轮速/预瞄/差速字段，保证单一数据源零偏差。 */
 typedef enum {
     LAP_PARAM_NONE = 0,
     LAP_PARAM_LAP1_RPM,
@@ -1010,7 +1075,10 @@ typedef enum {
     LAP_PARAM_LAP2_RING_LA,
     LAP_PARAM_SUDOKU_RPM,
     LAP_PARAM_SUDOKU_LA,
-    LAP_PARAM_YELLOW_RPM
+    LAP_PARAM_YELLOW_RPM,
+    LAP_PARAM_GAP_RPM,
+    LAP_PARAM_DIFF_OUT,
+    LAP_PARAM_DIFF_IN
 } LapParamField;
 
 static LapParamField lap_param_for(unsigned group, unsigned item)
@@ -1021,10 +1089,16 @@ static LapParamField lap_param_for(unsigned group, unsigned item)
         if (item == LAUNCH_ITEM_LAP2_RPM)   return LAP_PARAM_LAP2_RPM;
         if (item == LAUNCH_ITEM_LAP2_LA)    return LAP_PARAM_LAP2_LA;
         if (item == LAUNCH_ITEM_YELLOW_RPM) return LAP_PARAM_YELLOW_RPM;
+        if (item == LAUNCH_ITEM_GAP_RPM)    return LAP_PARAM_GAP_RPM;
+        if (item == LAUNCH_ITEM_DIFF_OUT)   return LAP_PARAM_DIFF_OUT;
+        if (item == LAUNCH_ITEM_DIFF_IN)    return LAP_PARAM_DIFF_IN;
     } else if (group == MENU_LAP1_NORMAL) {
         if (item == NORMAL_ITEM_RPM)        return LAP_PARAM_LAP1_RPM;
         if (item == NORMAL_ITEM_LOOKAHEAD)  return LAP_PARAM_LAP1_LA;
         if (item == NORMAL_ITEM_YELLOW_RPM) return LAP_PARAM_YELLOW_RPM;
+        if (item == NORMAL_ITEM_GAP_RPM)    return LAP_PARAM_GAP_RPM;
+        if (item == NORMAL_ITEM_DIFF_OUT)   return LAP_PARAM_DIFF_OUT;
+        if (item == NORMAL_ITEM_DIFF_IN)    return LAP_PARAM_DIFF_IN;
     } else if (group == MENU_LAP1_RING) {
         if (item == RING_CFG_ITEM_RPM)       return LAP_PARAM_LAP1_RING_RPM;
         if (item == RING_CFG_ITEM_LOOKAHEAD) return LAP_PARAM_LAP1_RING_LA;
@@ -1032,6 +1106,9 @@ static LapParamField lap_param_for(unsigned group, unsigned item)
         if (item == NORMAL_ITEM_RPM)        return LAP_PARAM_LAP2_RPM;
         if (item == NORMAL_ITEM_LOOKAHEAD)  return LAP_PARAM_LAP2_LA;
         if (item == NORMAL_ITEM_YELLOW_RPM) return LAP_PARAM_YELLOW_RPM;
+        if (item == NORMAL_ITEM_GAP_RPM)    return LAP_PARAM_GAP_RPM;
+        if (item == NORMAL_ITEM_DIFF_OUT)   return LAP_PARAM_DIFF_OUT;
+        if (item == NORMAL_ITEM_DIFF_IN)    return LAP_PARAM_DIFF_IN;
     } else if (group == MENU_LAP2_RING) {
         if (item == RING_CFG_ITEM_RPM)       return LAP_PARAM_LAP2_RING_RPM;
         if (item == RING_CFG_ITEM_LOOKAHEAD) return LAP_PARAM_LAP2_RING_LA;
@@ -1058,6 +1135,9 @@ static unsigned lap_cfg_value(const MenuState *m, unsigned group, unsigned item)
     case LAP_PARAM_SUDOKU_RPM:    return lp.sudoku_rpm;
     case LAP_PARAM_SUDOKU_LA:     return lp.sudoku_lookahead_px;
     case LAP_PARAM_YELLOW_RPM:    return lp.yellow_rpm;
+    case LAP_PARAM_GAP_RPM:       return lp.gap_rpm;
+    case LAP_PARAM_DIFF_OUT:      return lp.diff_out_pct;
+    case LAP_PARAM_DIFF_IN:       return lp.diff_in_pct;
     default:                      return 0U;
     }
 }
@@ -1068,6 +1148,12 @@ static int lap_cfg_is_lookahead(unsigned group, unsigned item)
     return f == LAP_PARAM_LAP1_LA || f == LAP_PARAM_LAP1_RING_LA ||
            f == LAP_PARAM_LAP2_LA || f == LAP_PARAM_LAP2_RING_LA ||
            f == LAP_PARAM_SUDOKU_LA;
+}
+
+static int lap_cfg_allows_zero(unsigned group, unsigned item)
+{
+    LapParamField f = lap_param_for(group, item);
+    return f == LAP_PARAM_GAP_RPM || f == LAP_PARAM_DIFF_OUT || f == LAP_PARAM_DIFF_IN;
 }
 
 static unsigned lap_cfg_max_px(unsigned group, unsigned item)
@@ -1081,9 +1167,16 @@ static unsigned lap_cfg_max_px(unsigned group, unsigned item)
 
 static unsigned lap_cfg_step(unsigned group, unsigned item, unsigned current, uint8_t key_id, uint8_t key_type)
 {
+    LapParamField f = lap_param_for(group, item);
     if (lap_cfg_is_lookahead(group, item)) {
         return step_lookahead(current ? current : TRACK_LAP1_LOOKAHEAD_DEFAULT_PX,
                               lap_cfg_max_px(group, item), key_id, key_type);
+    }
+    if (f == LAP_PARAM_GAP_RPM) {
+        return step_gap_rpm(current, key_id, key_type);
+    }
+    if (f == LAP_PARAM_DIFF_OUT || f == LAP_PARAM_DIFF_IN) {
+        return step_diff_pct(current, key_id, key_type);
     }
     return step_rpm(current ? current : TRACK_DEFAULT_RPM, key_id, key_type);
 }
@@ -1147,6 +1240,24 @@ static uint8_t lap_cfg_apply(MenuState *m, Car_Core *car, unsigned group, unsign
         lp.yellow_rpm = clamp_rpm(candidate);
         m->candidate = lp.yellow_rpm;
         break;
+    case LAP_PARAM_GAP_RPM:
+        lp.gap_rpm = clamp_gap_rpm(candidate);
+        m->candidate = lp.gap_rpm;
+        break;
+    case LAP_PARAM_DIFF_OUT: {
+        uint16_t v = clamp_diff_pct(candidate);
+        if (v == 0U && lp.diff_in_pct == 0U) return FB_INVALID;
+        lp.diff_out_pct = v;
+        m->candidate = lp.diff_out_pct;
+        break;
+    }
+    case LAP_PARAM_DIFF_IN: {
+        uint16_t v = clamp_diff_pct(candidate);
+        if (v == 0U && lp.diff_out_pct == 0U) return FB_INVALID;
+        lp.diff_in_pct = v;
+        m->candidate = lp.diff_in_pct;
+        break;
+    }
     default:
         return FB_INVALID;
     }
@@ -1189,8 +1300,8 @@ static unsigned yaw_step(unsigned item, unsigned current, uint8_t key_id, uint8_
         max = 50000U;
         step = key_type == KEY_EVENT_REPEAT ? 10U : 1U;
     } else {
-        max = 10000U;
-        step = key_type == KEY_EVENT_REPEAT ? 500U : 100U;
+        max = TRACK_GYRO_KD_MAX_X100;
+        step = kd_step_amount(current, key_type);
     }
     if (key_id == KEY_UP) {
         return current > max - step ? max : current + step;
@@ -1210,13 +1321,13 @@ static uint8_t yaw_apply(MenuState *m, Car_Core *car, unsigned item, unsigned ca
     }
     if (item == YAW_ITEM_KD) {
         TrackNavParams *dst = lap2 ? &m->nav_lap2 : &m->nav;
-        if (candidate > 10000U) {
+        if (candidate > TRACK_GYRO_KD_MAX_X100) {
             return FB_INVALID;
         }
         if (dst->ay_max_x100 == 0U) {
             Track_NavDefaults(dst);
         }
-        dst->gyro_kd_x100 = (uint16_t)candidate;
+        dst->gyro_kd_x100 = (uint32_t)candidate;
         return FB_APPLIED;
     }
     Menu_GetYawForLap(m, car, lap2, &enable, &kp, &ki);
@@ -1763,7 +1874,9 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
                 m->lap.lap1_rpm = m->race_rpm;
             }
         } else if (is_lap_param) {
-            unsigned base = m->candidate ? m->candidate : lap_cfg_value(m, m->group, item);
+            unsigned base = lap_cfg_allows_zero(m->group, item)
+                          ? m->candidate
+                          : (m->candidate ? m->candidate : lap_cfg_value(m, m->group, item));
             m->candidate = lap_cfg_step(m->group, item, base, key.id, key.type);
         } else if (m->group == MENU_SENSORS && item == 3U) {
             /* 故障记录页：UP 第 1 页（0..5），DOWN 第 2 页（6..8）。 */
@@ -2293,7 +2406,14 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         if (row == 5) snprintf(s,sizeof s,"数独子块 %u/4",
             (unsigned)((v->tile_mask&1)+((v->tile_mask>>1)&1)+((v->tile_mask>>2)&1)+((v->tile_mask>>3)&1)));
         if (row == 6) {
-            if (v->phase == TRACK_SEGMENT_BYPASS) {
+            if (v->phase == TRACK_SEGMENT_GAP) {
+                style = UI_STYLE_EDIT;
+                if (lp_st.gap_rpm >= TRACK_MIN_RPM) {
+                    snprintf(s,sizeof s,"断路盲走:%urpm",(unsigned)lp_st.gap_rpm);
+                } else {
+                    snprintf(s,sizeof s,"断路盲走:随圈速");
+                }
+            } else if (v->phase == TRACK_SEGMENT_BYPASS) {
                 static const char *const stages[] = {"", "外切变道", "平行越障", "回正接管"};
                 unsigned st = v->bypass_stage < 4U ? v->bypass_stage : 0U;
                 style = UI_STYLE_EDIT;
@@ -2353,6 +2473,47 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             if (row == 4) snprintf(s,sizeof s,"范围 %u..%u px  实时同步",
                                    (unsigned)TRACK_LOOKAHEAD_MIN_PX,max_px);
             if (row == 5) snprintf(s,sizeof s,"上下+-5(连发+-10)  OK确认");
+        } else if (lap_param_for(group, item) == LAP_PARAM_GAP_RPM) {
+            unsigned edit_rpm = clamp_gap_rpm(m->candidate);
+            if (row == 2) {
+                if (cur_val >= TRACK_MIN_RPM) {
+                    snprintf(s,sizeof s,"当前 %3u rpm (%.2f m/s)",cur_val,(double)TRACK_RPM_TO_MPS(cur_val));
+                } else {
+                    snprintf(s,sizeof s,"当前 随圈速(0=不限速)");
+                }
+            }
+            if (row == 3) {
+                style = UI_STYLE_EDIT;
+                if (edit_rpm >= TRACK_MIN_RPM) {
+                    snprintf(s,sizeof s,"编辑 %3u rpm (%.2f m/s)",edit_rpm,(double)TRACK_RPM_TO_MPS(edit_rpm));
+                } else {
+                    snprintf(s,sizeof s,"编辑 随圈速(0=不限速)");
+                }
+            }
+            if (row == 4) snprintf(s,sizeof s,"0=随圈速  %u..%u rpm",(unsigned)TRACK_MIN_RPM,(unsigned)TRACK_MAX_RPM);
+            if (row == 5) snprintf(s,sizeof s,"上下+-5(连发+-20)  OK确认");
+        } else if (lap_param_for(group, item) == LAP_PARAM_DIFF_OUT ||
+                   lap_param_for(group, item) == LAP_PARAM_DIFF_IN) {
+            TrackLapProfile lp_d;
+            unsigned edit_pct = clamp_diff_pct(m->candidate);
+            int is_out = (lap_param_for(group, item) == LAP_PARAM_DIFF_OUT);
+            Menu_GetLapProfile(m, &lp_d);
+            if (row == 2) snprintf(s,sizeof s,"当前 %.2f (%3u%%)",cur_val / 100.0,cur_val);
+            if (row == 3) {
+                style = UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"编辑 %.2f (%3u%%)",edit_pct / 100.0,edit_pct);
+            }
+            if (row == 4) {
+                style = UI_STYLE_HINT;
+                snprintf(s,sizeof s,"%s", is_out
+                    ? "外轮增幅 | 摆尾建议0.40~0.70"
+                    : "内轮减幅 | 摆尾建议1.30~1.60");
+            }
+            if (row == 5) snprintf(s,sizeof s,"外%.2f+内%.2f=%.2f 建议和2.0",
+                                   (is_out ? edit_pct : lp_d.diff_out_pct) / 100.0,
+                                   (is_out ? lp_d.diff_in_pct : edit_pct) / 100.0,
+                                   ((is_out ? edit_pct : lp_d.diff_out_pct) +
+                                    (is_out ? lp_d.diff_in_pct : edit_pct)) / 100.0);
         } else {
             unsigned edit_rpm = clamp_rpm(m->candidate ? m->candidate : cur_val);
             if (row == 2) snprintf(s,sizeof s,"当前 %3u rpm (%.2f m/s)",cur_val,(double)TRACK_RPM_TO_MPS(cur_val));
@@ -2364,8 +2525,9 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             if (row == 5) snprintf(s,sizeof s,"上下+-5(连发+-20)  OK确认");
         }
         if (row == 6) snprintf(s,sizeof s,"%s", m->feedback == FB_APPLIED ? "已生效" :
+                               (m->feedback == FB_INVALID ? "内外系数不可同为0" :
                                (v->state != CAR_STOP || m->feedback == FB_STOP ? "请先停车再应用" :
-                                "按返回键放弃修改"));
+                                "按返回键放弃修改")));
         if (row == 7) { style = flash_style; snprintf(s,sizeof s,"%s",flash_row7); }
     } else if (group == MENU_RACE && item == RACE_ITEM_SUDOKU) {
         int live_grid = (result == SUDOKU_COLLECTING && v->tile_mask != 0U);
@@ -2482,7 +2644,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                          : (item == YAW_ITEM_KI ? (unsigned)((double)cur_ki * 100.0 + 0.5)
                                                 : nav_effective_lap(m, lap2).gyro_kd_x100);
             const char *range_txt = item == YAW_ITEM_KP ? "不限上限 (>=0)"
-                                  : (item == YAW_ITEM_KI ? "0.00..500.00" : "0.00..100.00");
+                                  : (item == YAW_ITEM_KI ? "0.00..500.00" : "0.00..10000.00");
             if (row == 2) snprintf(s,sizeof s,"当前 %.2f",cur / 100.0);
             if (row == 3) {
                 style = UI_STYLE_EDIT;
@@ -2553,7 +2715,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         unsigned cur = ring_value(&rp, item);
         const char *range_txt = (item == RING_ITEM_YAW_KP || item == RING_ITEM_K_PSI) ? "不限上限 (>=0)"
                               : (item == RING_ITEM_YAW_KI ? "0.00..500.00"
-                              : (item == RING_ITEM_YAW_KD ? "0.00..100.00" : "0.00..15.00"));
+                              : (item == RING_ITEM_YAW_KD ? "0.00..10000.00" : "0.00..15.00"));
         const char *flash_row7 = !v->params_saved ? "调好后进保存页写Flash"
                                : (v->params_dirty ? "*有未存修改,进保存页写Flash" : "已与Flash保存一致");
         UI_Style_Enum flash_style = (!v->params_saved) ? UI_STYLE_HINT

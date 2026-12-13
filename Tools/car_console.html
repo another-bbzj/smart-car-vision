@@ -357,7 +357,7 @@ const PARAM_FLUSH_MS = 200;  /* 参数写入节流 */
 const LINK_STALE_MS = 800;   /* 遥测超时判定 */
 
 /* =========================================================================
- * 参数元数据（79 项，与固件 CarParams_ReadIndex 索引一一对应）
+ * 参数元数据（82 项，与固件 CarParams_ReadIndex 索引一一对应）
  * min/max/step 均为“原始值”单位；scale=100 表示显示值 = 原始值/100
  * ========================================================================= */
 const PARAM_GROUPS = [
@@ -372,7 +372,13 @@ const PARAM_GROUPS = [
     { idx: 7, name: '二圈环岛预瞄', min: 1, max: 500, step: 1, unit: 'px', scale: 1 },
     { idx: 8, name: '数独区转速', min: 20, max: 900, step: 10, unit: 'rpm', scale: 1 },
     { idx: 9, name: '数独预瞄', min: 1, max: 500, step: 1, unit: 'px', scale: 1 },
-    { idx: 10, name: '黄线转速', min: 20, max: 900, step: 10, unit: 'rpm', scale: 1 }
+    { idx: 10, name: '黄线转速', min: 20, max: 900, step: 10, unit: 'rpm', scale: 1 },
+    { idx: 79, name: '断路目标转速', min: 0, max: 900, step: 5, unit: 'rpm (0=随圈速)', scale: 1,
+      snap: v => (v !== 0 && v < 20) ? 20 : v },
+    { idx: 80, name: '外轮差速系数', min: 0, max: 200, step: 5, unit: '%', scale: 1,
+      snap: (v, all) => (v === 0 && all[81] === 0) ? 100 : v },
+    { idx: 81, name: '内轮差速系数', min: 0, max: 200, step: 5, unit: '%', scale: 1,
+      snap: (v, all) => (v === 0 && all[80] === 0) ? 100 : v }
   ]},
   { name: '速度 PID（四槽）', params: [
     { idx: 11, name: '槽0 一圈常态 Kp', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
@@ -392,13 +398,13 @@ const PARAM_GROUPS = [
     { idx: 23, name: '启用', min: 0, max: 1, step: 1, unit: '', scale: 1 },
     { idx: 24, name: 'Kp', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
     { idx: 25, name: 'Ki', min: 0, max: 50000, step: 1, unit: '×0.01', scale: 100 },
-    { idx: 26, name: 'Kd (gyro)', min: 0, max: 10000, step: 1, unit: '×0.01', scale: 100 }
+    { idx: 26, name: 'Kd (gyro)', min: 0, max: 1000000, step: 100, unit: '×0.01', scale: 100 }
   ]},
   { name: '偏航率（二圈）', params: [
     { idx: 27, name: '启用', min: 0, max: 1, step: 1, unit: '', scale: 1 },
     { idx: 28, name: 'Kp', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
     { idx: 29, name: 'Ki', min: 0, max: 50000, step: 1, unit: '×0.01', scale: 100 },
-    { idx: 30, name: 'Kd (gyro)', min: 0, max: 10000, step: 1, unit: '×0.01', scale: 100 }
+    { idx: 30, name: 'Kd (gyro)', min: 0, max: 1000000, step: 100, unit: '×0.01', scale: 100 }
   ]},
   { name: '导航（一圈）', params: [
     { idx: 31, name: 'Stanley 启用', min: 0, max: 1, step: 1, unit: '', scale: 1 },
@@ -447,19 +453,19 @@ const PARAM_GROUPS = [
   { name: '环岛 PID（一圈）', params: [
     { idx: 69, name: 'yaw Kp', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
     { idx: 70, name: 'yaw Ki', min: 0, max: 50000, step: 1, unit: '×0.01', scale: 100 },
-    { idx: 71, name: 'gyro Kd', min: 0, max: 10000, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 71, name: 'gyro Kd', min: 0, max: 1000000, step: 100, unit: '×0.01', scale: 100 },
     { idx: 72, name: 'k_psi', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
     { idx: 73, name: 'k_y', min: 0, max: 1500, step: 1, unit: '×0.01', scale: 100 }
   ]},
   { name: '环岛 PID（二圈）', params: [
     { idx: 74, name: 'yaw Kp', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
     { idx: 75, name: 'yaw Ki', min: 0, max: 50000, step: 1, unit: '×0.01', scale: 100 },
-    { idx: 76, name: 'gyro Kd', min: 0, max: 10000, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 76, name: 'gyro Kd', min: 0, max: 1000000, step: 100, unit: '×0.01', scale: 100 },
     { idx: 77, name: 'k_psi', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
     { idx: 78, name: 'k_y', min: 0, max: 1500, step: 1, unit: '×0.01', scale: 100 }
   ]}
 ];
-const PARAM_COUNT = 79;
+const PARAM_COUNT = 82;
 const PARAM_META = {};
 PARAM_GROUPS.forEach(g => g.params.forEach(p => { PARAM_META[p.idx] = p; }));
 
@@ -862,13 +868,16 @@ function buildParamEditor() {
           let raw = rawFromInput(p, control.value);
           if (raw === null) { syncParamRow(p.idx); return; }
           raw = clamp(raw, p.min, p.max);
+          if (p.snap) raw = p.snap(raw, S.params);
           control.value = scaledText(p, raw);
           range.value = String(raw);
           S.params[p.idx] = raw;
           queueParamWrite(p.idx, raw);
         });
         range.addEventListener('input', () => {
-          const raw = Number(range.value);
+          let raw = Number(range.value);
+          if (p.snap) raw = p.snap(raw, S.params);
+          range.value = String(raw);
           control.value = scaledText(p, raw);
           S.params[p.idx] = raw;
           queueParamWrite(p.idx, raw);

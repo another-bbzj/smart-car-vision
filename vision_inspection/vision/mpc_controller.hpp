@@ -19,7 +19,7 @@ struct Config {
     float rYawRate = 0.60f;           // 相对精确曲率前馈 v*κ 的偏离代价（稳态恒零偏）
     float rDeltaU = 0.35f;            // 控制增量平滑权重（抑制高频抖舵）
     float terminalScale = 2.0f;       // 终端步代价加权倍率，增强闭环稳定性
-    float maxYawRateRadS = 6.5f;      // 角速度执行器硬上限 (rad/s)
+    float maxYawRateRadS = 12.0f;     // 角速度执行器硬上限 (rad/s)，适配高速 U 型弯不再把等效曲率压扁
     float ringMaxCurvature = 3.6f;    // 环岛内最大等效曲率上限 (1/m)
     float normalCorridorM = 0.14f;    // 普通赛道允许横向半走廊 (m，赛道半宽 0.225 m 扣半车宽)
     float ringInnerCorridorM = 0.06f; // 环岛内侧（靠内岛侧）硬走廊上限 (m)，数学禁止内切撞岛
@@ -99,7 +99,7 @@ public:
         {
             float e = e0, psi = psi0, w = w0;
             for (int k = 0; k < kHorizon; ++k) {
-                const float kap = std::clamp(kappaLeftPos[k], -6.5f, 6.5f);
+                const float kap = std::clamp(kappaLeftPos[k], -19.5f, 19.5f);
                 const float wNext = aW * w;
                 const float psiNext = psi + aPsiW * w - v * dt * kap;
                 const float eNext = e + aEPsi * psi + aEW * w - 0.5f * v * v * dt * dt * kap;
@@ -132,7 +132,7 @@ public:
         std::array<float, kHorizon> g{};
         std::array<float, kHorizon> uRef{};
         for (int k = 0; k < kHorizon; ++k) {
-            uRef[k] = v * std::clamp(kappaLeftPos[k], -6.5f, 6.5f);
+            uRef[k] = v * std::clamp(kappaLeftPos[k], -19.5f, 19.5f);
         }
 
         for (int k = 0; k < kHorizon; ++k) {
