@@ -262,6 +262,28 @@ int main(void) {
         got.ring_lap[1].yaw_kp_x100 = 3300U;
         assert(CarParams_Save(&io, &got) == PARAMS_SAVED);
         assert(CarParams_Load(&io, &b) == 1 && b.ring_lap[1].yaw_kp_x100 == 3300U && CarParams_Equal(&b, &got));
+        /* v7 gap_rpm 掉电保存往返验证（0=随圈速 与 235 rpm）。 */
+        assert(b.lap.gap_rpm == 0U);
+        got.lap.gap_rpm = 235U;
+        assert(!CarParams_Equal(&b, &got));
+        assert(CarParams_Save(&io, &got) == PARAMS_SAVED);
+        assert(CarParams_Load(&io, &b) == 1 && b.lap.gap_rpm == 235U && CarParams_Equal(&b, &got));
+        got.lap.gap_rpm = 0U;
+        assert(CarParams_Save(&io, &got) == PARAMS_SAVED);
+        assert(CarParams_Load(&io, &b) == 1 && b.lap.gap_rpm == 0U && CarParams_Equal(&b, &got));
+        /* v7 扩展：外轮增速/内轮减速差速系数 + 常态/环岛大范围 Kd（最高 10000.00）掉电往返。 */
+        got.lap.diff_out_pct = 46U;
+        got.lap.diff_in_pct  = 154U;
+        got.nav.gyro_kd_x100 = 250000U;        /* 2500.00 */
+        got.nav_lap2.gyro_kd_x100 = 1000000U;  /* 10000.00 */
+        got.ring_lap[0].gyro_kd_x100 = 350000U;/* 3500.00 */
+        got.ring_lap[1].gyro_kd_x100 = 1000000U;/* 10000.00 */
+        assert(!CarParams_Equal(&b, &got));
+        assert(CarParams_Save(&io, &got) == PARAMS_SAVED);
+        assert(CarParams_Load(&io, &b) == 1 && CarParams_Equal(&b, &got));
+        assert(b.lap.diff_out_pct == 46U && b.lap.diff_in_pct == 154U);
+        assert(b.nav.gyro_kd_x100 == 250000U && b.nav_lap2.gyro_kd_x100 == 1000000U);
+        assert(b.ring_lap[0].gyro_kd_x100 == 350000U && b.ring_lap[1].gyro_kd_x100 == 1000000U);
     }
 
     /* v3 记录（count=10）仍可加载：旧开关/限幅生效，新增角速度与导航字段回退默认。 */
@@ -280,7 +302,7 @@ int main(void) {
         r[12]=(uint32_t)def.kappa2_milli | ((uint32_t)def.rate_milli<<16);
         r[13]=(125U<<8) | (65U<<16); /* curve_enable=0, yaw_enable=0, 12.5/m, 6.5 rad/s */
         r[14]=record_crc(r); r[15]=0x434F4D54U;
-        memset(f.mem[0],0xff,sizeof f.mem[0]);
+        reset(&f);
         for(i=0;i<16;i++) f.mem[0][i]=r[i];
         assert(CarParams_Load(&io,&got)==1);
         assert(got.curve_enable==0U && got.yaw_enable==0U);
@@ -304,7 +326,7 @@ int main(void) {
         r[12]=(uint32_t)def.kappa2_milli | ((uint32_t)def.rate_milli<<16);
         r[13]=0xffffffffU;
         r[14]=record_crc(r); r[15]=0x434F4D54U;
-        memset(f.mem[0],0xff,sizeof f.mem[0]);
+        reset(&f);
         for(i=0;i<16;i++) f.mem[0][i]=r[i];
         assert(CarParams_Load(&io,&got)==1);
         assert(got.gain[0][1]==0.4f);
@@ -323,7 +345,7 @@ int main(void) {
         r[0]=0x50494431U; r[1]=1U; r[2]=99U; r[3]=6U;
         memcpy(r+4,old.gain,sizeof old.gain);
         r[14]=record_crc(r); r[15]=0x434F4D54U;
-        memset(f.mem[0],0xff,sizeof f.mem[0]);
+        reset(&f);
         for(i=0;i<16;i++) f.mem[0][i]=r[i];
         assert(CarParams_Load(&io,&got)==1);
         assert(got.gain[0][0]==1.5f && got.gain[1][2]==0.25f);

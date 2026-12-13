@@ -176,6 +176,8 @@ void Car_Init(Car_Core *c)
     unsigned i;
 
     memset(c, 0, sizeof(*c));
+    c->diff_out_gain = 1.0f;
+    c->diff_in_gain = 1.0f;
 #if BOARD_BT_DEFAULT_TEXT
     c->bt_telem_mode = BT_TELEM_TEXT;
 #else
@@ -279,6 +281,7 @@ void Car_LocalStop(Car_Core *c)
     c->bench_enable = 0U;
     c->bench_lease_ms = 0U;
     c->web_auto_launch = 0U;
+    c->bt_start_req = 0U;
     c->link_us = 0U;
 }
 
@@ -483,6 +486,25 @@ void Car_RaceWheels(Car_Core *c, const float rpm[2])
     c->link_us = 0U;
 }
 
+void Car_SetDiffGains(Car_Core *c, float out_gain, float in_gain)
+{
+    if (c == NULL)
+    {
+        return;
+    }
+    if (!(out_gain >= 0.0f)) out_gain = 0.0f;
+    if (out_gain > 2.0f) out_gain = 2.0f;
+    if (!(in_gain >= 0.0f)) in_gain = 0.0f;
+    if (in_gain > 2.0f) in_gain = 2.0f;
+    if (out_gain <= 1e-4f && in_gain <= 1e-4f)
+    {
+        out_gain = 1.0f;
+        in_gain = 1.0f;
+    }
+    c->diff_out_gain = out_gain;
+    c->diff_in_gain = in_gain;
+}
+
 void Car_RaceDirect(Car_Core *c, float avg_rpm, float turn_pwm, const float ref_rpm[2])
 {
     if (c->motion != CAR_MOTION_RACE || c->state != CAR_RUN) return;
@@ -617,17 +639,36 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
             }
 
             turn = clamp(c->turn_pwm, TASK_TURN_PWM_LIMIT);
-            if (avg_ref > 0.0f && pwm_base > 0.0f)
             {
-                float abs_turn = absolute(turn);
-                if (abs_turn > pwm_base)
+                float k_out = c->diff_out_gain;
+                float k_in = c->diff_in_gain;
+                float abs_turn, turn_out, turn_in, turn_in_raw;
+
+                if (!(k_out >= 0.0f)) k_out = 0.0f;
+                if (k_out > 2.0f) k_out = 2.0f;
+                if (!(k_in >= 0.0f)) k_in = 0.0f;
+                if (k_in > 2.0f) k_in = 2.0f;
+                if (k_out <= 1e-4f && k_in <= 1e-4f)
                 {
-                    float rev = abs_turn - pwm_base;
+                    k_out = 1.0f;
+                    k_in = 1.0f;
+                }
+
+                abs_turn = absolute(turn);
+                turn_out = abs_turn * k_out;
+                turn_in  = abs_turn * k_in;
+                if (turn_out > BOARD_PWM_LIMIT) turn_out = BOARD_PWM_LIMIT;
+                if (turn_in > BOARD_PWM_LIMIT)  turn_in = BOARD_PWM_LIMIT;
+                turn_in_raw = turn_in;
+
+                if (avg_ref > 0.0f && pwm_base > 0.0f && turn_in > pwm_base)
+                {
+                    float rev = turn_in - pwm_base;
                     if (avg_ref > TASK_INNER_REV_MAX_RPM || rev <= TASK_INNER_REV_DEADBAND_PWM)
                     {
                         /* 高速巡航（>260 rpm）或轻度越零死区：内轮钳 0 不反转，
                          * 彻底消除高速下 H 桥方向引脚反复切换触发 5 ms 死区造成的剧烈抽搐。 */
-                        turn = (turn >= 0.0f) ? pwm_base : -pwm_base;
+                        turn_in = pwm_base;
                     }
                     else
                     {
@@ -637,39 +678,45 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
                         if (eff_rev > TASK_INNER_REV_MAX_PWM) eff_rev = TASK_INNER_REV_MAX_PWM;
                         eff_turn = pwm_base + eff_rev;
                         if (eff_turn > TASK_TURN_PWM_LIMIT) eff_turn = TASK_TURN_PWM_LIMIT;
-                        turn = (turn >= 0.0f) ? eff_turn : -eff_turn;
+                        turn_in = eff_turn;
+                    }
+                    /* 对称或外轮主导模式（k_out >= k_in）同步缩放外轮，维持原对称死区几何特性；
+                     * 抑摆尾不对称模式（k_out < k_in）内轮钳 0 时外轮保留原有温和增速以保转向力矩。 */
+                    if (turn_in_raw > 1e-3f && turn_in < turn_in_raw && k_out >= k_in)
+                    {
+                        turn_out *= (turn_in / turn_in_raw);
                     }
                 }
-            }
 
-            {
-                const float pwm_base_raw = pwm_base;
-                if (pwm_base + absolute(turn) > BOARD_PWM_LIMIT)
+                /* 不削 pwm_base（去掉 9800 - (k_out+k_in)*|turn| 平移削顶）：
+                 * 外轮独立按 pwm_base + turn_out 冲到满占空比 10000 硬件限幅；
+                 * 内轮独立按 pwm_base - turn_in 降速（绝不叠扣 turn_out 溢出项）。
+                 * 仅真正大差速过弯（abs_turn > 1500 PWM 且 k_in > k_out）才平滑泄放多余积分。 */
+                if (abs_turn > 1500.0f && turn_in > turn_out && k_in > k_out &&
+                    c->pid_avg.integral > 0.0f)
                 {
-                    pwm_base = BOARD_PWM_LIMIT - absolute(turn);
+                    float asym_diff = turn_in - turn_out;
+                    float excess_diff = (abs_turn - 1500.0f) * (k_in - k_out);
+                    float bleed;
+                    if (asym_diff > excess_diff) asym_diff = excess_diff;
+                    bleed = 0.5f * asym_diff * (dt / 0.120f);
+                    c->pid_avg.integral = (c->pid_avg.integral > bleed)
+                                        ? (c->pid_avg.integral - bleed) : 0.0f;
                 }
-                else if (pwm_base - absolute(turn) < -BOARD_PWM_LIMIT)
+
+                if (turn >= 0.0f)
                 {
-                    pwm_base = -BOARD_PWM_LIMIT + absolute(turn);
+                    /* 左转：左轮为内轮(-turn_in)，右轮为外轮(+turn_out) */
+                    c->output[0] = clamp(pwm_base - turn_in,  BOARD_PWM_LIMIT);
+                    c->output[1] = clamp(pwm_base + turn_out, BOARD_PWM_LIMIT);
                 }
-                /* 平滑反算退饱和（时间常数 80 ms）：避免高速偶发转向毛刺在单拍 5 ms 内
-                 * 把速度环稳态积分一次性清零，引发车速跌落与前后顿挫抽搐。 */
-                if (pwm_base < pwm_base_raw && c->pid_avg.integral > 0.0f)
+                else
                 {
-                    float excess = (pwm_base_raw - pwm_base) * (dt / 0.080f);
-                    c->pid_avg.integral = (c->pid_avg.integral > excess)
-                                        ? (c->pid_avg.integral - excess) : 0.0f;
-                }
-                else if (pwm_base > pwm_base_raw && c->pid_avg.integral < 0.0f)
-                {
-                    float excess = (pwm_base - pwm_base_raw) * (dt / 0.080f);
-                    c->pid_avg.integral = (c->pid_avg.integral < -excess)
-                                        ? (c->pid_avg.integral + excess) : 0.0f;
+                    /* 右转：左轮为外轮(+turn_out)，右轮为内轮(-turn_in) */
+                    c->output[0] = clamp(pwm_base + turn_out, BOARD_PWM_LIMIT);
+                    c->output[1] = clamp(pwm_base - turn_in,  BOARD_PWM_LIMIT);
                 }
             }
-
-            c->output[0] = clamp(pwm_base - turn, BOARD_PWM_LIMIT);
-            c->output[1] = clamp(pwm_base + turn, BOARD_PWM_LIMIT);
         }
     }
     else

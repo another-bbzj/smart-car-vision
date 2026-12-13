@@ -1200,6 +1200,86 @@ int main(void)
         assert(lp.yellow_rpm == TRACK_YELLOW_DEFAULT_RPM - TRACK_RPM_STEP_FINE);
     }
 
+    /* 断路轮速调节验证（发车控制页 -> 断路轮速：默认 0 随圈速 -> UP 首步 200 -> DOWN 195 -> 确认 -> 调回 0）。 */
+    Menu_Init(&menu);
+    car.state = CAR_STOP;
+    menu.depth = 1;
+    menu.group = MENU_LAUNCH_CTRL;
+    menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_GAP_RPM;
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 2 &&
+           menu.candidate == 0U);
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.candidate == TRACK_GAP_FIRST_STEP_RPM);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.candidate == TRACK_GAP_FIRST_STEP_RPM - TRACK_RPM_STEP_FINE);
+    press(&menu,&car,KEY_OK,START_READY);
+    {
+        TrackLapProfile lp;
+        Menu_GetLapProfile(&menu, &lp);
+        assert(lp.gap_rpm == TRACK_GAP_FIRST_STEP_RPM - TRACK_RPM_STEP_FINE);
+    }
+    menu.candidate = TRACK_MIN_RPM;
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.candidate == 0U);
+    press(&menu,&car,KEY_OK,START_READY);
+    {
+        TrackLapProfile lp;
+        Menu_GetLapProfile(&menu, &lp);
+        assert(lp.gap_rpm == 0U);
+    }
+
+    /* 外轮增速系数 / 内轮减速系数编辑验证 + 不可同为 0 拦截 + 陀螺阻尼 Kd 放宽至 10000.00。 */
+    Menu_Init(&menu);
+    car.state = CAR_STOP;
+    menu.depth = 1;
+    menu.group = MENU_LAUNCH_CTRL;
+    menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_DIFF_OUT;
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 2 &&
+           menu.candidate == TRACK_DIFF_DEFAULT_PCT);
+    press(&menu,&car,KEY_DOWN,START_READY); /* 100 -> 98 */
+    assert(menu.candidate == 98U);
+    menu.candidate = 50U;
+    press(&menu,&car,KEY_OK,START_READY);
+    menu.depth = 1;
+    menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_DIFF_IN;
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.candidate == TRACK_DIFF_DEFAULT_PCT);
+    menu.candidate = 150U;
+    press(&menu,&car,KEY_OK,START_READY);
+    {
+        TrackLapProfile lp;
+        Menu_GetLapProfile(&menu, &lp);
+        assert(lp.diff_out_pct == 50U && lp.diff_in_pct == 150U);
+    }
+    /* 外轮设为 0 允许（内轮仍为 150），但随后试图把内轮也设为 0 必须被拒绝。 */
+    menu.depth = 1;
+    menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_DIFF_OUT;
+    press(&menu,&car,KEY_OK,START_READY);
+    menu.candidate = 0U;
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.lap.diff_out_pct == 0U);
+    menu.depth = 1;
+    menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_DIFF_IN;
+    press(&menu,&car,KEY_OK,START_READY);
+    menu.candidate = 0U;
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.feedback != 0U && menu.lap.diff_in_pct == 150U);
+
+    /* 角速度环 Kd 与环岛 Kd 支持调节到 10000.00（1000000U）。 */
+    Menu_Init(&menu);
+    menu.depth = 2;
+    menu.group = MENU_YAW;
+    menu.item[MENU_YAW] = YAW_ITEM_KD;
+    menu.candidate = 995000U;
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.candidate == TRACK_GYRO_KD_MAX_X100);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.nav.gyro_kd_x100 == TRACK_GYRO_KD_MAX_X100);
+    menu.group = MENU_RING;
+    menu.item[MENU_RING] = RING_ITEM_YAW_KD;
+    menu.candidate = 500000U;
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.ring.gyro_kd_x100 == 500000U);
+
     /* 四态独立 PID + 转向限幅 + 一/二圈环岛闭环 PID 独立编辑与 Flash v7 往返校验。 */
     {
         CarParams p_out, p_back;

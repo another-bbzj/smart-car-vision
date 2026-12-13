@@ -703,8 +703,9 @@ static void poll_menu(void)
         unsigned i;
         const Car_PidInc_Struct *pid;
         VisionHandshake hs;
+        uint32_t refresh_ms = (car.motion == CAR_MOTION_RACE) ? 400U : MENU_REFRESH_MS;
 
-        if (now - last < MENU_REFRESH_MS)
+        if (now - last < refresh_ms)
         {
             return;
         }
@@ -824,6 +825,16 @@ static void poll_launch_calib(void)
     __set_PRIMASK(mask);
 }
 
+static void menu_jump_launch_page(uint8_t item)
+{
+    menu.depth = 2U;
+    menu.group = MENU_LAUNCH_CTRL;
+    menu.item[MENU_LAUNCH_CTRL] = item;
+    menu.nav_sp = 1U;
+    menu.nav_stack[0] = MENU_RACE;
+    menu.parent = MENU_RACE;
+}
+
 /* 把一/二圈常态与双环岛全部独立参数同步进巡线状态机。 */
 static void sync_track_all_slots(void)
 {
@@ -849,6 +860,7 @@ static void sync_track_all_slots(void)
     Track_SetRingParams(&track, &ring1);
     Track_SetRingParamsLap2(&track, &ring2);
     Track_SetLapProfile(&track, &lp);
+    Car_SetDiffGains(&car, (float)lp.diff_out_pct * 0.01f, (float)lp.diff_in_pct * 0.01f);
     track.yaw_enable = y1_en;
     track.yaw_kp = y1_kp;
     track.yaw_ki = y1_ki;
@@ -917,6 +929,8 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
     if (car.bt_stop_req)
     {
         car.bt_stop_req = 0U;
+        car.bt_start_req = 0U;
+        car.web_auto_launch = 0U;
         Car_LocalStop(&car);
         Menu_Disarm(&menu);
         launch_calib = LAUNCH_CALIB_IDLE;
@@ -988,20 +1002,92 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         }
     }
 
+    /* 手机蓝牙文本发车（START / GO / RUN / 1）：任意菜单页均可直接发车，
+     * 走与按键发车完全相同的 1 s 陀螺校零与全参数同步流程，并自动切到比赛状态页。 */
+    if (car.bt_start_req)
+    {
+        car.bt_start_req = 0U;
+        if (launch_calib != LAUNCH_CALIB_IDLE)
+        {
+            car.bt_start_reason = 0U;
+            car.bt_text_event |= BT_EVT_START_CAL;
+        }
+        else if (car.state == CAR_FAULT)
+        {
+            car.bt_start_reason = 1U; /* FAULT */
+            car.bt_text_event |= BT_EVT_START_FAIL;
+        }
+        else if (car.state != CAR_STOP)
+        {
+            car.bt_start_reason = 2U; /* RUNNING */
+            car.bt_text_event |= BT_EVT_START_FAIL;
+        }
+        else if (!still || menu_start == START_MOVING)
+        {
+            car.bt_start_reason = 3U; /* MOVING */
+            car.bt_text_event |= BT_EVT_START_FAIL;
+        }
+        else if (finish_pending || menu_start == START_RESULT)
+        {
+            car.bt_start_reason = 4U; /* RESULT */
+            car.bt_text_event |= BT_EVT_START_FAIL;
+        }
+        else if (!BOARD_VISION_ENABLE)
+        {
+            car.bt_start_reason = 5U; /* VIS_OFF */
+            car.bt_text_event |= BT_EVT_START_FAIL;
+        }
+        else if (menu_start == START_VISION_ERROR)
+        {
+            car.bt_start_reason = 6U; /* VIS_ERR */
+            car.bt_text_event |= BT_EVT_START_FAIL;
+        }
+        else if (menu_start == START_READY)
+        {
+            menu.race_armed = 0U;
+            menu_jump_launch_page(LAUNCH_ITEM_STATUS);
+            launch = 1;
+            car.bt_start_reason = 0U;
+            car.bt_text_event |= BT_EVT_START_CAL;
+        }
+        else
+        {
+            /* 视觉尚未绑定/确认完成：进入自动预备，视觉就绪即自动校零发车；发 STOP 可随时取消。 */
+            car.web_auto_launch = 1U;
+            menu_jump_launch_page(LAUNCH_ITEM_START);
+            menu.race_armed = 1U;
+            car.bt_start_reason = 1U;
+            car.bt_text_event |= BT_EVT_START_CAL;
+        }
+    }
+
     /* 预备发车：视觉就绪后自动触发，和按 OK 走同一条发车通路。 */
     if (launch_calib == LAUNCH_CALIB_IDLE && Menu_PollArmed(&menu, menu_start) == MENU_LAUNCH)
     {
+        car.web_auto_launch = 0U;
         launch = 1;
+        if (car.bt_telem_mode != BT_TELEM_BINARY)
+        {
+            car.bt_start_reason = 0U;
+            car.bt_text_event |= BT_EVT_START_CAL;
+        }
     }
 
-    /* 网页自动发车：复用 menu_start（同一套 3 帧/会话/曲率/元素判定）。
+    /* 网页/蓝牙自动发车：复用 menu_start（同一套 3 帧/会话/曲率/元素判定）。
      * 与菜单预备相同的取消条件；START_READY 时只发一次。 */
     if (launch_calib == LAUNCH_CALIB_IDLE && car.web_auto_launch)
     {
         if (menu_start == START_READY)
         {
             car.web_auto_launch = 0U;
+            menu.race_armed = 0U;
+            menu_jump_launch_page(LAUNCH_ITEM_STATUS);
             launch = 1;
+            if (car.bt_telem_mode != BT_TELEM_BINARY)
+            {
+                car.bt_start_reason = 0U;
+                car.bt_text_event |= BT_EVT_START_CAL;
+            }
         }
         else if (menu_start == START_STOP_FIRST || menu_start == START_MOVING ||
                  menu_start == START_RESULT || menu_start == START_NO_VISION ||
@@ -1066,6 +1152,10 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         finish_tile_mask = 0U;
         live_reset_pending = 1U;
         menu_start = START_STOP_FIRST;
+        if (car.bt_telem_mode != BT_TELEM_BINARY)
+        {
+            car.bt_text_event |= (uint8_t)(BT_EVT_START_GO | BT_EVT_STATUS);
+        }
     }
 
     if (car.bench_enable)
@@ -1541,25 +1631,30 @@ static void poll_bt_text(void)
     static uint32_t last_ms;
     uint32_t now = HAL_GetTick();
     uint32_t mask;
-    uint8_t telem_mode, events, state, motion, fault, phase, lap, have_curve, zcross;
+    uint8_t telem_mode, events, start_reason, state, motion, fault, phase, lap, have_curve, zcross;
     uint8_t fresh, link_alive, vis_fault, el, k_code, k_has_val, changed;
-    int16_t rpm_l, rpm_r;
+    int16_t rpm_l, rpm_r, set_rpm, turn_pwm_i, pwm_l, pwm_r;
     float curve_cmd;
     CarVisionObservation obs;
     const char *k_stat;
-    char k_str[12], d_str[12], sec_str[20], hdr[24], el_tag[8], line[96];
+    char k_str[12], d_str[12], sec_str[40], hdr[24], el_tag[8], line[128];
 
     memset(&obs, 0, sizeof(obs));
     mask = __get_PRIMASK();
     __disable_irq();
     telem_mode = car.bt_telem_mode;
     events = car.bt_text_event;
+    start_reason = car.bt_start_reason;
     car.bt_text_event = 0U;
     state = car.state;
     motion = car.motion;
     fault = car.fault;
     rpm_l = telemetry_i16(car.speed[0], 1.0f);
     rpm_r = telemetry_i16(car.speed[1], 1.0f);
+    set_rpm = telemetry_i16(car.target_avg_rpm, 1.0f);
+    turn_pwm_i = telemetry_i16(car.turn_pwm, 1.0f);
+    pwm_l = telemetry_i16(car.output[0], 0.01f);
+    pwm_r = telemetry_i16(car.output[1], 0.01f);
     phase = (uint8_t)track.phase;
     lap = track.lap;
     have_curve = track.have_curve;
@@ -1580,6 +1675,31 @@ static void poll_bt_text(void)
     {
         bt_text_push("[BT] STOP OK\r\n");
     }
+    if (events & BT_EVT_START_CAL)
+    {
+        if (start_reason == 1U)
+        {
+            bt_text_push("[BT] START ARMED (wait vision)\r\n");
+        }
+        else
+        {
+            bt_text_push("[BT] START CAL (keep still 1s)\r\n");
+        }
+    }
+    if (events & BT_EVT_START_GO)
+    {
+        bt_text_push("[BT] START GO\r\n");
+    }
+    if (events & BT_EVT_START_FAIL)
+    {
+        static const char *const reasons[] = {
+            "BUSY", "FAULT(send STOP)", "RUNNING", "MOVING", "RESULT", "VIS_OFF", "VIS_ERR"
+        };
+        const char *rsn = (start_reason < (uint8_t)(sizeof reasons / sizeof reasons[0]))
+                        ? reasons[start_reason] : "REJECT";
+        (void)snprintf(line, sizeof(line), "[BT] START REJECT: %s\r\n", rsn);
+        bt_text_push(line);
+    }
     if (events & BT_EVT_TEXT_ON)
     {
         bt_text_push("[BT] TEXT LIVE\r\n");
@@ -1590,7 +1710,7 @@ static void poll_bt_text(void)
     }
     if (events & BT_EVT_HELP)
     {
-        bt_text_push("[BT] CMD: STOP(S/0) STAT(?) ON(T) OFF BIN HELP\r\n");
+        bt_text_push("[BT] CMD: START(GO/1) STOP(S/0) STAT(?) ON(T) OFF BIN HELP\r\n");
     }
 
     if (fresh)
@@ -1696,9 +1816,8 @@ static void poll_bt_text(void)
 
     if (motion == CAR_MOTION_RACE)
     {
-        char cmd_num[10];
-        bt_fmt_2dp(cmd_num, sizeof(cmd_num), curve_cmd);
-        (void)snprintf(sec_str, sizeof(sec_str), " CMD=%s", cmd_num);
+        (void)snprintf(sec_str, sizeof(sec_str), " SET=%d T=%d P=%d/%d",
+                       (int)set_rpm, (int)turn_pwm_i, (int)pwm_l, (int)pwm_r);
     }
     else if (fresh && (obs.valid_mask & VISION_TRACK_CURVATURE_VALID))
     {
@@ -2093,7 +2212,9 @@ void Car_Main(void)
 #endif
     iwdg_start();                                    /* 初始化完成后再启动 4 s 看门狗 */
 
-    /* 控制和按键由 PIT 驱动，慢速外设分次在主循环推进。 */
+    /* 控制和按键由 PIT 驱动，慢速外设分次在主循环推进。
+     * 跑车期间跳过 Lcd_Poll 2 秒整屏重画，并在 poll_menu 前后均补采 Gyro_Poll，
+     * 杜绝阻塞 SPI 刷屏卡顿 200 Hz 陀螺采样引发的角速度内环相位滞后与左右剧烈抖动。 */
     for (;;)
     {
         poll_params();
@@ -2101,8 +2222,12 @@ void Car_Main(void)
         poll_bt_text();
         Vofa_Poll();
         Gyro_Poll(chassis_still);
-        Lcd_Poll(HAL_GetTick());                     /* 周期整屏重画 / SPI 超时后重初始化 */
-        poll_menu();                                 /* 每轮最多画 1 行，行间穿插 200 Hz 陀螺采样 */
+        if (car.state != CAR_RUN)
+        {
+            Lcd_Poll(HAL_GetTick());                 /* 仅停车/故障态执行周期整屏自愈重画 */
+        }
+        poll_menu();                                 /* 每轮最多画 1 行，跑车期自动限频 400 ms */
+        Gyro_Poll(chassis_still);
         iwdg_feed();                                 /* 只有主循环完整走完一轮才喂狗 */
     }
 }

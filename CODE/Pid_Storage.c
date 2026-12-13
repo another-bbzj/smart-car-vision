@@ -190,6 +190,24 @@ static uint32_t gain11_decode_x100(uint16_t code) {
     return (uint32_t)(code & 0xFFU) * 10000U;
 }
 
+/* 11 位自适应陀螺阻尼 Kd 编码（0..10000.00，高 4 位为 0 时 0..127 与旧 v6/v7 7 位完全同码）：
+ *   0..1023    : 0 .. 1023.00      步进 1.00
+ *   1024..1921 : 1030 .. 10000.00  步进 10.0 */
+static uint16_t kd11_encode_x100(uint32_t x100) {
+    uint32_t whole = (x100 + 50U) / 100U;
+    if (whole <= 1023U) return (uint16_t)whole;
+    if (whole <= 1030U) return 1024U;
+    if (whole >= 10000U) return 1921U;
+    return (uint16_t)(1024U + ((whole - 1030U + 5U) / 10U));
+}
+
+static uint32_t kd11_decode_x100(uint16_t code) {
+    code &= 0x7FFU;
+    if (code <= 1023U) return (uint32_t)code * 100U;
+    if (code > 1921U) code = 1921U;
+    return (1030U + (uint32_t)(code - 1024U) * 10U) * 100U;
+}
+
 static uint16_t quantize_step(uint16_t v, uint16_t step) {
     return (uint16_t)(((uint32_t)v + (step / 2U)) / step);
 }
@@ -213,7 +231,7 @@ static uint8_t err_slow_decode(uint32_t code) {
 static int valid_nav(const TrackNavParams *n) {
     return n->stanley_enable <= 1U &&
            n->vision_lag_ms <= 80U &&
-           n->gyro_kd_x100 <= 10000U &&
+           n->gyro_kd_x100 <= TRACK_GYRO_KD_MAX_X100 &&
            n->k_y_x100 <= 1500U &&
            n->ff_gain_x100 <= 200U &&
            n->vis_alpha_x100 >= 5U && n->vis_alpha_x100 <= 100U &&
@@ -239,7 +257,10 @@ static int valid_lap(const TrackLapProfile *l) {
            l->lap2_ring_lookahead_px >= TRACK_LOOKAHEAD_MIN_PX && l->lap2_ring_lookahead_px <= TRACK_RING_LOOKAHEAD_MAX_PX &&
            l->sudoku_rpm >= TRACK_MIN_RPM && l->sudoku_rpm <= TRACK_MAX_RPM &&
            l->sudoku_lookahead_px >= TRACK_LOOKAHEAD_MIN_PX && l->sudoku_lookahead_px <= TRACK_LOOKAHEAD_MAX_PX &&
-           l->yellow_rpm >= TRACK_MIN_RPM && l->yellow_rpm <= TRACK_MAX_RPM;
+           l->yellow_rpm >= TRACK_MIN_RPM && l->yellow_rpm <= TRACK_MAX_RPM &&
+           (l->gap_rpm == 0U || (l->gap_rpm >= TRACK_MIN_RPM && l->gap_rpm <= TRACK_MAX_RPM)) &&
+           l->diff_out_pct <= TRACK_DIFF_MAX_PCT && l->diff_in_pct <= TRACK_DIFF_MAX_PCT &&
+           (l->diff_out_pct > 0U || l->diff_in_pct > 0U);
 }
 
 static uint8_t rpm_encode_step5(uint16_t rpm) {
@@ -254,7 +275,7 @@ static uint16_t rpm_decode_step5(uint32_t code) {
 
 static int valid_ring(const TrackRingParams *r) {
     return r->yaw_ki_x100 <= 50000U &&
-           r->gyro_kd_x100 <= 10000U &&
+           r->gyro_kd_x100 <= TRACK_GYRO_KD_MAX_X100 &&
            r->k_y_x100 <= 1500U;
 }
 
@@ -348,7 +369,7 @@ int CarParams_Apply(Car_Core *c,const CarParams *p) {
 static int nav_equal(const TrackNavParams *a, const TrackNavParams *b) {
     return a->stanley_enable == b->stanley_enable &&
            a->vision_lag_ms == b->vision_lag_ms &&
-           quantize_step(a->gyro_kd_x100, 100U) == quantize_step(b->gyro_kd_x100, 100U) &&
+           kd11_encode_x100(a->gyro_kd_x100) == kd11_encode_x100(b->gyro_kd_x100) &&
            gain11_encode_x100(a->k_psi_x100) == gain11_encode_x100(b->k_psi_x100) &&
            gain11_encode_x100(a->heading_kp_x100) == gain11_encode_x100(b->heading_kp_x100) &&
            quantize_step(a->k_y_x100, 10U) == quantize_step(b->k_y_x100, 10U) &&
@@ -368,7 +389,7 @@ static int nav_equal(const TrackNavParams *a, const TrackNavParams *b) {
 static int ring_equal(const TrackRingParams *a, const TrackRingParams *b) {
     return gain16_encode_x100(a->yaw_kp_x100) == gain16_encode_x100(b->yaw_kp_x100) &&
            a->yaw_ki_x100 == b->yaw_ki_x100 &&
-           a->gyro_kd_x100 == b->gyro_kd_x100 &&
+           gain16_encode_x100(a->gyro_kd_x100) == gain16_encode_x100(b->gyro_kd_x100) &&
            gain16_encode_x100(a->k_psi_x100) == gain16_encode_x100(b->k_psi_x100) &&
            a->k_y_x100 == b->k_y_x100;
 }
@@ -412,7 +433,11 @@ int CarParams_Equal(const CarParams *a,const CarParams *b) {
            a->lap.lap2_ring_lookahead_px==b->lap.lap2_ring_lookahead_px &&
            rpm_encode_step5(a->lap.sudoku_rpm)==rpm_encode_step5(b->lap.sudoku_rpm) &&
            a->lap.sudoku_lookahead_px==b->lap.sudoku_lookahead_px &&
-           rpm_encode_step5(a->lap.yellow_rpm)==rpm_encode_step5(b->lap.yellow_rpm);
+           rpm_encode_step5(a->lap.yellow_rpm)==rpm_encode_step5(b->lap.yellow_rpm) &&
+           (a->lap.gap_rpm == 0U ? 0U : (unsigned)rpm_encode_step5(a->lap.gap_rpm) + 1U) ==
+           (b->lap.gap_rpm == 0U ? 0U : (unsigned)rpm_encode_step5(b->lap.gap_rpm) + 1U) &&
+           a->lap.diff_out_pct == b->lap.diff_out_pct &&
+           a->lap.diff_in_pct == b->lap.diff_in_pct;
 }
 
 /*
@@ -693,7 +718,7 @@ static int decode_v7(const uint32_t r[32], CarParams *p) {
     p->ring_lap[0].yaw_ki_x100 = (uint16_t)(r[24] >> 16);
     p->ring_lap[0].k_psi_x100  = gain16_decode_x100((uint16_t)(r[25] & 0xFFFFU));
     p->ring_lap[0].k_y_x100    = (uint16_t)(r[25] >> 16);
-    p->ring_lap[0].gyro_kd_x100 = (uint16_t)(r[28] & 0xFFFFU);
+    p->ring_lap[0].gyro_kd_x100 = gain16_decode_x100((uint16_t)(r[28] & 0xFFFFU));
 
     p->ring_lap[1].rpm         = p->lap.lap2_ring_rpm;
     p->ring_lap[1].rpm_lap2    = p->lap.lap2_ring_rpm;
@@ -701,7 +726,26 @@ static int decode_v7(const uint32_t r[32], CarParams *p) {
     p->ring_lap[1].yaw_ki_x100 = (uint16_t)(r[26] >> 16);
     p->ring_lap[1].k_psi_x100  = gain16_decode_x100((uint16_t)(r[27] & 0xFFFFU));
     p->ring_lap[1].k_y_x100    = (uint16_t)(r[27] >> 16);
-    p->ring_lap[1].gyro_kd_x100 = (uint16_t)(r[28] >> 16);
+    p->ring_lap[1].gyro_kd_x100 = gain16_decode_x100((uint16_t)(r[28] >> 16));
+
+    /* r[29] 扩展打包（旧 v7 全 0 无缝兼容）：
+     *   [7:0]   gap_rpm      (0=随圈速, 1..177=20..900 rpm 步进 5)
+     *   [15:8]  diff_out_pct (0=默认 100%, 1..201=0..200%)
+     *   [23:16] diff_in_pct  (0=默认 100%, 1..201=0..200%)
+     *   [27:24] nav.gyro_kd 高 4 位（与 r[11][28:22] 拼成 11 位 0..10000.00）
+     *   [31:28] nav_lap2.gyro_kd 高 4 位（与 r[20][28:22] 拼成 11 位 0..10000.00） */
+    {
+        uint32_t gap_code = r[29] & 0xFFU;
+        uint32_t dout_code = (r[29] >> 8) & 0xFFU;
+        uint32_t din_code = (r[29] >> 16) & 0xFFU;
+        uint16_t kd1_code = (uint16_t)(((r[11] >> 22) & 0x7FU) | (((r[29] >> 24) & 0x0FU) << 7));
+        uint16_t kd2_code = (uint16_t)(((r[20] >> 22) & 0x7FU) | (((r[29] >> 28) & 0x0FU) << 7));
+        p->lap.gap_rpm      = (gap_code == 0U)  ? 0U : rpm_decode_step5(gap_code - 1U);
+        p->lap.diff_out_pct = (dout_code == 0U) ? (uint16_t)TRACK_DIFF_DEFAULT_PCT : (uint16_t)(dout_code - 1U);
+        p->lap.diff_in_pct  = (din_code == 0U)  ? (uint16_t)TRACK_DIFF_DEFAULT_PCT : (uint16_t)(din_code - 1U);
+        p->nav.gyro_kd_x100      = kd11_decode_x100(kd1_code);
+        p->nav_lap2.gyro_kd_x100 = kd11_decode_x100(kd2_code);
+    }
 
     return valid(p);
 }
@@ -810,7 +854,7 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
           ((uint32_t)u16_round100(p->yaw_ki) << 16);
     r[11]=((uint32_t)gain11_encode_x100(p->nav.k_psi_x100) & 0x7FFU) |
           (((uint32_t)gain11_encode_x100(p->nav.heading_kp_x100) & 0x7FFU) << 11) |
-          (((uint32_t)quantize_step(p->nav.gyro_kd_x100, 100U) & 0x7FU) << 22) |
+          (((uint32_t)kd11_encode_x100(p->nav.gyro_kd_x100) & 0x7FU) << 22) |
           ((uint32_t)(p->curve_enable?1U:0U) << 29) |
           ((uint32_t)(p->yaw_enable?1U:0U) << 30) |
           ((uint32_t)(p->nav.stanley_enable?1U:0U) << 31);
@@ -841,7 +885,7 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
           ((uint32_t)u16_round100(p->yaw_ki_lap2) << 16);
     r[20]=((uint32_t)gain11_encode_x100(p->nav_lap2.k_psi_x100) & 0x7FFU) |
           (((uint32_t)gain11_encode_x100(p->nav_lap2.heading_kp_x100) & 0x7FFU) << 11) |
-          (((uint32_t)quantize_step(p->nav_lap2.gyro_kd_x100, 100U) & 0x7FU) << 22) |
+          (((uint32_t)kd11_encode_x100(p->nav_lap2.gyro_kd_x100) & 0x7FU) << 22) |
           ((uint32_t)(p->yaw_enable_lap2?1U:0U) << 30) |
           ((uint32_t)(p->nav_lap2.stanley_enable?1U:0U) << 31);
     r[21]=((uint32_t)p->nav_lap2.vision_lag_ms & 0x7FU) |
@@ -870,9 +914,17 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
           ((uint32_t)p->ring_lap[1].yaw_ki_x100 << 16);
     r[27]=(uint32_t)gain16_encode_x100(p->ring_lap[1].k_psi_x100) |
           ((uint32_t)p->ring_lap[1].k_y_x100 << 16);
-    r[28]=(uint32_t)p->ring_lap[0].gyro_kd_x100 |
-          ((uint32_t)p->ring_lap[1].gyro_kd_x100 << 16);
-    r[29]=0U;
+    r[28]=(uint32_t)gain16_encode_x100(p->ring_lap[0].gyro_kd_x100) |
+          ((uint32_t)gain16_encode_x100(p->ring_lap[1].gyro_kd_x100) << 16);
+    {
+        uint32_t gap_c = (p->lap.gap_rpm >= TRACK_MIN_RPM)
+                       ? ((uint32_t)rpm_encode_step5(p->lap.gap_rpm) + 1U) : 0U;
+        uint32_t dout_c = (uint32_t)p->lap.diff_out_pct + 1U;
+        uint32_t din_c  = (uint32_t)p->lap.diff_in_pct + 1U;
+        uint32_t kd1_hi = ((uint32_t)kd11_encode_x100(p->nav.gyro_kd_x100) >> 7) & 0x0FU;
+        uint32_t kd2_hi = ((uint32_t)kd11_encode_x100(p->nav_lap2.gyro_kd_x100) >> 7) & 0x0FU;
+        r[29] = gap_c | (dout_c << 8) | (din_c << 16) | (kd1_hi << 24) | (kd2_hi << 28);
+    }
 
     r[30]=crc_words(r, 30U);
     r[31]=PID_PARAM_COMMIT;

@@ -103,6 +103,28 @@ static void test_phone_bluetooth_stop_and_text(void)
     feed_text(&c, "HELP\r\n");
     assert(c.bt_telem_mode == BT_TELEM_TEXT && (c.bt_text_event & BT_EVT_HELP));
 
+    /* 手机文本启动指令：START 不等回车立即置位 bt_start_req；go/run/1 加回车同样置位；STOP 立即清除。 */
+    Car_Init(&c);
+    c.bt_telem_mode = BT_TELEM_BINARY;
+    feed_text(&c, "START");
+    assert(c.bt_start_req == 1U && c.bt_telem_mode == BT_TELEM_TEXT && c.state == CAR_STOP);
+    c.bt_start_req = 0U;
+    feed_text(&c, "\r\n");
+    assert(c.bt_start_req == 0U);
+    feed_text(&c, "start\r\n");
+    assert(c.bt_start_req == 1U);
+    c.bt_start_req = 0U;
+    feed_text(&c, "go\n");
+    assert(c.bt_start_req == 1U);
+    c.bt_start_req = 0U;
+    feed_text(&c, "run\r\n");
+    assert(c.bt_start_req == 1U);
+    c.bt_start_req = 0U;
+    feed_text(&c, "1\r\n");
+    assert(c.bt_start_req == 1U);
+    feed_text(&c, "STOP");
+    assert(c.bt_start_req == 0U && c.bt_stop_req == 1U);
+
     /* 二进制负载恰好包含 ASCII 'S','T','O','P' (0x53 0x54 0x4F 0x50) 时，绝不能触发文本停车。 */
     Car_Init(&c);
     command(&c, BT_CMD_ARM, 0, 0);
@@ -345,13 +367,14 @@ static void test_decoupled_avg_speed_and_turn_pwm(void)
     assert(fabsf(diff_out - 2000.0f) < 1.0f);
     assert(c.output[0] >= 0.0f && c.output[1] > c.output[0]);
 
-    /* 高速外轮触顶：转向优先防饱和，平移 base 以保留完整 2*turn 差速力矩。 */
+    /* 高速外轮触顶：不削 pwm_base（去掉 9800-(k_out+k_in)*|turn| 削顶），
+     * 外轮直顶 10000 硬件限幅，内轮仅扣 k_in*|turn|=3000 保持 7000，不压死直道基础油门。 */
     Car_Init(&c);
     assert(Car_StartRace(&c));
     Car_RaceDirect(&c, 800.0f, 3000.0f, ref_rpm);
-    Car_Tick(&c, 0, 0); /* pwm_base 顶到 9000 -> 平移到 6000，L=3000, R=9000 */
+    Car_Tick(&c, 0, 0); /* pwm_base 顶到 10000 -> R=10000, L=10000-3000=7000 */
     assert(fabsf(c.output[1] - BOARD_PWM_LIMIT) < 1.0f);
-    assert(fabsf((c.output[1] - c.output[0]) - 6000.0f) < 1.0f);
+    assert(fabsf(c.output[0] - (BOARD_PWM_LIMIT - 3000.0f)) < 1.0f);
     assert(c.output[0] >= 0.0f);
 
     /* 低速轻度越零死区（<= 300 PWM）：内轮钳到 0，防止方向脚高频翻转抖动。 */
@@ -391,6 +414,40 @@ static void test_decoupled_avg_speed_and_turn_pwm(void)
     Car_RaceDirect(&c, 0.0f, 0.0f, ref_rpm);
     Car_Tick(&c, 0, 0);
     assert(c.output[0] == 0.0f && c.output[1] == 0.0f && c.pid_avg.integral == 0.0f);
+
+    /* 不对称差速系数（外轮 0.50、内轮 1.50）：左/右转总差速保持 2000，外轮少加内轮多减以抑高速摆尾。 */
+    Car_Init(&c);
+    Car_SetDiffGains(&c, 0.50f, 1.50f);
+    assert(Car_StartRace(&c));
+    Car_RaceDirect(&c, 400.0f, 1000.0f, ref_rpm); /* 左转：L=base-1500, R=base+500 */
+    Car_Tick(&c, 15, 15);
+    assert(fabsf((c.output[1] - c.output[0]) - 2000.0f) < 1.0f);
+    {
+        float base_left = c.output[1] - 500.0f;
+        assert(fabsf(c.output[0] - (base_left - 1500.0f)) < 1.0f);
+    }
+    Car_Init(&c);
+    Car_SetDiffGains(&c, 0.50f, 1.50f);
+    assert(Car_StartRace(&c));
+    Car_RaceDirect(&c, 400.0f, -1000.0f, ref_rpm); /* 右转：L=base+500, R=base-1500 */
+    Car_Tick(&c, 15, 15);
+    assert(fabsf((c.output[0] - c.output[1]) - 2000.0f) < 1.0f);
+    Car_SetDiffGains(&c, 0.0f, 0.0f); /* 不可同为 0：安全回退 1.0 / 1.0 */
+    assert(fabsf(c.diff_out_gain - 1.0f) < 1e-4f && fabsf(c.diff_in_gain - 1.0f) < 1e-4f);
+
+    /* 直道小差速（|turn|<=1500）下即使 k_in>k_out 也绝不泄放速度环积分；大急弯才按超额差速平滑泄放。 */
+    Car_Init(&c);
+    assert(Car_SetPid(&c, 0U, 10.0f, 0.0f, 0.0f) == 0U);
+    assert(Car_SetPid(&c, 1U, 10.0f, 0.0f, 0.0f) == 0U); /* Ki=0 隔离泄放项本身 */
+    Car_SetDiffGains(&c, 0.50f, 1.50f);
+    assert(Car_StartRace(&c));
+    c.pid_avg.integral = 1000.0f;
+    Car_RaceDirect(&c, 300.0f, 800.0f, ref_rpm);
+    Car_Tick(&c, 11, 11);
+    assert(fabsf(c.pid_avg.integral - 1000.0f) < 1e-4f);
+    Car_RaceDirect(&c, 300.0f, 2500.0f, ref_rpm); /* 超额 1000 PWM -> 泄放 0.5*1000*1.0*(5/120)=20.833 */
+    Car_Tick(&c, 11, 11);
+    assert(fabsf(c.pid_avg.integral - (1000.0f - 500.0f * (0.005f / 0.120f))) < 1e-2f);
 }
 
 int main(void)

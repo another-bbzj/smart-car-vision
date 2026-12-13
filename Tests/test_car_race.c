@@ -539,6 +539,33 @@ static void gap_requires_full_distance_and_consecutive_road_frames(void)
         Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 0, now += 5U);
         assert(r.phase == (i < 2U ? TRACK_SEGMENT_GAP : TRACK_SEGMENT_TRACK));
     }
+
+    /* 3. 屏幕设定断路轮速 gap_rpm = 180 rpm 时，进入断路主动按 180 rpm 控速（不论原圈速 400 rpm）。 */
+    {
+        TrackLapProfile lp;
+        now = 0U;
+        Track_StartWithRpm(&r, 400.0f);
+        Track_LapDefaults(&lp);
+        lp.lap1_rpm = 400U;
+        lp.gap_rpm = 180U;
+        Track_SetLapProfile(&r, &lp);
+        o = (CarVisionObservation){0};
+        o.confidence = 0.9f;
+        o.valid_mask = VISION_CURVATURE_VALID;
+        o.curvature_inv_m = 0.0f;
+        o.sequence = 1U;
+        (void)Track_Step(&r, &o, 0.30f, 0.30f, 0.005f, 0.0f, 1, 0, now += 5U);
+        assert(r.straight_m >= TRACK_GAP_MIN_STRAIGHT_M);
+        o.element = VISION_ELEMENT_GAP;
+        o.valid_mask = 0U;
+        for (unsigned i = 0; i < 3U; ++i)
+        {
+            ++o.sequence;
+            cmd = Track_Step(&r, &o, 0, 0, 0.005f, 0, 1, 0, now += 20U);
+        }
+        assert(r.phase == TRACK_SEGMENT_GAP);
+        assert(fabsf(cmd.target_rpm - 180.0f) < 1.5f);
+    }
 }
 
 /* 环岛 RUNNING -> OUT 专用 PID 与目标转速：进入环岛后自动切入设定转速与增益，出环超时自动恢复巡航。 */
@@ -845,14 +872,16 @@ static void stanley_feedforward_and_speed_synergy(void)
         assert((v_brake - v_after_down) > (r.speed_cmd - v_after_up));
     }
 
-    /* 4. 混控转向削顶时速度环抗积分饱和：pwm_base 被 BOARD_PWM_LIMIT - |turn| 裁剪后，pid_avg.integral 同步释放。 */
+    /* 4. 不削 pwm_base 混控：高速外轮直顶 10000，内轮仅扣 k_in*|turn|；急弯不对称 k_in>k_out 时平滑泄放多余积分。 */
     Car_Init(&car);
+    Car_SetDiffGains(&car, 0.50f, 1.50f);
     assert(Car_StartRace(&car));
     car.pid_avg.integral = 4000.0f;
     Car_RaceDirect(&car, 800.0f, 5000.0f, (float[2]){0.0f, 800.0f});
     Car_Tick(&car, 0, 0);
     assert(car.pid_avg.integral < 4000.0f);
-    assert(fabsf(car.output[1]) <= BOARD_PWM_LIMIT + 1e-3f);
+    assert(fabsf(car.output[1] - BOARD_PWM_LIMIT) < 1.0f);
+    assert(fabsf(car.output[0] - (BOARD_PWM_LIMIT - 7500.0f)) < 1.0f);
 }
 
 static void runtime_nav_params_override(void)
@@ -876,6 +905,22 @@ static void runtime_nav_params_override(void)
     (void)Track_BenchStep(&r, 0.5f, 0.0f, 0.0f, 1, 0.005f);
     cmd1 = Track_BenchStep(&r, 0.5f, 0.0f, 0.5f, 1, 0.005f);
     assert(cmd1.turn_pwm < cmd0.turn_pwm - 100.0f);
+
+    /* 大范围陀螺微分阻尼 Kd=5000.00：生效且放开至硬件满量程 ±10000 PWM 不被提前人为限幅。 */
+    Track_Start(&r);
+    np.gyro_kd_x100 = 500000U;
+    Track_SetNavParams(&r, &np);
+    (void)Track_BenchStep(&r, 0.5f, 0.0f, 0.0f, 1, 0.005f);
+    cmd1 = Track_BenchStep(&r, 0.5f, 0.0f, 0.5f, 1, 0.005f);
+    assert(cmd1.turn_pwm < -9000.0f && cmd1.turn_pwm >= -TRACK_GYRO_PWM_LIMIT - 1e-3f);
+
+    /* 高速直道与弯道均不再做 1500 PWM 人为软限幅，直接输出完整角速度环差速（受硬件 ±10000 约束）。 */
+    Track_Start(&r);
+    np.gyro_kd_x100 = 500000U;
+    Track_SetNavParams(&r, &np);
+    (void)Track_BenchStep(&r, 2.4f, 0.0f, 0.0f, 1, 0.005f);
+    cmd1 = Track_BenchStep(&r, 2.4f, 0.0f, 0.30f, 1, 0.005f);
+    assert(cmd1.turn_pwm < -5000.0f && cmd1.turn_pwm >= -TRACK_GYRO_PWM_LIMIT - 1e-3f);
 
     /* 2. 关闭复合导航 + 清零回退航向锁 Kp -> 纯前馈 ω_ref = v·κ，方便独立标定角速度内环。 */
     Track_StartWithRpm(&r, 300.0f);

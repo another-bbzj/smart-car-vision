@@ -108,6 +108,9 @@ enum {
     LAUNCH_ITEM_LAP2_RPM,      /* 二圈轮速 */
     LAUNCH_ITEM_LAP2_LA,       /* 二圈预瞄距离 */
     LAUNCH_ITEM_YELLOW_RPM,    /* 黄障轮速 (识别/绕障/回正缓冲) */
+    LAUNCH_ITEM_GAP_RPM,       /* 断路轮速 (0=随圈速, 20..900 rpm) */
+    LAUNCH_ITEM_DIFF_OUT,      /* 外轮增速系数 (0.00..2.00) */
+    LAUNCH_ITEM_DIFF_IN,       /* 内轮减速系数 (0.00..2.00) */
     LAUNCH_ITEM_SAVE,          /* 保存参数到Flash */
     LAUNCH_ITEM_COUNT
 };
@@ -144,6 +147,9 @@ enum {
     NORMAL_ITEM_CURVE,         /* 转向限幅 */
     NORMAL_ITEM_GUIDE,         /* 排错速查 */
     NORMAL_ITEM_YELLOW_RPM,    /* 黄障轮速 */
+    NORMAL_ITEM_GAP_RPM,       /* 断路轮速 (0=随圈速, 20..900 rpm) */
+    NORMAL_ITEM_DIFF_OUT,      /* 外轮增速系数 (0.00..2.00) */
+    NORMAL_ITEM_DIFF_IN,       /* 内轮减速系数 (0.00..2.00) */
     NORMAL_ITEM_COUNT
 };
 

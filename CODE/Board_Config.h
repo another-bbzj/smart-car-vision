@@ -100,9 +100,9 @@
 #define BOARD_PWM_FULL           10000.0f /* PWM 满量程：NEUQ 库 PWM_MAX = 100% 占空比 */
 #define BOARD_RPM_FULL           1000.0f  /* 转速满量程：电机空载转速，单位 rpm */
 #define BOARD_LIMIT_FRACTION     0.90f    /* 转速安全限幅系数：满量程的 90% */
-#define BOARD_PWM_LIMIT_FRACTION 0.98f    /* PWM 安全限幅系数：98% 占空比，给 700~800 rpm 高速+差速留足压降余量 */
+#define BOARD_PWM_LIMIT_FRACTION 1.00f    /* PWM 满量程直通：100% 占空比（10000），取消人为 PWM 限幅 */
 #define BOARD_RPM_LIMIT          (BOARD_RPM_FULL * BOARD_LIMIT_FRACTION)     /* 900 rpm：转速指令上限 */
-#define BOARD_PWM_LIMIT          (BOARD_PWM_FULL * BOARD_PWM_LIMIT_FRACTION) /* 9800：PWM 数值上限 */
+#define BOARD_PWM_LIMIT          (BOARD_PWM_FULL * BOARD_PWM_LIMIT_FRACTION) /* 10000：PWM 数值上限（100%） */
 #define BOARD_OVERSPEED_RPM      (BOARD_RPM_FULL * BOARD_LIMIT_FRACTION)     /* 900 rpm：持续超过即判超速 */
 
 /* ---------------------------------------------------------------------------

@@ -58,7 +58,7 @@
  *   - 轻度越零死区（300 PWM）：内轮先钳 0，防方向脚高频切换触发 5 ms 换向死区；
  *   - 超过死区的大差速：允许内轮主动反刹（上限 4500 PWM），显著收紧低速急弯半径。
  * ------------------------------------------------------------------------- */
-#define TASK_TURN_PWM_LIMIT         (BOARD_PWM_LIMIT * 0.70f) /* 差速半幅上限 */
+#define TASK_TURN_PWM_LIMIT         BOARD_PWM_LIMIT         /* 差速半幅放开至满量程 10000（不限 PWM） */
 #define TASK_INNER_REV_DEADBAND_PWM 300.0f  /* 内轮越零反刹死区，防方向引脚高频翻转 */
 #define TASK_INNER_REV_MAX_PWM      4500.0f /* 急弯内轮最大主动反刹 PWM（45% 占空比） */
 #define TASK_INNER_REV_MAX_RPM      260.0f  /* 仅低速急弯（<=260 rpm）允许内轮反刹，高速禁止换向抽搐 */
@@ -120,6 +120,8 @@ typedef struct
     uint8_t direct_mix;             /* 1=本拍采用平均速度 PI + 陀螺差速 PWM 解耦输出 */
     float target_avg_rpm;           /* 平均速度环目标转速，rpm */
     float turn_pwm;                 /* 陀螺角速度环直出差速 PWM（左减右加） */
+    float diff_out_gain;            /* 转弯外轮增速差速系数（默认 1.00，范围 0.00..2.00） */
+    float diff_in_gain;             /* 转弯内轮减速差速系数（默认 1.00，范围 0.00..2.00） */
 
     /* 开环 PWM 测试（蓝牙命令 6，自动调参用）：绕过速度环直接给输出。 */
     uint8_t open_loop[2];           /* 1 表示该轮处于开环测试 */
@@ -183,6 +185,8 @@ typedef struct
     uint8_t bt_telem_mode;
     uint8_t bt_text_event;
     uint8_t bt_stop_req;
+    uint8_t bt_start_req;
+    uint8_t bt_start_reason;
     uint8_t text_len;
     uint32_t text_us;
     char text_buf[16];
@@ -201,6 +205,7 @@ uint8_t Car_SetOpenLoop(Car_Core *c, unsigned wheel, float pwm);
 void Car_LocalStop(Car_Core *c);
 void Car_RaceWheels(Car_Core *c, const float rpm[2]);
 void Car_RaceDirect(Car_Core *c, float avg_rpm, float turn_pwm, const float ref_rpm[2]);
+void Car_SetDiffGains(Car_Core *c, float out_gain, float in_gain);
 void Car_Tick(Car_Core *c, int32_t left_count, int32_t right_count);
 void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t dt_us);
 void Car_Fault(Car_Core *c, uint8_t fault);

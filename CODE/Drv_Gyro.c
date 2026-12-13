@@ -35,6 +35,17 @@
 
 #define GYRO_DEG_TO_RAD_D   0.017453292519943295
 #define GYRO_RAD_TO_DEG_F   57.2957795f
+#define GYRO_DLPF_20HZ_CFG  0x04U   /* MPU6050 CONFIG=4：20 Hz 硬件低通（8.3 ms 延迟），在片内先滤掉 30~120 Hz 电机/底盘共振 */
+
+static void gyro_apply_dlpf(uint8_t present)
+{
+    if (!present)
+    {
+        return;
+    }
+    (void)NEUQ_Hard_IIC_write_8bit_reg(MPU6050_HARD_IIC_USE, MPU6050_ADDR,
+                                       MPU6050_CONFIG, GYRO_DLPF_20HZ_CFG);
+}
 
 /* 1 表示 MPU6050 初始化成功。 */
 static volatile uint8_t s_present;
@@ -78,6 +89,7 @@ void Gyro_Init(void)
     uint32_t now;
 
     s_present = NEUQ_MPU6050_init();
+    gyro_apply_dlpf(s_present);
     now = HAL_GetTick();
     s_valid = 0U;
     s_rate = 0.0f;
@@ -123,6 +135,7 @@ void Gyro_Recalibrate(unsigned target_samples)
     {
         ok = NEUQ_MPU6050_init();
     }
+    gyro_apply_dlpf(ok);
     now = HAL_GetTick();
 
     mask = __get_PRIMASK();

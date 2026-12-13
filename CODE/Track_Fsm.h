@@ -37,6 +37,8 @@
 #define TRACK_GAP_MAX_ENTRY_CURVE       0.90f    /* 触发断路时允许的最大当前曲率，1/m */
 #define TRACK_GAP_MAX_ENTRY_GYRO        0.85f    /* 触发断路时允许的最大陀螺角速度，rad/s */
 #define TRACK_GAP_SPEED_MPS             0.0f     /* 断路限速上限，m/s；0=不减速，按当前圈巡航转速直行 */
+#define TRACK_GAP_DEFAULT_RPM           0U       /* 断路目标转速，rpm；0=随当前圈巡航转速，20..900=按设定转速过断路（屏幕可调，Flash v7 保存） */
+#define TRACK_GAP_FIRST_STEP_RPM        200U     /* 菜单从 0(随圈速) 按 UP 首步起调转速，rpm */
 #define TRACK_RING_DEFAULT_RPM          220U     /* 第一圈环岛 RUNNING->OUT 默认目标转速，rpm */
 #define TRACK_RING_LAP2_DEFAULT_RPM     200U     /* 第二圈环岛 RUNNING->OUT 默认目标转速，rpm */
 #define TRACK_RING_HOLD_MS              220U     /* 环岛标志短时丢帧保持时间，毫秒 */
@@ -237,9 +239,12 @@
 #define TRACK_YAW_KP                6.0f     /* 默认角速度环比例增益（= 600 PWM/(rad/s)） */
 #define TRACK_YAW_KI                2.5f     /* 默认角速度环积分增益（= 250 PWM/(rad/s·s)） */
 #define TRACK_GYRO_KD_PWM           10.0f    /* 陀螺实测微分阻尼，PWM/(rad/s²)，抑制甩尾同时减少噪声放大 */
+#define TRACK_GYRO_KD_MAX_X100      1000000U /* 陀螺微分阻尼 Kd ×100 上限（10000.00，常态与环岛共用） */
+#define TRACK_DIFF_DEFAULT_PCT      100U     /* 默认外轮增速/内轮减速差速系数（100 = 1.00 对称差速） */
+#define TRACK_DIFF_MAX_PCT          200U     /* 差速系数上限（200 = 2.00） */
 #define TRACK_GYRO_D_TAU_S          0.035f   /* 陀螺微分一阶低通时间常数，秒（35 ms，抑制主循环 I2C 采样台阶毛刺） */
 #define TRACK_GYRO_I_LIMIT_PWM      2000.0f  /* 角速度环积分限幅，PWM（±20% 占空比） */
-#define TRACK_GYRO_PWM_LIMIT        6000.0f  /* 差速 PWM 输出上限，PWM（±60% 占空比） */
+#define TRACK_GYRO_PWM_LIMIT        10000.0f /* 差速 PWM 放开至硬件满量程 10000（±100% 占空比，取消人为 PWM 限幅） */
 #define TRACK_YAW_MIN_SPEED_MPS     0.12f    /* 低于该速度仅用运动学前馈，避免静止放大零漂 */
 
 /* ---------------------------------------------------------------------------
@@ -339,7 +344,9 @@ typedef struct {
 typedef struct {
     uint8_t  stanley_enable;      /* 1=启用复合导航，0=回退纯跟踪+航向锁 */
     uint8_t  vision_lag_ms;       /* 视觉固定延迟补偿，ms (0..80) */
-    uint16_t gyro_kd_x100;        /* 陀螺微分阻尼 Kd ×100 (0..10000 -> 0..100.00) */
+    uint8_t  curve_slow_enable;   /* 1=启用急弯降速，0=关闭(单环/四环均恒速过弯) */
+    uint8_t  err_slow_pct;        /* 误差与急弯降速惩罚倍率: 0 / 30 / 60 / 100 (%) */
+    uint32_t gyro_kd_x100;        /* 陀螺微分阻尼 Kd ×100 (0..1000000 -> 0..10000.00) */
     uint32_t k_psi_x100;          /* 航向合成误差增益 K_psi ×100 (不限上限，>=0) */
     uint32_t heading_kp_x100;     /* 角度环/回退航向锁 Kp ×100 (不限上限，>=0) */
     uint16_t k_y_x100;            /* 横向角斜率 K_y ×100 (0..1500 -> 0..15.00) */
@@ -350,22 +357,19 @@ typedef struct {
     uint16_t decel_x100;          /* 入弯减速度上限 ×100 (50..1000 -> 0.50..10.00) */
     uint16_t accel_x100;          /* 出弯加速度上限 ×100 (50..1000 -> 0.50..10.00) */
     uint16_t curve_min_v_x100;    /* 急弯保底最低线速度 ×100 (20..95 -> 0.20..0.95 m/s) */
-    uint8_t  curve_slow_enable;   /* 1=启用急弯降速，0=关闭(单环/四环均恒速过弯) */
-    uint8_t  err_slow_pct;        /* 误差与急弯降速惩罚倍率: 0 / 30 / 60 / 100 (%) */
     uint8_t  pure_stanley_enable; /* 1=纯斯坦利模式(屏蔽曲率接收,仅用横偏+航向角) */
-    uint8_t  reserved;            /* 对齐保留字节，固定为 0，零填充字节便于 memcmp */
+    uint8_t  reserved[3];         /* 4 字节对齐保留，固定为 0，便于 memcmp 严格比对 */
 } TrackNavParams;
 
 /* 环岛专用 PID 与目标转速参数（视觉进入 RUNNING 到出环 OUT 期间自动生效，菜单可在线调节）。 */
 typedef struct {
     uint32_t yaw_kp_x100;  /* 环岛角速度环比例 Kp ×100 (不限上限，>=0) */
     uint32_t k_psi_x100;   /* 环岛航向增益 Kpsi ×100 (不限上限，>=0) */
+    uint32_t gyro_kd_x100; /* 环岛陀螺微分阻尼 Kd ×100 (0..1000000 -> 0..10000.00) */
     uint16_t rpm;          /* 第一圈环岛目标转速，rpm (TRACK_MIN_RPM..TRACK_MAX_RPM) */
     uint16_t yaw_ki_x100;  /* 环岛角速度环积分 Ki ×100 (0..50000 -> 0..500.00) */
-    uint16_t gyro_kd_x100; /* 环岛陀螺微分阻尼 Kd ×100 (0..10000 -> 0..100.00) */
     uint16_t k_y_x100;     /* 环岛横向增益 Ky ×100 (0..1500 -> 0..15.00) */
     uint16_t rpm_lap2;     /* 第二圈环岛目标转速，rpm（0=沿用第二圈默认值） */
-    uint16_t reserved;     /* 对齐保留字节，固定为 0 */
 } TrackRingParams;
 
 /* 分圈与数独区独立参数（第一圈 / 第二圈 / 数独区状态完全分开，屏幕可调、可掉电保存，
@@ -382,6 +386,9 @@ typedef struct {
     uint16_t sudoku_rpm;             /* 第二圈数独区限速转速，rpm */
     uint16_t sudoku_lookahead_px;    /* 第二圈数独区预瞄点，px */
     uint16_t yellow_rpm;             /* 黄障接近/绕障/回正缓冲目标转速，rpm（屏幕可调，Flash v6 保存） */
+    uint16_t gap_rpm;                /* 断路处理目标转速，rpm（0=随当前圈巡航转速，20..900=屏幕设定固定转速，Flash v7 保存） */
+    uint16_t diff_out_pct;           /* 转弯外轮增速差速系数 ×100（0..200 -> 0.00..2.00，默认 100） */
+    uint16_t diff_in_pct;            /* 转弯内轮减速差速系数 ×100（0..200 -> 0.00..2.00，默认 100） */
 } TrackLapProfile;
 
 /* 四态独立参数槽：一圈常态 / 一圈环岛 / 二圈常态 / 二圈环岛（速度环/转向限幅按槽独立，掉电保存）。 */
@@ -585,7 +592,7 @@ static inline void Track_NavDefaults(TrackNavParams *p)
     if (!p) return;
     p->stanley_enable = (uint8_t)(TRACK_STANLEY_NAV_ENABLE ? 1U : 0U);
     p->vision_lag_ms = (uint8_t)TRACK_VISION_FIXED_LAG_MS;
-    p->gyro_kd_x100 = (uint16_t)(TRACK_GYRO_KD_PWM * 100.0f + 0.5f);
+    p->gyro_kd_x100 = (uint32_t)(TRACK_GYRO_KD_PWM * 100.0f + 0.5f);
     p->k_psi_x100 = (uint32_t)(TRACK_STANLEY_K_PSI * 100.0f + 0.5f);
     p->k_y_x100 = (uint16_t)(TRACK_STANLEY_K_Y * 100.0f + 0.5f);
     p->ff_gain_x100 = (uint16_t)(TRACK_STANLEY_FF_GAIN * 100.0f + 0.5f);
@@ -599,7 +606,9 @@ static inline void Track_NavDefaults(TrackNavParams *p)
     p->err_slow_pct = 100U;
     p->curve_min_v_x100 = (uint16_t)(TRACK_CURVE_MIN_SPEED_MPS * 100.0f + 0.5f);
     p->pure_stanley_enable = (uint8_t)(TRACK_PURE_STANLEY_ENABLE ? 1U : 0U);
-    p->reserved = 0U;
+    p->reserved[0] = 0U;
+    p->reserved[1] = 0U;
+    p->reserved[2] = 0U;
 }
 
 void Track_SetNavParams(TrackState *r, const TrackNavParams *p);
@@ -612,11 +621,10 @@ static inline void Track_RingDefaults(TrackRingParams *p)
     p->rpm = TRACK_RING_DEFAULT_RPM;
     p->yaw_kp_x100 = (uint32_t)(TRACK_YAW_KP * 100.0f + 0.5f);
     p->yaw_ki_x100 = (uint16_t)(TRACK_YAW_KI * 100.0f + 0.5f);
-    p->gyro_kd_x100 = (uint16_t)(TRACK_GYRO_KD_PWM * 100.0f + 0.5f);
+    p->gyro_kd_x100 = (uint32_t)(TRACK_GYRO_KD_PWM * 100.0f + 0.5f);
     p->k_psi_x100 = (uint32_t)(TRACK_STANLEY_K_PSI * 100.0f + 0.5f);
     p->k_y_x100 = (uint16_t)(TRACK_STANLEY_K_Y * 100.0f + 0.5f);
     p->rpm_lap2 = TRACK_RING_LAP2_DEFAULT_RPM;
-    p->reserved = 0U;
 }
 
 static inline void Track_LapDefaults(TrackLapProfile *p)
@@ -633,6 +641,9 @@ static inline void Track_LapDefaults(TrackLapProfile *p)
     p->sudoku_rpm = TRACK_SUDOKU_SPEED_RPM;
     p->sudoku_lookahead_px = TRACK_SUDOKU_LOOKAHEAD_PX;
     p->yellow_rpm = TRACK_YELLOW_DEFAULT_RPM;
+    p->gap_rpm = TRACK_GAP_DEFAULT_RPM;
+    p->diff_out_pct = TRACK_DIFF_DEFAULT_PCT;
+    p->diff_in_pct = TRACK_DIFF_DEFAULT_PCT;
 }
 
 void Track_SetRingParams(TrackState *r, const TrackRingParams *p);

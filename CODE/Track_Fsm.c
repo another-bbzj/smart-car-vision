@@ -143,6 +143,15 @@ static float active_yellow_speed_mps(const TrackState *r)
     return TRACK_RPM_TO_MPS(Track_ClampRpm((float)y_rpm));
 }
 
+static float active_gap_speed_mps(const TrackState *r)
+{
+    if (r->profile.gap_rpm >= TRACK_MIN_RPM)
+    {
+        return TRACK_RPM_TO_MPS(Track_ClampRpm((float)r->profile.gap_rpm));
+    }
+    return active_lap_speed_mps(r);
+}
+
 static float curve_limit_inv_m(const TrackState *r)
 {
     const uint16_t milli = active_curve_params(r)->curve_limit_milli;
@@ -256,7 +265,7 @@ static void copy_nav_clamped(TrackNavParams *dst, const TrackNavParams *p)
     }
     dst->stanley_enable  = p->stanley_enable ? 1U : 0U;
     dst->vision_lag_ms   = (uint8_t)clamp_u16(p->vision_lag_ms, 0U, 80U);
-    dst->gyro_kd_x100    = clamp_u16(p->gyro_kd_x100, 0U, 10000U);
+    dst->gyro_kd_x100    = (p->gyro_kd_x100 > TRACK_GYRO_KD_MAX_X100) ? TRACK_GYRO_KD_MAX_X100 : p->gyro_kd_x100;
     dst->k_psi_x100      = p->k_psi_x100;
     dst->k_y_x100        = clamp_u16(p->k_y_x100, 0U, 1500U);
     dst->ff_gain_x100    = clamp_u16(p->ff_gain_x100, 0U, 200U);
@@ -273,7 +282,9 @@ static void copy_nav_clamped(TrackNavParams *dst, const TrackNavParams *p)
     else dst->err_slow_pct = 100U;
     dst->curve_min_v_x100  = clamp_u16(p->curve_min_v_x100 ? p->curve_min_v_x100 : 20U, 20U, 95U);
     dst->pure_stanley_enable = p->pure_stanley_enable ? 1U : 0U;
-    dst->reserved = 0U;
+    dst->reserved[0] = 0U;
+    dst->reserved[1] = 0U;
+    dst->reserved[2] = 0U;
 }
 
 void Track_SetNavParams(TrackState *r, const TrackNavParams *p)
@@ -313,10 +324,9 @@ static void copy_ring_clamped(TrackRingParams *dst, const TrackRingParams *p)
     dst->rpm          = clamp_u16(p->rpm, (uint16_t)TRACK_MIN_RPM, rpm_hi);
     dst->yaw_kp_x100  = p->yaw_kp_x100;
     dst->yaw_ki_x100  = clamp_u16(p->yaw_ki_x100, 0U, 50000U);
-    dst->gyro_kd_x100 = clamp_u16(p->gyro_kd_x100, 0U, 10000U);
+    dst->gyro_kd_x100 = (p->gyro_kd_x100 > TRACK_GYRO_KD_MAX_X100) ? TRACK_GYRO_KD_MAX_X100 : p->gyro_kd_x100;
     dst->k_psi_x100   = p->k_psi_x100;
     dst->k_y_x100     = clamp_u16(p->k_y_x100, 0U, 1500U);
-    dst->reserved     = 0U;
     dst->rpm_lap2     = (p->rpm_lap2 > 0U)
                       ? clamp_u16(p->rpm_lap2, (uint16_t)TRACK_MIN_RPM, rpm_hi)
                       : (uint16_t)TRACK_RING_LAP2_DEFAULT_RPM;
@@ -370,6 +380,20 @@ void Track_SetLapProfile(TrackState *r, const TrackLapProfile *p)
     r->profile.yellow_rpm             = clamp_u16(
         (p->yellow_rpm >= TRACK_MIN_RPM ? p->yellow_rpm : (uint16_t)TRACK_YELLOW_DEFAULT_RPM),
         (uint16_t)TRACK_MIN_RPM, rpm_hi);
+    r->profile.gap_rpm                = (p->gap_rpm >= TRACK_MIN_RPM)
+                                      ? clamp_u16(p->gap_rpm, (uint16_t)TRACK_MIN_RPM, rpm_hi)
+                                      : 0U;
+    {
+        uint16_t d_out = clamp_u16(p->diff_out_pct, 0U, (uint16_t)TRACK_DIFF_MAX_PCT);
+        uint16_t d_in  = clamp_u16(p->diff_in_pct,  0U, (uint16_t)TRACK_DIFF_MAX_PCT);
+        if (d_out == 0U && d_in == 0U)
+        {
+            d_out = TRACK_DIFF_DEFAULT_PCT;
+            d_in  = TRACK_DIFF_DEFAULT_PCT;
+        }
+        r->profile.diff_out_pct = d_out;
+        r->profile.diff_in_pct  = d_in;
+    }
     r->target_rpm = (float)r->profile.lap1_rpm;
     r->target_rpm_lap2 = (float)r->profile.lap2_rpm;
     ensure_ring_init(r);
@@ -482,7 +506,7 @@ static float gyro_turn_pwm(TrackState *r, float ref_raw, float gyro,
     float cap = omega_limit_rad_s(r);
     float ref = limit(ref_raw, cap);
     float pwm_ff = TRACK_GYRO_FF_PWM * ref;
-    float e, raw_d, d_alpha, kp_pwm, ki_pwm, p_term, d_term, integ, raw_pwm, out_pwm;
+    float e, raw_d, d_alpha, kp_pwm, ki_pwm, kd_val, p_term, d_term, integ, raw_pwm, out_pwm;
 
     if (!(dt > 0.0f)) dt = 0.005f;
     r->omega_ref = ref;
@@ -525,17 +549,18 @@ static float gyro_turn_pwm(TrackState *r, float ref_raw, float gyro,
         const TrackRingParams *rp = active_ring_params(r);
         kp_pwm = ((float)rp->yaw_kp_x100 * 0.01f) * TRACK_GYRO_PWM_SCALE;
         ki_pwm = ((float)rp->yaw_ki_x100 * 0.01f) * TRACK_GYRO_PWM_SCALE;
-        d_term = -((float)rp->gyro_kd_x100 * 0.01f) * r->gyro_deriv;
+        kd_val = (float)rp->gyro_kd_x100 * 0.01f;
     }
     else
     {
         const TrackNavParams *np = active_nav_params(r);
         kp_pwm = active_yaw_kp(r) * TRACK_GYRO_PWM_SCALE;
         ki_pwm = active_yaw_ki(r) * TRACK_GYRO_PWM_SCALE;
-        d_term = -((float)np->gyro_kd_x100 * 0.01f) * r->gyro_deriv;
+        kd_val = (float)np->gyro_kd_x100 * 0.01f;
     }
+
     p_term = kp_pwm * e;
-    d_term = limit(d_term, TRACK_GYRO_PWM_LIMIT * 0.45f);
+    d_term = limit(-kd_val * r->gyro_deriv, TRACK_GYRO_PWM_LIMIT);
     integ = limit(r->yaw_integral + ki_pwm * e * dt, TRACK_GYRO_I_LIMIT_PWM);
 
     raw_pwm = pwm_ff + p_term + integ + d_term;
@@ -561,7 +586,7 @@ static TrackDrive make_drive(TrackState *r, float v, float omega_ref,
 {
     TrackDrive out;
     float factor = 60.0f / (6.2831853f * TRACK_RADIUS_M);
-    float half, peak;
+    float peak;
 
     r->speed_cmd = v;
     out.turn_pwm = gyro_turn_pwm(r, omega_ref, gyro, gyro_ok, v, dt);
@@ -570,10 +595,26 @@ static TrackDrive make_drive(TrackState *r, float v, float omega_ref,
     if (out.target_rpm > BOARD_RPM_LIMIT) out.target_rpm = BOARD_RPM_LIMIT;
     if (out.target_rpm < -BOARD_RPM_LIMIT) out.target_rpm = -BOARD_RPM_LIMIT;
 
-    /* 运动学等效左右轮 rpm（内轮不反转 + 等比限幅），用于旧仿真/单测及参考显示。 */
-    half = limit(0.5f * TRACK_WIDTH_M * r->omega_ref, fabsf(v));
-    out.rpm[0] = (v - half) * factor;
-    out.rpm[1] = (v + half) * factor;
+    /* 运动学等效左右轮 rpm（同步采用外轮增速/内轮减速不对称差速系数，供速度环纯差速模式与遥测参考）。 */
+    {
+        float k_out = (r->profile.diff_out_pct == 0U && r->profile.diff_in_pct == 0U)
+                    ? 1.0f : ((float)r->profile.diff_out_pct * 0.01f);
+        float k_in  = (r->profile.diff_out_pct == 0U && r->profile.diff_in_pct == 0U)
+                    ? 1.0f : ((float)r->profile.diff_in_pct * 0.01f);
+        float abs_half = 0.5f * TRACK_WIDTH_M * fabsf(r->omega_ref);
+        float half_out = abs_half * k_out;
+        float half_in  = limit(abs_half * k_in, fabsf(v));
+        if (r->omega_ref >= 0.0f)
+        {
+            out.rpm[0] = (v - half_in)  * factor;
+            out.rpm[1] = (v + half_out) * factor;
+        }
+        else
+        {
+            out.rpm[0] = (v + half_out) * factor;
+            out.rpm[1] = (v - half_in)  * factor;
+        }
+    }
     peak = fmaxf(fabsf(out.rpm[0]), fabsf(out.rpm[1]));
     if (peak > BOARD_RPM_LIMIT)
     {
@@ -594,9 +635,10 @@ TrackDrive Track_BenchStep(TrackState *r, float v, float curvature,
     return make_drive(r, v, v * k, gyro, gyro_ok, dt);
 }
 
-static TrackDrive gap_line_drive(TrackState *r, float speed, float gyro, uint8_t gyro_ok, float dt)
+static TrackDrive gap_line_drive(TrackState *r, float speed, uint8_t explicit_gap_rpm,
+                                 float gyro, uint8_t gyro_ok, float dt)
 {
-    const float target = fminf(speed, 1.05f);
+    const float target = explicit_gap_rpm ? speed : fminf(speed, 1.05f);
     const float v = fmaxf(target, r->v_meas_mps);
     const float look = fminf(0.68f, fmaxf(0.38f, v * 0.36f));
     const float aim = atan2f(-r->gap_left_m, look);
@@ -1470,13 +1512,14 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             }
             if (r->clear_frames < 3U)
             {
-                float gap_v = active_lap_speed_mps(r);
-                if (TRACK_GAP_SPEED_MPS > 0.0f && TRACK_GAP_SPEED_MPS < gap_v)
+                const uint8_t has_gap_rpm = (uint8_t)(r->profile.gap_rpm >= TRACK_MIN_RPM);
+                float gap_v = active_gap_speed_mps(r);
+                if (!has_gap_rpm && TRACK_GAP_SPEED_MPS > 0.0f && TRACK_GAP_SPEED_MPS < gap_v)
                 {
                     gap_v = TRACK_GAP_SPEED_MPS;
                 }
                 if (r->gap_edge_samples >= 2U)
-                    return gap_line_drive(r, gap_v, gyro, gyro_ok, dt);
+                    return gap_line_drive(r, gap_v, has_gap_rpm, gyro, gyro_ok, dt);
                 return make_drive(r, gap_v, limit(-3.5f * heading, 1.8f), gyro, gyro_ok, dt);
             }
             r->phase = TRACK_SEGMENT_TRACK;
@@ -1875,12 +1918,17 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     /* 首帧可见端面时先减速对正，第二帧空间一致才进入盲区控制。 */
     if (r->phase == TRACK_SEGMENT_TRACK && r->gap_edge_samples == 1U &&
         now - r->gap_edge_ms <= 100U && !road)
-        return gap_line_drive(r, speed, gyro, gyro_ok, dt);
+    {
+        const uint8_t has_gap_rpm = (uint8_t)(r->profile.gap_rpm >= TRACK_MIN_RPM);
+        float align_v = has_gap_rpm ? active_gap_speed_mps(r) : speed;
+        return gap_line_drive(r, align_v, has_gap_rpm, gyro, gyro_ok, dt);
+    }
     /* 三帧确认期间已看不到路时，按最近实测直道纠偏，不延续上一弯的转向量。 */
     if (gap_align && r->phase == TRACK_SEGMENT_TRACK)
     {
+        float align_v = (r->profile.gap_rpm >= TRACK_MIN_RPM) ? active_gap_speed_mps(r) : speed;
         r->heading_err = r->gap_road_yaw - r->yaw;
-        return make_drive(r, speed, limit(3.5f * r->heading_err, 1.8f), gyro, gyro_ok, dt);
+        return make_drive(r, align_v, limit(3.5f * r->heading_err, 1.8f), gyro, gyro_ok, dt);
     }
 
     /*

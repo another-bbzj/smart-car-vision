@@ -137,6 +137,7 @@ static void execute_text_stop(Car_Core *c)
 {
     Car_LocalStop(c);
     c->bt_stop_req = 1U;
+    c->bt_start_req = 0U;
     c->frames++;
     c->result = 0U;
     if (c->bt_telem_mode == BT_TELEM_BINARY)
@@ -144,6 +145,19 @@ static void execute_text_stop(Car_Core *c)
         c->bt_telem_mode = BT_TELEM_TEXT;
     }
     c->bt_text_event |= (uint8_t)(BT_EVT_STOP | BT_EVT_STATUS);
+}
+
+static void execute_text_start(Car_Core *c)
+{
+    c->bt_start_req = 1U;
+    c->text_len = 0U;
+    c->text_us = 0U;
+    c->frames++;
+    c->result = 0U;
+    if (c->bt_telem_mode == BT_TELEM_BINARY)
+    {
+        c->bt_telem_mode = BT_TELEM_TEXT;
+    }
 }
 
 static void execute_text_cmd(Car_Core *c)
@@ -155,6 +169,13 @@ static void execute_text_cmd(Car_Core *c)
         strcmp(c->text_buf, "0") == 0)
     {
         execute_text_stop(c);
+    }
+    else if (strcmp(c->text_buf, "START") == 0 ||
+             strcmp(c->text_buf, "GO") == 0 ||
+             strcmp(c->text_buf, "RUN") == 0 ||
+             strcmp(c->text_buf, "1") == 0)
+    {
+        execute_text_start(c);
     }
     else if (strcmp(c->text_buf, "STAT") == 0 ||
              strcmp(c->text_buf, "STATUS") == 0 ||
@@ -262,6 +283,20 @@ static void feed_text_byte(Car_Core *c, uint8_t byte)
             c->text_buf[n - 1U] == 'P')
         {
             execute_text_stop(c);
+            return;
+        }
+    }
+    if (c->text_len >= 5U)
+    {
+        uint8_t n = c->text_len;
+        if (c->text_buf[n - 5U] == 'S' &&
+            c->text_buf[n - 4U] == 'T' &&
+            c->text_buf[n - 3U] == 'A' &&
+            c->text_buf[n - 2U] == 'R' &&
+            c->text_buf[n - 1U] == 'T')
+        {
+            execute_text_start(c);
+            return;
         }
     }
 }
