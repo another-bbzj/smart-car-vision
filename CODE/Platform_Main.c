@@ -1380,8 +1380,8 @@ static void telemetry_diag_frame(void)
 
     frame[0] = 0xA7U;
     telemetry_put_i16(frame + i, telemetry_i16(track.curve_target, 1000.0f)); i += 2U;
-    telemetry_put_i16(frame + i, telemetry_i16(track.curve_cmd, 1000.0f)); i += 2U;
-    telemetry_put_i16(frame + i, telemetry_i16(track.curve_cmd, 1000.0f)); i += 2U;
+    telemetry_put_i16(frame + i, telemetry_i16(track.curve_cmd, 1000.0f)); i += 2U; /* κ_shaped 已删除，同 κ_cmd */
+    telemetry_put_i16(frame + i, telemetry_i16(track.curve_cmd, 1000.0f)); i += 2U; /* κ_cmd */
     telemetry_put_i16(frame + i, telemetry_i16(track.curve_track, 1000.0f)); i += 2U;
     telemetry_put_i16(frame + i, telemetry_i16(track.curve_pp, 1000.0f)); i += 2U;
     frame[i++] = 0U;   /* 曲率三档滤波已删除，占位 0 */
@@ -1464,6 +1464,58 @@ static void launch_status_tick(uint32_t now)
         valid = 1U;
         last_ms = now;
     }
+}
+
+/* PWM 分解帧分频：与 A6 慢帧相同，20 Hz（115200 波特率下有充裕带宽）。 */
+#define TELEMETRY_PWM_TICKS BOARD_TELEMETRY_SLOW_TICKS
+
+/*
+ * 函数名称：telemetry_pwm_frame
+ * 函数功能：发送 AA PWM 分解帧（10 B），20 Hz。
+ * 参数说明：无。
+ * 返回参数：无。
+ * 备注信息：帧格式
+ *     AA | output[0]:i16 | output[1]:i16 | pwm_base:i16 | turn_pwm:i16 | XOR
+ *   值均为原始 PWM 整数（±9000 范围），直接截断到 int16。
+ *   整帧 10 字节：1 帧号 + 4×2 数据 + 1 校验。
+ */
+static void telemetry_pwm_frame(void)
+{
+    uint8_t frame[10];
+    unsigned k;
+
+    frame[0] = 0xAAU;
+    telemetry_put_i16(frame + 1, (int16_t)car.output[0]);
+    telemetry_put_i16(frame + 3, (int16_t)car.output[1]);
+    telemetry_put_i16(frame + 5, (int16_t)car.pwm_base);
+    telemetry_put_i16(frame + 7, (int16_t)car.turn_pwm);
+    frame[9] = 0U;
+    for (k = 0; k < 9U; ++k) frame[9] ^= frame[k];
+    (void)Vofa_PushFrame(frame, sizeof frame);
+}
+
+/*
+ * 函数名称：telemetry_param_frame
+ * 函数功能：发送 AB 参数回送帧（7 B），按需逐个回送。
+ * 参数说明：index —— 参数索引；value —— 参数值（大端 int32）。
+ * 返回参数：无。
+ * 备注信息：帧格式
+ *     AB | index:u8 | value[0..3]:i32(BE) | XOR
+ */
+static void telemetry_param_frame(uint8_t index, int32_t value)
+{
+    uint8_t frame[7];
+    unsigned k;
+
+    frame[0] = 0xABU;
+    frame[1] = index;
+    frame[2] = (uint8_t)((uint32_t)value >> 24);
+    frame[3] = (uint8_t)((uint32_t)value >> 16);
+    frame[4] = (uint8_t)((uint32_t)value >> 8);
+    frame[5] = (uint8_t)((uint32_t)value);
+    frame[6] = 0U;
+    for (k = 0; k < 6U; ++k) frame[6] ^= frame[k];
+    (void)Vofa_PushFrame(frame, sizeof frame);
 }
 
 /* 手机文本遥测速率（仅 BT_TELEM_TEXT 模式有效，9600 下约占 30% 带宽）。 */
@@ -1739,6 +1791,8 @@ void Car_PIT_Handler(void)
     static unsigned telemetry_slow; /* 慢帧分频计数 */
     static unsigned telemetry_diag; /* 诊断帧分频计数 */
     static unsigned telemetry_yaw;  /* 偏航率调参帧分频计数 */
+    static unsigned telemetry_pwm;  /* PWM 分解帧分频计数 */
+    static unsigned telemetry_param;/* 参数回送帧分频计数 */
     unsigned n;                     /* 本拍已处理的字节数 */
     uint8_t byte;                   /* 从 FIFO 读出的临时字节 */
     uint32_t dt_us;                 /* 实际控制周期，微秒 */
@@ -1894,11 +1948,27 @@ void Car_PIT_Handler(void)
         /* 发车状态帧（A9）：给网页显示与菜单一致的条件/握手/确认数。 */
         launch_status_tick(HAL_GetTick());
 
-        if (car.yaw_tune_stream)
+        if (car.param_read_next < car.param_read_end)
+        {
+            /* 参数回送（AB）独占遥测：A5/A6/A7/A8/AA 暂停，每 2 拍回送 1 个
+             * （7 B × 50 Hz ≈ 350 B/s），9600 蓝牙也能可靠完成全量同步；
+             * 79 个参数约 0.8 s。 */
+            telemetry_fast = telemetry_slow = telemetry_diag = telemetry_pwm = telemetry_yaw = 0U;
+            if (++telemetry_param >= 2U)
+            {
+                CarParams snap;
+                telemetry_param = 0U;
+                Menu_FillParams(&menu, &car, &snap);
+                telemetry_param_frame(car.param_read_next,
+                                      CarParams_ReadIndex(&snap, car.param_read_next));
+                car.param_read_next++;
+            }
+        }
+        else if (car.yaw_tune_stream)
         {
             /* 偏航率调参模式：A8 独占遥测（9 B × 66.7 Hz ≈ 600 B/s）。
              * A5/A6/A7 暂停，保证 9600 蓝牙也有足够带宽。 */
-            telemetry_fast = telemetry_slow = telemetry_diag = 0U;
+            telemetry_fast = telemetry_slow = telemetry_diag = telemetry_pwm = 0U;
             if (++telemetry_yaw >= TELEMETRY_YAW_TICKS)
             {
                 telemetry_yaw = 0U;
@@ -1928,11 +1998,59 @@ void Car_PIT_Handler(void)
                 telemetry_diag = 0;
                 telemetry_diag_frame();
             }
+
+            /* PWM 分解帧（AA），20 Hz，与 A6 同频率。 */
+            if (++telemetry_pwm >= TELEMETRY_PWM_TICKS)
+            {
+                telemetry_pwm = 0;
+                telemetry_pwm_frame();
+            }
         }
     }
     else
     {
-        telemetry_fast = telemetry_slow = telemetry_diag = telemetry_yaw = 0U;
+        telemetry_fast = telemetry_slow = telemetry_diag = telemetry_yaw = telemetry_pwm = telemetry_param = 0U;
+    }
+
+    /* 蓝牙参数写入（CMD 11）：从中断上下文拿到 pending，在此处执行实际写入。 */
+    if (car.param_write_pending)
+    {
+        CarParams snap;
+        Menu_FillParams(&menu, &car, &snap);
+        if (CarParams_WriteIndex(&snap, car.param_write_index, car.param_write_value))
+        {
+            Menu_LoadParams(&menu, &snap);
+            /* 速度 PID 和偏航率增益支持热更新到 Car_Core。 */
+            if (car.param_write_index >= 11U && car.param_write_index <= 22U)
+            {
+                unsigned slot = (car.param_write_index - 11U) / 3U;
+                if (slot == 0U)
+                    Car_ApplySpeedPidLive(&car, snap.speed_pid[0][0],
+                                          snap.speed_pid[0][1], snap.speed_pid[0][2]);
+            }
+            else if (car.param_write_index >= 23U && car.param_write_index <= 25U)
+            {
+                /* 只同步一圈偏航率到 Car_Core；二圈增益已写入 MenuState，
+                 * 由 sync_track_all_slots() 在下次发车/台架启动时应用，
+                 * 不能覆盖 car.yaw_*（一圈在线增益会读这里）。 */
+                Car_SetYaw(&car, snap.yaw_enable, snap.yaw_kp, snap.yaw_ki);
+            }
+        }
+        else
+        {
+            car.result = 2U;
+        }
+        car.param_write_pending = 0U;
+    }
+
+    /* 蓝牙 Flash 保存（CMD 13）：仅 STOP 状态已在协议层校验。
+     * Flash 擦写会阻塞数十毫秒，禁止在 5 ms 控制中断里执行；这里只挂起请求，
+     * 由主循环 poll_params() 在停车且双轮静止时完成真正的写入。 */
+    if (car.param_save_pending)
+    {
+        params_pending = 1U;
+        menu_refresh = 1U;
+        car.param_save_pending = 0U;
     }
 
 #if BOARD_VISION_ENABLE

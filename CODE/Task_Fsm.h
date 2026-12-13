@@ -120,6 +120,7 @@ typedef struct
     uint8_t direct_mix;             /* 1=本拍采用平均速度 PI + 陀螺差速 PWM 解耦输出 */
     float target_avg_rpm;           /* 平均速度环目标转速，rpm */
     float turn_pwm;                 /* 陀螺角速度环直出差速 PWM（左减右加） */
+    float pwm_base;                 /* 平均速度 PI 输出（解耦混合前的纵向分量，遥测用） */
 
     /* 开环 PWM 测试（蓝牙命令 6，自动调参用）：绕过速度环直接给输出。 */
     uint8_t open_loop[2];           /* 1 表示该轮处于开环测试 */
@@ -186,6 +187,14 @@ typedef struct
     uint8_t text_len;
     uint32_t text_us;
     char text_buf[16];
+
+    /* 蓝牙参数写入/读取/保存队列（CMD 11/12/13，Platform_Main 处理）。 */
+    uint8_t param_write_pending;    /* 1=有待处理的参数写入 */
+    uint8_t param_write_index;      /* 待写入参数索引 */
+    int32_t param_write_value;      /* 待写入参数值（大端解码后的 int32） */
+    uint8_t param_read_next;        /* 下一个要回送的参数索引，>=param_read_end 表示空闲 */
+    uint8_t param_read_end;         /* 回送终止索引（不含），next==end 时队列为空 */
+    uint8_t param_save_pending;     /* 1=有待处理的 Flash 保存请求 */
 } Car_Core;
 
 void Car_Init(Car_Core *c);

@@ -25,6 +25,9 @@
  *     9 YAW      7 字节    偏航率外环：子命令 + 使能 + Kp/Ki / 台架速度+曲率
  *                          子命令 0=增益，1=A8 数据流，2=台架（速度+曲率）
  *    10 AUTOLAUNCH 1 字节  1=网页预备自动发车，0=取消（复用菜单发车判定）
+ *    11 PARAM_WRITE 5 字节 index(u8) + value(大端 int32)，写入 LCD 菜单参数
+ *    12 PARAM_READ  1 字节 index(u8)，0xFF=逐个回送全部参数
+ *    13 PARAM_SAVE  无负载 触发 Flash 保存（仅 STOP 状态）
  *   result：0 成功；1 状态不允许；2 参数无效；3 帧或命令无效。
  *
  *   运行视角
@@ -65,6 +68,9 @@
 #define BT_CMD_OPENLOOP          6U       /* 开环 PWM 测试，轮号 + 大端 int16 */
 #define BT_CMD_YAW               9U       /* 偏航率外环：子命令 + 使能 + Kp/Ki */
 #define BT_CMD_AUTOLAUNCH        10U      /* 网页预备自动发车：1=预备，0=取消 */
+#define BT_CMD_PARAM_WRITE       11U      /* 参数索引写入：index(u8) + value(i32 BE) */
+#define BT_CMD_PARAM_READ        12U      /* 参数索引读取：index(u8)，0xFF=全部 */
+#define BT_CMD_PARAM_SAVE        13U      /* 触发 Flash 保存当前参数，无负载 */
 
 /* 命令 9 子命令。 */
 #define BT_YAW_GAINS             0U       /* 写 Kp/Ki 与使能位 */

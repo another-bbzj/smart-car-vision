@@ -971,3 +971,333 @@ CarParamsStatus CarParams_FlashSave(const CarParams *params) {
 }
 
 #endif /* PID_STORAGE_WITH_FLASH */
+
+/* ========================================================================== */
+/*          蓝牙参数索引 (CMD 11/12): 逐项读写 CarParams 全部 79 个字段         */
+/* ========================================================================== */
+
+/* 辅助：float 读取为放大 100 倍的 int32（四舍五入）。 */
+static int32_t float_to_i100(float v)
+{
+    return (int32_t)(v * 100.0f + (v >= 0.0f ? 0.5f : -0.5f));
+}
+
+/* TrackLapProfile 字段按偏移量组织的读取/写入辅助。
+ * 字段全部是 uint16_t，索引 0-10 一一对应。 */
+static uint16_t *lap_field(TrackLapProfile *lp, unsigned idx)
+{
+    uint16_t *base = &lp->lap1_rpm;
+    return base + idx;
+}
+
+static const uint16_t *lap_field_c(const TrackLapProfile *lp, unsigned idx)
+{
+    const uint16_t *base = &lp->lap1_rpm;
+    return base + idx;
+}
+
+/* 导航参数按子索引 0-14 读写，映射到 TrackNavParams 各字段。 */
+static int32_t nav_read(const TrackNavParams *n, unsigned sub)
+{
+    switch (sub)
+    {
+        case 0:  return (int32_t)n->stanley_enable;
+        case 1:  return (int32_t)n->k_psi_x100;
+        case 2:  return (int32_t)n->k_y_x100;
+        case 3:  return (int32_t)n->ff_gain_x100;
+        case 4:  return (int32_t)n->vis_alpha_x100;
+        case 5:  return (int32_t)n->vision_lag_ms;
+        case 6:  return (int32_t)n->v0_x100;
+        case 7:  return (int32_t)n->ay_max_x100;
+        case 8:  return (int32_t)n->heading_kp_x100;
+        case 9:  return (int32_t)n->decel_x100;
+        case 10: return (int32_t)n->accel_x100;
+        case 11: return (int32_t)n->curve_slow_enable;
+        case 12: return (int32_t)n->curve_min_v_x100;
+        case 13: return (int32_t)n->err_slow_pct;
+        case 14: return (int32_t)n->pure_stanley_enable;
+        default: return 0;
+    }
+}
+
+static int nav_write(TrackNavParams *n, unsigned sub, int32_t v)
+{
+    switch (sub)
+    {
+        case 0:  if (v > 1 || v < 0) return 0; n->stanley_enable = (uint8_t)v; break;
+        case 1:  if (v < 0) return 0; n->k_psi_x100 = (uint32_t)v; break;
+        case 2:  if (v < 0 || v > 1500) return 0; n->k_y_x100 = (uint16_t)v; break;
+        case 3:  if (v < 0 || v > 200) return 0; n->ff_gain_x100 = (uint16_t)v; break;
+        case 4:  if (v < 5 || v > 100) return 0; n->vis_alpha_x100 = (uint16_t)v; break;
+        case 5:  if (v < 0 || v > 80) return 0; n->vision_lag_ms = (uint8_t)v; break;
+        case 6:  if (v < 5 || v > 100) return 0; n->v0_x100 = (uint16_t)v; break;
+        case 7:  if (v < 50 || v > 600) return 0; n->ay_max_x100 = (uint16_t)v; break;
+        case 8:  if (v < 0) return 0; n->heading_kp_x100 = (uint32_t)v; break;
+        case 9:  if (v < 50 || v > 1000) return 0; n->decel_x100 = (uint16_t)v; break;
+        case 10: if (v < 50 || v > 1000) return 0; n->accel_x100 = (uint16_t)v; break;
+        case 11: if (v > 1 || v < 0) return 0; n->curve_slow_enable = (uint8_t)v; break;
+        case 12: if (v < 20 || v > 95) return 0; n->curve_min_v_x100 = (uint16_t)v; break;
+        case 13: if (v != 0 && v != 30 && v != 60 && v != 100) return 0; n->err_slow_pct = (uint8_t)v; break;
+        case 14: if (v > 1 || v < 0) return 0; n->pure_stanley_enable = (uint8_t)v; break;
+        default: return 0;
+    }
+    return 1;
+}
+
+/* 环岛 PID 按子索引 0-4 读写，映射到 TrackRingParams 各字段。 */
+static int32_t ring_read(const TrackRingParams *r, unsigned sub)
+{
+    switch (sub)
+    {
+        case 0:  return (int32_t)r->yaw_kp_x100;
+        case 1:  return (int32_t)r->yaw_ki_x100;
+        case 2:  return (int32_t)r->gyro_kd_x100;
+        case 3:  return (int32_t)r->k_psi_x100;
+        case 4:  return (int32_t)r->k_y_x100;
+        default: return 0;
+    }
+}
+
+static int ring_write(TrackRingParams *r, unsigned sub, int32_t v)
+{
+    switch (sub)
+    {
+        case 0:  if (v < 0) return 0; r->yaw_kp_x100 = (uint32_t)v; break;
+        case 1:  if (v < 0 || v > 50000) return 0; r->yaw_ki_x100 = (uint16_t)v; break;
+        case 2:  if (v < 0 || v > 10000) return 0; r->gyro_kd_x100 = (uint16_t)v; break;
+        case 3:  if (v < 0) return 0; r->k_psi_x100 = (uint32_t)v; break;
+        case 4:  if (v < 0 || v > 1500) return 0; r->k_y_x100 = (uint16_t)v; break;
+        default: return 0;
+    }
+    return 1;
+}
+
+/*
+ * 函数名称：CarParams_ReadIndex
+ * 函数功能：按蓝牙参数索引读取 CarParams 中的一项。
+ * 参数说明：p     —— 参数结构；
+ *           index —— 参数索引 (0..CAR_PARAM_COUNT-1)。
+ * 返回参数：参数值（int32_t）；float 类型以 ×100 整数返回；索引越界返回 0。
+ */
+int32_t CarParams_ReadIndex(const CarParams *p, uint8_t index)
+{
+    /* 0-10: TrackLapProfile（原始 uint16 整数）。 */
+    if (index <= 10U)
+    {
+        return (int32_t)*lap_field_c(&p->lap, index);
+    }
+
+    /* 11-22: 四槽速度 PID（float ×100）。 */
+    if (index <= 22U)
+    {
+        unsigned off = index - 11U;
+        unsigned slot = off / 3U;
+        unsigned gain = off % 3U;
+        return float_to_i100(p->speed_pid[slot][gain]);
+    }
+
+    /* 23-26: 一圈偏航率。 */
+    if (index <= 26U)
+    {
+        switch (index)
+        {
+            case 23: return (int32_t)p->yaw_enable;
+            case 24: return float_to_i100(p->yaw_kp);
+            case 25: return float_to_i100(p->yaw_ki);
+            case 26: return (int32_t)p->nav.gyro_kd_x100;
+        }
+    }
+
+    /* 27-30: 二圈偏航率。 */
+    if (index <= 30U)
+    {
+        switch (index)
+        {
+            case 27: return (int32_t)p->yaw_enable_lap2;
+            case 28: return float_to_i100(p->yaw_kp_lap2);
+            case 29: return float_to_i100(p->yaw_ki_lap2);
+            case 30: return (int32_t)p->nav_lap2.gyro_kd_x100;
+        }
+    }
+
+    /* 31-45: 一圈导航参数。 */
+    if (index <= 45U)
+    {
+        return nav_read(&p->nav, index - 31U);
+    }
+
+    /* 46-60: 二圈导航参数。 */
+    if (index <= 60U)
+    {
+        return nav_read(&p->nav_lap2, index - 46U);
+    }
+
+    /* 61-68: 四槽转向限幅。 */
+    if (index <= 68U)
+    {
+        unsigned off = index - 61U;
+        unsigned slot = off / 2U;
+        const TrackCurveParams *cp = (slot == 0U) ? &p->curve : &p->curve_slot[slot];
+        if (off & 1U)
+            return (int32_t)cp->omega_limit_milli;
+        else
+            return (int32_t)cp->curve_limit_milli;
+    }
+
+    /* 69-73: 一圈环岛 PID。 */
+    if (index <= 73U)
+    {
+        return ring_read(&p->ring_lap[0], index - 69U);
+    }
+
+    /* 74-78: 二圈环岛 PID。 */
+    if (index <= 78U)
+    {
+        return ring_read(&p->ring_lap[1], index - 74U);
+    }
+
+    return 0;
+}
+
+/*
+ * 函数名称：CarParams_WriteIndex
+ * 函数功能：按蓝牙参数索引写入 CarParams 中的一项（带范围校验）。
+ * 参数说明：p     —— 参数结构（读-改-写）；
+ *           index —— 参数索引 (0..CAR_PARAM_COUNT-1)；
+ *           value —— 新值（int32_t）；float 类型以 ×100 整数传入。
+ * 返回参数：1 写入成功；0 索引越界或值超出范围。
+ */
+int CarParams_WriteIndex(CarParams *p, uint8_t index, int32_t value)
+{
+    /* 0-10: TrackLapProfile（原始 uint16，rpm 20..900 或 px 1..500）。 */
+    if (index <= 10U)
+    {
+        int32_t lo, hi;
+        if (index == 1 || index == 3 || index == 5 || index == 7 || index == 9)
+        {
+            lo = 1; hi = 500;   /* 预瞄距离 */
+        }
+        else
+        {
+            lo = 20; hi = 900;  /* RPM */
+        }
+        if (value < lo || value > hi) return 0;
+        *lap_field(&p->lap, index) = (uint16_t)value;
+        return 1;
+    }
+
+    /* 11-22: 四槽速度 PID（float ×100）。 */
+    if (index <= 22U)
+    {
+        unsigned off = index - 11U;
+        unsigned slot = off / 3U;
+        unsigned gain = off % 3U;
+        if (value < 0) return 0;
+        if (gain != 0 && value > 65535) return 0;  /* Ki/Kd 上限 655.35 */
+        float fval = (float)value / 100.0f;
+        p->speed_pid[slot][gain] = fval;
+        /* 槽 0 同步写入 legacy gain[][] 字段。 */
+        if (slot == 0U)
+        {
+            p->gain[0][gain] = fval;
+            p->gain[1][gain] = fval;
+        }
+        return 1;
+    }
+
+    /* 23-26: 一圈偏航率。 */
+    if (index <= 26U)
+    {
+        switch (index)
+        {
+            case 23:
+                if (value > 1 || value < 0) return 0;
+                p->yaw_enable = (uint8_t)value;
+                return 1;
+            case 24:
+                if (value < 0) return 0;
+                p->yaw_kp = (float)value / 100.0f;
+                return 1;
+            case 25:
+                if (value < 0 || value > 50000) return 0;
+                p->yaw_ki = (float)value / 100.0f;
+                return 1;
+            case 26:
+                if (value < 0 || value > 10000) return 0;
+                p->nav.gyro_kd_x100 = (uint16_t)value;
+                return 1;
+        }
+    }
+
+    /* 27-30: 二圈偏航率。 */
+    if (index <= 30U)
+    {
+        switch (index)
+        {
+            case 27:
+                if (value > 1 || value < 0) return 0;
+                p->yaw_enable_lap2 = (uint8_t)value;
+                return 1;
+            case 28:
+                if (value < 0) return 0;
+                p->yaw_kp_lap2 = (float)value / 100.0f;
+                return 1;
+            case 29:
+                if (value < 0 || value > 50000) return 0;
+                p->yaw_ki_lap2 = (float)value / 100.0f;
+                return 1;
+            case 30:
+                if (value < 0 || value > 10000) return 0;
+                p->nav_lap2.gyro_kd_x100 = (uint16_t)value;
+                return 1;
+        }
+    }
+
+    /* 31-45: 一圈导航参数。 */
+    if (index <= 45U)
+    {
+        return nav_write(&p->nav, index - 31U, value);
+    }
+
+    /* 46-60: 二圈导航参数。 */
+    if (index <= 60U)
+    {
+        return nav_write(&p->nav_lap2, index - 46U, value);
+    }
+
+    /* 61-68: 四槽转向限幅。 */
+    if (index <= 68U)
+    {
+        unsigned off = index - 61U;
+        unsigned slot = off / 2U;
+        if (value < 1000 || value > 25000) return 0;
+        TrackCurveParams *cp = (slot == 0U) ? &p->curve : &p->curve_slot[slot];
+        if (off & 1U)
+            cp->omega_limit_milli = (uint16_t)value;
+        else
+            cp->curve_limit_milli = (uint16_t)value;
+        /* 槽 0: 同步 legacy curve 和 curve_slot[0]。 */
+        if (slot == 0U)
+        {
+            if (off & 1U)
+                p->curve_slot[0].omega_limit_milli = (uint16_t)value;
+            else
+                p->curve_slot[0].curve_limit_milli = (uint16_t)value;
+        }
+        return 1;
+    }
+
+    /* 69-73: 一圈环岛 PID。 */
+    if (index <= 73U)
+    {
+        return ring_write(&p->ring_lap[0], index - 69U, value);
+    }
+
+    /* 74-78: 二圈环岛 PID。 */
+    if (index <= 78U)
+    {
+        return ring_write(&p->ring_lap[1], index - 74U, value);
+    }
+
+    return 0;
+}

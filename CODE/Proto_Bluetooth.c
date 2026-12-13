@@ -7,11 +7,14 @@
  * 蓝牙命令下行协议（帧格式与命令语义不可改）：
  *   帧格式 C3 3C CMD LEN DATA CRC8；CRC-8 多项式 0x07、初值 0、覆盖 CMD..DATA；
  *   命令 1 ARM / 2 STOP / 3 WHEELS(4B) / 4 PID(7B) / 5 HEARTBEAT /
- *   6 OPENLOOP(3B) / 9 YAW(7B) / 10 AUTOLAUNCH(1B)；7/8 已随位置外环删除。
+ *   6 OPENLOOP(3B) / 9 YAW(7B) / 10 AUTOLAUNCH(1B) /
+ *   11 PARAM_WRITE(5B) / 12 PARAM_READ(1B) / 13 PARAM_SAVE(0B)；
+ *   7/8 已随位置外环删除。
  *
  *   1. Car_Crc8()      ：逐字节累计 CRC-8；
  *   2. u16 / signed_rpm：大端还原无符号/有符号 16 位；
- *   3. execute()       ：按命令号执行，写 result（0 成功 1 状态不允许 2 参数无效）；
+ *   3. execute()       ：按命令号执行（含 CMD 11/12/13 参数读写保存），
+ *                         写 result（0 成功 1 状态不允许 2 参数无效）；
  *   4. Car_FeedByte()  ：6 状态解析机，凑满一帧并校验后才执行。
  *
  * 运行视角
@@ -28,6 +31,7 @@
  * ============================================================================
  */
 #include "Proto_Bluetooth.h"
+#include "Pid_Storage.h"
 #include "Task_Fsm.h"
 #include <string.h>
 
@@ -272,10 +276,12 @@ static void execute(Car_Core *c)
     c->bt_telem_mode = BT_TELEM_BINARY;
     c->bt_text_event = 0U;
 
-    /* 比赛期间允许命令 9（偏航率在线整定）和命令 2（蓝牙急停）；其余拒绝。 */
+    /* 比赛期间允许命令 2/9/11/12（急停/偏航率整定/参数读写）；其余拒绝。 */
     if (c->motion == CAR_MOTION_RACE &&
         c->cmd != BT_CMD_YAW &&
-        c->cmd != BT_CMD_STOP)
+        c->cmd != BT_CMD_STOP &&
+        c->cmd != BT_CMD_PARAM_WRITE &&
+        c->cmd != BT_CMD_PARAM_READ)
     {
         c->result = 1;
         return;
@@ -399,6 +405,54 @@ static void execute(Car_Core *c)
             }
             break;
 
+        case BT_CMD_PARAM_WRITE:
+            /* 参数写入：index + int32(BE)。暂存到队列，Platform_Main 拍内处理。 */
+            if (c->data[0] >= CAR_PARAM_COUNT)
+            {
+                c->result = 2U;
+                break;
+            }
+            c->param_write_index = c->data[0];
+            /* 先按无符号拼装再转有符号，避免 0xFF << 24 的有符号移位未定义行为。 */
+            c->param_write_value = (int32_t)(((uint32_t)c->data[1] << 24) |
+                                             ((uint32_t)c->data[2] << 16) |
+                                             ((uint32_t)c->data[3] << 8)  |
+                                             ((uint32_t)c->data[4]));
+            c->param_write_pending = 1U;
+            c->link_us = 0U;
+            break;
+
+        case BT_CMD_PARAM_READ:
+            /* 参数读取：0xFF=逐个回送全部；否则回送单个。 */
+            if (c->data[0] == 0xFFU)
+            {
+                c->param_read_next = 0U;
+                c->param_read_end = CAR_PARAM_COUNT;
+            }
+            else if (c->data[0] < CAR_PARAM_COUNT)
+            {
+                c->param_read_next = c->data[0];
+                c->param_read_end = c->data[0] + 1U;
+            }
+            else
+            {
+                c->result = 2U;
+                break;
+            }
+            c->link_us = 0U;
+            break;
+
+        case BT_CMD_PARAM_SAVE:
+            /* Flash 保存：仅 STOP 状态可执行。 */
+            if (c->state != CAR_STOP)
+            {
+                c->result = 1U;
+                break;
+            }
+            c->param_save_pending = 1U;
+            c->link_us = 0U;
+            break;
+
         default:
             c->result = 3;                /* 未知命令 */
             break;
@@ -425,11 +479,11 @@ static void execute(Car_Core *c)
 void Car_FeedByte(Car_Core *c, uint8_t byte)
 {
     /*
-     * 命令 1~10 对应的负载长度：0、0、4、7、0、3、5、7、7、1。
+     * 命令 1~13 对应的负载长度。
      * 下标 0 占位，保证可以直接用命令号索引；先核验长度，
      * 才能保证后续写入 c->data[7] 不会越界。
      */
-    static const uint8_t lengths[11] =
+    static const uint8_t lengths[14] =
     {
         255,                                         /* 下标 0：无效命令占位 */
         0,                                           /* 命令 1：ARM，无负载 */
@@ -441,7 +495,10 @@ void Car_FeedByte(Car_Core *c, uint8_t byte)
         5,                                           /* 命令 7：原 OUTER，已删除；保留长度以吃掉整帧 */
         7,                                           /* 命令 8：原 OUTERPID，已删除；保留长度以吃掉整帧 */
         7,                                           /* 命令 9：YAW，子命令 + 使能 + Kp/Ki */
-        1                                            /* 命令 10：AUTOLAUNCH，1 字节开关 */
+        1,                                           /* 命令 10：AUTOLAUNCH，1 字节开关 */
+        5,                                           /* 命令 11：PARAM_WRITE，index + int32 */
+        1,                                           /* 命令 12：PARAM_READ，index */
+        0                                            /* 命令 13：PARAM_SAVE，无负载 */
     };
 
     /*
@@ -485,7 +542,7 @@ void Car_FeedByte(Car_Core *c, uint8_t byte)
 
         case 2:
             /* 状态 2：接收命令号，并开始累计 CRC。 */
-            if (byte < 1 || byte > 10)
+            if (byte < 1 || byte > 13)
             {
                 c->result = 3;
                 c->parse_state = (byte == 0xC3) ? 1 : 0;

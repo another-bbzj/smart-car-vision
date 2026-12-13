@@ -610,6 +610,7 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
 
             if (c->pid_avg.fault)
             {
+                c->pwm_base = 0.0f;
                 c->output[0] = 0.0f;
                 c->output[1] = 0.0f;
                 Car_Fault(c, CAR_CONTROLLER_FAULT);
@@ -668,12 +669,14 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
                 }
             }
 
+            c->pwm_base = pwm_base;
             c->output[0] = clamp(pwm_base - turn, BOARD_PWM_LIMIT);
             c->output[1] = clamp(pwm_base + turn, BOARD_PWM_LIMIT);
         }
     }
     else
     {
+        c->pwm_base = 0.0f;
         /* 蓝牙手动调速 / 开环 PWM 测试：左右轮独立通路。 */
         for (i = 0U; i < 2U; i++)
         {
