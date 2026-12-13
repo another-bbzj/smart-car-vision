@@ -60,7 +60,7 @@ public:
                         float speedMps,
                         const std::array<float, kHorizon>& kappaLeftPos,
                         bool inRing,
-                        const Config& cfg = {}) {
+                        const Config& cfg = {}, float entryKappaLeft = 0.f) {
         Result out;
         if (!std::isfinite(eLatLeftPosM) || !std::isfinite(psiLeftPosRad) ||
             !std::isfinite(speedMps)) {
@@ -147,6 +147,17 @@ public:
             }
             H[k][k] += cfg.rYawRate;
             g[k] -= cfg.rYawRate * uRef[k];
+        }
+
+        // 入环补线的首段接近直线，单看首点曲率会漏掉执行器响应期间的转弯。
+        // 将实测预瞄弦的转向作为短时软目标，仍由同一个 QP 处理走廊和角速度约束。
+        if (inRing && std::isfinite(entryKappaLeft) && std::abs(entryKappaLeft) >= 0.65f) {
+            const float entryRate = v * std::clamp(entryKappaLeft, -cfg.ringMaxCurvature, cfg.ringMaxCurvature);
+            for (int k = 0; k < kHorizon; ++k) {
+                const float weight = 2.f * cfg.rYawRate * std::exp(-k * dt / tau);
+                H[k][k] += weight;
+                g[k] -= weight * entryRate;
+            }
         }
 
         // 增量平滑项 0.5 * rDeltaU * sum (u_k - u_{k-1})^2
@@ -329,7 +340,7 @@ public:
                                float speedMps,
                                bool inRing,
                                const Config& cfg = {},
-                               float frameDtSec = 0.020f) {
+                               float frameDtSec = 0.020f, float entryKappaLeft = 0.f) {
         if (!axlePose.valid || center.size() < 6 ||
             !std::isfinite(metersPerPixel) || metersPerPixel <= 0.f) {
             return {};
@@ -368,6 +379,8 @@ public:
                 const float y1 = static_cast<float>(center[j].y);
                 const float x2 = static_cast<float>(center[j + kStride].x);
                 const float y2 = static_cast<float>(center[j + kStride].y);
+                // 跳过底部折返/非前向三元组，避免底边畸变回钩向盲区记忆注入 ±5.5/m 虚假曲率。
+                if (y2 >= y0 - 2.f) continue;
                 const float a = std::hypot(x1 - x0, y1 - y0);
                 const float b = std::hypot(x2 - x1, y2 - y1);
                 const float c = std::hypot(x2 - x0, y2 - y0);
@@ -478,7 +491,7 @@ public:
         }
 
         const float wEst = hasPrev_ ? prevOmegaCmd_ : (v * kappaSeq[0]);
-        return solveProfile(e0, psi0, wEst, v, kappaSeq, inRing, cfg);
+        return solveProfile(e0, psi0, wEst, v, kappaSeq, inRing, cfg, entryKappaLeft);
     }
 
 private:

@@ -260,6 +260,94 @@ inline void bridgeOnTrackBlackInk(cv::Mat& mask, const cv::Mat& blue, const cv::
     }
 }
 
+// 斜着抵达断路时，车底白路在很短距离内收成尖端。两条端面不能当作纵向边线。
+inline bool isPointedRoadEnd(const Observation& obs) {
+    const auto& road = obs.roadMask;
+    if (road.empty() || road.rows < 120 || obs.blueMask.empty()) return false;
+    // 端面左右可能有阴影，不能依赖双边起点检测已经成功。
+    const int bottom = road.rows - 10;
+    const auto* row = road.ptr<uchar>(bottom);
+    int start = 0, width = 0;
+    for (int x = 0; x < road.cols;) {
+        if (!row[x]) { ++x; continue; }
+        const int x0 = x;
+        while (x < road.cols && row[x]) ++x;
+        if (x - x0 > width) { start = x0; width = x - x0; }
+    }
+    if (width < road.cols / 4) return false;
+    if (start < 4 || start + width > road.cols - 4) return false;
+    const int left = std::max(0, start - 8);
+    const int right = std::min(road.cols, start + width + 8);
+    int previous = width;
+    for (int dy = 12; dy <= road.rows / 3; dy += 12) {
+        const int y = bottom - dy;
+        const int count = cv::countNonZero(road.row(y).colRange(left, right));
+        if (count > previous + width / 12) return false;
+        if (count < width / 10) {
+            const cv::Rect ahead(road.cols / 4, y - 36, road.cols / 2, 36);
+            return dy >= 36 && previous < width / 3 &&
+                   cv::countNonZero(obs.blueMask(ahead)) > 0.80 * ahead.area();
+        }
+        previous = count;
+    }
+    return false;
+}
+
+// 近端起点出画时，只跟一片连续白路。分开的两条路求整体质心会把预瞄点指向蓝底。
+inline std::vector<cv::Point> recoverRoadCenters(const cv::Mat& road, float recentTurnDirection) {
+    constexpr int scale = 4;
+    cv::Mat reduced, labels, stats, centroids;
+    cv::resize(road, reduced, {}, 1.0 / scale, 1.0 / scale, cv::INTER_NEAREST);
+    const int count = cv::connectedComponentsWithStats(reduced, labels, stats, centroids);
+    int best = 0;
+    float bestScore = -1.f;
+    for (int i = 1; i < count; ++i) {
+        const int* box = stats.ptr<int>(i);
+        if (box[cv::CC_STAT_AREA] < 45 || box[cv::CC_STAT_HEIGHT] < 6 ||
+            box[cv::CC_STAT_WIDTH] < 6) continue;
+        // 断路旁的围挡、支脚常在左右边缘只露出狭窄白角。
+        const bool peripheral = box[cv::CC_STAT_LEFT] > reduced.cols * 7 / 10 ||
+            box[cv::CC_STAT_LEFT] + box[cv::CC_STAT_WIDTH] < reduced.cols * 3 / 10;
+        const bool clipped = box[cv::CC_STAT_LEFT] <= 1 ||
+            box[cv::CC_STAT_LEFT] + box[cv::CC_STAT_WIDTH] >= reduced.cols - 1;
+        if (clipped && box[cv::CC_STAT_TOP] <= 1 &&
+            box[cv::CC_STAT_TOP] + box[cv::CC_STAT_HEIGHT] <= reduced.rows / 4) continue;
+        if (peripheral && clipped && (box[cv::CC_STAT_TOP] <= 1 || box[cv::CC_STAT_WIDTH] < reduced.cols / 5) &&
+            box[cv::CC_STAT_TOP] + box[cv::CC_STAT_HEIGHT] < reduced.rows / 2) continue;
+        const float lateral = static_cast<float>(centroids.at<double>(i, 0)) - reduced.cols * 0.5f;
+        const float bottom = static_cast<float>(box[cv::CC_STAT_TOP] + box[cv::CC_STAT_HEIGHT]);
+        const float score = bottom + 0.25f * recentTurnDirection * lateral - 0.1f * std::abs(lateral);
+        if (score > bestScore) {
+            bestScore = score;
+            best = i;
+        }
+    }
+    std::vector<cv::Point> centers;
+    if (best == 0) return centers;
+    int previous = reduced.cols / 2;
+    for (int y = reduced.rows - 3; y >= 8; --y) {
+        const auto* row = labels.ptr<int>(y);
+        int chosen = -1;
+        int nearest = reduced.cols;
+        for (int x = 0; x < reduced.cols;) {
+            if (row[x] != best) { ++x; continue; }
+            const int start = x;
+            while (x < reduced.cols && row[x] == best) ++x;
+            const int mid = (start + x - 1) / 2;
+            if (x - start >= 6 && std::abs(mid - previous) < nearest) {
+                nearest = std::abs(mid - previous);
+                chosen = mid;
+            }
+        }
+        if (chosen < 0) continue;
+        if (!centers.empty() && (nearest > 12 || centers.back().y - y * scale > 12)) break;
+        centers.emplace_back(chosen * scale, y * scale);
+        previous = chosen;
+    }
+    if (centers.size() < 5) centers.clear();
+    return centers;
+}
+
 // 阶段 5：把前端步骤串成单帧处理：BGR 转 HSV -> 白色候选/蓝底掩膜
 // -> 形态学小修补 -> 强制排除蓝底 -> 桥接斑马线/数独黑墨迹 -> 起点搜索。返回结果供边线跟踪使用。
 inline Observation segment(const cv::Mat& bgr, const FrontendConfig& c) {

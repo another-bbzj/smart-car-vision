@@ -35,8 +35,7 @@ HELLO/TRACK/TILE/CAMERA_STATUS，F407 每 100 ms 回一帧 36 字节 STATUS；
 ```bash
 cd vision_inspection/vision
 bash build.sh vision
-bash build.sh test_sudoku
-./test_sudoku
+bash ../tests/build_tests.sh --run test_sudoku
 ./vision --camera 0 --config track_frontend.yml --vision-uart /dev/ttyS1 --publish-curvature
 ```
 

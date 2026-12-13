@@ -288,8 +288,10 @@ fps=30 capture_ms=... processing_ms=... sudoku_ms=...
   --output /tmp/run-$(date +%s) --save-every 10
 
 # 远程看图（占带宽/CPU，正式跑别开）
-./vision --camera 0 --camera-mjpg --vision-uart /dev/ttyS3 --race --tcp --status
+./vision --camera 0 --camera-mjpg --vision-uart /dev/ttyS5 --race --tcp --status
 ```
+
+Orange Pi Zero 3 的 26 针排针使用 UART5（物理 8 脚 TX、10 脚 RX）。使用官方 Linux 6.1 镜像时，运行前先用 `stty -F /dev/ttyS5 -a` 确认串口可用。如果出现 `Input/output error`，在 `sudo orangepi-config` 的 System → Hardware 中启用 `ph-uart5`，保存并重启。[Orange Pi Zero 3 用户手册](https://uelectronics.com/wp-content/uploads/2026/01/OrangePi_Zero3_H618_user-manual_v1.3.pdf#page=142)
 
 ### TCP 图传窗口名称对照（端口 9000）
 

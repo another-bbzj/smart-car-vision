@@ -178,6 +178,29 @@ namespace bird {
         return dst;
     }
 
+    // 阶段 3a：剔除底部畸变角处 mazeWalk 向下回钩（dy > 0）的伪起段，防止后轴位姿/曲率反推与 MPC 盲区记忆被 -149° 假切向污染。
+    // 对正常由近到远（y 递减）的边线完全无操作；仅当起段向下或折返且后续存在 >= 8 点连续向前延伸时裁剪。
+    inline std::vector<cv::Point2f> trimBackwardStartHook(const std::vector<cv::Point2f>& edge) {
+        if (edge.size() < 12) return edge;
+        const std::size_t scanLimit = std::min<std::size_t>(edge.size() - 8, 20);
+        std::size_t cutIdx = 0;
+        for (std::size_t i = 0; i < scanLimit; ++i) {
+            const float dy = edge[i + 1].y - edge[i].y;
+            const float dx = std::abs(edge[i + 1].x - edge[i].x);
+            if (dy > 0.5f || (dy >= -0.5f && (cutIdx > 0 || dx > 2.5f))) {
+                cutIdx = i + 1;
+            } else if (cutIdx > 0) {
+                if (cutIdx + 5 < edge.size() && edge[cutIdx].y - edge[cutIdx + 5].y >= 10.f) {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if (cutIdx == 0 || edge.size() - cutIdx < 8) return edge;
+        return std::vector<cv::Point2f>(edge.begin() + static_cast<std::ptrdiff_t>(cutIdx), edge.end());
+    }
+
     // 阶段 3b：十字补线。路口内左右边线会在拐点处中断或向外张开，
     // 若直接用它们推算中线，中线会在路口内变短，预瞄点退化到线的末端，
     // 转向随之突然变急。通行做法是以拐点为起点、按拐点前（靠车一侧）的
@@ -448,11 +471,14 @@ namespace bird {
         if (chordLen <= 1e-5f) return out;
         const float tx = chord.x / chordLen;
         const float ty = chord.y / chordLen;
+        // 拒绝明显反向或横向折叠的异常切向（如底部回钩导致的 -149°），防止底盘 LQR 满舵冲墙。
+        if (ty > -0.25f) return out;
         out.headingRad = std::atan2(tx, -ty);
         const cv::Point2f delta = center[nearest] - vehiclePoint;
         const float lateralPx = delta.x * (-ty) + delta.y * tx;
         out.lateralMeters = lateralPx * metersPerPixel;
-        out.valid = std::isfinite(out.lateralMeters) && std::isfinite(out.headingRad);
+        out.valid = std::isfinite(out.lateralMeters) && std::isfinite(out.headingRad) &&
+                    std::abs(out.headingRad) <= 1.25f && std::abs(out.lateralMeters) <= 0.65f;
         return out;
     }
 

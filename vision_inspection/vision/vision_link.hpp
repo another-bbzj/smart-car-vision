@@ -24,12 +24,16 @@ constexpr std::size_t kStatusPayloadSize = 26, kStatusFrameSize = 36;
 // STATUS v2：载荷追加 speed_mmps（偏移 34），整帧 38 字节，CRC 覆盖 2..35。
 // STATUS v3：再追加 lap(36) / tile_mask(37) / odom_mm(38..41)，整帧 44 字节。
 // STATUS v4：再追加 1/2圈普通预瞄、1/2圈环岛预瞄、数独预瞄与活跃区位图(42..47)，整帧 50 字节。
-// F407 当前实机发出的是 v4；v1/v2/v3 常量保留供台架与旧固件兼容。
-constexpr std::uint8_t kStatusVersionV1 = 1, kStatusVersionV2 = 2, kStatusVersionV3 = 3, kStatusVersionV4 = 4;
+// STATUS v5：再追加 yaw_mrad(48..51)、gyro_mrad_s(52..53)、motion_flags(54)、motion_epoch(55)、
+//           omega_ref_mrad_s(56..57)、speed_cmd_mmps(58..59)，载荷 52 B，整帧 62 字节，CRC 覆盖 2..59。
+// F407 默认发出 v5（可用 VISION_STATUS_USE_V5=0 回退 v4）；v1/v2/v3/v4 保留供台架与旧固件兼容。
+constexpr std::uint8_t kStatusVersionV1 = 1, kStatusVersionV2 = 2, kStatusVersionV3 = 3,
+                       kStatusVersionV4 = 4, kStatusVersionV5 = 5;
 constexpr std::size_t kStatusV2PayloadSize = 28, kStatusV2FrameSize = 38;
 constexpr std::size_t kStatusV3PayloadSize = 34, kStatusV3FrameSize = 44;
 constexpr std::size_t kStatusV4PayloadSize = 40, kStatusV4FrameSize = 50;
-constexpr unsigned kStatusPeriodMs = 100, kStatusChangeMinMs = 20;
+constexpr std::size_t kStatusV5PayloadSize = 52, kStatusV5FrameSize = 62;
+constexpr unsigned kStatusPeriodMs = 100, kStatusRacePeriodMs = 20, kStatusChangeMinMs = 20;
 constexpr unsigned kHelloRetryMs = 300, kCameraStatusPeriodMs = 250;
 constexpr unsigned kLinkTimeoutMs = 1500, kStatusOfflineMs = 1000, kMaxObservationAgeMs = 200;
 constexpr std::uint16_t kNoObservation = 0xffff;
@@ -41,6 +45,12 @@ enum StatusFlag : std::uint8_t {
 };
 enum StatusActiveFlag : std::uint8_t {
     ActiveSudokuZone = 1, ActiveRing = 2
+};
+enum StatusMotionFlag : std::uint8_t {
+    MotionYawValid = 1u << 0,
+    MotionGyroFresh = 1u << 1,
+    MotionOdomValid = 1u << 2,
+    MotionPwmSat = 1u << 3
 };
 enum class Reject : std::uint8_t {
     None = 0, VersionOrSession = 1, HelloDenied = 2, SessionMismatch = 3,
@@ -69,6 +79,14 @@ struct F407Status {
     std::uint16_t sudokuLookaheadPx = 0;
     std::uint8_t activeFlags = 0;
     bool hasV4 = false;
+    // v5 才有：底盘真实累计航向、实测角速度、运动有效位、重置纪元与诊断指令。
+    std::int32_t yawMrad = 0;
+    std::int16_t gyroMradS = 0;
+    std::uint8_t motionFlags = 0;
+    std::uint8_t motionEpoch = 0;
+    std::int16_t omegaRefMradS = 0;
+    std::int16_t speedCmdMmps = 0;
+    bool hasV5 = false;
 };
 constexpr std::size_t kTrackPayloadSize = 16;
 constexpr std::size_t kTilePayloadSize = 10;
@@ -140,7 +158,7 @@ inline std::uint32_t readU32(const std::uint8_t* p) {
 }
 
 // 必须先验证整帧，再发布新状态；失败不修改调用方的上一份快照。
-// 同时接受 v1（36 B）、v2（38 B）、v3（44 B）和 v4（50 B）；公共字段偏移相同。
+// 同时接受 v1（36 B）、v2（38 B）、v3（44 B）、v4（50 B）和 v5（62 B）；公共字段偏移相同。
 inline bool decodeStatus(const std::uint8_t* data, std::size_t size, F407Status& out) {
     if (!data || size < 6 || data[0] != kStatusSync0 || data[1] != kStatusSync1 ||
         data[3] != kTypeStatus) return false;
@@ -149,6 +167,7 @@ inline bool decodeStatus(const std::uint8_t* data, std::size_t size, F407Status&
     else if (data[2] == kStatusVersionV2) { frameSize = kStatusV2FrameSize; payloadSize = kStatusV2PayloadSize; crcAt = 36; }
     else if (data[2] == kStatusVersionV3) { frameSize = kStatusV3FrameSize; payloadSize = kStatusV3PayloadSize; crcAt = 42; }
     else if (data[2] == kStatusVersionV4) { frameSize = kStatusV4FrameSize; payloadSize = kStatusV4PayloadSize; crcAt = 48; }
+    else if (data[2] == kStatusVersionV5) { frameSize = kStatusV5FrameSize; payloadSize = kStatusV5PayloadSize; crcAt = 60; }
     else return false;
     if (size != frameSize || readU16(data + 4) != payloadSize ||
         crc16(data + 2, crcAt - 2) != readU16(data + crcAt) || data[8] > 2 || data[11] > 8 ||
@@ -156,27 +175,50 @@ inline bool decodeStatus(const std::uint8_t* data, std::size_t size, F407Status&
     const bool v2 = (size >= kStatusV2FrameSize && data[2] >= kStatusVersionV2);
     const bool v3 = (size >= kStatusV3FrameSize && data[2] >= kStatusVersionV3);
     const bool v4 = (size >= kStatusV4FrameSize && data[2] >= kStatusVersionV4);
-    out = {readU16(data + 6), static_cast<F407State>(data[8]), data[9], data[10],
-           static_cast<Reject>(data[11]), readU32(data + 12), readU32(data + 16),
-           readU32(data + 20), readU32(data + 24), readU16(data + 28), readU32(data + 30),
-           0, v2, 0, 0, 0, v3, 0, 0, 0, 0, 0, 0, v4};
+    const bool v5 = (size >= kStatusV5FrameSize && data[2] >= kStatusVersionV5);
+    if (v5 && (data[54] & 0xF0u) != 0u) return false;
+    F407Status parsed{};
+    parsed.seq = readU16(data + 6);
+    parsed.state = static_cast<F407State>(data[8]);
+    parsed.fault = data[9];
+    parsed.flags = data[10];
+    parsed.reject = static_cast<Reject>(data[11]);
+    parsed.boundSession = readU32(data + 12);
+    parsed.accepted = readU32(data + 16);
+    parsed.rejected = readU32(data + 20);
+    parsed.bad = readU32(data + 24);
+    parsed.obsAgeMs = readU16(data + 28);
+    parsed.uptimeMs = readU32(data + 30);
+    parsed.hasSpeed = v2;
+    parsed.hasV3 = v3;
+    parsed.hasV4 = v4;
+    parsed.hasV5 = v5;
     if (v2) {
-        out.speedMmps = static_cast<std::int16_t>(readU16(data + 34));
+        parsed.speedMmps = static_cast<std::int16_t>(readU16(data + 34));
     }
     if (v3) {
-        out.lap = data[36];
-        out.tileMask = data[37];
-        out.odomMm = static_cast<std::int32_t>(readU32(data + 38));
+        parsed.lap = data[36];
+        parsed.tileMask = data[37];
+        parsed.odomMm = static_cast<std::int32_t>(readU32(data + 38));
     }
     if (v4) {
         const std::uint8_t af = data[47];
-        out.lap1LookaheadPx = static_cast<std::uint16_t>(data[42] | (((af >> 2) & 1u) << 8));
-        out.lap1RingLookaheadPx = static_cast<std::uint16_t>(data[43] | (((af >> 3) & 1u) << 8));
-        out.lap2LookaheadPx = static_cast<std::uint16_t>(data[44] | (((af >> 4) & 1u) << 8));
-        out.lap2RingLookaheadPx = static_cast<std::uint16_t>(data[45] | (((af >> 5) & 1u) << 8));
-        out.sudokuLookaheadPx = static_cast<std::uint16_t>(data[46] | (((af >> 6) & 1u) << 8));
-        out.activeFlags = static_cast<std::uint8_t>(af & 0x03u);
+        parsed.lap1LookaheadPx = static_cast<std::uint16_t>(data[42] | (((af >> 2) & 1u) << 8));
+        parsed.lap1RingLookaheadPx = static_cast<std::uint16_t>(data[43] | (((af >> 3) & 1u) << 8));
+        parsed.lap2LookaheadPx = static_cast<std::uint16_t>(data[44] | (((af >> 4) & 1u) << 8));
+        parsed.lap2RingLookaheadPx = static_cast<std::uint16_t>(data[45] | (((af >> 5) & 1u) << 8));
+        parsed.sudokuLookaheadPx = static_cast<std::uint16_t>(data[46] | (((af >> 6) & 1u) << 8));
+        parsed.activeFlags = static_cast<std::uint8_t>(af & 0x03u);
     }
+    if (v5) {
+        parsed.yawMrad = static_cast<std::int32_t>(readU32(data + 48));
+        parsed.gyroMradS = static_cast<std::int16_t>(readU16(data + 52));
+        parsed.motionFlags = data[54];
+        parsed.motionEpoch = data[55];
+        parsed.omegaRefMradS = static_cast<std::int16_t>(readU16(data + 56));
+        parsed.speedCmdMmps = static_cast<std::int16_t>(readU16(data + 58));
+    }
+    out = parsed;
     return true;
 }
 

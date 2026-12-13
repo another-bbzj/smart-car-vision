@@ -37,7 +37,18 @@ public:
     }
     template<class NextSession> void observe(const F407Status& s, std::uint64_t now, NextSession next) {
         if (last_ && !online(now)) pending_ = false;
-        const bool reset = last_ && s.uptimeMs < last_->uptimeMs;
+        // 同一开机周期内过滤完全重复或轻微乱序的旧包（不刷新状态，但真正的设备复位仍触发重绑）：
+        // 判定复位：uptime 显著回退（超过 200 ms 且非 32 位自然回绕），或 seq 回到低值且 uptime 回退。
+        const bool wrappedU32 = last_ && (last_->uptimeMs > 0xFFFF0000u && s.uptimeMs < 0x00010000u);
+        const std::uint32_t backMs = (last_ && !wrappedU32 && s.uptimeMs < last_->uptimeMs)
+            ? (last_->uptimeMs - s.uptimeMs) : 0u;
+        const bool sameSeqDup = last_ && s.seq == last_->seq && s.uptimeMs == last_->uptimeMs;
+        const bool outOfOrder = last_ && !wrappedU32 && s.uptimeMs < last_->uptimeMs && backMs <= 200u &&
+            static_cast<std::int16_t>(s.seq - last_->seq) <= 0;
+        if (sameSeqDup || outOfOrder) {
+            return;
+        }
+        const bool reset = last_ && !wrappedU32 && s.uptimeMs < last_->uptimeMs;
         const bool newReject = !last_ || reset || last_->rejected != s.rejected || last_->reject != s.reject;
         last_ = s; seenAt_ = now; legacy_ = false;
         if (reset) { bound_ = pending_ = low_ = protocolError_ = false; }
@@ -140,12 +151,13 @@ public:
             const auto* p = rx_.data() + pos;
             if (p[0] != kStatusSync0 || p[1] != kStatusSync1) { ++pos; continue; }
             if (rx_.size() - pos < 6) break;
-            // 帧长随版本不同：v1=36、v2=38、v3=44、v4=50，必须先按 version 定长再判断完整。
+            // 帧长随版本不同：v1=36、v2=38、v3=44、v4=50、v5=62，必须先按 version 定长再判断完整。
             std::size_t frameSize = 0, payloadSize = 0;
             if (p[2] == kStatusVersionV1) { frameSize = kStatusFrameSize; payloadSize = kStatusPayloadSize; }
             else if (p[2] == kStatusVersionV2) { frameSize = kStatusV2FrameSize; payloadSize = kStatusV2PayloadSize; }
             else if (p[2] == kStatusVersionV3) { frameSize = kStatusV3FrameSize; payloadSize = kStatusV3PayloadSize; }
             else if (p[2] == kStatusVersionV4) { frameSize = kStatusV4FrameSize; payloadSize = kStatusV4PayloadSize; }
+            else if (p[2] == kStatusVersionV5) { frameSize = kStatusV5FrameSize; payloadSize = kStatusV5PayloadSize; }
             else { ++pos; continue; }
             if (p[3] != kTypeStatus || readU16(p + 4) != payloadSize) { ++pos; continue; }
             if (rx_.size() - pos < frameSize) break;

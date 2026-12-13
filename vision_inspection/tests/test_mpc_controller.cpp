@@ -224,6 +224,32 @@ int main() {
             check(totalMs < 200.0, "MPC solve time well within 60 fps real-time budget");
         }
 
+        // 5. 第 5 节：实测 <-> 记忆跳过帧（ringEstimated）交接连续性与符号检验 + 倒钩防御检验
+        {
+            mpc::LinearTimeVaryingMpc solver;
+            mpc::Config cfg;
+            WorldPose car{0.f, 0.85f, 0.25f};
+            const float R = 0.55f, speed = 0.90f;
+            float sCar = 0.f, lat = 0.f, hdg = 0.f;
+            worldToFrenet(car, 0.70f, R, sCar, lat, hdg);
+            const auto c1 = renderBirdCenterline(car, sCar, 0.70f, R, 0.20f);
+            const auto p1 = axle_frenet::estimatePose(c1, kVx, kVy, kMpp);
+            const auto r1 = solver.solveFromCenterline(c1, kVx, kVy, kMpp, p1, speed, true, cfg, 1.f / 30.f);
+            check(r1.valid && r1.curvatureRightPos < -0.8f,
+                  "MPC measured left-ring frame outputs strong left curvature");
+            // 模拟 1 帧 ringEstimated（MPC 跳过求解，车体继续沿弧推进 33 ms）
+            car.x += -speed * std::sin(car.yaw) * (1.f / 30.f);
+            car.y += speed * std::cos(car.yaw) * (1.f / 30.f);
+            car.yaw += (speed / R) * (1.f / 30.f);
+            worldToFrenet(car, 0.70f, R, sCar, lat, hdg);
+            const auto c2 = renderBirdCenterline(car, sCar, 0.70f, R, 0.20f);
+            const auto p2 = axle_frenet::estimatePose(c2, kVx, kVy, kMpp);
+            const auto r2 = solver.solveFromCenterline(c2, kVx, kVy, kMpp, p2, speed, true, cfg, 1.f / 30.f);
+            check(r2.valid && r2.curvatureRightPos < -0.8f &&
+                  std::abs(r2.curvatureRightPos - r1.curvatureRightPos) < 0.65f,
+                  "MPC resumes smoothly after a skipped ringEstimated frame without sign flip or jump");
+        }
+
         std::cout << "ALL Step 2 LTV-MPC tests & closed-loop simulations PASSED!\n";
         return 0;
     } catch (const std::exception& e) {

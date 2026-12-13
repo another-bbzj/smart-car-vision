@@ -197,6 +197,100 @@ int main() {
         check(recovered.wireObservation.element == vision_link::Element::None &&
               recovered.wireObservation.validMask == vision_link::CurvatureValid,
               "white road after gap resumes measured curvature");
+
+        // 第 4/5 节专项断言：
+        // 1) test_exit_aligned_zero_k：已锁出口且切向对齐时，0、±0.03 1/m 微调必须放行。
+        {
+            const cv::Point2f car(315.f, 510.f);
+            std::vector<cv::Point2f> straightExit;
+            for (int i = 0; i < 40; ++i) straightExit.emplace_back(315.f, 480.f - i * 5.f);
+            const cv::Point2f preview(315.f, 415.f);
+            for (int exitDir : {-1, +1}) {
+                for (float kVal : {0.0f, 0.03f, -0.03f}) {
+                    control::PurePursuitResult cand;
+                    cand.valid = true;
+                    cand.curvature = kVal;
+                    std::string rej;
+                    check(validateRingExitCandidate(straightExit, car, preview, cand, exitDir, true, true, rej),
+                          "test_exit_aligned_zero_k accepts aligned 0 / +-0.03 1/m exit");
+                }
+            }
+        }
+        // 2) test_exit_rejects_reverse_branch：朝向原入口反弯的候选即使近端曲率同号也必须拒绝！
+        {
+            const cv::Point2f car(315.f, 510.f);
+            // 右环 (exitDir=+1)，但远端主干强烈折向左侧（原入口方向）
+            std::vector<cv::Point2f> reverseRightExit;
+            for (int i = 0; i < 30; ++i) {
+                reverseRightExit.emplace_back(315.f - i * 4.5f, 480.f - i * 3.0f);
+            }
+            control::PurePursuitResult deceptiveSameSign;
+            deceptiveSameSign.valid = true;
+            deceptiveSameSign.curvature = +0.45f; // 即使曲率同号！
+            std::string rej;
+            check(!validateRingExitCandidate(reverseRightExit, car, {320.f, 420.f},
+                                             deceptiveSameSign, +1, true, true, rej) &&
+                  rej == "exit_reverse_branch",
+                  "test_exit_rejects_reverse_branch rejects right-ring branch heading back to entry even with same-sign k");
+
+            std::vector<cv::Point2f> reverseLeftExit;
+            for (int i = 0; i < 30; ++i) {
+                reverseLeftExit.emplace_back(315.f + i * 4.5f, 480.f - i * 3.0f);
+            }
+            deceptiveSameSign.curvature = -0.45f;
+            check(!validateRingExitCandidate(reverseLeftExit, car, {310.f, 420.f},
+                                             deceptiveSameSign, -1, true, true, rej) &&
+                  rej == "exit_reverse_branch",
+                  "test_exit_rejects_reverse_branch rejects left-ring branch heading back to entry even with same-sign k");
+        }
+        // 3) 端到端符号与掩码断言：右转 k=+1.20 -> -1200 mrad/m，左转 k=-1.20 -> +1200；
+        //    --single-edge-trusted 绝不能把历史虚拟推算 (ringEstimated) 伪装成实测！
+        {
+            vision_link::CurvatureOptions copts;
+            copts.enabled = true;
+            copts.publishSingleEdge = true;
+            copts.publishElements = true;
+            vision_link::TrackObservation wRight, wLeft;
+            control::PurePursuitResult ppR, ppL;
+            ppR.valid = true; ppR.curvature = +1.20f; ppR.targetDistance = 0.25f;
+            ppL.valid = true; ppL.curvature = -1.20f; ppL.targetDistance = 0.25f;
+            check(vision_link::mapCurvature(ppR, true, true, true, copts, wRight, false) &&
+                  wRight.curvatureMilli == -1200 && wRight.validMask == vision_link::CurvatureValid,
+                  "end-to-end sign: right k=+1.20 maps to wire curvatureMilli=-1200");
+            check(vision_link::mapCurvature(ppL, true, true, true, copts, wLeft, false) &&
+                  wLeft.curvatureMilli == +1200 && wLeft.validMask == vision_link::CurvatureValid,
+                  "end-to-end sign: left k=-1.20 maps to wire curvatureMilli=+1200");
+
+            // 验证 --single-edge-trusted 下环岛历史推算依然强制带 bit2 | bit4 (20)
+            ProcessOptions trustedOpts;
+            trustedOpts.mode = TrackMode::Hsv;
+            trustedOpts.renderDiagnostics = false;
+            trustedOpts.singleEdgeTrusted = true;
+            trustedOpts.curvature.enabled = true;
+            trustedOpts.curvature.publishSingleEdge = true;
+            trustedOpts.curvature.publishElements = true;
+            const cv::Mat blankBlue(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+            resetVisionState();
+            ringMachine.state = bird::RingState::RightIn;
+            ringInContinuity.update(+1, ppR, std::chrono::steady_clock::now());
+            const auto estHeld = img_handle(blankBlue, false, trustedOpts);
+            check(estHeld.wireObservation.validMask == (vision_link::CurvatureValid | vision_link::EstimatedCurvature) &&
+                  estHeld.wireObservation.element == vision_link::Element::Ring,
+                  "single-edge-trusted never disguises ring historical prediction as measured (bit2|bit4 + Element::Ring)");
+        }
+        // 4) 底部回钩裁剪 (Smoking Gun #1) 验证：向后钩被剔除，正常直道无损保留
+        {
+            std::vector<cv::Point2f> hooked;
+            for (int i = 0; i < 5; ++i) hooked.emplace_back(420.f + i * 2.f, 440.f + i * 4.f); // 向下回钩 dy > 0
+            for (int i = 0; i < 20; ++i) hooked.emplace_back(428.f, 456.f - i * 5.f);          // 正常前向
+            const auto trimmed = bird::trimBackwardStartHook(hooked);
+            check(trimmed.size() < hooked.size() && trimmed[1].y < trimmed[0].y,
+                  "trimBackwardStartHook removes bottom-corner downward hook");
+            std::vector<cv::Point2f> clean;
+            for (int i = 0; i < 20; ++i) clean.emplace_back(420.f, 460.f - i * 5.f);
+            check(bird::trimBackwardStartHook(clean).size() == clean.size(),
+                  "trimBackwardStartHook is a no-op on clean forward edges");
+        }
         std::cout << "All curvature tests passed; real camera calibration and F407 integration remain unverified.\n";
         return 0;
     } catch (const std::exception& error) {

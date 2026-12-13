@@ -7,10 +7,14 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include "track_config.hpp"
+#include "bird_view.hpp"
+#include "vision_link.hpp"
 #include "img_handle.hpp"
 #include "gap_state.hpp"
 #include "obstacle_task.hpp"
 #include "vision_serial.hpp"
+#include "ring_motion.hpp"
 #include "sudoku_reader.hpp"
 #include "frame_freshness.hpp"
 #include <cstdlib>
@@ -138,6 +142,10 @@ struct Arguments {
     cv::Point2f vehiclePoint{config::kVehicleX, config::kVehicleY};
     float lookaheadPx = config::kLookahead; // --lookahead 覆盖；单位鸟瞰像素。
     float ringLookaheadPx = 95.f; // --ring-lookahead 覆盖；环岛进/跑/出专用近预瞄，防弦割内切。
+    float ringEntryLeadMs = 65.f; // --ring-entry-lead-ms 覆盖；入环提前量（ms）。
+    float ringBezierHandleRatio = 0.34f; // --ring-bezier-handle 覆盖；环岛双边贝塞尔控制柄比例。
+    float ringExitHandoffM = 0.20f; // --ring-exit-handoff-m 覆盖；出环交接距离（m）。
+    float cameraDelayMs = 0.f; // --camera-delay-ms：相机曝光到到达延迟标定值（ms），用于曝光时刻与到达时刻分离记录。
     int obstacleEvery = 1; // --obstacle-every：路障检测帧间隔，>1 时按跳帧省算力。
     bool enableObstacle = false; // 路障检测默认关闭；--obstacle 打开。
     bool yellowBezierSteer = false; // --yellow-bezier-steer：视觉直接用三阶贝塞尔绕障中线输出曲率（离线/回放用）。
@@ -185,6 +193,10 @@ void usage() {
         "  --vehicle-point X Y   vehicle reference in bird-view pixels (default 320 513)\n"
         "  --lookahead PX        preview distance in bird-view pixels (default 120)\n"
         "  --ring-lookahead PX   independent preview distance inside roundabouts (default 95)\n"
+        "  --ring-entry-lead-ms MS  roundabout entry lead compensation in ms (default 65)\n"
+        "  --ring-bezier-handle R   roundabout dual-edge cubic Bezier handle ratio (default 0.34)\n"
+        "  --ring-exit-handoff-m M  roundabout exit virtual-edge handoff distance in m (default 0.20)\n"
+        "  --camera-delay-ms MS  calibrated camera exposure-to-arrival delay in ms (default 0)\n"
         "  --obstacle-every N    run colour obstacle detection every Nth frame (default off)\n"
         "  --obstacle           enable colour obstacle detection (default OFF)\n"
         "  --no-obstacle        keep colour obstacle detection off\n"
@@ -276,6 +288,30 @@ Arguments parse(int argc, char** argv) {
                 throw std::invalid_argument("--ring-lookahead must be within (0, 1000] bird-view pixels");
             a.ringLookaheadPx = px;
         }
+        else if (key == "--ring-entry-lead-ms") {
+            const float v = vehicleCoordinate(value());
+            if (!(v >= 0.f && v <= 200.f))
+                throw std::invalid_argument("--ring-entry-lead-ms must be within [0, 200]");
+            a.ringEntryLeadMs = v;
+        }
+        else if (key == "--ring-bezier-handle") {
+            const float v = vehicleCoordinate(value());
+            if (!(v >= 0.10f && v <= 0.60f))
+                throw std::invalid_argument("--ring-bezier-handle must be within [0.10, 0.60]");
+            a.ringBezierHandleRatio = v;
+        }
+        else if (key == "--ring-exit-handoff-m") {
+            const float v = vehicleCoordinate(value());
+            if (!(v >= 0.05f && v <= 0.60f))
+                throw std::invalid_argument("--ring-exit-handoff-m must be within [0.05, 0.60]");
+            a.ringExitHandoffM = v;
+        }
+        else if (key == "--camera-delay-ms") {
+            const float v = vehicleCoordinate(value());
+            if (!(v >= 0.f && v <= 200.f))
+                throw std::invalid_argument("--camera-delay-ms must be within [0, 200]");
+            a.cameraDelayMs = v;
+        }
         else if (key == "--obstacle-every") { a.enableObstacle = true; a.obstacleEvery = integer(value(), "--obstacle-every", 1); }
         else if (key == "--obstacle") a.enableObstacle = true;
         else if (key == "--no-obstacle") a.enableObstacle = false;
@@ -363,6 +399,18 @@ void printVisionStatus(int frame, const FrameResult& result, const ProcessOption
               << " zebra=" << result.zebra.lapCount << (result.zebra.earlyDecel ? "(DECEL)" : "")
               << " rec_v=" << result.recommendedSpeedMps
               << " wire_mask=" << wire.validMask;
+    if (result.ring != bird::RingState::None || result.ringBefore != bird::RingState::None ||
+        !result.ringRejectReason.empty()) {
+        std::cout << " ring_prev=" << bird::ringStateName(result.ringBefore)
+                  << " ring_yaw_deg=" << result.ringAccumYawDeg
+                  << " ring_yaw_src=" << result.ringYawSource
+                  << " ring_memory_ms=" << result.memoryAgeMs
+                  << " ring_memory_m=" << result.memoryTravelM
+                  << " ring_reject=" << (result.ringRejectReason.empty() ? "-" : result.ringRejectReason);
+    }
+    if (result.rememberedEntrySide)
+        std::cout << " entry_side=" << (result.rememberedEntrySide < 0 ? "L" : "R")
+                  << " entry_remaining_m=" << result.rememberedEntryM;
     if (wire.validMask & vision_link::CurvatureValid)
         std::cout << " wire_curvature_milli=" << wire.curvatureMilli;
     if (wire.validMask & vision_link::LateralValid)
@@ -390,6 +438,9 @@ int main(int argc, char** argv) {
         options.vehiclePoint = args.vehiclePoint;
         options.lookaheadPx = args.lookaheadPx;
         options.ringLookaheadPx = args.ringLookaheadPx;
+        options.ringEntryLeadMs = args.ringEntryLeadMs;
+        options.ringBezierHandleRatio = args.ringBezierHandleRatio;
+        options.ringExitHandoffM = args.ringExitHandoffM;
         options.obstacleEvery = args.obstacleEvery;
         options.enableObstacle = args.enableObstacle;
         const bool liveUartBypassOwnedByF407 = !args.visionUart.empty() && !args.forceYellowBezierSteer;
@@ -617,11 +668,15 @@ int main(int argc, char** argv) {
         std::atomic<std::uint32_t> sudokuGeneration{0};
         std::ofstream csv;
         std::ofstream sudokuCsv;
+        std::ofstream statusCsv;
         if (!args.output.empty()) {
             if (!fs::create_directory(args.output)) throw std::runtime_error("Output directory already exists");
             csv.open(fs::path(args.output) / "frames.csv");
             if (!csv) throw std::runtime_error("Cannot create frames.csv");
-            csv << "frame,source_ms,processing_ms,mode,seed_found,seed_y,blue_support,left_points,right_points,cross,ring,side,preview_found,pp_valid,lateral_m,curvature,steering_deg,gap_phase,gap_fault,gap_distance_m,gap_heading_hold,gap_hold_last_steering,gap_speed_mps,obstacle_count,obstacle_color,obstacle_x,obstacle_y,obstacle_area_px,obstacle_confidence,obstacle_stable,obstacle_event_id,obstacle_phase,obstacle_action,obstacle_event_color,obstacle_event_x,obstacle_event_y,obstacle_event_confidence,obstacle_command_valid,obstacle_fault,wire_valid_mask,wire_curvature_milli,wire_confidence,wire_element,wire_distance_mm,zebra_near_mm,zebra_far_mm,zebra_confirmed,sudoku_ms,tile_mask\n";
+            csv << "frame,source_ms,arrival_us,exposure_us,processing_ms,mode,seed_found,seed_y,blue_support,left_points,right_points,cross,ring,side,preview_found,pp_valid,lateral_m,curvature,steering_deg,gap_phase,gap_fault,gap_distance_m,gap_heading_hold,gap_hold_last_steering,gap_speed_mps,obstacle_count,obstacle_color,obstacle_x,obstacle_y,obstacle_area_px,obstacle_confidence,obstacle_stable,obstacle_event_id,obstacle_phase,obstacle_action,obstacle_event_color,obstacle_event_x,obstacle_event_y,obstacle_event_confidence,obstacle_command_valid,obstacle_fault,wire_valid_mask,wire_curvature_milli,wire_confidence,wire_element,wire_distance_mm,zebra_near_mm,zebra_far_mm,zebra_confirmed,sudoku_ms,tile_mask,yaw_source,accum_yaw_deg\n";
+            statusCsv.open(fs::path(args.output) / "status.csv");
+            if (!statusCsv) throw std::runtime_error("Cannot create status.csv");
+            statusCsv << "rx_us,seq,has_v5,uptime_ms,yaw_mrad,gyro_mrad_s,motion_flags,motion_epoch,omega_ref_mrad_s,speed_cmd_mmps,odom_mm,speed_mmps\n";
             if (tileReader) {
                 sudokuCsv.open(fs::path(args.output) / "sudoku.csv");
                 if (!sudokuCsv) throw std::runtime_error("Cannot create sudoku.csv");
@@ -629,6 +684,9 @@ int main(int argc, char** argv) {
             }
         }
         resetVisionState();
+        ring_motion::RingMotionBuffer ringMotionBuffer;
+        bool hasPrevExposureUs = false;
+        std::int64_t prevExposureUs = 0;
         auto previousRing = bird::RingState::None;
         int frames = 0, valid = 0;
         using Clock = std::chrono::steady_clock;
@@ -838,6 +896,16 @@ int main(int argc, char** argv) {
                 const auto now = linkMs();
                 try {
                     visionSender->readStatus([&](const vision_link::F407Status& status) {
+                        const std::int64_t rxUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                            Clock::now() - start).count();
+                        ringMotionBuffer.push(status, rxUs);
+                        if (statusCsv.is_open()) {
+                            statusCsv << rxUs << ',' << status.seq << ',' << static_cast<int>(status.hasV5) << ','
+                                      << status.uptimeMs << ',' << status.yawMrad << ',' << status.gyroMradS << ','
+                                      << static_cast<int>(status.motionFlags) << ',' << static_cast<int>(status.motionEpoch) << ','
+                                      << status.omegaRefMradS << ',' << status.speedCmdMmps << ','
+                                      << status.odomMm << ',' << status.speedMmps << '\n';
+                        }
                         if (status.hasSpeed) lastSpeedAtMs = now;
                         handshake->observe(status, now, [](std::uint32_t, std::uint32_t) {
                             // 每次重绑必须换新会话；用随机数避免与上一轮相同。
@@ -939,12 +1007,39 @@ int main(int argc, char** argv) {
             }
             options.ringSpeedMps = 0.f;
             options.ringSpeedKnown = false;
+            options.gyroRateRadSec = 0.f;
+            options.gyroRateValid = false;
+            options.ringMotion = {};
+            const std::int64_t arrivalUs = (args.source == "--camera")
+                ? std::chrono::duration_cast<std::chrono::microseconds>(captureStart - start).count()
+                : static_cast<std::int64_t>(std::llround(sourceMs * 1000.0));
+            const std::int64_t camDelayUs = static_cast<std::int64_t>(std::llround(args.cameraDelayMs * 1000.0));
+            const std::int64_t exposureUs = std::max<std::int64_t>(0, arrivalUs - camDelayUs);
+            options.imageTimestampUs = (args.source == "--camera") ? exposureUs : -1;
+            if (args.source == "--camera" && !ringMotionBuffer.empty()) {
+                if (hasPrevExposureUs) {
+                    options.ringMotion = ringMotionBuffer.delta(prevExposureUs, exposureUs);
+                    if (options.ringMotion.valid) {
+                        options.ringSpeedMps = options.ringMotion.speedMps;
+                        options.ringSpeedKnown = true;
+                        options.gyroRateRadSec = options.ringMotion.gyroRateRadSec;
+                        options.gyroRateValid = options.ringMotion.gyroFresh;
+                    }
+                } else {
+                    // 首帧先锚定，不跨未知起点补算。
+                    (void)ringMotionBuffer.delta(exposureUs, exposureUs);
+                }
+            }
+            if (args.source == "--camera") {
+                prevExposureUs = exposureUs;
+                hasPrevExposureUs = true;
+            }
             options.lap = 0;
             float activeLookahead = args.lookaheadPx;
             float activeRingLookahead = args.ringLookaheadPx;
             if (handshake && handshake->status()) {
                 const auto& st = *handshake->status();
-                if (st.hasSpeed && linkMs() - lastSpeedAtMs <= 2 * vision_link::kStatusPeriodMs) {
+                if (!options.ringSpeedKnown && st.hasSpeed && linkMs() - lastSpeedAtMs <= 2 * vision_link::kStatusPeriodMs) {
                     options.ringSpeedMps = static_cast<float>(st.speedMmps) * 0.001f;
                     options.ringSpeedKnown = true;
                 }
@@ -1282,7 +1377,7 @@ int main(int argc, char** argv) {
             // 阶段 4：记录结构化逐帧指标并按指定间隔保存输入和中间结果，
             // 这样既能定位某帧误检，也能控制长录像占用空间。
             if (csv.is_open()) {
-                csv << frames << ',' << sourceMs << ',' << ms << ','
+                csv << frames << ',' << sourceMs << ',' << arrivalUs << ',' << exposureUs << ',' << ms << ','
                     << (args.mode == TrackMode::Hsv ? "hsv" : "gray") << ','
                     << result.seedFound << ',' << result.seedY << ',' << result.blueSupport << ','
                     << result.leftPoints << ',' << result.rightPoints << ','
@@ -1313,7 +1408,8 @@ int main(int argc, char** argv) {
                     << ',' << static_cast<int>(wire.element) << ',' << wire.distanceMm
                     << ',' << result.zebra.forwardDistanceMm << ',' << result.zebra.farDistanceMm
                     << ',' << result.zebra.confirmed << ',' << sudokuMsLast
-                    << ',' << static_cast<int>(statusTileMask) << '\n';
+                    << ',' << static_cast<int>(statusTileMask)
+                    << ',' << result.ringYawSource << ',' << result.ringAccumYawDeg << '\n';
                 if (!csv) throw std::runtime_error("CSV write failed");
                 if (frames % args.saveEvery == 0) {
                     const std::string prefix = cv::format("%06d_", frames);
@@ -1371,6 +1467,7 @@ int main(int argc, char** argv) {
         }
         // 收尾阶段：显式刷新日志并汇总帧数、有效预瞄帧数和平均处理耗时。
         if (csv.is_open()) { csv.flush(); if (!csv) throw std::runtime_error("CSV flush failed"); }
+        if (statusCsv.is_open()) { statusCsv.flush(); if (!statusCsv) throw std::runtime_error("Status CSV flush failed"); }
         if (sudokuCsv.is_open()) { sudokuCsv.flush(); if (!sudokuCsv) throw std::runtime_error("Sudoku CSV flush failed"); }
         std::cout << "frames=" << frames << " pp_valid_frames=" << valid
                   << " mean_processing_ms=" << (frames ? processTotalMs / frames : 0)

@@ -435,6 +435,47 @@ int main() {
                       openingFrame.selectedSide == "RIGHT_RING_OUTER_BRIDGE" &&
                       openingFrame.pursuit.valid && openingFrame.pursuit.curvature > 0.f,
                   "the first usable far opening guides the turn before another frame arrives");
+            auto fast = options;
+            fast.vehiclePoint = {315.f, 510.f};
+            fast.lookaheadPx = 130.f;
+            fast.ringLookaheadPx = 95.f;
+            fast.frameDtSec = 1.f / 60.f;
+            fast.ringSpeedKnown = true;
+            fast.ringSpeedMps = 1.9f;
+            fast.enableMpc = true;
+            fast.curvature.enabled = fast.curvature.publishElements = true;
+            resetVisionState();
+            (void)img_handle(approach, false, fast);
+            const auto beforeTurn = img_handle(approach, false, fast);
+            const auto turn = img_handle(opening, false, fast);
+            check((turn.wireObservation.validMask & vision_link::DistanceValid) &&
+                  turn.wireObservation.distanceMm == 0 &&
+                  (!(beforeTurn.wireObservation.validMask & vision_link::DistanceValid) ||
+                   beforeTurn.wireObservation.distanceMm > 0),
+                  "Only the measured entry turn arms the F407 response check");
+            check(beforeTurn.ring == bird::RingState::RightBegin &&
+                      beforeTurn.wireObservation.element == vision_link::Element::Ring &&
+                      turn.ring == bird::RingState::RightIn && turn.mpcActive &&
+                      turn.wireObservation.element == vision_link::Element::Ring &&
+                      turn.wireObservation.curvatureMilli < -1200 &&
+                      turn.pursuit.curvature * fast.ringSpeedMps <= fast.mpcConfig.maxYawRateRadS + 0.001f,
+                  "fast approach signals ring speed before turn-in and preserves the measured right bend under MPC");
+            const cv::Mat lost(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+            const auto heldTurn = img_handle(lost, false, fast);
+            check(heldTurn.pursuit.valid && std::abs(heldTurn.pursuit.curvature - turn.pursuit.curvature) < 0.01f,
+                  "entry glare holds the command actually selected after MPC");
+            cv::Mat leftApproach, leftOpening;
+            cv::flip(approach, leftApproach, 1);
+            cv::flip(opening, leftOpening, 1);
+            resetVisionState();
+            (void)img_handle(leftApproach, false, fast);
+            const auto leftBefore = img_handle(leftApproach, false, fast);
+            const auto leftTurn = img_handle(leftOpening, false, fast);
+            check(leftBefore.wireObservation.element == vision_link::Element::Ring &&
+                      leftTurn.ring == bird::RingState::LeftIn && leftTurn.mpcActive &&
+                      leftTurn.wireObservation.curvatureMilli > 1200 &&
+                      std::abs(leftTurn.pursuit.curvature * fast.ringSpeedMps) <= fast.mpcConfig.maxYawRateRadS + 0.001f,
+                  "the mirrored high-speed entry also guides the car inward under MPC");
             // 阶段2强制入环补线验证：进入 RIGHT_IN 后即使外边线开始弯斜/不再长直，也必须保持补线和正曲率。
             const auto forcedIn = buildForcedRingEntryBridge(
                 openingFrame.mask, {}, bird::resamplePoints({{204, 460}, {210, 415}, {225, 370}}, 5.f),
@@ -614,6 +655,151 @@ int main() {
             opt.vehiclePoint = {285.f, 510.f};
             opt.lookaheadPx = 108.f;
 
+            // 固定单帧：当前只有外墙，上一时刻已由入口角点及内岛确认了远口。
+            for (int side : {-1, 1}) {
+                auto mem = opt;
+                mem.singleEdgePreview = true;
+                mem.curvature = {true, true, true};
+                mem.ringSpeedKnown = true;
+                mem.ringSpeedMps = 1.77f;
+                mem.frameDtSec = 1.f / 60.f;
+                mem.imageTimestampUs = 1016667;
+                mem.ringMotion.valid = mem.ringMotion.hasYawDelta = true;
+                mem.ringMotion.source = ring_motion::MotionSource::V5GyroFused;
+                mem.ringMotion.dsM = .0295f;
+                mem.ringMotion.speedMps = mem.ringSpeedMps;
+                const auto wall = renderFromBird([side](float x, float) {
+                    return side * (x - 285.f) > -96.f;
+                });
+                const auto stamp = std::chrono::steady_clock::time_point(std::chrono::seconds(1));
+                const auto prime = [&]() {
+                    resetVisionState();
+                    ringMachine.state = side < 0 ? bird::RingState::LeftBegin : bird::RingState::RightBegin;
+                    hasLastRingMeasured = true;
+                    lastRingMeasuredAt = stamp;
+                    ring_geo::RingIslandInfo island;
+                    island.valid = true;
+                    island.center = {285.f + side * 196.f, 417.f};
+                    island.radius = 100.f;
+                    ring_geo::RingUpperOuterInfo rim;
+                    rim.valid = true;
+                    rim.farCorner = {285.f + side * 80.f, 145.f};
+                    for (int i=0; i<22; ++i)
+                        rim.birdArc.push_back(rim.farCorner + cv::Point2f(side*i*5.f, -i*0.5f));
+                    approachMemory.observe(stamp, mem.vehiclePoint, side, island, rim, true);
+                };
+                prime();
+                const auto out = img_handle(wall, false, mem);
+                check(out.selectedSide == (side < 0 ? "LEFT_RING_ENTRY_MEMORY" : "RIGHT_RING_ENTRY_MEMORY") &&
+                      out.pursuit.valid && side*out.pursuit.curvature > 0.f &&
+                      side*out.wireObservation.curvatureMilli < 0 &&
+                      (out.wireObservation.validMask & vision_link::EstimatedCurvature) &&
+                      !out.routeMeasured, "Remembered opening steers from one outer wall as an estimate");
+                prime();
+                const auto closed = img_handle(renderFromBird([](float x, float) {
+                    return std::abs(x - 285.f) < 96.f;
+                }), false, mem);
+                check(closed.ring != bird::RingState::LeftIn && closed.ring != bird::RingState::RightIn,
+                      "Remembered opening cannot turn through a closed inner wall");
+                resetVisionState();
+            }
+
+            for (int side : {-1, 1}) {
+                const auto tilted = renderFromBird([side](float x, float y) {
+                    return std::abs(x - 285.f - side * (510.f - y) * 0.09f) < 96.f;
+                });
+                auto gapOptions = opt;
+                gapOptions.enableMpc = true;
+                gapOptions.curvature = {true, true, true, true};
+                resetVisionState();
+                const auto aligned = img_handle(tilted, false, gapOptions);
+                check(aligned.mpcActive && (aligned.wireObservation.validMask & vision_link::HeadingValid) &&
+                          !(aligned.wireObservation.validMask & vision_link::LateralValid) &&
+                          aligned.wireObservation.headingMrad * side > 45 &&
+                          aligned.wireObservation.headingMrad * side < 140,
+                      "MPC reports the signed straight direction for gap alignment without enabling lateral control");
+            }
+
+            // 十字前的直角。来路两侧都在，前方封闭，只有一个横向出口。
+            for (int side : {-1, 1}) {
+                auto cornerOptions = opt;
+                cornerOptions.enableMpc = true;
+                cornerOptions.vehiclePoint = {315.f, 510.f};
+                cornerOptions.lookaheadPx = 130.f;
+                cornerOptions.ringLookaheadPx = 95.f;
+                cornerOptions.frameDtSec = 1.f / 30.f;
+                cornerOptions.ringSpeedMps = 1.5f;
+                cornerOptions.ringSpeedKnown = true;
+                cornerOptions.curvature.enabled = true;
+                cornerOptions.curvature.publishSingleEdge = true;
+                cornerOptions.curvature.publishElements = true;
+                const auto bend = renderFromBird([side](float x, float y) {
+                    const float dx = side * (x - 285.f);
+                    return (std::abs(dx) < 96.f && y >= 300.f) ||
+                           (dx >= -96.f && std::abs(y - 300.f) < 96.f);
+                });
+                const auto oneWall = renderFromBird([side](float x, float) {
+                    return side * (x - 285.f) > -96.f;
+                });
+                const auto normal = renderFromBird([](float x, float) { return std::abs(x - 285.f) < 96.f; });
+                resetVisionState();
+                const auto first = img_handle(bend, false, cornerOptions);
+                check(first.selectedSide == "CORNER_BRIDGE" && first.pursuit.valid &&
+                          first.pursuit.curvature * side > 0.2f,
+                      "a measured right-angle mouth starts the turn before the intersection");
+                for (int i = 0; i < 3; ++i) {
+                    const auto coast = img_handle(oneWall, false, cornerOptions);
+                    check(coast.singleEdge && coast.selectedSide == "CORNER_TRACK" &&
+                              coast.pursuit.valid && coast.pursuit.curvature * side > 0.f &&
+                              (coast.wireObservation.validMask & vision_link::EstimatedCurvature),
+                          "single outer wall cannot replace a remembered corner");
+                }
+                for (int i = 0; i < 3; ++i) (void)img_handle(normal, false, cornerOptions);
+                check(img_handle(normal, false, cornerOptions).selectedSide != "CORNER_TRACK",
+                      "a reacquired lane releases the old corner");
+                resetVisionState();
+                (void)img_handle(bend, false, cornerOptions);
+                for (int i = 0; i < 8; ++i) (void)img_handle(oneWall, false, cornerOptions);
+                check(!cornerTrack.active(), "distance limits prevent stale turns during long one-wall runs");
+                resetVisionState();
+                (void)img_handle(bend, false, cornerOptions);
+                const cv::Mat noRoad(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+                const auto blank = img_handle(noRoad, false, cornerOptions);
+                check(!cornerTrack.active() && !blank.pursuit.valid,
+                      "a fully invisible road cannot keep a corner alive");
+                resetVisionState();
+                check(img_handle(oneWall, false, cornerOptions).selectedSide != "CORNER_TRACK",
+                      "one wall alone cannot create corner memory");
+                ringMachine.state = side < 0 ? bird::RingState::RightOut : bird::RingState::LeftOut;
+                ringMachine.accumYawDeg = 305.f;
+                const auto afterRing = img_handle(bend, false, cornerOptions);
+                check(afterRing.selectedSide == "CORNER_BRIDGE" && afterRing.pursuit.curvature * side > 0.f,
+                      "a verified corner after ring exit takes over without circling back");
+                const auto exitBend = renderFromBird([side](float x, float y) {
+                    const float dx = side * (x - 285.f);
+                    const float dy = 510.f - y;
+                    return std::abs(std::hypot(265.f - dx, dy) - 265.f) < 96.f && dx < 265.f;
+                });
+                resetVisionState();
+                ringMachine.state = side < 0 ? bird::RingState::RightOut : bird::RingState::LeftOut;
+                ringMachine.accumYawDeg = 305.f;
+                auto reverseBend = img_handle(exitBend, false, cornerOptions);
+                if (reverseBend.singleEdge) {
+                    check(reverseBend.selectedSide != "RING_EXIT_BEND" &&
+                              (!reverseBend.pursuit.valid || reverseBend.pursuit.curvature * side >= 0.f),
+                          "one clipped exit frame cannot force a turn back into the old ring");
+                    reverseBend = img_handle(exitBend, false, cornerOptions);
+                }
+                check(reverseBend.selectedSide == "RING_EXIT_BEND" && reverseBend.pursuit.valid &&
+                          reverseBend.pursuit.curvature * side > 0.f,
+                      "paired reverse bend after the exit takes priority over old ring curvature");
+                resetVisionState();
+                ringMachine.state = side < 0 ? bird::RingState::RightOut : bird::RingState::LeftOut;
+                ringMachine.accumYawDeg = 210.f;
+                check(img_handle(exitBend, false, cornerOptions).selectedSide != "RING_EXIT_BEND",
+                      "an early opening cannot hand off to a reverse bend before the exit");
+            }
+
             // 构造图B几何：左直墙 bx=190，右侧圆岛 (480, 415, rIn=115, rOut=307)，
             // centerR 在 lookahead=108 处向左侧鼓出（C形下腹），同时顶部外环弧清晰可见。
             const cv::Mat photoBCam = renderFromBird([](float bx, float by) {
@@ -638,6 +824,52 @@ int main() {
                   "Photo B scenario in RIGHT_IN steers firmly RIGHT with sufficient curvature (>1.2 1/m)");
 
             // 新回归 2b：Stage 3 出环弧真实 Pure Pursuit 曲率精度核验：
+            for (int dir : {-1, 1}) {
+                auto high = opt;
+                high.frameDtSec = 1.f / 30.f;
+                high.ringSpeedKnown = true;
+                high.ringSpeedMps = 1.9f;
+                high.curvature = {true, true, true};
+                high.enableMpc = true;
+                const auto ringCam = renderFromBird([dir](float x, float y) {
+                    return std::abs(std::hypot(x - (285.f + dir * 210.f), 510.f - y) - 210.f) < 96.f &&
+                           dir * (x - 285.f) < 210.f;
+                });
+                const auto oneSide = renderFromBird([dir](float x, float) {
+                    return dir * (x - 285.f) > -96.f;
+                });
+                const cv::Mat blind(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+                const auto running = dir < 0 ? bird::RingState::LeftRunning : bird::RingState::RightRunning;
+                resetVisionState();
+                ringMachine.state = running;
+                const auto live = img_handle(ringCam, false, high);
+                check(live.pursuit.valid && dir * live.pursuit.curvature > 0.3f,
+                      "high speed ring fixture measures a turn");
+                for (int i = 0; i < 3; ++i) {
+                    const auto tracked = img_handle(oneSide, false, high);
+                    check(tracked.ring == running && tracked.previewFound &&
+                              tracked.selectedSide == (dir < 0 ? "LEFT_RING_TRACK" : "RIGHT_RING_TRACK") &&
+                              tracked.pursuit.curvature * dir > 0.f &&
+                              (tracked.wireObservation.validMask & vision_link::EstimatedCurvature),
+                          "running advances the measured arc during single-wall loss");
+                }
+                const auto liveAgain = img_handle(ringCam, false, high);
+                check(liveAgain.pursuit.valid && !liveAgain.virtualEdge.active(),
+                      "live inner edge immediately replaces ring memory");
+                const auto noEdges = img_handle(blind, false, high);
+                check(noEdges.ring == running && noEdges.pursuit.valid &&
+                          noEdges.pursuit.curvature * dir > 0.f &&
+                          (noEdges.wireObservation.validMask & vision_link::EstimatedCurvature),
+                      "brief complete loss stays estimated and keeps the correct turn");
+                const auto partial = img_handle(oneSide, false, high);
+                check(partial.previewFound && partial.selectedSide == (dir < 0 ? "LEFT_RING_TRACK" : "RIGHT_RING_TRACK") &&
+                          partial.virtualEdge.traveledM > 0.12f,
+                      "one returning wall validates the path advanced during total loss");
+                FrameResult stale;
+                for (int i = 0; i < 6; ++i) stale = img_handle(blind, false, high);
+                check(!stale.pursuit.valid && !(stale.wireObservation.validMask & vision_link::CurvatureValid),
+                      "long blind travel cannot recycle a remembered turn");
+            }
             // 1) 轻微内偏姿态（解析真值 @ Ld=163px 为 1.031 1/m）输出应落在 [0.85, 1.35] 1/m，
             //    既不退化为 0.028，也不被三点圆噪点虚高成 2.0+；
             // 2) 严格满足 Pure Pursuit 几何恒等式 k === 2 * lateralError / targetDistance^2。
@@ -678,6 +910,17 @@ int main() {
             }
 
             // 新回归 3：借鉴 icar-pd 斜入十字（约 15° 偏角）与路口内部 CROSS_IN（下拐点出画）全阶段远端桥接。
+            {
+                const auto incoming = bird::resamplePoints({{173, 465}, {198, 365}}, 5.f);
+                const auto outgoing = bird::resamplePoints({{196, 215}, {151, 115}}, 5.f);
+                const auto joined = ring_geo::connectCrossEdge(incoming, incoming.back(), outgoing, -0.25f);
+                float peakTurn = 0.f;
+                for (std::size_t i = 2; i + 2 < joined.size(); ++i) {
+                    peakTurn = std::max(peakTurn, bird::turnAngleDegrees(joined, i, 2));
+                }
+                check(joined.size() > 55 && peakTurn < 8.f,
+                      "cross bridge matches both tangents without an abrupt heading change");
+            }
             const cv::Mat obliqueCrossCam = renderFromBird([](float bx, float by) {
                 const float ang = 0.24f; // ~14 deg 斜入
                 const float dx = bx - 285.f, dy = by - 360.f;
@@ -712,6 +955,18 @@ int main() {
                   glareCrossRes.previewFound && glareCrossRes.pursuit.valid &&
                   std::abs(glareCrossRes.pursuit.curvature - inCrossRes.pursuit.curvature) < 0.15f,
                   "CROSS_IN single-frame top glare holds crossroad bridge with zero blink (<0.15 1/m jitter)");
+            const auto exitRoad = renderFromBird([](float bx, float) {
+                return bx >= 204.f && bx <= 396.f;
+            });
+            const auto transition = img_handle(exitRoad, false, opt);
+            check(transition.pursuit.valid && transition.selectedSide == "CROSS_HANDOFF",
+                  "a measured lane takes over the cross bridge with a short handoff");
+            FrameResult released;
+            for (int i = 0; i < 7; ++i) released = img_handle(exitRoad, false, opt);
+            check(released.pursuit.valid && released.selectedSide != "CROSS_HANDOFF" &&
+                      std::abs(transition.pursuit.curvature - inCrossRes.pursuit.curvature) <
+                      std::abs(released.pursuit.curvature - inCrossRes.pursuit.curvature),
+                  "the first recovery step is smaller than switching to the new lane in one frame");
 
             // 稳定性压测 2（环岛入环单帧顶部角点丢检滑行 + 连续前移帧间平滑度）：
             resetVisionState();

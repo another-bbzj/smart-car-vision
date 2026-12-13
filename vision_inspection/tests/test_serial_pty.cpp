@@ -149,6 +149,90 @@ int main() {
         check(!link.canTrack(), "RUN status with no binding suspends TYPE=1");
         check(!link.helloDue(300), "RUN never triggers HELLO even after a garbage prefix");
 
+        // 7) STATUS v2/v3/v4/v5 分帧、粘包、分片及逐帧回调（每次 readStatus 回调记录每条样本）。
+        auto makeStatusVersion = [](std::uint8_t ver, std::uint16_t seq, std::uint32_t uptime,
+                                    std::int32_t yawMrad, std::int16_t gyroMradS,
+                                    std::uint8_t mflags, std::uint8_t epoch) {
+            std::size_t plen = vision_link::kStatusPayloadSize;
+            if (ver == 2) plen = vision_link::kStatusV2PayloadSize;
+            else if (ver == 3) plen = vision_link::kStatusV3PayloadSize;
+            else if (ver == 4) plen = vision_link::kStatusV4PayloadSize;
+            else if (ver == 5) plen = vision_link::kStatusV5PayloadSize;
+            std::vector<std::uint8_t> f{vision_link::kStatusSync0, vision_link::kStatusSync1,
+                                        ver, vision_link::kTypeStatus};
+            vision_link::appendU16(f, static_cast<std::uint16_t>(plen));
+            vision_link::appendU16(f, seq);
+            f.push_back(static_cast<std::uint8_t>(vision_link::F407State::Run));
+            f.push_back(0);
+            f.push_back(static_cast<std::uint8_t>(vision_link::SessionValid | vision_link::Autonomous));
+            f.push_back(0);
+            vision_link::appendU32(f, 0x33334444u);
+            vision_link::appendU32(f, 10);
+            vision_link::appendU32(f, 0);
+            vision_link::appendU32(f, 0);
+            vision_link::appendU16(f, 20);
+            vision_link::appendU32(f, uptime);
+            if (ver >= 2) vision_link::appendI16(f, 1100);
+            if (ver >= 3) {
+                f.push_back(1);
+                f.push_back(0);
+                vision_link::appendU32(f, static_cast<std::uint32_t>(1000 + static_cast<std::int32_t>(uptime)));
+            }
+            if (ver >= 4) {
+                f.push_back(130); f.push_back(95); f.push_back(120); f.push_back(90); f.push_back(100); f.push_back(2);
+            }
+            if (ver >= 5) {
+                vision_link::appendU32(f, static_cast<std::uint32_t>(yawMrad));
+                vision_link::appendI16(f, gyroMradS);
+                f.push_back(mflags);
+                f.push_back(epoch);
+                vision_link::appendI16(f, 950);
+                vision_link::appendI16(f, 1150);
+            }
+            vision_link::appendU16(f, vision_link::crc16(f.data() + 2, f.size() - 2));
+            return f;
+        };
+
+        // 7a) 连续粘包发送 v1/v2/v3/v4/v5 五帧，验证一次读循环按序触发 5 次回调。
+        std::vector<std::uint8_t> coalesced;
+        for (std::uint8_t ver = 1; ver <= 5; ++ver) {
+            auto fr = makeStatusVersion(ver, static_cast<std::uint16_t>(10 + ver), 400u + ver * 20u,
+                                        -1200 * ver, static_cast<std::int16_t>(300 * ver),
+                                        static_cast<std::uint8_t>(MotionYawValid | MotionGyroFresh | MotionOdomValid), 2);
+            coalesced.insert(coalesced.end(), fr.begin(), fr.end());
+        }
+        writeFromF407(master, coalesced);
+        std::vector<F407Status> batch;
+        for (int i = 0; i < 400 && batch.size() < 5; ++i) {
+            sender.readStatus([&](const F407Status& st) { batch.push_back(st); });
+            if (batch.size() < 5) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        check(batch.size() == 5 && !batch[0].hasSpeed && batch[1].hasSpeed && !batch[1].hasV3 &&
+              batch[2].hasV3 && !batch[2].hasV4 && batch[3].hasV4 && !batch[3].hasV5 &&
+              batch[4].hasV5 && batch[4].yawMrad == -6000 && batch[4].gyroMradS == 1500 && batch[4].motionEpoch == 2,
+              "coalesced v1..v5 STATUS frames each trigger callback in exact order");
+
+        // 7b) 分片写入一帧 62 B STATUS v5（含 seq 回绕 0xFFFF -> 0），验证残帧重组无丢包。
+        const auto frag1 = makeStatusVersion(5, 0xFFFF, 600, -3210, 450,
+                                             static_cast<std::uint8_t>(MotionYawValid | MotionOdomValid), 2);
+        const auto frag2 = makeStatusVersion(5, 0x0000, 620, -3350, 460,
+                                             static_cast<std::uint8_t>(MotionYawValid | MotionGyroFresh | MotionOdomValid), 3);
+        writeFromF407(master, {frag1.begin(), frag1.begin() + 17});
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        sender.readStatus([&](const F407Status& st) { batch.push_back(st); });
+        check(batch.size() == 5, "partial v5 fragment does not fire callback prematurely");
+        writeFromF407(master, {frag1.begin() + 17, frag1.begin() + 45});
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        writeFromF407(master, {frag1.begin() + 45, frag1.end()});
+        writeFromF407(master, frag2);
+        for (int i = 0; i < 400 && batch.size() < 7; ++i) {
+            sender.readStatus([&](const F407Status& st) { batch.push_back(st); });
+            if (batch.size() < 7) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        check(batch.size() == 7 && batch[5].seq == 0xFFFF && batch[5].yawMrad == -3210 &&
+              batch[6].seq == 0 && batch[6].yawMrad == -3350 && batch[6].motionEpoch == 3,
+              "fragmented v5 frame and seq 0xFFFF->0 wrap reassemble cleanly");
+
         ::close(master);
         std::cout << "All pseudo-terminal serial tests passed. Real F407 and wiring remain untested.\n";
         return 0;

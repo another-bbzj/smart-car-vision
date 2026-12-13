@@ -171,6 +171,37 @@ int main() {
             check(!h.online(2000), "legacy mode never pretends the STATUS link is alive");
         }
 
+        // 场景 10：重复包、轻微乱序旧包与 seq/uptime32 回绕验证。
+        {
+            Handshake h(kFresh);
+            h.observe(makeStatus(1, F407State::Stop, allowStop, Reject::None, 0, kNoObservation, 100), 100, nextSession);
+            const auto bound = h.session();
+            h.observe(makeStatus(0xFFFE, F407State::Run, static_cast<std::uint8_t>(SessionValid | Autonomous),
+                                 Reject::None, bound, 20, 1000), 200, nextSession);
+            check(h.canTrack(), "bound in RUN before seq wrap");
+            // 重复完全相同的包：不刷新，也不触发重绑
+            h.observe(makeStatus(0xFFFE, F407State::Run, static_cast<std::uint8_t>(SessionValid | Autonomous),
+                                 Reject::None, bound, 20, 1000), 220, nextSession);
+            check(h.canTrack() && h.session() == bound, "duplicate STATUS does not break binding");
+            // 轻微乱序旧包（uptime 回退 20 ms，seq 更旧）：忽略而非误判设备复位
+            h.observe(makeStatus(0xFFFD, F407State::Run, static_cast<std::uint8_t>(SessionValid | Autonomous),
+                                 Reject::None, bound, 20, 980), 230, nextSession);
+            check(h.canTrack() && h.session() == bound && h.status()->uptimeMs == 1000,
+                  "minor out-of-order STATUS ignored without false reboot");
+            // seq 正常 0xFFFF -> 0x0000 回绕
+            h.observe(makeStatus(0xFFFF, F407State::Run, static_cast<std::uint8_t>(SessionValid | Autonomous),
+                                 Reject::None, bound, 20, 1020), 240, nextSession);
+            h.observe(makeStatus(0x0000, F407State::Run, static_cast<std::uint8_t>(SessionValid | Autonomous),
+                                 Reject::None, bound, 20, 1040), 260, nextSession);
+            check(h.canTrack() && h.status()->seq == 0, "seq 0xFFFF->0 wrap maintains binding");
+            // 32 位 uptime 自然回绕（0xFFFFFFF0 -> 0x00000010）：不得误判为复位
+            h.observe(makeStatus(1, F407State::Run, static_cast<std::uint8_t>(SessionValid | Autonomous),
+                                 Reject::None, bound, 20, 0xFFFFFFF0u), 300, nextSession);
+            h.observe(makeStatus(2, F407State::Run, static_cast<std::uint8_t>(SessionValid | Autonomous),
+                                 Reject::None, bound, 20, 0x00000010u), 320, nextSession);
+            check(h.canTrack() && h.session() == bound, "32-bit uptime wrap is not mistaken for reboot");
+        }
+
         std::cout << "All handshake tests passed. Real F407 timing and wiring remain untested.\n";
         return 0;
     } catch (const std::exception& e) {
