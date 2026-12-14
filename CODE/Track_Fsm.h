@@ -257,7 +257,7 @@
  * ------------------------------------------------------------------------- */
 #define TRACK_CURVE_SLOW_START_INV_M 2.2f    /* |κ| 超过该值进入急弯自动降速，1/m */
 #define TRACK_CURVE_SLOW_GAIN        0.45f   /* 急弯降速斜率：v = v_cruise / (1 + gain*(|κ|-start)) */
-#define TRACK_CURVE_MIN_SPEED_MPS    1.70f   /* 急弯最低线速度：500 rpm≈1.70 m/s（实车要求） */
+#define TRACK_CORNER_MIN_OUTER_RPM    500U   /* 弯道外轮最低轮速，rpm（实车要求） */
 #define TRACK_CURVE_OMEGA_KEEP_RATIO 0.0f    /* 0=按实际降速后线速度算角速度，不放大等效曲率防内切 */
 
 /* ---------------------------------------------------------------------------
@@ -357,7 +357,7 @@
  *   - 弯中/出弯加速限制为 1.0 m/s²（|k|>0.30 时），防止出弯速度过冲/摆尾；
  *   - 与 curve_min_v（500 rpm）一起构成 500–650 rpm 的弯道工作区。 */
 #ifndef TRACK_CORNER_MAX_SPEED_MPS
-#define TRACK_CORNER_MAX_SPEED_MPS     2.21f  /* 650 rpm */
+#define TRACK_CORNER_MAX_OUTER_RPM     650U   /* 弯道外轮最高轮速，rpm */
 #endif
 #ifndef TRACK_CORNER_MAX_INV_M
 #define TRACK_CORNER_MAX_INV_M         0.35f
@@ -376,7 +376,7 @@
 #define TRACK_HAIRPIN_INV_M            4.00f
 #endif
 #ifndef TRACK_HAIRPIN_MIN_SPEED_MPS
-#define TRACK_HAIRPIN_MIN_SPEED_MPS    0.55f
+#define TRACK_HAIRPIN_MIN_OUTER_RPM    160U
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -424,8 +424,8 @@ typedef struct {
     uint16_t ay_max_x100;         /* 轮胎最大向心加速度 ay_max ×100 (50..600 -> 0.50..6.00) */
     uint16_t decel_x100;          /* 入弯减速度上限 ×100 (50..1000 -> 0.50..10.00) */
     uint16_t accel_x100;          /* 出弯加速度上限 ×100 (50..1000 -> 0.50..10.00) */
-    uint16_t curve_min_v_x100;    /* 急弯保底最低线速度 ×100 (20..170 -> 0.20..1.70 m/s，500 rpm≈1.70) */
-    uint16_t curve_max_v_x100;    /* 弯道最高线速度 ×100 (20..300 -> 0.20..3.00 m/s，650 rpm≈2.21) */
+    uint16_t curve_min_outer_rpm;    /* 弯道外轮最低轮速，rpm (100..800，默认 500) */
+    uint16_t curve_max_outer_rpm;    /* 弯道外轮最高轮速，rpm (100..900，默认 650) */
     uint8_t  pure_stanley_enable; /* 1=纯斯坦利模式(屏蔽曲率接收,仅用横偏+航向角) */
     uint8_t  reserved[3];         /* 4 字节对齐保留，固定为 0，便于 memcmp 严格比对 */
 } TrackNavParams;
@@ -675,8 +675,8 @@ static inline void Track_NavDefaults(TrackNavParams *p)
     p->accel_x100 = (uint16_t)(TRACK_ACCEL_UP_MPS2 * 100.0f + 0.5f);
     p->curve_slow_enable = 1U;
     p->err_slow_pct = 100U;
-    p->curve_min_v_x100 = (uint16_t)(TRACK_CURVE_MIN_SPEED_MPS * 100.0f + 0.5f);
-    p->curve_max_v_x100 = (uint16_t)(TRACK_CORNER_MAX_SPEED_MPS * 100.0f + 0.5f);
+    p->curve_min_outer_rpm = TRACK_CORNER_MIN_OUTER_RPM;
+    p->curve_max_outer_rpm = TRACK_CORNER_MAX_OUTER_RPM;
     p->pure_stanley_enable = (uint8_t)(TRACK_PURE_STANLEY_ENABLE ? 1U : 0U);
     p->reserved[0] = 0U;
     p->reserved[1] = 0U;

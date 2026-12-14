@@ -561,24 +561,24 @@ int main(void)
     assert(menu.nav.err_slow_pct == 30U);
     press(&menu,&car,KEY_BACK,START_READY);
 
-    /* 弯道最高速: 默认 221 (2.21 m/s = 650 rpm) -> DOWN 一次 211 (2.11 m/s)。 */
+    /* 弯道最高轮速: 默认 650 rpm -> DOWN 一次 640 rpm。 */
     press(&menu,&car,KEY_UP,START_READY);
     assert(menu.item[MENU_NAV] == NAV_ITEM_MAX_V);
     press(&menu,&car,KEY_OK,START_READY);
-    assert(menu.candidate == 221U);
+    assert(menu.candidate == 650U);
     press(&menu,&car,KEY_DOWN,START_READY);
     press(&menu,&car,KEY_OK,START_READY);
-    assert(menu.nav.curve_max_v_x100 == 211U);
+    assert(menu.nav.curve_max_outer_rpm == 640U);
     press(&menu,&car,KEY_BACK,START_READY);
 
-    /* 弯道最低速: 默认 170 (1.70 m/s = 500 rpm) -> DOWN 一次 160 (1.60 m/s)。 */
+    /* 弯道最低轮速: 默认 500 rpm -> DOWN 一次 450 rpm。 */
     press(&menu,&car,KEY_UP,START_READY);
     assert(menu.item[MENU_NAV] == NAV_ITEM_MIN_V);
     press(&menu,&car,KEY_OK,START_READY);
-    assert(menu.candidate == 170U);
+    assert(menu.candidate == 500U);
     press(&menu,&car,KEY_DOWN,START_READY);
     press(&menu,&car,KEY_OK,START_READY);
-    assert(menu.nav.curve_min_v_x100 == 160U);
+    assert(menu.nav.curve_min_outer_rpm == 450U);
     press(&menu,&car,KEY_BACK,START_READY);
 
     /* 急弯降速开关: 默认 1 -> 切到 0 (恒速过弯)。 */

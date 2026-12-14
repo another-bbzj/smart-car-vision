@@ -12,7 +12,7 @@ static void set_floor_low(TrackState *r)
 {
     TrackNavParams n;
     Track_NavDefaults(&n);
-    n.curve_min_v_x100 = 20U;
+    n.curve_min_outer_rpm = 100U;
     Track_SetNavParams(r, &n);
 }
 
@@ -913,7 +913,7 @@ static void runtime_nav_params_override(void)
     /* 1. 菜单 Kd 运行时生效：陀螺台阶瞬态时 Kd=50 比 Kd=0 对 turn_pwm 有明显负阻尼抑制。 */
     Track_Start(&r);
     Track_NavDefaults(&np);
-    np.curve_min_v_x100 = 20U;
+    np.curve_min_outer_rpm = 100U;
     np.gyro_kd_x100 = 0U;
     Track_SetNavParams(&r, &np);
     (void)Track_BenchStep(&r, 0.5f, 0.0f, 0.0f, 1, 0.005f);
@@ -945,7 +945,7 @@ static void runtime_nav_params_override(void)
     /* 2. 关闭复合导航 + 清零回退航向锁 Kp -> 纯前馈 ω_ref = v·κ，方便独立标定角速度内环。 */
     Track_StartWithRpm(&r, 300.0f);
     Track_NavDefaults(&np);
-    np.curve_min_v_x100 = 20U;
+    np.curve_min_outer_rpm = 100U;
     np.stanley_enable = 0U;
     np.heading_kp_x100 = 0U;
     Track_SetNavParams(&r, &np);
@@ -965,7 +965,7 @@ static void runtime_nav_params_override(void)
     /* 3. 在线调低 ay_max_x100 时，弯道规划速度随之降低。 */
     Track_StartWithRpm(&r, 400.0f);
     Track_NavDefaults(&np);
-    np.curve_min_v_x100 = 20U;
+    np.curve_min_outer_rpm = 100U;
     np.ay_max_x100 = 100U; /* 1.00 m/s^2, sqrt(1.0/4.0) = 0.50 m/s */
     Track_SetNavParams(&r, &np);
     o.curvature_inv_m = 4.0f;
@@ -981,8 +981,8 @@ static void runtime_nav_params_override(void)
         Track_StartWithRpm(&r, 800.0f);
         Track_NavDefaults(&np);
         np.ay_max_x100 = 500U;
-        np.curve_min_v_x100 = 170U;
-        np.curve_max_v_x100 = 221U;
+        np.curve_min_outer_rpm = 500U;
+        np.curve_max_outer_rpm = 650U;
         Track_SetNavParams(&r, &np);
         o.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
                        VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID;
@@ -992,13 +992,13 @@ static void runtime_nav_params_override(void)
         o.heading_rad = 0.0f;
         ++o.sequence;
         (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 0);
-        assert(r.speed_cmd <= 2.22f && r.speed_cmd >= 2.20f);
+        assert(r.speed_cmd <= 2.16f && r.speed_cmd >= 2.14f);
         Track_StartWithRpm(&r, 800.0f);
-        np.curve_max_v_x100 = 250U;
+        np.curve_max_outer_rpm = 750U;
         Track_SetNavParams(&r, &np);
         ++o.sequence;
         (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 0);
-        assert(r.speed_cmd <= 2.51f && r.speed_cmd >= 2.49f);
+        assert(r.speed_cmd <= 2.49f && r.speed_cmd >= 2.47f);
     }
 
     /* 4. 急弯降速开关=0 时，单环(stanley=0, yaw=0)过 k=10/m U形急弯严格保持 300 rpm 恒速，绝不掉速卡死。 */
@@ -1006,7 +1006,7 @@ static void runtime_nav_params_override(void)
         TrackDrive cmd;
         Track_StartWithRpm(&r, 300.0f);
         Track_NavDefaults(&np);
-    np.curve_min_v_x100 = 20U;
+    np.curve_min_outer_rpm = 100U;
         np.stanley_enable = 0U;
         np.curve_slow_enable = 0U;
         Track_SetNavParams(&r, &np);
@@ -1020,21 +1020,27 @@ static void runtime_nav_params_override(void)
         assert(fabsf(cmd.target_rpm - 300.0f) < 1.0f);
     }
 
-    /* 5. 开启急弯降速但把 curve_min_v_x100 调到 45 (0.45 m/s) 时，k=12/m 急弯不再跌破 0.45 m/s。 */
-    Track_StartWithRpm(&r, 300.0f);
+    /* 5. 弯道最低轮速按外轮限制：k=2.5、外轮 500 rpm 时平均目标≈1.40 m/s。 */
+    Track_StartWithRpm(&r, 800.0f);
     Track_NavDefaults(&np);
-    np.curve_min_v_x100 = 20U;
-    np.stanley_enable = 0U;
+    np.ay_max_x100 = 250U;
     np.curve_slow_enable = 1U;
-    np.curve_min_v_x100 = 45U;
+    np.curve_min_outer_rpm = 500U;
+    np.curve_max_outer_rpm = 650U;
     Track_SetNavParams(&r, &np);
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
+                   VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID;
+    o.curvature_inv_m = 2.5f;
+    o.track_curvature_inv_m = 2.5f;
+    o.lateral_m = 0.0f;
+    o.heading_rad = 0.0f;
     o.sequence = 5U;
     for (unsigned step_i = 0; step_i < 80U; ++step_i)
     {
         ++o.sequence;
         (void)Track_Step(&r, &o, 0.003f, 0.003f, 0.005f, 0.0f, 1, 0, step_i * 5U);
     }
-    assert(r.speed_cmd >= 0.445f && r.speed_cmd <= 0.46f);
+    assert(r.speed_cmd >= 1.39f && r.speed_cmd <= 1.41f);
 }
 
 static void hairpin_transition_no_counter_steer(void)
@@ -2340,7 +2346,7 @@ int main(void)
         TrackNavParams np;
         Track_NavDefaults(&np);
         np.ay_max_x100 = 100U;     /* 1.00 m/s²，保证低于 150 rpm 基速 */
-        np.curve_min_v_x100 = 20U;
+        np.curve_min_outer_rpm = 100U;
         Track_SetNavParams(&r, &np);
     }
     o.curvature_inv_m = -12.0f; ++o.sequence;

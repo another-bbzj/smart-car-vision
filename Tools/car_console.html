@@ -420,10 +420,10 @@ const PARAM_GROUPS = [
     { idx: 40, name: 'decel', min: 50, max: 1000, step: 1, unit: '×0.01', scale: 100 },
     { idx: 41, name: 'accel', min: 50, max: 1000, step: 1, unit: '×0.01', scale: 100 },
     { idx: 42, name: '弯道减速启用', min: 0, max: 1, step: 1, unit: '', scale: 1 },
-    { idx: 43, name: '弯道最小速度', min: 20, max: 170, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 43, name: '弯道最低轮速(外轮)', min: 100, max: 800, step: 50, unit: 'rpm', scale: 1 },
     { idx: 44, name: '误差减速', min: 0, max: 100, step: 30, unit: '%', scale: 1, options: [0, 30, 60, 100] },
     { idx: 45, name: '纯 Stanley', min: 0, max: 1, step: 1, unit: '', scale: 1 },
-    { idx: 82, name: '弯道最高速度', min: 20, max: 275, step: 1, unit: '×0.01', scale: 100 }
+    { idx: 82, name: '弯道最高轮速(外轮)', min: 100, max: 900, step: 10, unit: 'rpm', scale: 1 }
   ]},
   { name: '导航（二圈）', params: [
     { idx: 46, name: 'Stanley 启用', min: 0, max: 1, step: 1, unit: '', scale: 1 },
@@ -438,10 +438,10 @@ const PARAM_GROUPS = [
     { idx: 55, name: 'decel', min: 50, max: 1000, step: 1, unit: '×0.01', scale: 100 },
     { idx: 56, name: 'accel', min: 50, max: 1000, step: 1, unit: '×0.01', scale: 100 },
     { idx: 57, name: '弯道减速启用', min: 0, max: 1, step: 1, unit: '', scale: 1 },
-    { idx: 58, name: '弯道最小速度', min: 20, max: 170, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 58, name: '弯道最低轮速(外轮)', min: 100, max: 800, step: 50, unit: 'rpm', scale: 1 },
     { idx: 59, name: '误差减速', min: 0, max: 100, step: 30, unit: '%', scale: 1, options: [0, 30, 60, 100] },
     { idx: 60, name: '纯 Stanley', min: 0, max: 1, step: 1, unit: '', scale: 1 },
-    { idx: 83, name: '弯道最高速度', min: 20, max: 275, step: 1, unit: '×0.01', scale: 100 }
+    { idx: 83, name: '弯道最高轮速(外轮)', min: 100, max: 900, step: 10, unit: 'rpm', scale: 1 }
   ]},
   { name: '转向限幅（四槽）', params: [
     { idx: 61, name: '槽0 曲率限幅', min: 1000, max: 25000, step: 100, unit: '×0.001/m', scale: 1 },

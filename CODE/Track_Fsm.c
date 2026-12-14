@@ -280,8 +280,12 @@ static void copy_nav_clamped(TrackNavParams *dst, const TrackNavParams *p)
     else if (p->err_slow_pct <= 45U) dst->err_slow_pct = 30U;
     else if (p->err_slow_pct <= 80U) dst->err_slow_pct = 60U;
     else dst->err_slow_pct = 100U;
-    dst->curve_min_v_x100  = clamp_u16(p->curve_min_v_x100 ? p->curve_min_v_x100 : 20U, 20U, 170U);
-    dst->curve_max_v_x100  = clamp_u16(p->curve_max_v_x100 ? p->curve_max_v_x100 : (uint16_t)(TRACK_CORNER_MAX_SPEED_MPS * 100.0f + 0.5f), 20U, 300U);
+    dst->curve_min_outer_rpm  = clamp_u16(p->curve_min_outer_rpm ? p->curve_min_outer_rpm : TRACK_CORNER_MIN_OUTER_RPM, 100U, 800U);
+    dst->curve_max_outer_rpm  = clamp_u16(p->curve_max_outer_rpm ? p->curve_max_outer_rpm : TRACK_CORNER_MAX_OUTER_RPM, 100U, 900U);
+    if (dst->curve_min_outer_rpm > dst->curve_max_outer_rpm)
+    {
+        dst->curve_max_outer_rpm = dst->curve_min_outer_rpm;
+    }
     dst->pure_stanley_enable = p->pure_stanley_enable ? 1U : 0U;
     dst->reserved[0] = 0U;
     dst->reserved[1] = 0U;
@@ -667,6 +671,59 @@ static float accel_limit_by_grip(const TrackState *r, float k_lat, float accel_u
     (void)k_lat;
     return accel_up;
 #endif
+}
+
+/*
+ * 函数名称：corner_outer_window
+ * 函数功能：按“外轮轮速”限制弯道速度窗口。
+ * 参数说明：r        —— 巡线状态（读取差速外轮系数）；
+ *           np       —— 当前圈导航参数（外轮最低/最高 rpm）；
+ *           k_corner —— 当前弯道曲率，1/m；
+ *           base_v   —— 当前巡航基速，m/s；
+ *           v_des    —— 规划平均速度，m/s。
+ * 返回参数：限制后的平均速度，m/s。
+ * 备注信息：外轮速度 = v * (1 + 0.5·轮距·|κ|·k_out)；
+ *           最低速不会把平均速度抬到基速以上；|κ|>4 时最低外轮轮速降到
+ *           160 rpm（发卡弯例外），否则 500 rpm 在 R≈0.08 m 处物理上不可能。
+ */
+static float corner_outer_window(const TrackState *r, const TrackNavParams *np,
+                                 float k_corner, float base_v, float v_des)
+{
+    float diff_out = 1.0f;
+    float ratio, v_outer, min_rpm, max_rpm;
+
+    if (!(r->profile.diff_out_pct == 0U && r->profile.diff_in_pct == 0U))
+    {
+        diff_out = (float)r->profile.diff_out_pct * 0.01f;
+    }
+    ratio = 1.0f + 0.5f * TRACK_WIDTH_M * fabsf(k_corner) * diff_out;
+    if (ratio < 1.0f) ratio = 1.0f;
+
+    if (k_corner <= 0.3f)
+    {
+        return v_des;
+    }
+
+    min_rpm = (float)np->curve_min_outer_rpm;
+    max_rpm = (float)np->curve_max_outer_rpm;
+    if (k_corner > TRACK_HAIRPIN_INV_M && min_rpm > (float)TRACK_HAIRPIN_MIN_OUTER_RPM)
+    {
+        min_rpm = (float)TRACK_HAIRPIN_MIN_OUTER_RPM;
+    }
+
+    v_outer = v_des * ratio;
+    {
+        float base_outer = base_v * ratio;
+        float min_mps = TRACK_RPM_TO_MPS(min_rpm);
+        if (min_mps > base_outer) min_mps = base_outer;
+        if (v_outer < min_mps) v_outer = min_mps;
+    }
+    if (k_corner > TRACK_CORNER_MAX_INV_M)
+    {
+        float max_mps = TRACK_RPM_TO_MPS(max_rpm);
+        if (v_outer > max_mps) v_outer = max_mps;
+    }
+    return v_outer / ratio;
 }
 
 TrackDrive Track_BenchStep(TrackState *r, float v, float curvature,
@@ -2005,8 +2062,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
          */
         const TrackNavParams *np = active_nav_params(r);
         const TrackRingParams *rp = active_ring_params(r);
-        float min_v_cfg = (float)np->curve_min_v_x100 * 0.01f;
-        float min_v = fminf(speed, min_v_cfg);
+        float min_v = fminf(speed, TRACK_RPM_TO_MPS((float)np->curve_min_outer_rpm));
         float v_des = speed;
         float accel_up = (float)np->accel_x100 * 0.01f;
         float decel_down = (float)np->decel_x100 * 0.01f;
@@ -2116,13 +2172,8 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         {
             k_plan = fabsf(r->curve_far);
         }
-        float min_v_cfg = (float)np->curve_min_v_x100 * 0.01f;
-        float min_v = fminf(speed, min_v_cfg);
         float v_des = speed;
         float ay_max = (float)np->ay_max_x100 * 0.01f;
-        float v_max_cfg = (float)np->curve_max_v_x100 * 0.01f;
-        float min_v_use = (k_plan > TRACK_HAIRPIN_INV_M)
-                        ? fminf(min_v, TRACK_HAIRPIN_MIN_SPEED_MPS) : min_v;
         float accel_up = (float)np->accel_x100 * 0.01f;
         float decel_down = (float)np->decel_x100 * 0.01f;
         float err_scale = (float)np->err_slow_pct * 0.01f;
@@ -2167,15 +2218,8 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                 if (v_err < v_des) v_des = v_err;
             }
         }
-        /* 弯道窗口：最高 650 rpm（2.21 m/s），最低 curve_min_v（500 rpm）。 */
-        if (k_plan > TRACK_CORNER_MAX_INV_M && v_max_cfg > 0.0f && v_des > v_max_cfg)
-        {
-            v_des = v_max_cfg;
-        }
-        if (k_plan > 0.3f && v_des < min_v_use)
-        {
-            v_des = min_v_use;
-        }
+        /* 弯道窗口按外轮轮速限制（最低 500 / 最高 650 rpm）。 */
+        v_des = corner_outer_window(r, np, k_plan, speed, v_des);
 
         if (!r->speed_ramp_init)
         {
@@ -2225,14 +2269,9 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         float k_slow = (r->far_curve_valid && fabsf(r->curve_far) > abs_k)
                      ? fabsf(r->curve_far) : abs_k;
         float v_des = speed;
-        float min_v_cfg = (float)np->curve_min_v_x100 * 0.01f;
-        float v_max_cfg = (float)np->curve_max_v_x100 * 0.01f;
         float err_scale = (float)np->err_slow_pct * 0.01f;
         float accel_up = (float)np->accel_x100 * 0.01f;
         float decel_down = (float)np->decel_x100 * 0.01f;
-        float min_v_use = (k_slow > TRACK_HAIRPIN_INV_M)
-                        ? fminf(fminf(base_v, min_v_cfg), TRACK_HAIRPIN_MIN_SPEED_MPS)
-                        : fminf(base_v, min_v_cfg);
         float omega_v;
         float v_eff;
         float omega_target;
@@ -2258,18 +2297,10 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         {
             float scale = 1.0f / (1.0f + (err_scale * TRACK_CURVE_SLOW_GAIN) * (k_slow - TRACK_CURVE_SLOW_START_INV_M));
             float curved_v = base_v * scale;
-            if (curved_v < min_v_use) curved_v = min_v_use;
             if (curved_v < v_des) v_des = curved_v;
         }
-        /* 弯道窗口：最高 650 rpm（2.21 m/s），最低 curve_min_v（500 rpm）。 */
-        if (k_slow > TRACK_CORNER_MAX_INV_M && v_max_cfg > 0.0f && v_des > v_max_cfg)
-        {
-            v_des = v_max_cfg;
-        }
-        if (k_slow > 0.3f && v_des < min_v_use)
-        {
-            v_des = min_v_use;
-        }
+        /* 弯道窗口按外轮轮速限制（最低 500 / 最高 650 rpm）。 */
+        v_des = corner_outer_window(r, np, k_slow, base_v, v_des);
         if (!r->speed_ramp_init)
         {
             r->speed_cmd = v_des;

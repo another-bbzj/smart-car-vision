@@ -242,8 +242,9 @@ static int valid_nav(const TrackNavParams *n) {
            n->curve_slow_enable <= 1U &&
            (n->err_slow_pct == 0U || n->err_slow_pct == 30U ||
             n->err_slow_pct == 60U || n->err_slow_pct == 100U) &&
-           n->curve_min_v_x100 >= 20U && n->curve_min_v_x100 <= 170U &&
-           n->curve_max_v_x100 >= 20U && n->curve_max_v_x100 <= 275U &&
+           n->curve_min_outer_rpm >= 100U && n->curve_min_outer_rpm <= 800U &&
+           n->curve_max_outer_rpm >= 100U && n->curve_max_outer_rpm <= 900U &&
+           n->curve_min_outer_rpm <= n->curve_max_outer_rpm &&
            n->pure_stanley_enable <= 1U;
 }
 
@@ -380,9 +381,10 @@ static int nav_equal(const TrackNavParams *a, const TrackNavParams *b) {
            quantize_step(a->ay_max_x100, 10U) == quantize_step(b->ay_max_x100, 10U) &&
            quantize_step(a->decel_x100, 10U) == quantize_step(b->decel_x100, 10U) &&
            quantize_step(a->accel_x100, 10U) == quantize_step(b->accel_x100, 10U) &&
-           quantize_step((uint16_t)(a->curve_min_v_x100 - 20U), 10U) ==
-               quantize_step((uint16_t)(b->curve_min_v_x100 - 20U), 10U) &&
-           a->curve_max_v_x100 == b->curve_max_v_x100 &&
+           quantize_step((uint16_t)(a->curve_min_outer_rpm - 100U), 50U) ==
+               quantize_step((uint16_t)(b->curve_min_outer_rpm - 100U), 50U) &&
+           quantize_step((uint16_t)(a->curve_max_outer_rpm - 100U), 5U) ==
+               quantize_step((uint16_t)(b->curve_max_outer_rpm - 100U), 5U) &&
            a->curve_slow_enable == b->curve_slow_enable &&
            err_slow_encode(a->err_slow_pct) == err_slow_encode(b->err_slow_pct) &&
            a->pure_stanley_enable == b->pure_stanley_enable;
@@ -525,7 +527,7 @@ static void decode_v6_core_words(const uint32_t *r, CarParams *p) {
     p->nav.ay_max_x100=(uint16_t)(((r[12]>>12)&0x3FU)*10U);
     p->nav.k_y_x100=(uint16_t)(((r[12]>>18)&0xFFU)*10U);
     p->nav.curve_slow_enable=((r[12]>>26)&1U) ? 0U : 1U;
-    p->nav.curve_min_v_x100=(uint16_t)(20U + (((r[12]>>27)&0x0FU)*((r[1]==8U||r[1]==9U)?10U:5U)));
+    p->nav.curve_min_outer_rpm=(r[1]==10U)?(uint16_t)(100U+(((r[12]>>27)&0x0FU)*50U)):(uint16_t)TRACK_CORNER_MIN_OUTER_RPM;
     p->nav.pure_stanley_enable=(uint8_t)((r[12]>>31)&1U);
 
     p->curve.curve_limit_milli=(uint16_t)((r[13]&0xFFU)*100U);
@@ -627,7 +629,7 @@ static int decode(const uint32_t *r,CarParams *p) {
         p->nav.ay_max_x100=(uint16_t)(((r[12]>>12)&0x3FU)*10U);
         p->nav.heading_kp_x100=(uint16_t)(((r[12]>>18)&0xFFU)*10U);
         p->nav.curve_slow_enable=((r[12]>>26)&1U) ? 0U : 1U;
-        p->nav.curve_min_v_x100=(uint16_t)(20U + (((r[12]>>27)&0x0FU)*((r[1]==8U||r[1]==9U)?10U:5U)));
+        p->nav.curve_min_outer_rpm=(r[1]==10U)?(uint16_t)(100U+(((r[12]>>27)&0x0FU)*50U)):(uint16_t)TRACK_CORNER_MIN_OUTER_RPM;
         p->nav.pure_stanley_enable=(uint8_t)((r[12]>>31)&1U);
 
         p->curve.curve_limit_milli=(uint16_t)((r[13]&0xFFU)*100U);
@@ -650,10 +652,11 @@ static int decode(const uint32_t *r,CarParams *p) {
 static int decode_v7(const uint32_t r[32], CarParams *p) {
     unsigned s;
     if (r[0] != PID_PARAM_MAGIC ||
-        (r[1] != 7U && r[1] != 8U && r[1] != 9U) ||
+        (r[1] != 7U && r[1] != 8U && r[1] != 9U && r[1] != 10U) ||
         (r[3] & 0xFFU) != 32U ||
-        (r[1] != 9U && (r[3] >> 16) != 0U) ||
-        (r[1] == 9U && (((r[3] >> 16) & 0xFFU) > 255U || ((r[3] >> 24) & 0xFFU) > 255U)) ||
+        (r[1] != 9U && r[1] != 10U && (r[3] >> 16) != 0U) ||
+        ((r[1] == 9U || r[1] == 10U) && (((r[3] >> 16) & 0xFFU) > 160U || ((r[3] >> 24) & 0xFFU) > 160U)) ||
+        (r[1] == 10U && (((r[12] >> 27) & 0x0FU) > 14U || ((r[21] >> 27) & 0x0FU) > 14U)) ||
         r[31] != PID_PARAM_COMMIT || r[30] != crc_words(r, 30U)) {
         return 0;
     }
@@ -700,7 +703,7 @@ static int decode_v7(const uint32_t r[32], CarParams *p) {
     p->nav_lap2.ay_max_x100         = (uint16_t)(((r[21] >> 12) & 0x3FU) * 10U);
     p->nav_lap2.k_y_x100            = (uint16_t)(((r[21] >> 18) & 0xFFU) * 10U);
     p->nav_lap2.curve_slow_enable   = ((r[21] >> 26) & 1U) ? 0U : 1U;
-    p->nav_lap2.curve_min_v_x100    = (uint16_t)(20U + (((r[21] >> 27) & 0x0FU) * ((r[1] == 8U || r[1] == 9U) ? 10U : 5U)));
+    p->nav_lap2.curve_min_outer_rpm    = (r[1]==10U) ? (uint16_t)(100U + (((r[21] >> 27) & 0x0FU) * 50U)) : (uint16_t)TRACK_CORNER_MIN_OUTER_RPM;
     p->nav_lap2.pure_stanley_enable = (uint8_t)((r[21] >> 31) & 1U);
 
     p->curve_slot[2].curve_limit_milli = (uint16_t)((r[22] & 0xFFU) * 100U);
@@ -752,9 +755,9 @@ static int decode_v7(const uint32_t r[32], CarParams *p) {
         p->nav_lap2.gyro_kd_x100 = kd11_decode_x100(kd2_code);
     }
 
-    if (r[1] == 9U) {
-        p->nav.curve_max_v_x100 = (uint16_t)(20U + ((r[3] >> 16) & 0xFFU));
-        p->nav_lap2.curve_max_v_x100 = (uint16_t)(20U + ((r[3] >> 24) & 0xFFU));
+    if (r[1] == 10U) {
+        p->nav.curve_max_outer_rpm = (uint16_t)(100U + ((r[3] >> 16) & 0xFFU) * 5U);
+        p->nav_lap2.curve_max_outer_rpm = (uint16_t)(100U + ((r[3] >> 24) & 0xFFU) * 5U);
     }
 
     return valid(p);
@@ -783,7 +786,7 @@ static int scan(const CarParamsIO *io,Scan *s) {
         for(off=0;off<io->sector_bytes;off+=64) {
             if(!io->read(io->ctx,bank,off,r)) return 0;
             if(chunk_not_erased(r)) s->used[bank]=off+64;
-            if(r[0]==PID_PARAM_MAGIC && (r[1]==7U || r[1]==8U || r[1]==9U) && off+128<=io->sector_bytes) {
+            if(r[0]==PID_PARAM_MAGIC && (r[1]==7U || r[1]==8U || r[1]==9U || r[1]==10U) && off+128<=io->sector_bytes) {
                 if(!io->read(io->ctx,bank,off+64,r+16)) return 0;
                 if(chunk_not_erased(r+16)) s->used[bank]=off+128;
                 if(decode_v7(r,&p) && (!s->found || (r[2]!=s->sequence && r[2]-s->sequence<0x80000000U))) {
@@ -841,10 +844,10 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
     }
     memset(r,0xff,sizeof r);
     /* v7 128 字节双块记录：w[0..13] 与 v6 完全同口径，w[14..29] 存四态速度环/限幅 + 二圈常态 + 双环岛 PID。 */
-    r[0]=PID_PARAM_MAGIC; r[1]=9U; r[2]=s.found?s.sequence+1U:1U;
+    r[0]=PID_PARAM_MAGIC; r[1]=10U; r[2]=s.found?s.sequence+1U:1U;
     r[3]=32U | (((uint32_t)rpm_encode_step5(p->lap.yellow_rpm) + 1U) << 8) |
-         (((uint32_t)(p->nav.curve_max_v_x100 - 20U) & 0xFFU) << 16) |
-         (((uint32_t)(p->nav_lap2.curve_max_v_x100 - 20U) & 0xFFU) << 24);
+         (((uint32_t)quantize_step((uint16_t)(p->nav.curve_max_outer_rpm - 100U), 5U) & 0xFFU) << 16) |
+         (((uint32_t)quantize_step((uint16_t)(p->nav_lap2.curve_max_outer_rpm - 100U), 5U) & 0xFFU) << 24);
     r[4]=(uint32_t)gain16_encode(p->gain[0][0]) | ((uint32_t)u16_round100(p->gain[0][1]) << 16);
     r[5]=(uint32_t)u16_round100(p->gain[0][2]) | ((uint32_t)gain16_encode(p->gain[1][0]) << 16);
     r[6]=(uint32_t)u16_round100(p->gain[1][1]) | ((uint32_t)u16_round100(p->gain[1][2]) << 16);
@@ -875,7 +878,7 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
           (((uint32_t)quantize_step(p->nav.ay_max_x100, 10U) & 0x3FU) << 12) |
           (((uint32_t)quantize_step(p->nav.k_y_x100, 10U) & 0xFFU) << 18) |
           ((uint32_t)(p->nav.curve_slow_enable ? 0U : 1U) << 26) |
-          (((uint32_t)quantize_step((uint16_t)(p->nav.curve_min_v_x100 - 20U), 10U) & 0x0FU) << 27) |
+          (((uint32_t)quantize_step((uint16_t)(p->nav.curve_min_outer_rpm - 100U), 50U) & 0x0FU) << 27) |
           ((uint32_t)(p->nav.pure_stanley_enable ? 1U : 0U) << 31);
     r[13]=((uint32_t)quantize_step(p->curve.curve_limit_milli, 100U) & 0xFFU) |
           (((uint32_t)quantize_step(p->curve.omega_limit_milli, 100U) & 0xFFU) << 8) |
@@ -905,7 +908,7 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
           (((uint32_t)quantize_step(p->nav_lap2.ay_max_x100, 10U) & 0x3FU) << 12) |
           (((uint32_t)quantize_step(p->nav_lap2.k_y_x100, 10U) & 0xFFU) << 18) |
           ((uint32_t)(p->nav_lap2.curve_slow_enable ? 0U : 1U) << 26) |
-          (((uint32_t)quantize_step((uint16_t)(p->nav_lap2.curve_min_v_x100 - 20U), 10U) & 0x0FU) << 27) |
+          (((uint32_t)quantize_step((uint16_t)(p->nav_lap2.curve_min_outer_rpm - 100U), 50U) & 0x0FU) << 27) |
           ((uint32_t)(p->nav_lap2.pure_stanley_enable ? 1U : 0U) << 31);
     r[22]=((uint32_t)quantize_step(p->curve_slot[2].curve_limit_milli, 100U) & 0xFFU) |
           (((uint32_t)quantize_step(p->curve_slot[2].omega_limit_milli, 100U) & 0xFFU) << 8) |
@@ -1077,7 +1080,7 @@ static int32_t nav_read(const TrackNavParams *n, unsigned sub)
         case 9:  return (int32_t)n->decel_x100;
         case 10: return (int32_t)n->accel_x100;
         case 11: return (int32_t)n->curve_slow_enable;
-        case 12: return (int32_t)n->curve_min_v_x100;
+        case 12: return (int32_t)n->curve_min_outer_rpm;
         case 13: return (int32_t)n->err_slow_pct;
         case 14: return (int32_t)n->pure_stanley_enable;
         default: return 0;
@@ -1100,7 +1103,7 @@ static int nav_write(TrackNavParams *n, unsigned sub, int32_t v)
         case 9:  if (v < 50 || v > 1000) return 0; n->decel_x100 = (uint16_t)v; break;
         case 10: if (v < 50 || v > 1000) return 0; n->accel_x100 = (uint16_t)v; break;
         case 11: if (v > 1 || v < 0) return 0; n->curve_slow_enable = (uint8_t)v; break;
-        case 12: if (v < 20 || v > 170) return 0; n->curve_min_v_x100 = (uint16_t)v; break;
+        case 12: if (v < 100 || v > 800) return 0; n->curve_min_outer_rpm = (uint16_t)v; break;
         case 13: if (v != 0 && v != 30 && v != 60 && v != 100) return 0; n->err_slow_pct = (uint8_t)v; break;
         case 14: if (v > 1 || v < 0) return 0; n->pure_stanley_enable = (uint8_t)v; break;
         default: return 0;
@@ -1159,8 +1162,8 @@ int32_t CarParams_ReadIndex(const CarParams *p, uint8_t index)
     }
 
     /* 82/83: 一圈/二圈弯道最高速。 */
-    if (index == 82U) return (int32_t)p->nav.curve_max_v_x100;
-    if (index == 83U) return (int32_t)p->nav_lap2.curve_max_v_x100;
+    if (index == 82U) return (int32_t)p->nav.curve_max_outer_rpm;
+    if (index == 83U) return (int32_t)p->nav_lap2.curve_max_outer_rpm;
 
     /* 11-22: 四槽速度 PID（float ×100）。 */
     if (index <= 22U)
@@ -1287,9 +1290,9 @@ int CarParams_WriteIndex(CarParams *p, uint8_t index, int32_t value)
     /* 82/83: 一圈/二圈弯道最高速。 */
     if (index == 82U || index == 83U)
     {
-        if (value < 20 || value > 275) return 0;
-        if (index == 82U) p->nav.curve_max_v_x100 = (uint16_t)value;
-        else p->nav_lap2.curve_max_v_x100 = (uint16_t)value;
+        if (value < 100 || value > 900) return 0;
+        if (index == 82U) p->nav.curve_max_outer_rpm = (uint16_t)value;
+        else p->nav_lap2.curve_max_outer_rpm = (uint16_t)value;
         return 1;
     }
 

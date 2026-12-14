@@ -41,14 +41,14 @@ void sil_config(float cruise_rpm, float lookahead_px, float ay_mps2, float decel
     nav.ay_max_x100 = (uint16_t)(ay_mps2 * 100.0f + 0.5f);
     nav.decel_x100 = (uint16_t)(decel_mps2 * 100.0f + 0.5f);
     nav.accel_x100 = (uint16_t)(accel_mps2 * 100.0f + 0.5f);
-    nav.curve_min_v_x100 = (uint16_t)(min_v_mps * 100.0f + 0.5f);
+    nav.curve_min_outer_rpm = (uint16_t)(min_v_mps * 293.83f + 0.5f);
     nav.k_psi_x100 = (uint32_t)(k_psi * 100.0f + 0.5f);
     nav.k_y_x100 = (uint16_t)(k_y * 100.0f + 0.5f);
     nav.ff_gain_x100 = (uint16_t)(ff_gain * 100.0f + 0.5f);
     nav.heading_kp_x100 = (uint32_t)(heading_kp * 100.0f + 0.5f);
     nav.curve_slow_enable = 1U;
     nav.err_slow_pct = 100U;
-    nav.curve_max_v_x100 = (uint16_t)(corner_max_mps * 100.0f + 0.5f);
+    nav.curve_max_outer_rpm = (uint16_t)(corner_max_mps * 293.83f + 0.5f);
     Track_SetNavParams(&tr, &nav);
     nav2 = nav;
     Track_SetNavParamsLap2(&tr, &nav2);

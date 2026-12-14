@@ -117,7 +117,7 @@ int main(void) {
     a.nav.k_psi_x100=620U; a.nav.k_y_x100=310U; a.nav.ff_gain_x100=90U;
     a.nav.vis_alpha_x100=35U; a.nav.v0_x100=30U; a.nav.ay_max_x100=180U;
     a.nav.heading_kp_x100=400U; a.nav.decel_x100=550U; a.nav.accel_x100=150U;
-    a.nav.curve_slow_enable=0U; a.nav.err_slow_pct=30U; a.nav.curve_min_v_x100=50U;
+    a.nav.curve_slow_enable=0U; a.nav.err_slow_pct=30U; a.nav.curve_min_outer_rpm=450U;
     a.nav.pure_stanley_enable=1U;
     a.lap.lap1_rpm=360U; a.lap.lap1_lookahead_px=145U;
     a.lap.lap1_ring_rpm=240U; a.lap.lap1_ring_lookahead_px=90U;
@@ -130,7 +130,7 @@ int main(void) {
     assert(got.curve.curve_limit_milli==12500U && got.curve.omega_limit_milli==6500U);
     assert(got.curve_enable==0U && got.yaw_enable==0U);
     assert(fabsf(got.yaw_kp-12.35f)<0.005f && fabsf(got.yaw_ki-4.25f)<0.005f);
-    assert(got.nav.curve_slow_enable==0U && got.nav.err_slow_pct==30U && got.nav.curve_min_v_x100==50U);
+    assert(got.nav.curve_slow_enable==0U && got.nav.err_slow_pct==30U && got.nav.curve_min_outer_rpm==450U);
     assert(got.nav.pure_stanley_enable==1U);
     assert(memcmp(&got.nav,&a.nav,sizeof a.nav)==0);
     assert(memcmp(&got.lap,&a.lap,sizeof a.lap)==0);
@@ -144,7 +144,7 @@ int main(void) {
         bad=a; bad.yaw_ki=501.0f; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
         bad=a; bad.nav.ay_max_x100=900U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
         bad=a; bad.nav.err_slow_pct=50U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
-        bad=a; bad.nav.curve_min_v_x100=15U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
+        bad=a; bad.nav.curve_min_outer_rpm=15U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
         bad=a; bad.nav.pure_stanley_enable=2U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
         bad=a; bad.lap.lap1_lookahead_px=0U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
         bad=a; bad.lap.lap1_lookahead_px=TRACK_LOOKAHEAD_MAX_PX + 1U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
@@ -184,7 +184,7 @@ int main(void) {
         wide.nav_lap2.decel_x100=620U;
         wide.nav_lap2.accel_x100=210U;
         wide.nav_lap2.curve_slow_enable=1U;
-        wide.nav_lap2.curve_min_v_x100=60U;
+        wide.nav_lap2.curve_min_outer_rpm=600U;
         wide.nav_lap2.err_slow_pct=60U;
         wide.nav_lap2.pure_stanley_enable=0U;
         wide.ring_lap[0].yaw_kp_x100=4125U;   /* 41.25 */
