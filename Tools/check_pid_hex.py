@@ -5,13 +5,19 @@ import xml.etree.ElementTree as ET
 root = Path(__file__).resolve().parents[1]
 stem = 'NEUQ_STM32F407VET6_Opensource_Library'
 project = ET.parse(root/'MDK-ARM'/f'{stem}.uvprojx')
+# IROM 描述器件总 Flash（F407VE = 512 KB），调试器/下载算法按它工作；
+# 真正约束代码落点的是 Keil 的 OCR_RVCT4 片上 ROM 区（0x08000000..0x0803FFFF）。
+# 两者都必须从 0x08000000 开始，但只有 OCR_RVCT4 不能越过 PID 扇区。
+# 最终仍以 HEX 实际地址为准（下方逐条记录检查）。
 for tag in ('IROM', 'OCR_RVCT4'):
     regions = project.findall(f'.//{tag}')
     assert regions, f'{tag} missing'
     for region in regions:
         start = int(region.findtext('StartAddress'), 0)
         size = int(region.findtext('Size'), 0)
-        assert start == 0x08000000 and start+size <= 0x08040000, 'PID sectors overlap program region'
+        assert start == 0x08000000, f'{tag} must start at 0x08000000'
+        if tag == 'OCR_RVCT4':
+            assert size <= 0x40000, 'PID sectors overlap program region'
 base = highest = count = 0
 for line in (root/'MDK-ARM'/stem/f'{stem}.hex').read_text().splitlines():
     record = bytes.fromhex(line.removeprefix(':'))

@@ -1,3 +1,5 @@
+> **注意（2026-12）**：手册中网页调试台的操作章节描述旧版页面（WASD/自动调参/稳定点记录），新页面见 `Tools/car_console_README.md`；参数总量为 82 项，A7 第二槽位为 κ_far。协议/参数细节以 `Docs/Vision_Interface.md`、`Docs/PID_Storage.md` 与代码为准。
+
 # NEUQ 智能车代码架构、使用、排障与二次开发完全手册
 
 > [!NOTE]

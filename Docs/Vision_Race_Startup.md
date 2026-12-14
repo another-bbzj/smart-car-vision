@@ -1,3 +1,5 @@
+> **注意（2026-12）**：STATUS 当前默认 v5（62 字节），TYPE=1 支持 v3（远端预瞄曲率）。本文部分版本说明针对 v4，升级顺序与握手规则仍适用。
+
 # 图像端正式跑启动指令（协议 v4 / 分圈预瞄屏幕实时同步）
 
 > 适用：香橙派 + 640×480 UVC 相机 + F407 UART4（115200）。
@@ -115,7 +117,7 @@ sudo nice -n -10 ./vision \
   --publish-curvature --obstacle-every 2 \
   --sudoku --sudoku-every 4 \
   --vision-uart /dev/ttyS5 \
-  --vehicle-point 285 510 --lookahead 130 \
+  --vehicle-point 285 510 --lookahead 170 \
   --opencv-threads 1 --status
 '
 ```
@@ -158,7 +160,7 @@ sudo nice -n -10 ./vision \
   --publish-curvature --obstacle \
   --sudoku --sudoku-every 2 \
   --vision-uart /dev/ttyS5 \
-  --vehicle-point 285 510 --lookahead 130 --ring-lookahead 95 \
+  --vehicle-point 285 510 --lookahead 170 --ring-lookahead 105 \
   --status --tcp
 '
 ```

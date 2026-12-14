@@ -283,7 +283,7 @@ canvas{width:100%;display:block;background:#fbfcfe;border:1px solid var(--line);
           <div class="diag-item"><div class="k">κ_target</div><div class="v" id="v-k-target">--</div></div>
           <div class="diag-item"><div class="k">κ_cmd</div><div class="v" id="v-k-cmd">--</div></div>
           <div class="diag-item"><div class="k">κ_track</div><div class="v" id="v-k-track">--</div></div>
-          <div class="diag-item"><div class="k">κ_pp</div><div class="v" id="v-k-pp">--</div></div>
+          <div class="diag-item"><div class="k">κ_far（远前瞻）</div><div class="v" id="v-k-far">--</div></div>
         </div>
         <div class="diag-head">角速度（A7 / A8）</div>
         <div class="diag-row">
@@ -321,6 +321,7 @@ canvas{width:100%;display:block;background:#fbfcfe;border:1px solid var(--line);
       <div class="chart-block">
         <div class="chart-title">曲率 / 角速度（A7，2Hz）
           <span class="lg"><span class="sw" style="background:var(--k-target)"></span>κ_target</span>
+          <span class="lg"><span class="sw" style="background:#dc2626"></span>κ_far</span>
           <span class="lg"><span class="sw" style="background:var(--k-cmd)"></span>κ_cmd</span>
           <span class="lg"><span class="sw" style="background:var(--k-track)"></span>κ_track</span>
           <span class="lg"><span class="sw" style="background:var(--o-ref)"></span>ω_ref</span>
@@ -419,9 +420,10 @@ const PARAM_GROUPS = [
     { idx: 40, name: 'decel', min: 50, max: 1000, step: 1, unit: '×0.01', scale: 100 },
     { idx: 41, name: 'accel', min: 50, max: 1000, step: 1, unit: '×0.01', scale: 100 },
     { idx: 42, name: '弯道减速启用', min: 0, max: 1, step: 1, unit: '', scale: 1 },
-    { idx: 43, name: '弯道最小速度', min: 20, max: 95, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 43, name: '弯道最小速度', min: 20, max: 170, step: 1, unit: '×0.01', scale: 100 },
     { idx: 44, name: '误差减速', min: 0, max: 100, step: 30, unit: '%', scale: 1, options: [0, 30, 60, 100] },
-    { idx: 45, name: '纯 Stanley', min: 0, max: 1, step: 1, unit: '', scale: 1 }
+    { idx: 45, name: '纯 Stanley', min: 0, max: 1, step: 1, unit: '', scale: 1 },
+    { idx: 82, name: '弯道最高速度', min: 20, max: 275, step: 1, unit: '×0.01', scale: 100 }
   ]},
   { name: '导航（二圈）', params: [
     { idx: 46, name: 'Stanley 启用', min: 0, max: 1, step: 1, unit: '', scale: 1 },
@@ -436,9 +438,10 @@ const PARAM_GROUPS = [
     { idx: 55, name: 'decel', min: 50, max: 1000, step: 1, unit: '×0.01', scale: 100 },
     { idx: 56, name: 'accel', min: 50, max: 1000, step: 1, unit: '×0.01', scale: 100 },
     { idx: 57, name: '弯道减速启用', min: 0, max: 1, step: 1, unit: '', scale: 1 },
-    { idx: 58, name: '弯道最小速度', min: 20, max: 95, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 58, name: '弯道最小速度', min: 20, max: 170, step: 1, unit: '×0.01', scale: 100 },
     { idx: 59, name: '误差减速', min: 0, max: 100, step: 30, unit: '%', scale: 1, options: [0, 30, 60, 100] },
-    { idx: 60, name: '纯 Stanley', min: 0, max: 1, step: 1, unit: '', scale: 1 }
+    { idx: 60, name: '纯 Stanley', min: 0, max: 1, step: 1, unit: '', scale: 1 },
+    { idx: 83, name: '弯道最高速度', min: 20, max: 275, step: 1, unit: '×0.01', scale: 100 }
   ]},
   { name: '转向限幅（四槽）', params: [
     { idx: 61, name: '槽0 曲率限幅', min: 1000, max: 25000, step: 100, unit: '×0.001/m', scale: 1 },
@@ -465,7 +468,7 @@ const PARAM_GROUPS = [
     { idx: 78, name: 'k_y', min: 0, max: 1500, step: 1, unit: '×0.01', scale: 100 }
   ]}
 ];
-const PARAM_COUNT = 82;
+const PARAM_COUNT = 84;
 const PARAM_META = {};
 PARAM_GROUPS.forEach(g => g.params.forEach(p => { PARAM_META[p.idx] = p; }));
 
@@ -481,7 +484,7 @@ const S = {
   carState: 0,
   rpm: [0, 0],
   pwm: { out0: 0, out1: 0, base: 0, turn: 0 },
-  diag: { kTarget: 0, kCmd: 0, kTrack: 0, kPP: 0, wRef: 0, wGyro: 0, wCmd: 0, vCmd: 0, chassis: 0 },
+  diag: { kTarget: 0, kFar: 0, kCmd: 0, kTrack: 0, wRef: 0, wGyro: 0, wCmd: 0, vCmd: 0, chassis: 0 },
   yaw: { ref: 0, gyro: 0, cmd: 0, status: 0 },
   launch: { cond: 0, phase: 0, flags: 0, element: 0xFF, confirm: 0 },
   params: new Array(PARAM_COUNT).fill(null),
@@ -644,15 +647,16 @@ function handleFrame(f) {
       break; /* 位置帧暂不显示 */
     case 0xA7: {
       S.diag.kTarget = readI16(f, 1) / 1000;
+      S.diag.kFar = readI16(f, 3) / 1000;   /* 远端预瞄曲率（v3 新增） */
       S.diag.kCmd = readI16(f, 5) / 1000;
       S.diag.kTrack = readI16(f, 7) / 1000;
-      S.diag.kPP = readI16(f, 9) / 1000;
       S.diag.wRef = readI16(f, 12) / 1000;
       S.diag.wGyro = readI16(f, 14) / 1000;
       S.diag.wCmd = readI16(f, 16) / 1000;
       S.diag.vCmd = readI16(f, 18) / 1000;
       S.diag.chassis = readI16(f, 20) / 1000;
       chartKappa.push('kt', S.diag.kTarget);
+      chartKappa.push('kf', S.diag.kFar);
       chartKappa.push('kc', S.diag.kCmd);
       chartKappa.push('ktr', S.diag.kTrack);
       chartKappa.push('wr', S.diag.wRef);
@@ -1044,6 +1048,7 @@ const chartPwm = new Chart(document.getElementById('chart-pwm'), [
 ]);
 const chartKappa = new Chart(document.getElementById('chart-kappa'), [
   { key: 'kt', color: '#7c3aed' },
+  { key: 'kf', color: '#dc2626', dash: true },
   { key: 'kc', color: '#0891b2' },
   { key: 'ktr', color: '#16a34a' },
   { key: 'wr', color: '#f59e0b', dash: true },
@@ -1127,7 +1132,7 @@ function renderPanel() {
   document.getElementById('v-k-target').textContent = S.diag.kTarget.toFixed(3);
   document.getElementById('v-k-cmd').textContent = S.diag.kCmd.toFixed(3);
   document.getElementById('v-k-track').textContent = S.diag.kTrack.toFixed(3);
-  document.getElementById('v-k-pp').textContent = S.diag.kPP.toFixed(3);
+  document.getElementById('v-k-far').textContent = S.diag.kFar.toFixed(3);
 
   const a8 = S.yaw.status !== 0;
   document.getElementById('v-w-ref').textContent = (a8 ? S.yaw.ref : S.diag.wRef).toFixed(3);
