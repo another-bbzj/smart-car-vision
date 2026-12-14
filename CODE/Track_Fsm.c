@@ -2121,6 +2121,8 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         float v_des = speed;
         float ay_max = (float)np->ay_max_x100 * 0.01f;
         float v_max_cfg = (float)np->curve_max_v_x100 * 0.01f;
+        float min_v_use = (k_plan > TRACK_HAIRPIN_INV_M)
+                        ? fminf(min_v, TRACK_HAIRPIN_MIN_SPEED_MPS) : min_v;
         float accel_up = (float)np->accel_x100 * 0.01f;
         float decel_down = (float)np->decel_x100 * 0.01f;
         float err_scale = (float)np->err_slow_pct * 0.01f;
@@ -2170,9 +2172,9 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         {
             v_des = v_max_cfg;
         }
-        if (k_plan > 0.3f && v_des < min_v)
+        if (k_plan > 0.3f && v_des < min_v_use)
         {
-            v_des = min_v;
+            v_des = min_v_use;
         }
 
         if (!r->speed_ramp_init)
@@ -2228,6 +2230,9 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         float err_scale = (float)np->err_slow_pct * 0.01f;
         float accel_up = (float)np->accel_x100 * 0.01f;
         float decel_down = (float)np->decel_x100 * 0.01f;
+        float min_v_use = (k_slow > TRACK_HAIRPIN_INV_M)
+                        ? fminf(fminf(base_v, min_v_cfg), TRACK_HAIRPIN_MIN_SPEED_MPS)
+                        : fminf(base_v, min_v_cfg);
         float omega_v;
         float v_eff;
         float omega_target;
@@ -2253,8 +2258,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         {
             float scale = 1.0f / (1.0f + (err_scale * TRACK_CURVE_SLOW_GAIN) * (k_slow - TRACK_CURVE_SLOW_START_INV_M));
             float curved_v = base_v * scale;
-            float min_v = fminf(base_v, min_v_cfg);
-            if (curved_v < min_v) curved_v = min_v;
+            if (curved_v < min_v_use) curved_v = min_v_use;
             if (curved_v < v_des) v_des = curved_v;
         }
         /* 弯道窗口：最高 650 rpm（2.21 m/s），最低 curve_min_v（500 rpm）。 */
@@ -2262,10 +2266,9 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         {
             v_des = v_max_cfg;
         }
-        if (k_slow > 0.3f)
+        if (k_slow > 0.3f && v_des < min_v_use)
         {
-            float min_v = fminf(base_v, min_v_cfg);
-            if (v_des < min_v) v_des = min_v;
+            v_des = min_v_use;
         }
         if (!r->speed_ramp_init)
         {

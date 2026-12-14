@@ -4048,8 +4048,21 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     } else {
         virtualRingInTrack.reset();
     }
+    /* 黑胶带/接缝会让近端边线跳变，PP 曲率出现远大于真实弯道的尖峰（如直角弯 12.8 /m）。
+     * 普通赛道上若 PP 曲率与轴投影赛道曲率严重背离，且赛道曲率本身温和，则判为尖峰，
+     * 上报曲率改用赛道曲率，避免 F407 按尖峰急打角/急刹；真实发卡弯的 k_track 也很大，
+     * 不满足“温和”条件，仍按 PP 曲率通过。 */
+    control::PurePursuitResult wirePp = pp;
+    if (publishRoute && !estimated && result.trackCurvatureValid &&
+        std::isfinite(result.trackCurvatureInvM) &&
+        std::fabs(pp.curvature) > std::fabs(result.trackCurvatureInvM) + 3.0f &&
+        std::fabs(result.trackCurvatureInvM) < 3.5f) {
+        wirePp.curvature = result.trackCurvatureInvM;
+        wirePp.steeringDegrees = std::atan(config::kWheelBaseMeters * wirePp.curvature) * 180.f /
+                                 static_cast<float>(CV_PI);
+    }
     const bool publishedCurvature = vision_link::mapCurvature(
-        pp, result.seedFound || ringEstimated || crossFarBridged || yellowBypassActive || driftRecoveryActive,
+        wirePp, result.seedFound || ringEstimated || crossFarBridged || yellowBypassActive || driftRecoveryActive,
         hasPreview || ringEstimated || yellowBypassActive || driftRecoveryActive, publishRoute,
         options.curvature, result.wireObservation, estimated);
     // Step 2 启用 MPC 时，所有已发布曲率的帧统一关闭 bit0|bit1|bit5，防止单帧 MPC 回退时 F407 在 Step 2 与 Step 1 LQR/v_grip 之间来回切态抽搐；

@@ -19,7 +19,7 @@ struct FrontendConfig {
     int blueMaxH = 135;
     int blueMinS = 70;
     int blueMinV = 30;
-    int closeKernel = 3;        // 1 disables closing; use a small odd kernel.
+    int closeKernel = 5;        // 1 disables closing; 5 bridges ~4 px black tape seams on the white lane.
     int maxHoleArea = 8000;     // fill enclosed non-blue holes (covers 10cm disc even near camera); 0 disables.
     double seedTopRatio = 0.55; // do not acquire distant track across a gap.
     double minRunRatio = 0.12;

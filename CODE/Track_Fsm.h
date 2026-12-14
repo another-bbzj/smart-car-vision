@@ -369,6 +369,16 @@
 #define TRACK_CORNER_ACCEL_INV_M       0.05f
 #endif
 
+/* 发卡弯例外：|k|>4.0（R<0.25 m）时允许速度低于 curve_min_v，
+ * 最低到 0.55 m/s（≈160 rpm），以便内轮进入反刹区、按真实半径绕过去。
+ * 500 rpm 下限在 R≈0.08 m 的发卡弯需要 37 m/s^2 侧向加速度，物理上不可能。 */
+#ifndef TRACK_HAIRPIN_INV_M
+#define TRACK_HAIRPIN_INV_M            4.00f
+#endif
+#ifndef TRACK_HAIRPIN_MIN_SPEED_MPS
+#define TRACK_HAIRPIN_MIN_SPEED_MPS    0.55f
+#endif
+
 /* ---------------------------------------------------------------------------
  * 丢失曲率回传保持策略
  * 说明：

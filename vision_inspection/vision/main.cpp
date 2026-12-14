@@ -490,7 +490,7 @@ int main(int argc, char** argv) {
         cv::Mat image;
         // 相机打开/配置抽成可重复调用的函数：启动失败也要保活并退避重试，
         // 否则拔了相机的车会表现为"香橙派不在线"而不是"相机无法确认"。
-        const int cameraIndex = args.source == "--camera" ? integer(args.path, "--camera", 0) : -1;
+        int cameraIndex = args.source == "--camera" ? integer(args.path, "--camera", 0) : -1;
 #ifdef __linux__
         // 首次成功打开相机时自动快照当前 V4L2 曝光/增益/动态降帧参数；
         // 若运行中发生 USB 瞬断（errno=19 No such device）重连，即使外部通过 v4l2-ctl 配置
@@ -500,7 +500,26 @@ int main(int argc, char** argv) {
 #endif
         const auto openCamera = [&](bool isReopen) -> bool {
             capture.release();
-            if (!capture.open(cameraIndex, cv::CAP_V4L2)) return false;
+            if (!capture.open(cameraIndex, cv::CAP_V4L2)) {
+                /* 摄像头重新枚举后 /dev/videoN 可能变化：按索引 0..7 自动扫描一次。
+                 * v4l2-ctl 的曝光设置仍以实际打开的节点为准，失败时仅退回默认曝光。 */
+                const int requested = cameraIndex;
+                bool found = false;
+                if (cameraIndex >= 0) {
+                    for (int idx = 0; idx < 8; ++idx) {
+                        if (idx == requested) continue;
+                        if (capture.open(idx, cv::CAP_V4L2)) {
+                            cameraIndex = idx;
+                            found = true;
+                            break;
+                        }
+                        capture.release();
+                    }
+                }
+                if (!found) return false;
+                std::cerr << "[camera] index " << requested << " failed; using /dev/video"
+                          << cameraIndex << "\n";
+            }
             // 仅按需请求 MJPG；它不能修复 USB 降速或驱动本身不出帧的问题。
             if (args.cameraMjpg && !capture.set(cv::CAP_PROP_FOURCC,
                 cv::VideoWriter::fourcc('M', 'J', 'P', 'G'))) {
