@@ -25,11 +25,11 @@ constexpr float kSampleSpacing = 5.f;
 constexpr float kRoadHalfWidth = 96.f;
 
 // 鸟瞰车辆参考点（像素）；当前调试默认值，实测后可由运行参数覆盖。
-constexpr float kVehicleX = 320.f;
-constexpr float kVehicleY = 513.f;
+constexpr float kVehicleX = 315.f;
+constexpr float kVehicleY = 510.f;
 
 // 预瞄
-constexpr float kLookahead = 120.f; // 鸟瞰像素；按 0.00234 m/px 约 0.28 m
+constexpr float kLookahead = 200.f; // 鸟瞰像素；按 0.00234 m/px 约 0.47 m（未收到 STATUS 时的兜底，与一圈实车预瞄一致）
 constexpr float kMetersPerPixel = 0.45/192.f;
 constexpr float kWheelBaseMeters = 0.1625f; // 实测前轮中心至后轴中点轴距：16.25 cm
 } // namespace config

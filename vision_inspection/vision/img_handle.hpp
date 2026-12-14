@@ -1319,6 +1319,8 @@ struct ProcessOptions {
     float ringLookaheadPx = 95.f; // 环岛专用近预瞄距离（鸟瞰像素，默认 95 px，防止 135 px 弦割内切/进不去出不来）；--ring-lookahead 覆盖。
     float ringSpeedMps = 0.f; // 真实车速（来自 F407 STATUS v2/v3）；用于入环提前量及虚拟边线 SE(2) 推进。
     bool ringSpeedKnown = false; // true 表示 ringSpeedMps 来自 F407 实测（含停车 0.0 m/s），禁止虚拟边线用假车速盲推抽风。
+    float speedCmdMps = 0.f; // F407 规划车速（STATUS v5）；远端预瞄按它而非瞬时车速计算刹车距离。
+    bool speedCmdKnown = false;
     float frameDtSec = 0.f;   // 可选固定帧间隔（秒）；0 表示使用 steady_clock 实测墙钟间隔。
     std::int64_t imageTimestampUs = -1; // 可注入单调图像时间戳（微秒）；<0 时使用 steady_clock::now()。
     float gyroRateRadSec = 0.f; // 可选实测偏航角速度（rad/s，左正右负）；有效时直接供环岛积分角门禁使用。
@@ -4236,21 +4238,71 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     if (remote.wants("mask") && !result.mask.empty()) remote.imshow("mask", result.mask);
     if (remote.wants("blue") && !result.blueMask.empty()) remote.imshow("blue", result.blueMask);
     if (saveBirdImage && renderBird) cv::imwrite("out_bird.png", birdView);
-    // 远端 0.65~0.95m 曲率前瞻与物理侧向附着速度建议（供实车 F407 与高速闭环仿真提前制动入弯/过斑马线/绕障）。
+    // 远端预瞄与物理侧向附着速度建议（供实车 F407 提前制动入弯/过斑马线/绕障）。
+    // 采样距离按当前车速自适应覆盖刹车距离 d=(v²-v_c²)/(2a)：
+    //   0.6 m/s 目标弯速、4.0 m/s² 保守制动、0.10 m 余量，夹在 0.45~1.35 m；
+    //   低速时约 0.45 m（与旧固定前瞻接近），2.8~3.0 m/s 时约 1.0~1.2 m。
+    // 两个采样点：近端(0.75d)为主，远端(1.15d)只在同向且更急时采用，避免地平线噪声。
     float peakK = (pp.valid && std::isfinite(pp.curvature)) ? std::abs(pp.curvature) : 0.f;
+    float farSignedK = 0.f;
     if (selectedCenter != nullptr && selectedCenter->size() >= 6) {
-        for (float extraFar : {90.f, 165.f}) {
+        const float vNow = options.ringSpeedKnown
+            ? std::clamp(options.ringSpeedMps, 0.f, 3.2f) : 0.f;
+        const float vPlan = options.speedCmdKnown
+            ? std::clamp(options.speedCmdMps, 0.f, 3.2f) : 0.f;
+        // 用“实测/规划车速的较大者”估算刹车距离：加速接近弯道时，规划车速
+        // 已经很高，远端预瞄必须提前覆盖从规划车速刹到弯速的距离。
+        const float vRef = std::max(vNow, vPlan);
+        constexpr float vCorner = 0.60f, brakeAssumed = 4.0f, marginM = 0.10f;
+        float needM = (vRef > vCorner)
+            ? (vRef * vRef - vCorner * vCorner) / (2.f * brakeAssumed) + marginM
+            : 0.45f;
+        needM = std::clamp(needM, 0.45f, 1.35f);
+        const float sampleM[2] = {needM * 0.75f, needM * 1.15f};
+        float kSample[2] = {0.f, 0.f};
+        bool okSample[2] = {false, false};
+        for (int i = 0; i < 2; ++i) {
             cv::Point2f farPt;
-            if (bird::findPreviewPoint(*selectedCenter, vehiclePoint, farPt, options.lookaheadPx + extraFar)) {
+            const float px = std::clamp(sampleM[i] / config::kMetersPerPixel, 160.f, 620.f);
+            if (bird::findPreviewPoint(*selectedCenter, vehiclePoint, farPt, px)) {
                 const auto farPp = control::calculatePurePursuit(vehiclePoint, farPt,
                     config::kMetersPerPixel, config::kWheelBaseMeters);
                 if (farPp.valid && std::isfinite(farPp.curvature)) {
+                    kSample[i] = farPp.curvature;
+                    okSample[i] = true;
                     peakK = std::max(peakK, std::abs(farPp.curvature));
                 }
             }
         }
+        // 远端噪声/回摆防护：两点同向才采用更大者，异向时只信近端。
+        if (okSample[0] && okSample[1] && kSample[0] * kSample[1] > 0.f) {
+            farSignedK = (std::abs(kSample[1]) > std::abs(kSample[0])) ? kSample[1] : kSample[0];
+        } else if (okSample[0]) {
+            farSignedK = kSample[0];
+        } else if (okSample[1]) {
+            farSignedK = kSample[1];
+        }
     }
     result.farCurvature = peakK;
+    // 远端预瞄曲率上报（TYPE=1 v3，bit6）：只在普通赛道、且远端明显比近端更急时发送。
+    // F407 只用它做入弯前提前降速，不参与转向几何，避免提前打角导致切弯。
+    {
+        const bool farAllowed = !inTightRing && !followingCorner &&
+            ringState == bird::RingState::None && !leftRingBegin && !rightRingBegin &&
+            !yellowBypassActive && !driftRecoveryActive && !result.singleEdge;
+        const float nearK = (pp.valid && std::isfinite(pp.curvature)) ? pp.curvature : 0.f;
+        if (farAllowed && std::fabs(farSignedK) > std::fabs(nearK) + 0.25f &&
+            std::fabs(farSignedK) > 0.50f) {
+            const long milli = std::lround(farSignedK * 1000.f);
+            result.wireObservation.farCurvatureMilli =
+                static_cast<std::int16_t>(std::clamp(milli, -20000L, 20000L));
+            result.wireObservation.validMask |= vision_link::FarCurvatureValid;
+        } else {
+            result.wireObservation.farCurvatureMilli = 0;
+            result.wireObservation.validMask &=
+                static_cast<std::uint16_t>(~vision_link::FarCurvatureValid);
+        }
+    }
     // 基于轮胎侧向附着极限 a_y_safe = 4.2 m/s^2 的弯道目标车速：直道 2.50 m/s，R=0.5m 急弯/环岛自动降至 ~1.45 m/s。
     float recV = std::min(2.50f, std::sqrt(4.20f / std::max(0.25f, peakK)));
     if (ringState != bird::RingState::None || leftRingBegin || rightRingBegin) recV = std::min(recV, 1.48f);

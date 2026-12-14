@@ -280,7 +280,8 @@ static void copy_nav_clamped(TrackNavParams *dst, const TrackNavParams *p)
     else if (p->err_slow_pct <= 45U) dst->err_slow_pct = 30U;
     else if (p->err_slow_pct <= 80U) dst->err_slow_pct = 60U;
     else dst->err_slow_pct = 100U;
-    dst->curve_min_v_x100  = clamp_u16(p->curve_min_v_x100 ? p->curve_min_v_x100 : 20U, 20U, 95U);
+    dst->curve_min_v_x100  = clamp_u16(p->curve_min_v_x100 ? p->curve_min_v_x100 : 20U, 20U, 170U);
+    dst->curve_max_v_x100  = clamp_u16(p->curve_max_v_x100 ? p->curve_max_v_x100 : (uint16_t)(TRACK_CORNER_MAX_SPEED_MPS * 100.0f + 0.5f), 20U, 300U);
     dst->pure_stanley_enable = p->pure_stanley_enable ? 1U : 0U;
     dst->reserved[0] = 0U;
     dst->reserved[1] = 0U;
@@ -624,6 +625,50 @@ static TrackDrive make_drive(TrackState *r, float v, float omega_ref,
     return out;
 }
 
+/*
+ * 函数名称：accel_limit_by_grip
+ * 函数功能：按摩擦椭圆限制弯内纵向加速度上限。
+ * 参数说明：r        —— 巡线状态（读取实测车速与当前 nav ay_max）；
+ *           k_lat    —— 当前参与控制的横向曲率，1/m；
+ *           accel_up —— 标定的纵向加速上限，m/s²。
+ * 返回参数：允许的纵向加速度，m/s²；侧向已到抓地极限时返回 0。
+ * 备注信息：a_long² + a_lat² <= ay²，侧向越满纵向余量越小；减速不受此限。
+ */
+static float accel_limit_by_grip(const TrackState *r, float k_lat, float accel_up)
+{
+#if TRACK_FRICTION_ELLIPSE_ENABLE
+    const TrackNavParams *np = active_nav_params(r);
+    float ay = (float)np->ay_max_x100 * 0.01f * TRACK_AY_PLAN_MARGIN;
+    float v = fabsf(r->v_meas_mps);
+    float a_lat = v * v * fabsf(k_lat);
+    float rem;
+
+    if (!(ay > 0.0f))
+    {
+        return accel_up;
+    }
+    rem = ay * ay - a_lat * a_lat;
+    if (rem <= 0.0f)
+    {
+        return 0.0f;
+    }
+    rem = sqrtf(rem);
+    {
+        /* 弯中/出弯限用低加速度，抑制出弯速度过冲与摆尾。 */
+        float cap = accel_up;
+        if (fabsf(k_lat) > TRACK_CORNER_ACCEL_INV_M && TRACK_CORNER_ACCEL_MPS2 < cap)
+        {
+            cap = TRACK_CORNER_ACCEL_MPS2;
+        }
+        return (rem < cap) ? rem : cap;
+    }
+#else
+    (void)r;
+    (void)k_lat;
+    return accel_up;
+#endif
+}
+
 TrackDrive Track_BenchStep(TrackState *r, float v, float curvature,
                            float gyro, uint8_t gyro_ok, float dt)
 {
@@ -922,6 +967,17 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                 else
                 {
                     r->track_curve_valid = 0U;
+                }
+
+                /* 远端预瞄曲率（v3）：只用于速度规划提前减速，不进入转向几何。 */
+                if (o->valid_mask & VISION_FAR_CURVATURE_VALID)
+                {
+                    r->curve_far = limit(o->far_curvature_inv_m, curve_limit_inv_m(r));
+                    r->far_curve_valid = 1U;
+                }
+                else
+                {
+                    r->far_curve_valid = 0U;
                 }
 
                 if ((o->valid_mask & VISION_LATERAL_VALID) &&
@@ -2034,19 +2090,37 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         const TrackRingParams *rp = active_ring_params(r);
         float k_track = limit(r->curve_track, curve_limit_inv_m(r));
         float k_ff = k_track;
-        /* 环内（ring_active）与已稳定入弯段（|k_track| >= 0.35）严格采用圆拟合真实轨道曲率 k_track，
-         * 杜绝前瞻 Pure Pursuit 过大曲率覆写导致稳态内切；仅非环岛直道入弯过渡段（近端退回直线拟合
-         * k_track≈0 但前瞻 Pure Pursuit 已明确看到弯道 |k_cmd|>0.85）保留提前曲率前馈，避免入弯迟钝。 */
-        if (!r->ring_active && fabsf(k_track) < 0.35f &&
-            fabsf(r->curve_cmd) > fabsf(k_track) + 0.50f && fabsf(r->curve_cmd) > 0.85f)
+        /* 入弯预瞄前馈：前瞻曲率（MPC/纯跟踪）比近端轨道曲率更急时，按 LEAD 比例
+         * 提前给出转向前馈；出弯前瞻先回落，不会提前回正切弯。环岛内仍严格用
+         * 近端圆拟合曲率，杜绝前瞻曲率覆写导致稳态内切。 */
+#if TRACK_PREVIEW_FF_ENABLE
+        if (!r->ring_active)
         {
-            k_ff = limit(r->curve_cmd, curve_limit_inv_m(r));
+            float k_prev = limit(r->curve_cmd, curve_limit_inv_m(r));
+            float same_dir = ((k_prev * k_track) >= 0.0f) || (fabsf(k_track) < 0.15f);
+            /* 纯跟踪/MPC 曲率含“纠正当前横偏”的分量：横偏明显且该分量方向正好在纠偏时，
+             * 交给 LQR 反馈处理，不能再次当前馈（否则重复纠正、画龙/内切）。 */
+            float corrective = (fabsf(r->est_lateral_m) > TRACK_PREVIEW_FF_ERR_SUPPRESS_M) &&
+                               ((r->est_lateral_m * k_prev) < 0.0f);
+            if (same_dir && !corrective && fabsf(k_prev) > fabsf(k_track) &&
+                fabsf(k_prev) >= TRACK_PREVIEW_FF_MIN_INV_M)
+            {
+                k_ff = limit(k_track + TRACK_PREVIEW_FF_LEAD * (k_prev - k_track),
+                             curve_limit_inv_m(r));
+            }
         }
+#endif
+        /* 速度规划同时看远端预瞄：普通赛道入弯前先降速，转向几何仍只用近端曲率。 */
         float k_plan = fmaxf(fabsf(k_ff), fabsf(r->curve_cmd));
+        if (r->far_curve_valid && fabsf(r->curve_far) > k_plan)
+        {
+            k_plan = fabsf(r->curve_far);
+        }
         float min_v_cfg = (float)np->curve_min_v_x100 * 0.01f;
         float min_v = fminf(speed, min_v_cfg);
         float v_des = speed;
         float ay_max = (float)np->ay_max_x100 * 0.01f;
+        float v_max_cfg = (float)np->curve_max_v_x100 * 0.01f;
         float accel_up = (float)np->accel_x100 * 0.01f;
         float decel_down = (float)np->decel_x100 * 0.01f;
         float err_scale = (float)np->err_slow_pct * 0.01f;
@@ -2076,7 +2150,8 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         {
             if (k_plan > 0.3f)
             {
-                float v_grip = sqrtf(ay_max / k_plan);
+                /* 规划侧留 10% 抓地余量，避免目标速度正好贴着打滑边界。 */
+                float v_grip = sqrtf((ay_max * TRACK_AY_PLAN_MARGIN) / k_plan);
                 float v_omega = (omega_limit_rad_s(r) * TRACK_OMEGA_MARGIN_RATIO) / k_plan;
                 if (v_grip < v_des) v_des = v_grip;
                 if (v_omega < v_des) v_des = v_omega;
@@ -2089,7 +2164,15 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                 float v_err = speed / err_denom;
                 if (v_err < v_des) v_des = v_err;
             }
-            v_des = fmaxf(min_v, v_des);
+        }
+        /* 弯道窗口：最高 650 rpm（2.21 m/s），最低 curve_min_v（500 rpm）。 */
+        if (k_plan > TRACK_CORNER_MAX_INV_M && v_max_cfg > 0.0f && v_des > v_max_cfg)
+        {
+            v_des = v_max_cfg;
+        }
+        if (k_plan > 0.3f && v_des < min_v)
+        {
+            v_des = min_v;
         }
 
         if (!r->speed_ramp_init)
@@ -2099,7 +2182,9 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         }
         else
         {
-            float max_up = accel_up * dt;
+            /* 弯内加速受摩擦椭圆约束：侧向越接近极限，纵向可加速越小。 */
+            float a_up = accel_limit_by_grip(r, k_ff, accel_up);
+            float max_up = a_up * dt;
             float max_down = decel_down * dt;
             if (v_des > r->speed_cmd + max_up) r->speed_cmd += max_up;
             else if (v_des < r->speed_cmd - max_down) r->speed_cmd -= max_down;
@@ -2112,7 +2197,15 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
          *     均严格零稳态内切；
          *   - K2 = sqrt(K_psi^2 + 2 * v * K1) 数学保证阻尼比 ζ > 0.707，全速域无震荡画龙。 */
         v_for_ctrl = (r->v_meas_mps > 0.15f) ? r->v_meas_mps : fmaxf(0.15f, speed);
-        lat_clamped = limit(r->est_lateral_m, TRACK_LQR_LAT_LIMIT_M);
+        /* 轻微内切：弯内把横向目标向弯心偏 2 cm；环岛/直线不偏置。 */
+        float inside_target = 0.0f;
+#if TRACK_INSIDE_BIAS_ENABLE
+        if (!r->ring_active && fabsf(k_ff) > TRACK_INSIDE_BIAS_MIN_INV_M)
+        {
+            inside_target = (k_ff >= 0.0f) ? TRACK_INSIDE_BIAS_M : -TRACK_INSIDE_BIAS_M;
+        }
+#endif
+        lat_clamped = limit(r->est_lateral_m - inside_target, TRACK_LQR_LAT_LIMIT_M);
         psi_clamped = limit(r->est_heading_rad, TRACK_HEADING_ERR_LIMIT_RAD);
         denom = fmaxf(TRACK_LQR_DENOM_MIN, 1.0f - k_ff * lat_clamped);
         cos_psi = fmaxf(TRACK_LQR_COS_MIN, cosf(psi_clamped));
@@ -2126,8 +2219,12 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     {
         const TrackNavParams *np = active_nav_params(r);
         float abs_k = fabsf(r->curve_cmd);
+        /* 回退分支同样用远端预瞄提前降速，但不改变 steering 使用的 curve_cmd。 */
+        float k_slow = (r->far_curve_valid && fabsf(r->curve_far) > abs_k)
+                     ? fabsf(r->curve_far) : abs_k;
         float v_des = speed;
         float min_v_cfg = (float)np->curve_min_v_x100 * 0.01f;
+        float v_max_cfg = (float)np->curve_max_v_x100 * 0.01f;
         float err_scale = (float)np->err_slow_pct * 0.01f;
         float accel_up = (float)np->accel_x100 * 0.01f;
         float decel_down = (float)np->decel_x100 * 0.01f;
@@ -2152,13 +2249,23 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         decel_down = fmaxf(decel_down, sudoku_decel_floor(r));
         if (r->ring_failsafe == 1U) decel_down = fmaxf(decel_down, TRACK_RING_FS_DECEL_MPS2);
 
-        if (np->curve_slow_enable && err_scale > 0.0f && abs_k > TRACK_CURVE_SLOW_START_INV_M)
+        if (np->curve_slow_enable && err_scale > 0.0f && k_slow > TRACK_CURVE_SLOW_START_INV_M)
         {
-            float scale = 1.0f / (1.0f + (err_scale * TRACK_CURVE_SLOW_GAIN) * (abs_k - TRACK_CURVE_SLOW_START_INV_M));
+            float scale = 1.0f / (1.0f + (err_scale * TRACK_CURVE_SLOW_GAIN) * (k_slow - TRACK_CURVE_SLOW_START_INV_M));
             float curved_v = base_v * scale;
             float min_v = fminf(base_v, min_v_cfg);
             if (curved_v < min_v) curved_v = min_v;
             if (curved_v < v_des) v_des = curved_v;
+        }
+        /* 弯道窗口：最高 650 rpm（2.21 m/s），最低 curve_min_v（500 rpm）。 */
+        if (k_slow > TRACK_CORNER_MAX_INV_M && v_max_cfg > 0.0f && v_des > v_max_cfg)
+        {
+            v_des = v_max_cfg;
+        }
+        if (k_slow > 0.3f)
+        {
+            float min_v = fminf(base_v, min_v_cfg);
+            if (v_des < min_v) v_des = min_v;
         }
         if (!r->speed_ramp_init)
         {
@@ -2167,7 +2274,8 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         }
         else
         {
-            float max_up = accel_up * dt;
+            float a_up = accel_limit_by_grip(r, abs_k, accel_up);
+            float max_up = a_up * dt;
             float max_down = decel_down * dt;
             if (v_des > r->speed_cmd + max_up) r->speed_cmd += max_up;
             else if (v_des < r->speed_cmd - max_down) r->speed_cmd -= max_down;

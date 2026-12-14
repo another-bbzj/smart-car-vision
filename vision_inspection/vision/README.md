@@ -95,7 +95,7 @@ bash ../tests/build_tests.sh --run test_curvature
 - 合成前端用例 25 项通过，覆盖纯白/纯蓝拒绝、亮度变化、非蓝暗背景、彩色小遮挡、蓝色缺口保护、断路附近远赛道拒绝、图像边界截断、空图、配置合法性、二值边线搜索及丢线输出清空，以及单边回退的裁切识别、默认关闭、纯蓝不出路和不发布曲率。
 - 合成视频 15 帧离线回放通过：5 帧赛道、5 帧蓝色缺失区、5 帧赛道；CSV 中缺失区输出 `seed_found=0`、边线计数为零、`preview_found=0`、`pp_valid=0`，恢复后重新有效。
 - `test_obstacles` 覆盖三色圆形目标、白/蓝背景误检、长条/边缘/小噪声排除、非法配置、3 帧稳定确认、短暂消失恢复和长期消失清理。
-- `test_vision_link` 覆盖 CRC 标准向量、控制仓库 Python 参考 TYPE=1/HELLO 字节向量、路障 element 4/5/6 映射、字段范围和保留字段检查；UART 硬件尚未接线验证。
+- `test_vision_link` 覆盖 CRC 标准向量、控制仓库 Python 参考 TYPE=1/HELLO 字节向量、TYPE=1 v2（赛道曲率）与 v3（远端预瞄曲率，18 字节/bit6）编码、路障 element 4/5/6 映射、字段范围和保留字段检查；UART 硬件尚未接线验证。
 - `test_cross_fill` 覆盖十字补线几何：向前延长到目标、丢弃拐点外张开段、保持 y 单调、方向不可信时拒绝补线、点数不足不补、延长距离上限，并验证"边线变短时补线能把预瞄距离从 <55 px 恢复到 >70 px"；同时确认普通直道不触发补线且预瞄仍有效。
 - `test_sudoku` 新增端到端用例：合成棋盘（Tag 4/5 在对角、格线贯穿、九格给 `1,2,3/4,5,6/2,4,1`）必须逐格读对，并断言四边形是规整矩形（长短边比 <1.5）而非 `minAreaRect` 的窄斜条、格线能被定位到。这条用例专门拦"透视矫正退化"这类回归。
 - `test_obstacles` 新增两项：同帧两个相近同色候选必须保持两条轨迹；单条旧轨迹一帧只能被推进一次（`hits` 不能靠重复命中虚增）。
@@ -135,7 +135,7 @@ bash ../tests/build_tests.sh --run test_curvature
 - `test_performance` 验证绘图开/关时，边线、十字/环岛状态、路障候选/置信度和 TYPE=1 字节完全一致。WSL OpenCV 4.6 固定内存帧中位处理时间：灰度 8.62 ms → 5.56 ms，HSV 15.75 ms → 11.77 ms。WSL 数值不是 Orange Pi 的实时 FPS。
 - Orange Pi 上用 `./vision --camera 1 --tcp --status` 测量实际帧率；TCP 只订阅 `Camera` 时不会请求 `maze`/`bird`/`obstacles` 绘图。观察 `capture_ms` 和 `processing_ms` 判断是相机采集等待还是算法耗时占主导。
 - `--single-edge-preview` 启用普通赛道的单边回退：只有当双边起点搜索失败、白色路面一侧被画面边界裁切、可见边外侧确有蓝底、可见边在鸟瞰中长度≥12 个采样点且纵向伸展≥40 像素、且没有十字/环岛/断路任务或稳定路障时，才用该边线沿向内法线偏移 `kRoadHalfWidth`（96 像素 ≈ 22.5 cm）生成中线，再照常找预瞄点和算 Pure Pursuit。该估计**只在本地和调试画面使用，绝不置 TYPE=1 曲率有效位**，避免把估算值伪装成双边实测。默认关闭；合成用例验证左右裁切、默认关闭、纯蓝不出路，`--status` 会输出 `single_edge=0/1`。
-- `--single-edge-send` 在 `--single-edge-preview` 基础上把单边估计按 TYPE=1 **bit4** 上报（`valid_mask = bit2|bit4 = 20`），置信度固定 **450**，与 `Car_Vision.h` 的 `VISION_CURVATURE_ESTIMATED` 约定一致。控制端 `Car_Race.c` 已实现该位的降级语义：估计帧只在 `RACE_TRACK` 更新曲率、不刷新 700 ms 丢线计时、不算 `measured_road`（因此不能触发黄/红动作、不能确认断路接回）、并把速度压到 `RACE_VISION_HOLD_SPEED_MPS = 0.18 m/s`。接收端 `accept()` 允许 `valid_mask ≤ 31` 且强制 bit4 必须与 bit2 同置。
+- `--single-edge-send` 在 `--single-edge-preview` 基础上把单边估计按 TYPE=1 **bit4** 上报（`valid_mask = bit2|bit4 = 20`），置信度固定 **450**，与 `Car_Vision.h` 的 `VISION_CURVATURE_ESTIMATED` 约定一致。控制端 `Car_Race.c` 已实现该位的降级语义：估计帧只在 `RACE_TRACK` 更新曲率、不刷新 700 ms 丢线计时、不算 `measured_road`（因此不能触发黄/红动作、不能确认断路接回）、并把速度压到 `RACE_VISION_HOLD_SPEED_MPS = 0.18 m/s`。接收端 `accept()` 允许 v1/v2（`valid_mask ≤ 63`）与 v3（`≤ 127`，bit6 必须配 18 字节载荷），并强制 bit4 必须与 bit2 同置。
 - 注意文档与代码的差异：`Docs/Vision_Interface.md` 写“单边估计最多连续 4 帧、距最近实测不超过 250 ms”，而当前 `Car_Race.c` 实际是 700 ms 超时、无帧数上限（按 15 FPS 约 10 帧）。以代码为准；若需严格 250 ms，应先改控制端再依赖该数值。
 - `--publish-curvature` 显式启用普通赛道的 TYPE=1 曲率字段。协议采用左转为正，单位为 `0.001 m⁻¹`。默认关闭，丢线或检测到特殊路段时，曲率有效位清零。可通过 `frames.csv` 的 `wire_valid_mask` 和 `wire_curvature_milli` 在 SSH 采集或离线回放时核对数值。现有鸟瞰参数沿用考核相机安装，仍需在新安装位置校准。若联调时启用板间 UART，也需先核对控制组固件的曲率正方向和过期保护。
 - 仓库中 `TCP_BIND_IP` 默认绑定所有网卡；仅在可信局域网运行 `--tcp`。

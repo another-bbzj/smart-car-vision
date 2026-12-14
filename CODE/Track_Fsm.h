@@ -69,10 +69,10 @@
 #define TRACK_RING_LOOKAHEAD_MAX_PX     500U     /* 环岛预瞄点上限（去掉 200px 限幅），鸟瞰像素 */
 #define TRACK_LOOKAHEAD_STEP_FINE       5U       /* 单按 UP/DOWN 预瞄步进，px */
 #define TRACK_LOOKAHEAD_STEP_COARSE     10U      /* 长按连发预瞄步进，px */
-#define TRACK_LAP1_LOOKAHEAD_DEFAULT_PX 130U     /* 第一圈普通赛道默认预瞄点，px */
-#define TRACK_LAP2_LOOKAHEAD_DEFAULT_PX 120U     /* 第二圈普通赛道默认预瞄点，px */
-#define TRACK_LAP1_RING_LOOKAHEAD_PX    95U      /* 第一圈环岛默认预瞄点，px */
-#define TRACK_LAP2_RING_LOOKAHEAD_PX    90U      /* 第二圈环岛默认预瞄点，px */
+#define TRACK_LAP1_LOOKAHEAD_DEFAULT_PX 200U     /* 第一圈普通赛道默认预瞄点，px（≈0.47 m，实车值） */
+#define TRACK_LAP2_LOOKAHEAD_DEFAULT_PX 120U     /* 第二圈普通赛道默认预瞄点，px（≈0.28 m，实车值） */
+#define TRACK_LAP1_RING_LOOKAHEAD_PX    105U     /* 第一圈环岛默认预瞄点，px（仍小于易弦割的 135） */
+#define TRACK_LAP2_RING_LOOKAHEAD_PX    100U     /* 第二圈环岛默认预瞄点，px */
 #define TRACK_SUDOKU_LOOKAHEAD_PX       100U     /* 第二圈数独区默认预瞄点，px */
 #define TRACK_FINISH_M                  (2.0f * TRACK_LAP_M) /* 终点里程：两圈 */
 #define TRACK_START_LAP                 1U       /* 默认起步圈数：1=正常两圈；2=直接调试第二圈 */
@@ -257,7 +257,7 @@
  * ------------------------------------------------------------------------- */
 #define TRACK_CURVE_SLOW_START_INV_M 2.2f    /* |κ| 超过该值进入急弯自动降速，1/m */
 #define TRACK_CURVE_SLOW_GAIN        0.45f   /* 急弯降速斜率：v = v_cruise / (1 + gain*(|κ|-start)) */
-#define TRACK_CURVE_MIN_SPEED_MPS    0.20f   /* 急弯最低线速度（约 59 rpm，高于 0.12 m/s 保陀螺闭环在线） */
+#define TRACK_CURVE_MIN_SPEED_MPS    1.70f   /* 急弯最低线速度：500 rpm≈1.70 m/s（实车要求） */
 #define TRACK_CURVE_OMEGA_KEEP_RATIO 0.0f    /* 0=按实际降速后线速度算角速度，不放大等效曲率防内切 */
 
 /* ---------------------------------------------------------------------------
@@ -304,12 +304,70 @@
 #define TRACK_STANLEY_LAT_ANG_MAX   0.65f    /* 横向角硬限幅（±37°），rad */
 #define TRACK_STANLEY_VIS_ALPHA     0.45f    /* 新视觉帧互补融合权重 */
 #define TRACK_STANLEY_FF_GAIN       1.0f     /* 赛道本体曲率前馈系数 */
-#define TRACK_MAX_LAT_ACCEL_MPS2    1.8f     /* 轮胎抓地向心加速度上限 ay_max，m/s² */
+#define TRACK_MAX_LAT_ACCEL_MPS2    2.50f     /* 轮胎抓地向心加速度上限 ay_max，m/s² */
 #define TRACK_OMEGA_MARGIN_RATIO    0.85f    /* 速度规划给角速度环预留 15% 纠偏裕度 */
 #define TRACK_ERR_SLOW_PSI_GAIN     1.5f     /* 航向误差主动降速系数 */
 #define TRACK_ERR_SLOW_LAT_GAIN     3.0f     /* 横向误差主动降速系数 */
 #define TRACK_ACCEL_UP_MPS2         2.0f     /* 出弯加速斜率上限，m/s² */
-#define TRACK_DECEL_DOWN_MPS2       4.5f     /* 入弯刹车减速度斜率上限，m/s² */
+#define TRACK_DECEL_DOWN_MPS2       6.5f     /* 入弯刹车减速度斜率上限，m/s² */
+
+/* ---------------------------------------------------------------------------
+ * 入弯预瞄前馈与摩擦椭圆（打滑抑制）
+ * 说明：
+ *   - 前瞻曲率（视觉 MPC/纯跟踪）比近端曲率更急时，按 LEAD 比例提前给出
+ *     转向前馈，解决“入弯太晚、到弯心才猛烈打角”导致的甩尾；
+ *   - 只放大同向、更急的前瞻曲率；出弯前瞻先回落时不会提前回正，避免切弯；
+ *   - 弯内纵向加速受摩擦椭圆约束 a_long = sqrt(ay² - a_lat²)：
+ *     侧向贴着抓地极限时不再加速，随曲率下降自然渐加速；
+ *   - 规划用 ay 留 MARGIN 余量，入弯目标速度更保守。
+ * ------------------------------------------------------------------------- */
+/* 允许用 -D 覆盖，便于主机闭环仿真批量扫参；固件默认值不变。 */
+#ifndef TRACK_PREVIEW_FF_ENABLE
+#define TRACK_PREVIEW_FF_ENABLE        1U     /* 1=启用入弯预瞄转向前馈 */
+#endif
+#ifndef TRACK_PREVIEW_FF_LEAD
+#define TRACK_PREVIEW_FF_LEAD          1.00f  /* 前瞻曲率参与前馈的比例（0=仅近端，1=完全用前瞻） */
+#endif
+#ifndef TRACK_PREVIEW_FF_MIN_INV_M
+#define TRACK_PREVIEW_FF_MIN_INV_M     0.25f  /* 前瞻曲率低于该值时视为直道噪声，不提前转向 */
+#endif
+#ifndef TRACK_PREVIEW_FF_ERR_SUPPRESS_M
+#define TRACK_PREVIEW_FF_ERR_SUPPRESS_M 0.02f /* 横偏超过该值且前瞻曲率恰为纠偏方向时抑制前馈，防重复纠偏 */
+#endif
+#ifndef TRACK_AY_PLAN_MARGIN
+#define TRACK_AY_PLAN_MARGIN           0.90f  /* 速度规划使用的横向加速度余量（0.9=留 10%） */
+#endif
+#ifndef TRACK_FRICTION_ELLIPSE_ENABLE
+#define TRACK_FRICTION_ELLIPSE_ENABLE  1U     /* 1=弯内加速按摩擦椭圆限幅 */
+#endif
+
+/* 轻微内切：在普通赛道弯内把横向目标向弯心偏 2 cm（0=不偏置）。 */
+#ifndef TRACK_INSIDE_BIAS_ENABLE
+#define TRACK_INSIDE_BIAS_ENABLE       1U
+#endif
+#ifndef TRACK_INSIDE_BIAS_M
+#define TRACK_INSIDE_BIAS_M            0.005f
+#endif
+#ifndef TRACK_INSIDE_BIAS_MIN_INV_M
+#define TRACK_INSIDE_BIAS_MIN_INV_M    0.35f  /* 曲率大于该值才启用内切偏置 */
+#endif
+
+/* 弯道速度窗口与出弯加速：
+ *   - 弯道最高 650 rpm≈2.21 m/s（|k|>0.35 时生效，避免高速直道末端仍以 800 冲进弯）；
+ *   - 弯中/出弯加速限制为 1.0 m/s²（|k|>0.30 时），防止出弯速度过冲/摆尾；
+ *   - 与 curve_min_v（500 rpm）一起构成 500–650 rpm 的弯道工作区。 */
+#ifndef TRACK_CORNER_MAX_SPEED_MPS
+#define TRACK_CORNER_MAX_SPEED_MPS     2.21f  /* 650 rpm */
+#endif
+#ifndef TRACK_CORNER_MAX_INV_M
+#define TRACK_CORNER_MAX_INV_M         0.35f
+#endif
+#ifndef TRACK_CORNER_ACCEL_MPS2
+#define TRACK_CORNER_ACCEL_MPS2        1.00f
+#endif
+#ifndef TRACK_CORNER_ACCEL_INV_M
+#define TRACK_CORNER_ACCEL_INV_M       0.05f
+#endif
 
 /* ---------------------------------------------------------------------------
  * 丢失曲率回传保持策略
@@ -356,7 +414,8 @@ typedef struct {
     uint16_t ay_max_x100;         /* 轮胎最大向心加速度 ay_max ×100 (50..600 -> 0.50..6.00) */
     uint16_t decel_x100;          /* 入弯减速度上限 ×100 (50..1000 -> 0.50..10.00) */
     uint16_t accel_x100;          /* 出弯加速度上限 ×100 (50..1000 -> 0.50..10.00) */
-    uint16_t curve_min_v_x100;    /* 急弯保底最低线速度 ×100 (20..95 -> 0.20..0.95 m/s) */
+    uint16_t curve_min_v_x100;    /* 急弯保底最低线速度 ×100 (20..170 -> 0.20..1.70 m/s，500 rpm≈1.70) */
+    uint16_t curve_max_v_x100;    /* 弯道最高线速度 ×100 (20..300 -> 0.20..3.00 m/s，650 rpm≈2.21) */
     uint8_t  pure_stanley_enable; /* 1=纯斯坦利模式(屏蔽曲率接收,仅用横偏+航向角) */
     uint8_t  reserved[3];         /* 4 字节对齐保留，固定为 0，便于 memcmp 严格比对 */
 } TrackNavParams;
@@ -503,6 +562,8 @@ typedef struct {
     float curve_target;         /* 硬限幅后的直通曲率，1/m */
     float curve_cmd;            /* 与 curve_target 一致（无滤波延迟） */
     float curve_track;          /* 最新帧赛道局部曲率，1/m（仅遥测） */
+    float curve_far;            /* 远端预瞄曲率，1/m：仅用于入弯前提前降速，不参与转向几何 */
+    uint8_t far_curve_valid;    /* 1=远端预瞄曲率有效（TYPE=1 v3 bit6） */
     float speed_cmd;            /* 本拍巡航线速度 v，m/s */
     float omega_ref;            /* 期望角速度 ω_ref，rad/s */
     float omega_gyro;           /* 本拍实测陀螺角速度，rad/s */
@@ -605,6 +666,7 @@ static inline void Track_NavDefaults(TrackNavParams *p)
     p->curve_slow_enable = 1U;
     p->err_slow_pct = 100U;
     p->curve_min_v_x100 = (uint16_t)(TRACK_CURVE_MIN_SPEED_MPS * 100.0f + 0.5f);
+    p->curve_max_v_x100 = (uint16_t)(TRACK_CORNER_MAX_SPEED_MPS * 100.0f + 0.5f);
     p->pure_stanley_enable = (uint8_t)(TRACK_PURE_STANLEY_ENABLE ? 1U : 0U);
     p->reserved[0] = 0U;
     p->reserved[1] = 0U;

@@ -80,7 +80,8 @@ enum
     VISION_CURVATURE_VALID = 4,      /* 曲率有效 */
     VISION_DISTANCE_VALID = 8,       /* 距离有效 */
     VISION_CURVATURE_ESTIMATED = 16, /* 单边补线估计，须与曲率有效位同时置位 */
-    VISION_TRACK_CURVATURE_VALID = 32 /* 赛道局部曲率有效（TYPE=1 v2，bit5） */
+    VISION_TRACK_CURVATURE_VALID = 32, /* 赛道局部曲率有效（TYPE=1 v2，bit5） */
+    VISION_FAR_CURVATURE_VALID = 64    /* 远端预瞄曲率有效（TYPE=1 v3，bit6）：仅用于入弯前提前降速 */
 };
 
 /*
@@ -133,6 +134,7 @@ typedef struct
     float heading_rad;           /* 航向误差，单位弧度，逆时针正 */
     float curvature_inv_m;       /* 纯跟踪曲率，单位 1/米 */
     float track_curvature_inv_m; /* 赛道局部曲率，单位 1/米；仅 bit5 有效（v2） */
+    float far_curvature_inv_m;   /* 远端预瞄曲率，单位 1/米；仅 bit6 有效（v3），用于提前降速 */
     float distance_m;            /* 元素距离，单位米 */
     float confidence;            /* 置信度，范围 0~1，由线上千分数换算 */
 

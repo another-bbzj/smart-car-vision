@@ -8,6 +8,14 @@
 #include <string.h>
 
 /* 曲率滤波已删除：曲率零延迟硬限幅直通，仅保留 200 ms 长期失线安全衰减。 */
+static void set_floor_low(TrackState *r)
+{
+    TrackNavParams n;
+    Track_NavDefaults(&n);
+    n.curve_min_v_x100 = 20U;
+    Track_SetNavParams(r, &n);
+}
+
 static void curve_direct_and_lost_decay(void)
 {
     TrackState r;
@@ -21,6 +29,7 @@ static void curve_direct_and_lost_decay(void)
 
     /* 首帧与跳变均零延迟直通，不再有 80 ms 低通拖滞。 */
     Track_Start(&r);
+    set_floor_low(&r);
     o.curvature_inv_m = 0.0f; o.sequence = 1;
     (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 1, 0);
     assert(fabsf(r.curve_cmd) < 1e-6f);
@@ -40,6 +49,7 @@ static void curve_direct_and_lost_decay(void)
 
     /* 丢失曲率回传（o=NULL）：一直保持原有曲率与巡航速度；超 200 ms 释放旧航向锚点，来新有效帧立即恢复。 */
     Track_Start(&r);
+    set_floor_low(&r);
     o.valid_mask = VISION_CURVATURE_VALID;
     o.confidence = 1.0f;
     o.curvature_inv_m = 3.0f; ++o.sequence;
@@ -69,6 +79,7 @@ static void curve_direct_and_lost_decay(void)
 
     /* 持续仅收到单边估计（bit4）：7000 ms 内持续跟踪且不回零，不刷新 last_road_ms，随后丢帧仍保持。 */
     Track_Start(&r);
+    set_floor_low(&r);
     o.valid_mask = VISION_CURVATURE_VALID;
     o.curvature_inv_m = 0.0f; ++o.sequence;
     (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 1, 1000);
@@ -96,6 +107,7 @@ static void curve_direct_and_lost_decay(void)
 
     /* 上电延迟后首帧仅单边估计：正常接收，不误清零。 */
     Track_Start(&r);
+    set_floor_low(&r);
     o.valid_mask = VISION_CURVATURE_VALID | VISION_CURVATURE_ESTIMATED;
     o.curvature_inv_m = 2.0f; ++o.sequence;
     (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 1, 5000);
@@ -296,6 +308,7 @@ static void sharp_curve_adaptive_braking(void)
     float straight_v, mild_v, med_v, sharp_v;
 
     Track_StartWithRpm(&r, 300.0f);
+    set_floor_low(&r);
     o.valid_mask = VISION_CURVATURE_VALID | VISION_TRACK_CURVATURE_VALID;
     o.confidence = 1.0f;
     o.element = VISION_ELEMENT_NONE;
@@ -320,7 +333,7 @@ static void sharp_curve_adaptive_braking(void)
         (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 0, 10U + i * 5U);
     }
     med_v = r.speed_cmd;
-    assert(med_v < straight_v * 0.90f && med_v >= TRACK_CURVE_MIN_SPEED_MPS - 1e-4f);
+    assert(med_v < straight_v * 0.90f && med_v >= 0.20f - 1e-4f);
 
     /* 急弯 (|κ| = 6.0 /m) 进一步降速，且保持几何曲率 ω/v == κ 不额外放大，防止过弯内切。 */
     o.curvature_inv_m = 6.0f;
@@ -330,7 +343,7 @@ static void sharp_curve_adaptive_braking(void)
         (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 0, 60U + i * 5U);
     }
     sharp_v = r.speed_cmd;
-    assert(sharp_v < med_v && sharp_v >= TRACK_CURVE_MIN_SPEED_MPS - 1e-4f);
+    assert(sharp_v < med_v && sharp_v >= 0.20f - 1e-4f);
     assert(fabsf((r.omega_ref / sharp_v) - 6.0f) < 0.05f);
 }
 
@@ -768,11 +781,14 @@ static void stanley_feedforward_and_speed_synergy(void)
         float omega = 0.0f;
 
         Track_StartWithRpm(&r, 300.0f);
+    set_floor_low(&r);
         o.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
                        VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID;
         o.confidence = 1.0f;
         o.track_curvature_inv_m = 0.0f;
-        o.curvature_inv_m = -0.8f;
+        /* 直道：前瞻曲率只含横偏/航向纠偏分量（L≈0.5 m 纯跟踪，κ≈-2(e+Lψ)/L²）；
+         * 横偏收敛后前瞻曲率同步归零，避免把“纠偏量”当成赛道前馈。 */
+        o.curvature_inv_m = -8.0f * lat;
 
         for (i = 0; i < 240U; ++i)
         {
@@ -784,6 +800,7 @@ static void stanley_feedforward_and_speed_synergy(void)
                 ++o.sequence;
                 o.lateral_m = lat;
                 o.heading_rad = hdg;
+                o.curvature_inv_m = -8.0f * (lat + 0.5f * hdg);
                 frame = &o;
             }
             cmd = Track_Step(&r, frame, dl, dr, 0.005f, omega, 1, 0, i * 5U);
@@ -805,6 +822,7 @@ static void stanley_feedforward_and_speed_synergy(void)
         float hdg_hist[12] = {0};
 
         Track_StartWithRpm(&r, 400.0f);
+    set_floor_low(&r);
         o.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
                        VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID;
         o.confidence = 1.0f;
@@ -832,13 +850,14 @@ static void stanley_feedforward_and_speed_synergy(void)
         assert(fabsf(r.est_heading_rad) < 0.05f && fabsf(r.est_lateral_m) < 0.03f);
         assert(fabsf(r.omega_ref - omega_sim) < 0.35f);
         /* 四维速度规划：k_track=4.0 -> v_grip=sqrt(2.2/4)=0.742 m/s，显著低于 400 rpm (1.36 m/s) */
-        assert(r.speed_cmd < 0.85f && r.speed_cmd >= TRACK_CURVE_MIN_SPEED_MPS);
+        assert(r.speed_cmd < 0.85f && r.speed_cmd >= 0.20f);
     }
 
     /* 3. U 型急弯 (k_track = 8.0 /m) 四维主动降速至抓地极限，且出弯斜坡慢于入弯刹车斜坡。 */
     {
         float v_brake, v_after_down, v_after_up;
         Track_StartWithRpm(&r, 450.0f);
+    set_floor_low(&r);
         o.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
                        VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID;
         o.track_curvature_inv_m = 0.0f;
@@ -894,6 +913,7 @@ static void runtime_nav_params_override(void)
     /* 1. 菜单 Kd 运行时生效：陀螺台阶瞬态时 Kd=50 比 Kd=0 对 turn_pwm 有明显负阻尼抑制。 */
     Track_Start(&r);
     Track_NavDefaults(&np);
+    np.curve_min_v_x100 = 20U;
     np.gyro_kd_x100 = 0U;
     Track_SetNavParams(&r, &np);
     (void)Track_BenchStep(&r, 0.5f, 0.0f, 0.0f, 1, 0.005f);
@@ -925,6 +945,7 @@ static void runtime_nav_params_override(void)
     /* 2. 关闭复合导航 + 清零回退航向锁 Kp -> 纯前馈 ω_ref = v·κ，方便独立标定角速度内环。 */
     Track_StartWithRpm(&r, 300.0f);
     Track_NavDefaults(&np);
+    np.curve_min_v_x100 = 20U;
     np.stanley_enable = 0U;
     np.heading_kp_x100 = 0U;
     Track_SetNavParams(&r, &np);
@@ -944,6 +965,7 @@ static void runtime_nav_params_override(void)
     /* 3. 在线调低 ay_max_x100 时，弯道规划速度随之降低。 */
     Track_StartWithRpm(&r, 400.0f);
     Track_NavDefaults(&np);
+    np.curve_min_v_x100 = 20U;
     np.ay_max_x100 = 100U; /* 1.00 m/s^2, sqrt(1.0/4.0) = 0.50 m/s */
     Track_SetNavParams(&r, &np);
     o.curvature_inv_m = 4.0f;
@@ -954,11 +976,37 @@ static void runtime_nav_params_override(void)
     (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 0);
     assert(r.speed_cmd <= 0.55f);
 
+    /* 3b. 弯道最高速可调：|k|=0.2 时 650 rpm 上限生效，改为 2.50 m/s 后跟随。 */
+    {
+        Track_StartWithRpm(&r, 800.0f);
+        Track_NavDefaults(&np);
+        np.ay_max_x100 = 500U;
+        np.curve_min_v_x100 = 170U;
+        np.curve_max_v_x100 = 221U;
+        Track_SetNavParams(&r, &np);
+        o.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
+                       VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID;
+        o.curvature_inv_m = 0.36f;
+        o.track_curvature_inv_m = 0.36f;
+        o.lateral_m = 0.0f;
+        o.heading_rad = 0.0f;
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 0);
+        assert(r.speed_cmd <= 2.22f && r.speed_cmd >= 2.20f);
+        Track_StartWithRpm(&r, 800.0f);
+        np.curve_max_v_x100 = 250U;
+        Track_SetNavParams(&r, &np);
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 0);
+        assert(r.speed_cmd <= 2.51f && r.speed_cmd >= 2.49f);
+    }
+
     /* 4. 急弯降速开关=0 时，单环(stanley=0, yaw=0)过 k=10/m U形急弯严格保持 300 rpm 恒速，绝不掉速卡死。 */
     {
         TrackDrive cmd;
         Track_StartWithRpm(&r, 300.0f);
         Track_NavDefaults(&np);
+    np.curve_min_v_x100 = 20U;
         np.stanley_enable = 0U;
         np.curve_slow_enable = 0U;
         Track_SetNavParams(&r, &np);
@@ -975,6 +1023,7 @@ static void runtime_nav_params_override(void)
     /* 5. 开启急弯降速但把 curve_min_v_x100 调到 45 (0.45 m/s) 时，k=12/m 急弯不再跌破 0.45 m/s。 */
     Track_StartWithRpm(&r, 300.0f);
     Track_NavDefaults(&np);
+    np.curve_min_v_x100 = 20U;
     np.stanley_enable = 0U;
     np.curve_slow_enable = 1U;
     np.curve_min_v_x100 = 45U;
@@ -1316,7 +1365,10 @@ static void precise_yellow_and_red_obstacles(void)
         cmd = Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1, 0, 4000U);
         assert(r.yellow_post_active == 1U && cmd.target_rpm <= 156.0f);
         cmd = Track_Step(&r, &o, 0.40f, 0.40f, 0.005f, 0.0f, 1, 0, 4005U);
-        assert(r.yellow_post_active == 0U && cmd.target_rpm > 152.0f);
+        /* 退出缓冲的过渡拍仍沿用上一拍的黄障基速，下一拍才回到巡航并加速。 */
+        assert(r.yellow_post_active == 0U);
+        cmd = Track_Step(&r, &o, 0.05f, 0.05f, 0.005f, 0.0f, 1, 0, 4010U);
+        assert(cmd.target_rpm > 152.0f);
     }
 
     /* 3. 红障规则：第 1 圈严格忽略；第 2 圈拒单帧误检 -> 预减速 -> 停 5 s -> 冷却防二次重触发。 */
@@ -2114,6 +2166,111 @@ static void ring_failsafe_and_stale_packet_suite(void)
     }
 }
 
+/* 入弯预瞄前馈与摩擦椭圆：前瞻曲率提前给转向；弯内加速随侧向占用递减。 */
+static void preview_feedforward_and_friction_ellipse(void)
+{
+    TrackState a, b;
+    CarVisionObservation oa = {0}, ob = {0};
+    float v = TRACK_RPM_TO_MPS(300.0f);
+    unsigned i;
+
+    /* 1. 入弯过渡段近端 |k|=0.6、前瞻 k=2.0：前瞻更大时应显著加大转向前馈。 */
+    Track_StartWithRpm(&a, 300.0f);
+        set_floor_low(&a);
+    Track_StartWithRpm(&b, 300.0f);
+        set_floor_low(&b);
+    oa.valid_mask = ob.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
+                   VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID;
+    oa.confidence = ob.confidence = 1.0f;
+    oa.track_curvature_inv_m = ob.track_curvature_inv_m = 0.6f;
+    oa.curvature_inv_m = 2.0f;
+    ob.curvature_inv_m = 0.6f;
+    for (i = 0; i < 40U; ++i)
+    {
+        ++oa.sequence;
+        ++ob.sequence;
+        (void)Track_Step(&a, &oa, v * 0.005f, v * 0.005f, 0.005f, 0.0f, 1, 0, i * 5U);
+        (void)Track_Step(&b, &ob, v * 0.005f, v * 0.005f, 0.005f, 0.0f, 1, 0, i * 5U);
+    }
+    assert(fabsf(a.omega_ref) > 1.5f * fabsf(b.omega_ref));
+
+    /* 2. 纠偏方向的前瞻曲率不当前馈：横偏 +0.10 m、前瞻 -2.0 与前瞻 0 基本一致。 */
+    Track_StartWithRpm(&a, 300.0f);
+        set_floor_low(&a);
+    Track_StartWithRpm(&b, 300.0f);
+        set_floor_low(&b);
+    oa.track_curvature_inv_m = ob.track_curvature_inv_m = 0.0f;
+    oa.curvature_inv_m = -2.0f;
+    ob.curvature_inv_m = 0.0f;
+    oa.lateral_m = ob.lateral_m = 0.10f;
+    oa.heading_rad = ob.heading_rad = 0.0f;
+    oa.sequence = ob.sequence = 0U;
+    for (i = 0; i < 40U; ++i)
+    {
+        ++oa.sequence;
+        ++ob.sequence;
+        (void)Track_Step(&a, &oa, v * 0.005f, v * 0.005f, 0.005f, 0.0f, 1, 0, i * 5U);
+        (void)Track_Step(&b, &ob, v * 0.005f, v * 0.005f, 0.005f, 0.0f, 1, 0, i * 5U);
+    }
+    assert(fabsf(a.omega_ref - b.omega_ref) < 0.15f);
+
+    /* 3. 摩擦椭圆：弯内已到抓地规划速度，曲率略降时纵向加速受侧向占用限制。 */
+    {
+        float v_corner = sqrtf(TRACK_MAX_LAT_ACCEL_MPS2 * TRACK_AY_PLAN_MARGIN / 4.0f);
+        float ds = v_corner * 0.005f;
+        float before;
+        Track_StartWithRpm(&a, 300.0f);
+        set_floor_low(&a);
+        oa.curvature_inv_m = 4.0f;
+        oa.track_curvature_inv_m = 4.0f;
+        oa.lateral_m = oa.heading_rad = 0.0f;
+        oa.sequence = 0U;
+        for (i = 0; i < 80U; ++i)
+        {
+            ++oa.sequence;
+            (void)Track_Step(&a, &oa, ds, ds, 0.005f, 0.0f, 1, 0, i * 5U);
+        }
+        assert(a.speed_cmd <= v_corner + 0.02f);
+        before = a.speed_cmd;
+        oa.curvature_inv_m = oa.track_curvature_inv_m = 2.0f;
+        ++oa.sequence;
+        (void)Track_Step(&a, &oa, ds, ds, 0.005f, 0.0f, 1, 0, 400);
+        /* 摩擦椭圆：可用纵向加速 = sqrt((0.9·ay)² - (v²κ)²)，应小于标定 accel。 */
+        {
+            float ay_plan = TRACK_MAX_LAT_ACCEL_MPS2 * TRACK_AY_PLAN_MARGIN;
+            float a_lat = before * before * 2.0f;
+            float a_up = sqrtf(fmaxf(0.0f, ay_plan * ay_plan - a_lat * a_lat));
+            /* 弯中/出弯另有 1.0 m/s² 低加速上限（|k|>0.05），取两者更小值。 */
+            if (TRACK_CORNER_ACCEL_MPS2 < a_up) a_up = TRACK_CORNER_ACCEL_MPS2;
+            assert(a_up < TRACK_ACCEL_UP_MPS2);
+            assert(a.speed_cmd - before > 0.0f);
+            assert(a.speed_cmd - before <= a_up * 0.005f + 1e-4f);
+        }
+    }
+
+    /* 4. 远端预瞄曲率（TYPE=1 v3）：近端仍直时也提前降到远端抓地速度。 */
+    {
+        float v_straight = TRACK_RPM_TO_MPS(500.0f);
+        Track_StartWithRpm(&a, 500.0f);
+        set_floor_low(&a);
+        oa.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
+                        VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID |
+                        VISION_FAR_CURVATURE_VALID;
+        oa.curvature_inv_m = 0.0f;
+        oa.track_curvature_inv_m = 0.0f;
+        oa.far_curvature_inv_m = 4.0f;
+        oa.lateral_m = oa.heading_rad = 0.0f;
+        oa.sequence = 0U;
+        for (i = 0; i < 60U; ++i)
+        {
+            ++oa.sequence;
+            (void)Track_Step(&a, &oa, 0.006f, 0.006f, 0.005f, 0.0f, 1, 0, i * 5U);
+        }
+        assert(a.speed_cmd < v_straight - 0.10f);
+        assert(a.speed_cmd <= sqrtf(TRACK_MAX_LAT_ACCEL_MPS2 * TRACK_AY_PLAN_MARGIN / 4.0f) + 0.05f);
+    }
+}
+
 int main(void)
 {
     TrackState r;
@@ -2145,6 +2302,7 @@ int main(void)
     heading_lock_delay_compensation();
     sharp_curve_adaptive_braking();
     stanley_feedforward_and_speed_synergy();
+    preview_feedforward_and_friction_ellipse();
     runtime_nav_params_override();
     hairpin_transition_no_counter_steer();
     lap2_no_odometer_slowdown();
@@ -2178,6 +2336,13 @@ int main(void)
 
     /* 端到端低速急弯：150 RPM 右急弯（κ=-12.0 /m）自动降速 + 强差速 + 内轮主动反刹。 */
     Track_StartWithRpm(&r, 150.0f);
+    {
+        TrackNavParams np;
+        Track_NavDefaults(&np);
+        np.ay_max_x100 = 100U;     /* 1.00 m/s²，保证低于 150 rpm 基速 */
+        np.curve_min_v_x100 = 20U;
+        Track_SetNavParams(&r, &np);
+    }
     o.curvature_inv_m = -12.0f; ++o.sequence;
     cmd = Track_Step(&r, &o, 0, 0, 0.005f, 0.0f, 1, 0, 0);
     assert(cmd.target_rpm < 100.0f && cmd.turn_pwm < -1500.0f);

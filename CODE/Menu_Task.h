@@ -188,7 +188,8 @@ enum {
     NAV_ITEM_DECEL,           /* 入弯减速率 (0.50..10.00 m/s2) */
     NAV_ITEM_ACCEL,           /* 出弯加速率 (0.50..10.00 m/s2) */
     NAV_ITEM_CURVE_SLOW,      /* 急弯降速开关 (0=恒速, 1=降速) */
-    NAV_ITEM_MIN_V,           /* 弯道最低速 (0.20..0.95 m/s) */
+    NAV_ITEM_MIN_V,           /* 弯道最低速 (0.20..1.70 m/s) */
+    NAV_ITEM_MAX_V,           /* 弯道最高速 (0.20..3.00 m/s) */
     NAV_ITEM_ERR_SLOW,        /* 降速惩罚倍率 (0%/30%/60%/100%) */
     NAV_ITEM_PURE_STANLEY,    /* 纯斯坦利开关 (1=屏蔽曲率,仅用横偏+航向角) */
     NAV_ITEM_SAVE,            /* 保存参数到Flash */

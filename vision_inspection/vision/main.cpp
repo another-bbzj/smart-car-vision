@@ -1007,6 +1007,8 @@ int main(int argc, char** argv) {
             }
             options.ringSpeedMps = 0.f;
             options.ringSpeedKnown = false;
+            options.speedCmdMps = 0.f;
+            options.speedCmdKnown = false;
             options.gyroRateRadSec = 0.f;
             options.gyroRateValid = false;
             options.ringMotion = {};
@@ -1042,6 +1044,12 @@ int main(int argc, char** argv) {
                 if (!options.ringSpeedKnown && st.hasSpeed && linkMs() - lastSpeedAtMs <= 2 * vision_link::kStatusPeriodMs) {
                     options.ringSpeedMps = static_cast<float>(st.speedMmps) * 0.001f;
                     options.ringSpeedKnown = true;
+                }
+                if (st.hasV5) {
+                    // 规划车速比瞬时车速更适合估算刹车距离（加速过程中也能提前看到弯）。
+                    options.speedCmdMps = std::clamp(
+                        static_cast<float>(st.speedCmdMmps) * 0.001f, 0.f, 3.5f);
+                    options.speedCmdKnown = true;
                 }
                 if (st.hasV3) options.lap = st.lap;
                 if (st.hasV4) {

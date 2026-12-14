@@ -234,10 +234,33 @@ int main() {
                   crc16(v2frame.data() + 2, 28) == readU16(v2frame.data() + 30),
                   "TYPE=1 v2 encodes bit5 trackCurvatureMilli at offset 28..29 with version=2 and CRC");
 
-            bool badBit6 = false;
-            try { auto bad = v2obs; bad.validMask |= (1u << 6); (void)encodeTrack(10, 1, 0, bad); }
-            catch (const std::invalid_argument&) { badBit6 = true; }
-            check(badBit6, "undefined valid_mask bit6 rejected");
+            bool badBit7 = false;
+            try { auto bad = v2obs; bad.validMask |= (1u << 7); (void)encodeTrack(10, 1, 0, bad); }
+            catch (const std::invalid_argument&) { badBit7 = true; }
+            check(badBit7, "undefined valid_mask bit7 rejected");
+
+            // TYPE=1 v3: bit6 (FarCurvatureValid) emits version=3, payload 18, farCurvature at offset 30..31.
+            {
+                TrackObservation v3obs;
+                v3obs.validMask = LateralValid | HeadingValid | CurvatureValid |
+                                  TrackCurvatureValid | FarCurvatureValid;
+                v3obs.confidence = 900;
+                v3obs.curvatureMilli = 1500;
+                v3obs.trackCurvatureMilli = 800;
+                v3obs.farCurvatureMilli = 3000;
+                const auto v3frame = encodeTrack(11, 0x55667788u, 10, v3obs);
+                check(v3frame.size() == kTrackV3FrameSize && v3frame[2] == kVersionV3 &&
+                      v3frame[3] == kTypeTrack &&
+                      readU16(v3frame.data() + 4) == kTrackV3PayloadSize &&
+                      static_cast<std::int16_t>(readU16(v3frame.data() + 28)) == 800 &&
+                      static_cast<std::int16_t>(readU16(v3frame.data() + 30)) == 3000 &&
+                      crc16(v3frame.data() + 2, 30) == readU16(v3frame.data() + 32),
+                      "TYPE=1 v3 encodes farCurvatureMilli at offset 30..31 with version=3 and CRC");
+                bool farWithoutBit = false;
+                try { auto bad = v2obs; bad.farCurvatureMilli = 100; (void)encodeTrack(12, 1, 0, bad); }
+                catch (const std::invalid_argument&) { farWithoutBit = true; }
+                check(farWithoutBit, "farCurvatureMilli without bit6 rejected");
+            }
 
             bool badTrackK = false;
             try { auto bad = v2obs; bad.trackCurvatureMilli = 20001; (void)encodeTrack(10, 1, 0, bad); }

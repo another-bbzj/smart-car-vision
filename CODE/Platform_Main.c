@@ -1458,9 +1458,10 @@ static void telemetry_yaw_frame(void)
  * 参数说明：无。
  * 返回参数：无。
  * 备注信息：帧格式
- *     A7 | κ_target | κ_shaped | κ_cmd | κ_track | κ_pp
+ *     A7 | κ_target | κ_far | κ_cmd | κ_track | κ_pp
  *        | gear:u8 | ω_ref | ω_gyro | ω_cmd | v_mmps | speed_mmps | L | XOR
  *   κ 与 ω 均为 int16、放大 1000；v 与 speed_mmps 为 mm/s。
+ *   κ_far 复用原 κ_shaped 槽位：远端预瞄曲率（仅用于提前降速，无效时为 0）。
  *   L 是图像端预瞄距离，控制端不可见，固定填 0 占位。
  */
 static void telemetry_diag_frame(void)
@@ -1470,7 +1471,7 @@ static void telemetry_diag_frame(void)
 
     frame[0] = 0xA7U;
     telemetry_put_i16(frame + i, telemetry_i16(track.curve_target, 1000.0f)); i += 2U;
-    telemetry_put_i16(frame + i, telemetry_i16(track.curve_cmd, 1000.0f)); i += 2U; /* κ_shaped 已删除，同 κ_cmd */
+    telemetry_put_i16(frame + i, telemetry_i16(track.far_curve_valid ? track.curve_far : 0.0f, 1000.0f)); i += 2U; /* κ_far（原 κ_shaped 占位） */
     telemetry_put_i16(frame + i, telemetry_i16(track.curve_cmd, 1000.0f)); i += 2U; /* κ_cmd */
     telemetry_put_i16(frame + i, telemetry_i16(track.curve_track, 1000.0f)); i += 2U;
     telemetry_put_i16(frame + i, telemetry_i16(track.curve_pp, 1000.0f)); i += 2U;

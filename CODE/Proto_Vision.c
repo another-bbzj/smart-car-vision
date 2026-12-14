@@ -290,8 +290,10 @@ static void accept(CarVision *v, uint32_t now, uint8_t allow_hello)
     v->link_frame_ms = now;
     v->link_seen = 1;
 
-    /* 生产只要求 v2；台架保留 v1 解析。会话编号不能为 0。 */
-    if ((f[2] != 1U && f[2] != 2U) || session == 0)
+    /* 生产要求 v2/v3；台架保留 v1 解析。会话编号不能为 0。
+     * v3 只用于 TYPE=1 的 18 字节载荷（远端预瞄曲率），其它组合一律拒绝。 */
+    if ((f[2] != 1U && f[2] != 2U && f[2] != 3U) || session == 0 ||
+        (f[2] == 3U && !(type == 1U && len == 18U)))
     {
         v->last_reject = VISION_REJECT_VERSION;
         v->rejected_frames++;
@@ -383,19 +385,21 @@ static void accept(CarVision *v, uint32_t now, uint8_t allow_hello)
         return;
     }
 
-    if (type == 1 && len == 16)
+    if (type == 1 && (len == 16 || len == 18))
     {
-        /* 道路观测帧：解析临时对象，全部校验通过后才覆盖缓存。 */
+        /* 道路观测帧：解析临时对象，全部校验通过后才覆盖缓存。
+         * v1/v2 载荷 16 B；v3 追加远端预瞄曲率，载荷 18 B。 */
         CarVisionObservation o;                     /* 临时观测对象 */
 
         int32_t lateral = i16(p + 4);               /* 横向偏差，线上单位 mm */
         int32_t heading = i16(p + 6);               /* 航向角，线上单位 mrad */
         int32_t curvature = i16(p + 8);             /* 纯跟踪曲率，线上单位 0.001/m */
         int32_t track_curvature = i16(p + 14);      /* 赛道局部曲率，v2 字段 */
+        int32_t far_curvature = (len == 18) ? i16(p + 16) : 0; /* 远端预瞄曲率，v3 字段 */
         uint16_t flags = u16(p);                    /* 有效位掩码 */
         uint16_t confidence = u16(p + 2);           /* 置信度千分数 */
-        /* v1 只定义 bit0..4；v2 增加 bit5=TrackCurvatureValid，允许 0..63。 */
-        uint16_t max_flags = (f[2] == 2U) ? 63U : 31U;
+        /* v1 只定义 bit0..4；v2 增加 bit5，允许 0..63；v3 增加 bit6，允许 0..127。 */
+        uint16_t max_flags = (len == 18) ? 127U : ((f[2] == 2U) ? 63U : 31U);
 
         /*
          * 即使某有效位未置位，对应线上数值仍须在协议范围内；
@@ -410,7 +414,11 @@ static void accept(CarVision *v, uint32_t now, uint8_t allow_hello)
             p[10] > VISION_ELEMENT_ZEBRA ||
             (p[11] > 7U && p[11] != 255U) ||
             (f[2] == 1U && u16(p + 14) != 0U) ||
-            track_curvature < -20000 || track_curvature > 20000)
+            track_curvature < -20000 || track_curvature > 20000 ||
+            (len == 18 && f[2] != 3U) ||
+            (len == 16 && (flags & VISION_FAR_CURVATURE_VALID)) ||
+            ((flags & VISION_FAR_CURVATURE_VALID) ?
+                (far_curvature < -20000 || far_curvature > 20000) : (far_curvature != 0)))
         {
             v->last_reject = VISION_REJECT_PAYLOAD;
             v->rejected_frames++;
@@ -433,6 +441,8 @@ static void accept(CarVision *v, uint32_t now, uint8_t allow_hello)
         /* v1 没有 bit5，trackCurvature 保持 0，由消费方按 bit5 判断。 */
         o.track_curvature_inv_m = (flags & VISION_TRACK_CURVATURE_VALID) ?
                                   track_curvature / 1000.0f : 0.0f;
+        o.far_curvature_inv_m = (flags & VISION_FAR_CURVATURE_VALID) ?
+                                far_curvature / 1000.0f : 0.0f;
         o.distance_m = u16(p + 12) / 1000.0f;       /* 距离，米 */
         o.element = p[10];                          /* 元素类型 */
         o.tag_id = p[11];                           /* Tag 编号 */
