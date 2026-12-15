@@ -15,8 +15,12 @@ struct CurvatureOptions {
     // 允许环岛/十字等元素阶段继续上报曲率。默认关闭（保守策略）；
     // 现场测元素时用 --publish-elements 手动打开。
     bool publishElements = false;
-    // 允许同时发布道路系横向偏差 (bit0)、航向误差 (bit1) 与赛道局部曲率 (bit5, TYPE=1 v2)。
+    // 允许发布道路系横向偏差 (bit0) 与航向误差 (bit1)。
     bool publishPose = false;
+    // 单独允许发布赛道几何曲率 (bit5, TYPE=1 v2)。MPC 模式下 bit0/bit1 会被关闭
+    // 防止 F407 切回 LQR 位置环，但 bit5 仍应发布：F407 只用它做速度降档，
+    // 不能用含横向纠偏分量的转向曲率 (bit2) 判断弯道，否则车一偏中线就误减速。
+    bool publishTrackCurvature = false;
 };
 
 // 将 Pure Pursuit 的右转正曲率转换成 TYPE=1 的左转正、千分之一每米整数。
@@ -65,9 +69,10 @@ inline void mapRoadPose(bool poseValid, float lateralMeters, float headingRad,
     observation.headingMrad = 0;
     observation.trackCurvatureMilli = 0;
 
-    if (!options.enabled || !options.publishPose || !publishedCurvature || estimated) return;
+    if (!options.enabled || !publishedCurvature || estimated) return;
 
-    if (poseValid && std::isfinite(lateralMeters) && std::isfinite(headingRad)) {
+    const bool wantTrackCurvature = options.publishPose || options.publishTrackCurvature;
+    if (options.publishPose && poseValid && std::isfinite(lateralMeters) && std::isfinite(headingRad)) {
         const long latMm = std::lround(static_cast<double>(lateralMeters) * 1000.0);
         const long hdgMrad = std::lround(static_cast<double>(headingRad) * 1000.0);
         if (latMm >= -1000 && latMm <= 1000) {
@@ -80,7 +85,7 @@ inline void mapRoadPose(bool poseValid, float lateralMeters, float headingRad,
         }
     }
 
-    if (trackCurvatureValid && std::isfinite(trackCurvatureInvM)) {
+    if (wantTrackCurvature && trackCurvatureValid && std::isfinite(trackCurvatureInvM)) {
         const long tkMilli = std::lround(-static_cast<double>(trackCurvatureInvM) * 1000.0);
         if (tkMilli >= -20000 && tkMilli <= 20000) {
             observation.trackCurvatureMilli = static_cast<std::int16_t>(tkMilli);

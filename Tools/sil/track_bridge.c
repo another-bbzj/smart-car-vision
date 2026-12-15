@@ -7,6 +7,43 @@
 #include <math.h>
 
 static TrackState tr;
+static int sil_pose_mode = 1; /* 1=发送 bit0/bit1 走 LQR；0=仅 bit2/bit5 模拟 MPC 回退路径 */
+
+void sil_set_pose_mode(int enable)
+{
+    sil_pose_mode = enable ? 1 : 0;
+}
+
+/* 连续曲率限速：设置每圈侧向加速度上限 a_lat_limit（m/s²，5..25）。 */
+void sil_set_lat_accel(float a_lat_mps2)
+{
+    uint16_t v = (a_lat_mps2 > 0.0f) ? (uint16_t)(a_lat_mps2 * 100.0f + 0.5f) : 0U;
+    if (v != 0U)
+    {
+        if (v < 500U) v = 500U;
+        if (v > 2500U) v = 2500U;
+        tr.nav.ay_max_x100 = v;
+        tr.nav_lap2.ay_max_x100 = v;
+    }
+}
+
+/* 额外菜单参数：缓弯/急弯限速（m/s）与曲率阈值（1/m）；供 H21 工况设置。 */
+void sil_set_bands(float gentle_mps, float sharp_mps, float gentle_k, float sharp_k)
+{
+    TrackNavParams *navs[2] = {&tr.nav, &tr.nav_lap2};
+    int i;
+    for (i = 0; i < 2; ++i)
+    {
+        if (gentle_mps > 0.0f)
+            navs[i]->gentle_speed_x100 = (uint16_t)(gentle_mps * 100.0f + 0.5f);
+        if (sharp_mps > 0.0f)
+            navs[i]->sharp_speed_x100 = (uint16_t)(sharp_mps * 100.0f + 0.5f);
+        if (gentle_k > 0.0f)
+            navs[i]->gentle_thresh_x100 = (uint16_t)(gentle_k * 100.0f + 0.5f);
+        if (sharp_k > 0.0f)
+            navs[i]->sharp_thresh_x100 = (uint16_t)(sharp_k * 100.0f + 0.5f);
+    }
+}
 
 void sil_start(float rpm)
 {
@@ -37,18 +74,18 @@ void sil_config(float cruise_rpm, float lookahead_px, float ay_mps2, float decel
     lp.lap2_ring_lookahead_px = lp.lap1_ring_lookahead_px;
     Track_SetLapProfile(&tr, &lp);
 
+    /* 2026-12-14 后 TrackNavParams 删除了 accel_x100/decel_x100（固定 2.0/6.5），
+     * 另保留外轮窗口/抓地椭圆兼容字段。为了沿用旧 sim.py 的 16 参数 ABI，
+     * 这里忽略 decel/accel/min_v/ay/corner_max，其余照常写入。 */
+    (void)ay_mps2; (void)decel_mps2; (void)accel_mps2; (void)min_v_mps;
+    (void)corner_max_mps;
     Track_NavDefaults(&nav);
-    nav.ay_max_x100 = (uint16_t)(ay_mps2 * 100.0f + 0.5f);
-    nav.decel_x100 = (uint16_t)(decel_mps2 * 100.0f + 0.5f);
-    nav.accel_x100 = (uint16_t)(accel_mps2 * 100.0f + 0.5f);
-    nav.curve_min_outer_rpm = (uint16_t)(min_v_mps * 293.83f + 0.5f);
     nav.k_psi_x100 = (uint32_t)(k_psi * 100.0f + 0.5f);
     nav.k_y_x100 = (uint16_t)(k_y * 100.0f + 0.5f);
     nav.ff_gain_x100 = (uint16_t)(ff_gain * 100.0f + 0.5f);
     nav.heading_kp_x100 = (uint32_t)(heading_kp * 100.0f + 0.5f);
     nav.curve_slow_enable = 1U;
     nav.err_slow_pct = 100U;
-    nav.curve_max_outer_rpm = (uint16_t)(corner_max_mps * 293.83f + 0.5f);
     Track_SetNavParams(&tr, &nav);
     nav2 = nav;
     Track_SetNavParamsLap2(&tr, &nav2);
@@ -89,8 +126,11 @@ void sil_step(float lateral_m, float heading_rad, float k_near, float k_far,
         o.session = 1U;
         o.sequence = ++seq;
         o.processing_age_ms = 20U;
-        o.valid_mask = VISION_LATERAL_VALID | VISION_HEADING_VALID |
-                       VISION_CURVATURE_VALID | VISION_TRACK_CURVATURE_VALID;
+        o.valid_mask = VISION_CURVATURE_VALID | VISION_TRACK_CURVATURE_VALID;
+        if (sil_pose_mode)
+        {
+            o.valid_mask |= VISION_LATERAL_VALID | VISION_HEADING_VALID;
+        }
         if (far_valid)
         {
             o.valid_mask |= VISION_FAR_CURVATURE_VALID;

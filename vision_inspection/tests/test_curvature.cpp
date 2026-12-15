@@ -141,11 +141,11 @@ int main() {
             try { (void)vision_link::encodeTrack(1,123,0,broken); }
             catch (const std::invalid_argument&) { rejectedEstimate = true; }
             check(rejectedEstimate, "bit4 without the curvature bit is rejected");
-            broken.validMask = 1u << 6;
+            broken.validMask = 1u << 7; /* bit6 已用于远端预瞄曲率，bit7 仍未定义 */
             rejectedEstimate = false;
             try { (void)vision_link::encodeTrack(1,123,0,broken); }
             catch (const std::invalid_argument&) { rejectedEstimate = true; }
-            check(rejectedEstimate, "undefined valid_mask bit6 is rejected");
+            check(rejectedEstimate, "undefined valid_mask bit7 is rejected");
         }
         options.publishSingleEdge = false;
         // 元素阶段默认保守：环岛/十字不发布；显式 --publish-elements 才放行。
@@ -172,6 +172,29 @@ int main() {
         check(!vision_link::mapCurvature(left,false,false,true,options,wire) && wire.confidence == 800 && wire.validMask == 0,
               "lost track may still report obstacle while geometry is invalid");
 
+        {
+            // MPC 模式下 bit0/bit1 关闭，但 bit5 赛道几何曲率仍要单独发布：
+            // F407 用 bit5 做速度降档，避免贴边纠偏曲率误触发急弯减速。
+            vision_link::CurvatureOptions trackOpt;
+            trackOpt.enabled = true;
+            trackOpt.publishPose = false;
+            trackOpt.publishTrackCurvature = true;
+            vision_link::TrackObservation w;
+            w.validMask = vision_link::CurvatureValid;
+            vision_link::mapRoadPose(true, 0.12f, 0.10f, 1.5f, true, true, false, trackOpt, w);
+            check(w.validMask == (vision_link::CurvatureValid | vision_link::TrackCurvatureValid) &&
+                  w.trackCurvatureMilli == -1500,
+                  "track curvature publishes without road pose bits (MPC mode)");
+            vision_link::CurvatureOptions noPoseOpt;
+            noPoseOpt.enabled = true;
+            noPoseOpt.publishPose = false;
+            noPoseOpt.publishTrackCurvature = false;
+            vision_link::TrackObservation noPoseWire;
+            vision_link::mapRoadPose(true, 0.12f, 0.10f, 1.5f, true, true, false, noPoseOpt, noPoseWire);
+            check(noPoseWire.validMask == 0 && noPoseWire.trackCurvatureMilli == 0,
+                  "--no-pose leaves track curvature disabled");
+        }
+
         cv::Mat image(480,640,CV_8UC3,cv::Scalar(180,50,20));
         cv::rectangle(image,{200,0},{439,479},cv::Scalar(220,220,220),cv::FILLED);
         ProcessOptions process; process.mode=TrackMode::Hsv;
@@ -185,6 +208,48 @@ int main() {
         check(frame.pursuit.valid && frame.wireObservation.validMask == 4 &&
               frame.wireObservation.curvatureMilli == std::lround(-frame.pursuit.curvature*1000.0),
               "opt-in maps actual pipeline result into TYPE=1 observation");
+        check(frame.selectedSide == "NORMAL_MID",
+              "normal two-edge track uses the geometric midpoint centerline");
+        {
+            // 车偏在直道一侧：MPC 转向纠偏曲率很大，但 bit5 道路几何曲率仍接近 0，
+            // 远端曲率也不能被纠偏项污染成“弯道”，否则 F407 会误判急弯猛烈减速。
+            ProcessOptions offset = process;
+            offset.enableMpc = true;
+            offset.vehiclePoint = {380.f, 510.f};
+            offset.curvature.enabled = true;
+            offset.curvature.publishPose = true;
+            offset.curvature.publishTrackCurvature = true;
+            resetVisionState();
+            const auto offsetFrame = img_handle(image, false, offset);
+            check(offsetFrame.pursuit.valid && std::abs(offsetFrame.pursuit.curvature) > 0.5f,
+                  "straight with lateral offset yields a large steering curvature command");
+            check(offsetFrame.mpcActive && offsetFrame.trackCurvatureValid &&
+                  std::abs(offsetFrame.trackCurvatureInvM) < 0.15f &&
+                  (offsetFrame.wireObservation.validMask & vision_link::TrackCurvatureValid) &&
+                  !(offsetFrame.wireObservation.validMask & vision_link::LateralValid),
+                  "MPC straight with lateral offset publishes near-zero geometric track curvature");
+            check(!(offsetFrame.wireObservation.validMask & vision_link::FarCurvatureValid) &&
+                  std::abs(offsetFrame.farCurvature) < 0.2f,
+                  "straight with lateral offset does not report a false far bend");
+        }
+
+        {
+            const cv::Point2f car(315.f, 510.f);
+            std::vector<cv::Point2f> arcRight, arcLeft;
+            for (int i = 0; i < 24; ++i) {
+                const float a = static_cast<float>(i) * 5.f / 170.f;
+                arcRight.emplace_back(car.x + 170.f * (1.f - std::cos(a)), car.y - 170.f * std::sin(a));
+                arcLeft.emplace_back(car.x - 170.f * (1.f - std::cos(a)), car.y - 170.f * std::sin(a));
+            }
+            const float kRight = bird::estimateSignedPathCurvaturePx(arcRight, 0, 6, 20) /
+                                 config::kMetersPerPixel;
+            const float kLeft = bird::estimateSignedPathCurvaturePx(arcLeft, 0, 6, 20) /
+                                config::kMetersPerPixel;
+            check(kRight > config::kCurveInnerMinInvM,
+                  "right-hand arc raises positive path curvature for inner-edge selection");
+            check(kLeft < -config::kCurveInnerMinInvM,
+                  "left-hand arc raises negative path curvature for inner-edge selection");
+        }
         const auto lost=img_handle(cv::Mat(480,640,CV_8UC3,cv::Scalar(180,50,20)),false,process);
         const auto gapBytes = vision_link::encodeTrack(2, 123, 10, lost.wireObservation);
         check(!lost.pursuit.valid && lost.wireObservation.validMask == 0 && lost.wireObservation.curvatureMilli == 0 &&

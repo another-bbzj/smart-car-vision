@@ -7,6 +7,10 @@
 - 原考核灰度边线模式保留，可用 `--mode gray` 对照。
 - 新增 HSV 白色候选掩膜与蓝色排除掩膜；小型封闭的非蓝色缺口可填补，蓝色缺口始终保留。
 - 只在画面近端搜索赛道起点，避免越过蓝色缺口直接捕获远处白色赛道。
+- 普通双边赛道（无环岛/十字/断路/单边/黄障）的控制中线直接取左右边线的逐行几何中点（`NORMAL_MID`），不再固定用左侧边线内推 96 px；单侧边线的宽度/胶带偏差不会再变成整车固定外偏。环岛、十字、断路、单边仍走各自的专用几何。
+- 速度/控制分档阈值与 F407 对齐：直道 `|κ|<0.50`、缓弯 `0.50≤|κ|<1.20`、急弯 `|κ|≥1.20`。
+- 急弯（`|κ|≥1.20`）优先使用**弯道内侧边线**推算的中线：左弯 `INNER_LEFT`、右弯 `INNER_RIGHT`；直道和缓弯（`|κ|<1.20`）仍用几何中点 `NORMAL_MID`。
+- 缓弯（`0.50≤|κ|<1.20`）的 MPC 采用上游库较柔和的权重（qLat=140、qHeading=16、rYawRate=0.60、rDeltaU=0.35），让车头更稳地平行中线、车身保持在车道中心；直道/急弯/环岛保持当前权重。
 - 图像丢失赛道时会清空边线和预瞄/Pure Pursuit 有效标志，避免复用上一帧的结果。
 - 支持单张图片、视频文件、摄像头回放；可保存每帧 CSV 和抽样的输入、mask、蓝色排除图、边线叠加图、鸟瞰图。
 - 默认不启动 TCP 服务器；需要远程查看时显式传 `--tcp`。
@@ -28,14 +32,53 @@ bash build_tests.sh --run all
 
 若 Ubuntu 缺少 OpenCV 开发包，需要先安装 `libopencv-dev`。
 
+## 一键启动（推荐，避免路径/相机控制名写错）
+
+```bash
+chmod +x run.sh    # 只需执行一次；也可以直接用 bash run.sh
+bash run.sh
+# 可选覆盖：
+CAM=/dev/video1 VISION_UART=/dev/ttyS5 VISION_TCP=0 bash run.sh
+```
+
+`run.sh` 会：
+
+- `cd` 到脚本自身所在目录，**从任何目录调用都不会再出现 `cd: smartcar/vision: No such file`**；
+- 先 `pkill -9 -x vision` 释放相机；如果旧进程是 `sudo` 启动的、脚本无权结束，会提示先执行 `sudo pkill -9 -x vision`；
+- 源码（`*.cpp`/`*.hpp`）比 `vision` 新或二进制不存在时，自动执行 `bash build.sh vision`；不想编译可设 `VISION_NO_BUILD=1`，强制重编译设 `VISION_FORCE_BUILD=1`；
+- 自动在 `/dev/video*` 中选支持 **MJPG + 640x480** 的节点（跳过 UVC metadata 节点），并把它换算成 `--camera N`；
+- 把 `CAM_EXPOSURE`（默认 100，即 UVC 手动 10 ms）和 `CAM_GAIN`（默认 6）传给 `./vision`；程序打开相机后**按 V4L2 control ID** 写 `auto_exposure`、`exposure_time_absolute`、`gain`、`exposure_dynamic_framerate`，每项都回读校验并打印 `[camera]` 结果。**不再依赖 `v4l2-ctl` 的控制项名字，也不会再出现 `unknown control 'auto_exposure'`；** 如果相机确实不支持手动曝光，会明确打印 `FAILED` 和当前菜单/范围，而不是静默跳过；
+- 退出（含 Ctrl-C）时默认把相机恢复成自动曝光（与原启动块的 trap 一致）；想保留手动 10 ms 设 `CAM_RESTORE_AUTO=0`；
+- 默认串口 `/dev/ttyS5`，默认带 `--tcp`；可用 `VISION_UART`、`VISION_TCP=0` 覆盖；
+- 默认使用 `--single-edge-trusted --single-edge-arc-extend --publish-curvature --obstacle --sudoku --sudoku-every 2`。
+
+曝光覆盖：
+
+```bash
+CAM_EXPOSURE=0 bash run.sh                 # 恢复自动曝光
+CAM_EXPOSURE=80 CAM_GAIN=4 bash run.sh     # 画面偏暗时提高曝光/增益
+CAM_EXPOSURE=100 CAM_GAIN=6 bash run.sh    # 默认：手动 10 ms + gain 6
+CAM_DELAY_MS=50 bash run.sh               # 标定的相机曝光→到达延迟（ms）
+```
+
+`--camera-delay-ms`（`CAM_DELAY_MS`）用于高速时的延迟补偿：它会计入 TYPE=1 的 `AGE_MS`，F407 的斑马线计圈/位姿外推按“曝光时刻”回推，而不是只按帧到达时刻。实际值请按相机/USB/解码延迟标定；不填时按 0 处理。
+
+只验证曝光、不启动巡线（会打印 V4L2 回读和 8 帧平均亮度后退出）：
+
+```bash
+./vision --camera 0 --camera-mjpg --camera-fps 60 \
+  --camera-exposure 100 --camera-gain 6 --camera-probe
+```
+
 ## 离线回放
 
 输入图像需为标定尺寸 `640x480`，并按 BGR 读取。
 
 ```bash
-# === 实车正式跑（当前推荐，camera 0 + MJPG + 自动握手 + 曲率 + 可信单边） ===
-./vision --camera 0 --camera-mjpg --vision-uart /dev/ttyS5 \
-  --publish-curvature --single-edge-trusted --status
+# === 实车正式跑（当前推荐，camera 0 + MJPG + 手动 10 ms + 自动握手 + 曲率 + 可信单边） ===
+./vision --camera 0 --camera-mjpg --camera-fps 60 \
+  --camera-exposure 100 --camera-gain 6 \
+  --vision-uart /dev/ttyS5 --publish-curvature --single-edge-trusted --status
 # 只调视觉、不接车 / 不推流：把上面整行的 --vision-uart ... --publish-curvature 去掉即可
 ./vision --camera 0 --camera-mjpg --status
 
@@ -131,6 +174,7 @@ bash ../tests/build_tests.sh --run test_curvature
 - `--vision-uart` 只允许实时摄像头输入，禁止图片/视频回放发送；默认自动握手，`--legacy-hello` 仅是无反向线兜底。发车必须带 `--publish-curvature`（或直接用 `--race` 预设）。
 - **发车联调清单**：1) 接好 `PC10`/`PC11`/GND；2) F407 上电保持 STOP；3) `./vision --camera N --vision-uart /dev/ttySx --race`；4) 等终端出现 `[link] F407 state=BOUND`，F407 发车页显示"视觉: 已开启"；5) 没有反向线时才用 `--legacy-hello`。
 - 鸟瞰边线在既有加权平滑前增加了小窗口横向中值尖峰抑制，默认只替换与邻域中值差异超过 4 px 的孤立点，持续横移（如真实拐角）保留。参数位于 `track_config.hpp` 的 `kLateralMedianRadius` / `kLateralMedianMaxDeviationPx`；合成毛刺和持续台阶测试通过，实际阈值仍需相机画面调校。
+- **赛道边缘黑胶带干扰（控制中线切向放大）**：胶带在掩膜边上通常只咬出 1~3 px 的小缺口，但 `offsetToCenter` 原来用 ±2 采样点（±10 px）估计切向，缺口会把切向扭转 10° 以上；再内推 `kRoadHalfWidth=96 px` 后，沿线跳变被放大到 15~20 px，预瞄点沿折线回卷、Pure Pursuit 曲率虚高。用现场截图复现（预瞄 135 px）：同一帧 PP 曲率 4.27 /m、转角 34.8°（实车录屏 4.11 /m、33.8°），画面出现 V 形尖峰。现控制中线（`centerL/centerR`、单边回退、调试中线）改用 `kCenterTangentSpan=6`（±30 px）估计切向；圆弯上对称弦与中点切线平行，几何不变，但缺口引起的法向抖动降到约 1/3。同一帧改为 k=2.18 /m、19.5°。`test_edge_filter` 新增"3 px 胶带缺口"和"圆弯不压平"两项回归。
 - 性能优化：HSV 模式共享同一帧的 HSV 转换结果给赛道和路障检测；路障轮廓颜色纯度只在候选 ROI 创建掩膜；无调试图订阅时跳过原图叠加、鸟瞰绘制和障碍物叠加图。灰度边线目前保留原阈值算法，没有使用积分图。
 - `test_performance` 验证绘图开/关时，边线、十字/环岛状态、路障候选/置信度和 TYPE=1 字节完全一致。WSL OpenCV 4.6 固定内存帧中位处理时间：灰度 8.62 ms → 5.56 ms，HSV 15.75 ms → 11.77 ms。WSL 数值不是 Orange Pi 的实时 FPS。
 - Orange Pi 上用 `./vision --camera 1 --tcp --status` 测量实际帧率；TCP 只订阅 `Camera` 时不会请求 `maze`/`bird`/`obstacles` 绘图。观察 `capture_ms` 和 `processing_ms` 判断是相机采集等待还是算法耗时占主导。

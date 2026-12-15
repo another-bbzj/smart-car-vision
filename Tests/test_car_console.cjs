@@ -183,10 +183,10 @@ test('分片帧保留到下一个数据块', () => {
   assert.equal(h.S.rpm[1], 8);
 });
 
-test('参数编辑：84 项、缩放显示、越界钳制、节流下发', async () => {
+test('参数编辑：76 项界面参数、缩放显示、越界钳制、节流下发', async () => {
   const h = harness();
   const {run, S, sent, advance} = h;
-  assert.equal(run('Object.keys(paramUI).length'), 84);
+  assert.equal(run('Object.keys(paramUI).length'), 76);
   S.connected = true;
 
   assert.equal(run('scaledText(PARAM_META[11], 125)'), '1.25');

@@ -36,16 +36,21 @@
 #define TRACK_GAP_STRAIGHT_CURVE_MAX    0.85f    /* 判定为直道的最大实测曲率，1/m（弯道不累加直道里程） */
 #define TRACK_GAP_MAX_ENTRY_CURVE       0.90f    /* 触发断路时允许的最大当前曲率，1/m */
 #define TRACK_GAP_MAX_ENTRY_GYRO        0.85f    /* 触发断路时允许的最大陀螺角速度，rad/s */
+#define TRACK_GAP_ROAD_HEADING_MAX      0.45f    /* 直道帧可建立道路轴向的最大车-路夹角（斜入断路也能量到轴向），rad */
+#define TRACK_GAP_AXIS_HOLD_MS          600U     /* 入断路口后道路轴向保持时间，毫秒 */
+#define TRACK_GAP_EDGE_AXIS_AGE_MS      150U     /* 单帧断路端面轴向可用于摆正的最大年龄，毫秒 */
+#define TRACK_GAP_ALIGN_ENTER_RAD       0.10f    /* 认为已摆正的最大航向误差，rad（约 5.7°） */
+#define TRACK_GAP_ALIGN_SPEED_MPS       0.70f    /* 未摆正且未设专用 gap_rpm 时的断路目标速度上限，m/s */
 #define TRACK_GAP_SPEED_MPS             0.0f     /* 断路限速上限，m/s；0=不减速，按当前圈巡航转速直行 */
 #define TRACK_GAP_DEFAULT_RPM           0U       /* 断路目标转速，rpm；0=随当前圈巡航转速，20..900=按设定转速过断路（屏幕可调，Flash v7 保存） */
 #define TRACK_GAP_FIRST_STEP_RPM        200U     /* 菜单从 0(随圈速) 按 UP 首步起调转速，rpm */
 #define TRACK_RING_DEFAULT_RPM          220U     /* 第一圈环岛 RUNNING->OUT 默认目标转速，rpm */
 #define TRACK_RING_LAP2_DEFAULT_RPM     200U     /* 第二圈环岛 RUNNING->OUT 默认目标转速，rpm */
 #define TRACK_RING_HOLD_MS              220U     /* 环岛标志短时丢帧保持时间，毫秒 */
-#define TRACK_RING_FS_EST_MAX_MS        460U     /* 环岛连续估计上限（400 ms 预算 + 60 ms 单帧处理余量），毫秒 */
-#define TRACK_RING_FS_EST_MAX_M         0.45f    /* 环岛连续估计里程上限，米 */
-#define TRACK_RING_FS_BLIND_MAX_MS      160U     /* 环岛完全无有效命令/串口断流上限，毫秒 */
-#define TRACK_RING_FS_BLIND_MAX_M       0.20f    /* 环岛盲行里程上限，米 */
+#define TRACK_RING_FS_EST_MAX_MS        700U     /* 环岛连续估计上限（约 12 帧@18FPS，留足单边补线/出环记忆），毫秒 */
+#define TRACK_RING_FS_EST_MAX_M         0.60f    /* 环岛连续估计里程上限，米 */
+#define TRACK_RING_FS_BLIND_MAX_MS      200U     /* 环岛完全无有效命令/串口断流上限（≥3 帧@18FPS，抗丢帧），毫秒 */
+#define TRACK_RING_FS_BLIND_MAX_M       0.24f    /* 环岛盲行里程上限，米 */
 #define TRACK_RING_FS_BRAKE_LEAD_MS     60U      /* 预算耗尽前提前降速留出制动余量，毫秒 */
 #define TRACK_RING_FS_RECOVERY_FRAMES   3U       /* 环岛保护解除所需连续实测新帧数 */
 #define TRACK_RING_FS_DECEL_MPS2        5.0f     /* 环岛失效保护主动制动减速度，m/s² */
@@ -62,8 +67,9 @@
 #define TRACK_ENTRY_FAST_MPS            1.25f
 #define TRACK_ENTRY_RECOVER_MPS         0.90f
 #define TRACK_ENTRY_RESPONSE_M          0.10f
-#define TRACK_ENTRY_MAX_M               0.30f
+#define TRACK_ENTRY_MAX_M               0.40f
 #define TRACK_ENTRY_MIN_YAW_RAD         0.10472f  /* 约 6°，只确认转向有响应 */
+#define TRACK_ENTRY_MAX_YAW_RAD         0.34907f  /* 约 20°，故障判定所需转角上限（防尖峰曲率误判） */
 #define TRACK_LOOKAHEAD_MIN_PX          1U       /* 屏幕可调预瞄点下限（去掉 50px 人为下限），鸟瞰像素 */
 #define TRACK_LOOKAHEAD_MAX_PX          500U     /* 屏幕可调预瞄点上限（去掉 220px 限幅，覆盖整幅 480px 鸟瞰画布），鸟瞰像素 */
 #define TRACK_RING_LOOKAHEAD_MAX_PX     500U     /* 环岛预瞄点上限（去掉 200px 限幅），鸟瞰像素 */
@@ -89,15 +95,15 @@
  * ------------------------------------------------------------------------- */
 #define TRACK_BYPASS_SIDE               (-1.0f)  /* 绕障方向：-1 写死右绕（远离左侧 16cm 紧邻环岛）、+1 左绕 */
 #define TRACK_BYPASS_OFFSET_M           0.23f    /* 绕障安全横向右偏，米（20cm车宽+5cm盘=15cm，留 8cm 余量且紧凑回正） */
-#define TRACK_BYPASS_AFTER_M            0.54f    /* 越过路障中心后到回正目标的纵向总距离，米（紧凑收尾，给后方180°急弯留足直道） */
+#define TRACK_BYPASS_AFTER_M            0.68f    /* 越过路障中心后到回正目标的纵向总距离，米（留足回正距离再进后方急弯） */
 #define TRACK_BYPASS_CLEAR_M            0.15f    /* 平行段越过路障中心后的纯陀螺盲走清尾距离，米 */
 #define TRACK_BYPASS_SPEED_MPS          0.0f     /* 兼容保留宏（实际绕障/接近/出障缓冲均使用屏幕可调 yellow_rpm） */
 #define TRACK_YELLOW_DEFAULT_RPM        160U     /* 黄障接近+绕障+回正缓冲默认目标转速，rpm（菜单“黄障轮速”可调，掉电保存） */
 #define TRACK_YELLOW_DECEL_MPS2         5.0f     /* 识别到黄障后的主动刹车减速度下限，m/s²（保证切出前稳稳降到目标转速） */
 #define TRACK_BYPASS_POST_HOLD_M        0.35f    /* 绕障回正后继续保持黄障转速的缓冲里程，米（防刚回正就猛加速冲出后方急弯） */
 #define TRACK_BYPASS_POST_HOLD_MS       1000U    /* 绕障回正后保持黄障转速的最长时间，毫秒 */
-#define TRACK_BYPASS_OUT_ANGLE_RAD      0.56f    /* 外切段固定右偏航角（约 32°，干脆切出），rad */
-#define TRACK_BYPASS_RET_ANGLE_RAD      0.54f    /* 回切段固定左偏航角（约 31°，近中线自动切入严格回正阻尼），rad */
+#define TRACK_BYPASS_OUT_ANGLE_RAD      0.60f    /* 外切段固定右偏航角（约 34°，干脆切出），rad */
+#define TRACK_BYPASS_RET_ANGLE_RAD      0.60f    /* 回切段固定左偏航角（约 34°，更快回正），rad */
 #define TRACK_BYPASS_ALIGN_OFFSET_M     0.055f   /* 进入回正阻尼区的横向误差门限，米 */
 #define TRACK_BYPASS_REJOIN_HEADING_RAD 0.085f   /* 允许交回视觉巡线的最大残余偏航角（<4.9°，确保车身彻底拉直进急弯），rad */
 #define TRACK_BYPASS_MAX_ENTRY_CURVE    1.25f    /* 仅在车已拉直入黄障直道时锁陀螺零位（防弯中锁歪），1/m */
@@ -111,8 +117,8 @@
 #define TRACK_YELLOW_BYPASS_ENABLE      1U
 #endif
 #define TRACK_YELLOW_CONFIRM_FRAMES     2U       /* 黄障连续确认帧数（视觉端已 3 帧稳定，控制端 2 帧防漏检碾压） */
-#define TRACK_YELLOW_APPROACH_DIST_M    1.25f    /* 黄障提前跟踪并启动预减速距离上限，米 */
-#define TRACK_YELLOW_TRIGGER_DIST_M     0.68f    /* 黄障触发固定角度右绕距离上限，米 */
+#define TRACK_YELLOW_APPROACH_DIST_M    1.50f    /* 黄障提前跟踪并启动预减速距离上限，米 */
+#define TRACK_YELLOW_TRIGGER_DIST_M     0.85f    /* 黄障触发固定角度右绕距离上限，米（提前切出） */
 #define TRACK_YELLOW_DEFAULT_DIST_M     0.55f    /* 无距离位时黄障默认触发距离，米 */
 #define TRACK_YELLOW_APPROACH_SPEED_MPS 0.0f     /* 兼容保留宏（实际使用 profile.yellow_rpm） */
 #define TRACK_RED_CONFIRM_FRAMES        3U       /* 红障多帧防抖确认数，防单帧误停 5 s */
@@ -159,11 +165,14 @@
  *        target_odom = zebra_far_edge_odom + TRACK_ZEBRA_REAR_M + TRACK_ZEBRA_CROSS_MARGIN_M
  *   2) 识别到斑马线期间全程不减速；
  *   3) 第 1 次车尾过斑马线最前端（起跑线）：保持第 1 圈速度与预瞄；
- *   4) 第 2 次车尾过斑马线最前端：该拍立即切入第 2 圈，启用第 2 圈速度与预瞄；
+ *   4) 第 2 次“车头到达斑马线近边”：立即切入第 2 圈，启用第 2 圈速度、预瞄与
+ *      第二圈任务（数独等）。高速时不再等车尾完全越过远端（会晚 ~0.75 m）；
  *   5) 第 3 次车尾过斑马线最前端：该拍立即判定完赛（TRACK_SEGMENT_FINISHED）停车。
  * ------------------------------------------------------------------------- */
 #define TRACK_ZEBRA_REAR_M              0.20f    /* 参考点到车尾最外沿，米（现场用卷尺标定） */
 #define TRACK_ZEBRA_CROSS_MARGIN_M      0.05f    /* 车尾越过斑马线最前端余量，米 */
+#define TRACK_ZEBRA_BAND_DEPTH_M        0.30f    /* 斑马线沿行驶方向带宽（视觉 bandDepthMm=300），用于远边推近边 */
+#define TRACK_ZEBRA_FRONT_M             0.20f    /* 参考点到车头最前端，米（第二圈切换按车头到近边） */
 #define TRACK_ZEBRA_CROSS_COOLDOWN_M    3.0f     /* 两次斑马线过线最小冷却里程，米（仅防同一条斑马线重复计数） */
 #define TRACK_ZEBRA_LAP2_COUNT          2U       /* 第 2 次过斑马线最前端切入第 2 圈 */
 #define TRACK_ZEBRA_FINISH_COUNT        3U       /* 第 3 次过斑马线最前端判定完赛停车 */
@@ -199,7 +208,8 @@
 /* ---------------------------------------------------------------------------
  * 视觉丢失策略
  * ------------------------------------------------------------------------- */
-#define TRACK_HOLD_SPEED_MPS        0.18f    /* 保留宏（当前不主动降速到该值） */
+#define TRACK_HOLD_SPEED_MPS        0.30f    /* 完全无有效曲率时的保底爬行速度，m/s（>0.12 保陀螺闭环） */
+#define TRACK_HOLD_SLOW_MS          120U     /* 无有效曲率持续该时间后降速，毫秒 */
 #define TRACK_VISION_LOST_STOP_MS   0U       /* 0=不因丢线停车；非 0=丢失超时判故障 */
 
 /* ---------------------------------------------------------------------------
@@ -248,17 +258,24 @@
 #define TRACK_YAW_MIN_SPEED_MPS     0.12f    /* 低于该速度仅用运动学前馈，避免静止放大零漂 */
 
 /* ---------------------------------------------------------------------------
- * 急弯自适应降速（保持几何曲率一致，不额外放大角速度，避免过弯内切）
+ * 预览制动速度包络（参考 vision_track_lab 的 SpeedPlanner）
  * 说明：
- *   - 直道与缓弯（|κ| <= 2.2 /m）保持 100% 巡航线速度；
- *   - 急弯（|κ| > 2.2 /m）按曲率平滑降速至最低 0.20 m/s（~59 rpm），角速度默认按
- *     降速后实际线速度计算（omega_v = speed，TRACK_CURVE_OMEGA_KEEP_RATIO = 0.0f），
- *     避免线速度降了但角速度没降导致等效曲率翻倍内切。
+ *   - 直道保持圈速；对近端/远端曲率按
+ *       v_allow = sqrt(v_corner² + 2·a_brake·max(0, d - reaction))
+ *     取最小值，弯前在“制动距离 + 反应距离”处开始平滑降速；
+ *   - 曲率-里程历史回查 d_near 前的曲率，得到车轴当前位置的弯速上限，
+ *     防止连续弯里前瞻包络允许超速；
+ *   - 每帧最大行程限速 v=0.08 m / 实际帧间隔：14.8 FPS 约 1.18 m/s，
+ *     30 FPS 约 2.4 m/s。低帧率时直道速度必须受限，否则一帧 12 cm，
+ *     任何前瞻/刹车都来不及；想跑快先提高实际 FPS；
+ *   - 角速度始终按降速后实际线速度计算（omega_v = v_eff），
+ *     不再随急弯降速开关切换，避免入弯时放大等效曲率导致内切。
+ * 下面两个旧宏仅保留给主机回归/兼容，当前控制环不再使用该公式。
  * ------------------------------------------------------------------------- */
-#define TRACK_CURVE_SLOW_START_INV_M 2.2f    /* |κ| 超过该值进入急弯自动降速，1/m */
-#define TRACK_CURVE_SLOW_GAIN        0.45f   /* 急弯降速斜率：v = v_cruise / (1 + gain*(|κ|-start)) */
-#define TRACK_CORNER_MIN_OUTER_RPM    500U   /* 弯道外轮最低轮速，rpm（实车要求） */
-#define TRACK_CURVE_OMEGA_KEEP_RATIO 0.0f    /* 0=按实际降速后线速度算角速度，不放大等效曲率防内切 */
+#define TRACK_CURVE_SLOW_START_INV_M 2.2f    /* 旧公式兼容，控制环未使用，1/m */
+#define TRACK_CURVE_SLOW_GAIN        0.45f   /* 旧公式兼容，控制环未使用 */
+#define TRACK_CORNER_MIN_OUTER_RPM    500U   /* 已删除外轮窗口；仅作旧 Flash 兼容默认值 */
+#define TRACK_CURVE_OMEGA_KEEP_RATIO 0.0f    /* 旧兼容常量：等效曲率保留比例固定 0 */
 
 /* ---------------------------------------------------------------------------
  * 延迟对齐航向锁外环（角度外环 -> 陀螺角速度内环，200 Hz 串级）
@@ -274,7 +291,35 @@
 #define TRACK_HEADING_LOCK_ENABLE   1U       /* 1=启用延迟对齐航向锁外环，0=回退纯 v·κ */
 #define TRACK_YAW_HIST_LEN          24U      /* 历史航向/里程队列深度：24 × 5 ms = 120 ms */
 #define TRACK_VISION_FIXED_LAG_MS   15U      /* 相机曝光 + 串口传输固定延迟估计，ms */
-#define TRACK_HEADING_KP            5.5f     /* 角度外环比例增益，(rad/s)/rad */
+#define TRACK_HEADING_KP            7.0f     /* 角度外环比例增益，(rad/s)/rad（更硬航向纠正） */
+/* 连续曲率限速（NAV 菜单每圈可调 a_lat_limit=ay_max_x100，5..25 m/s²）：
+ *   直道/缓弯由巡航速度封顶；弯道按
+ *     v_lim(k) = min(v_cruise, sqrt(a_lat_limit / |k_preview|))
+ *   连续取速，不再使用缓弯/急弯固定档位。近端/远端曲率各自取限速，提前降速用
+ *     v_allow = sqrt(v_lim² + 2·a_brake·max(0, d-reaction))
+ *   平滑包络，近端进入 TRACK_PRECORNER_BRAKE_DIST_M 直接压到该曲率限速。
+ *   旧 gentle/sharp 字段仅保留 Flash/蓝牙兼容，不参与控制。 */
+#define TRACK_VISION_M_PER_PX       0.00234375f /* 鸟瞰像素→米（0.45 m / 192 px） */
+#define TRACK_BAND_GENTLE_MIN_INV_M 0.50f      /* 缓弯/直道默认阈值，1/m（兼容旧引用） */
+#define TRACK_BAND_SHARP_MIN_INV_M  1.20f      /* 急弯/缓弯默认阈值，1/m（兼容旧引用） */
+#define TRACK_BAND_THRESH_MIN_X100  10U        /* 阈值下限 0.10 /m（×100 整数） */
+#define TRACK_BAND_THRESH_MAX_X100  300U       /* 阈值上限 3.00 /m（×100 整数） */
+#define TRACK_BAND_THRESH_STEP_X100 5U         /* 阈值编码/菜单步进 0.05 /m（×100） */
+#define TRACK_BAND_GENTLE_DEFAULT_X100 50U     /* 缓弯阈值默认 0.50 /m */
+#define TRACK_BAND_SHARP_DEFAULT_X100  120U    /* 急弯阈值默认 1.20 /m */
+#define TRACK_GENTLE_SPEED_DEFAULT_MPS 1.00f   /* 缓弯默认限速，m/s */
+#define TRACK_SHARP_SPEED_DEFAULT_MPS  0.70f   /* 急弯默认限速，m/s */
+#define TRACK_PREVIEW_BRAKE_MPS2    3.0f       /* 提前降速规划用减速度，m/s² */
+#define TRACK_PREVIEW_REACTION_M    0.40f      /* 反应距离（视觉+串口+执行），米 */
+#define TRACK_PREVIEW_FAR_MIN_M     0.60f      /* 远端曲率最小前向距离，米（对齐视觉实际 far 采样 ~0.55~0.64 m） */
+#define TRACK_PREVIEW_FAR_EXTRA_M   0.20f      /* 远端至少再比近端远多少，米 */
+#define TRACK_PRECORNER_BRAKE_DIST_M  0.60f    /* 近端进入该距离直接压到所在档速度，米 */
+#define TRACK_CURVE_HIST_LEN        96U        /* 曲率-里程延迟队列：96×5ms=480ms */
+/* 每帧最大行程限速（vision_track_lab 的 max_frame_distance 经验）：
+ * v_max = 0.08 m / 实际视觉帧间隔。14.8 FPS 时约 1.18 m/s，30 FPS 时约
+ * 2.4 m/s，50 FPS 时 4.0 m/s。帧率低时先限制直道速度，否则一帧移动
+ * 12 cm，任何前瞻/刹车都来不及；提高直道速度的前提是把实际 FPS 提上去。 */
+#define TRACK_MAX_FRAME_TRAVEL_M    0.08f
 #define TRACK_HEADING_ERR_LIMIT_RAD 0.70f    /* 航向偏差限幅（±40°），防异常跳变甩头 */
 
 /* ---------------------------------------------------------------------------
@@ -298,28 +343,32 @@
 #define TRACK_PURE_STANLEY_STEER_MAX    1.15f    /* 纯斯坦利虚拟前轮转角限幅（±65.9°，防 tan 发散），rad */
 #define TRACK_PURE_STANLEY_REF_V_MPS    0.55f    /* 速度标定基准线速度（与默认 Kpsi=3.2 对应 L_eff≈0.172 m），m/s */
 #define TRACK_PURE_STANLEY_MIN_V_SCALE  0.35f    /* 低速运动学缩放下限，保证低速仍有充足纠偏力矩，m/s */
-#define TRACK_STANLEY_K_PSI             3.2f     /* 偏航角 + 横向角合成误差增益，(rad/s)/rad */
-#define TRACK_STANLEY_K_Y           2.8f     /* 横向偏差转横向角斜率，(m/s)/m */
+#define TRACK_STANLEY_K_PSI             3.8f     /* 偏航角 + 横向角合成误差增益，(rad/s)/rad（更硬航向） */
+#define TRACK_STANLEY_K_Y           3.5f     /* 横向偏差转横向角斜率，(m/s)/m（更硬追中线） */
 #define TRACK_STANLEY_V0_MPS        0.25f    /* 低速软化偏置，m/s */
 #define TRACK_STANLEY_LAT_ANG_MAX   0.65f    /* 横向角硬限幅（±37°），rad */
 #define TRACK_STANLEY_VIS_ALPHA     0.45f    /* 新视觉帧互补融合权重 */
 #define TRACK_STANLEY_FF_GAIN       1.0f     /* 赛道本体曲率前馈系数 */
-#define TRACK_MAX_LAT_ACCEL_MPS2    2.50f     /* 轮胎抓地向心加速度上限 ay_max，m/s² */
-#define TRACK_OMEGA_MARGIN_RATIO    0.85f    /* 速度规划给角速度环预留 15% 纠偏裕度 */
+/* 连续曲率限速：v_lim(k) = min(v_cruise, sqrt(a_lat_limit / |k_preview|))。
+ * a_lat_limit 存放在兼容字段 ay_max_x100（m/s² ×100，菜单可调 5.00..25.00，
+ * 步进 0.50），代替原先的缓弯/急弯固定速度档位。 */
+#define TRACK_LAT_ACCEL_MIN_MPS2      5.00f
+#define TRACK_LAT_ACCEL_MAX_MPS2     25.00f
+#define TRACK_LAT_ACCEL_STEP_MPS2     0.50f
+#define TRACK_LAT_ACCEL_DEFAULT_MPS2 10.00f
+#define TRACK_MAX_LAT_ACCEL_MPS2     TRACK_LAT_ACCEL_DEFAULT_MPS2 /* 兼容旧引用 */
 #define TRACK_ERR_SLOW_PSI_GAIN     1.5f     /* 航向误差主动降速系数 */
 #define TRACK_ERR_SLOW_LAT_GAIN     3.0f     /* 横向误差主动降速系数 */
-#define TRACK_ACCEL_UP_MPS2         2.0f     /* 出弯加速斜率上限，m/s² */
-#define TRACK_DECEL_DOWN_MPS2       6.5f     /* 入弯刹车减速度斜率上限，m/s² */
+#define TRACK_ACCEL_UP_MPS2         2.0f     /* 固定加速斜率（原菜单参数已删除），m/s² */
+#define TRACK_DECEL_DOWN_MPS2       6.5f     /* 固定减速斜率（原菜单参数已删除），m/s² */
 
 /* ---------------------------------------------------------------------------
- * 入弯预瞄前馈与摩擦椭圆（打滑抑制）
+ * 入弯预瞄前馈
  * 说明：
  *   - 前瞻曲率（视觉 MPC/纯跟踪）比近端曲率更急时，按 LEAD 比例提前给出
  *     转向前馈，解决“入弯太晚、到弯心才猛烈打角”导致的甩尾；
- *   - 只放大同向、更急的前瞻曲率；出弯前瞻先回落时不会提前回正，避免切弯；
- *   - 弯内纵向加速受摩擦椭圆约束 a_long = sqrt(ay² - a_lat²)：
- *     侧向贴着抓地极限时不再加速，随曲率下降自然渐加速；
- *   - 规划用 ay 留 MARGIN 余量，入弯目标速度更保守。
+ *   - 只放大同向、更急的前瞻曲率；出弯前瞻先回落时不会提前回正，避免切弯。
+ *   - 摩擦椭圆纵向加速限制已删除，弯中加速固定按 TRACK_ACCEL_UP_MPS2。
  * ------------------------------------------------------------------------- */
 /* 允许用 -D 覆盖，便于主机闭环仿真批量扫参；固件默认值不变。 */
 #ifndef TRACK_PREVIEW_FF_ENABLE
@@ -334,12 +383,6 @@
 #ifndef TRACK_PREVIEW_FF_ERR_SUPPRESS_M
 #define TRACK_PREVIEW_FF_ERR_SUPPRESS_M 0.02f /* 横偏超过该值且前瞻曲率恰为纠偏方向时抑制前馈，防重复纠偏 */
 #endif
-#ifndef TRACK_AY_PLAN_MARGIN
-#define TRACK_AY_PLAN_MARGIN           0.90f  /* 速度规划使用的横向加速度余量（0.9=留 10%） */
-#endif
-#ifndef TRACK_FRICTION_ELLIPSE_ENABLE
-#define TRACK_FRICTION_ELLIPSE_ENABLE  1U     /* 1=弯内加速按摩擦椭圆限幅 */
-#endif
 
 /* 轻微内切：在普通赛道弯内把横向目标向弯心偏 2 cm（0=不偏置）。 */
 #ifndef TRACK_INSIDE_BIAS_ENABLE
@@ -352,32 +395,14 @@
 #define TRACK_INSIDE_BIAS_MIN_INV_M    0.35f  /* 曲率大于该值才启用内切偏置 */
 #endif
 
-/* 弯道速度窗口与出弯加速：
- *   - 弯道最高 650 rpm≈2.21 m/s（|k|>0.35 时生效，避免高速直道末端仍以 800 冲进弯）；
- *   - 弯中/出弯加速限制为 1.0 m/s²（|k|>0.30 时），防止出弯速度过冲/摆尾；
- *   - 与 curve_min_v（500 rpm）一起构成 500–650 rpm 的弯道工作区。 */
-#ifndef TRACK_CORNER_MAX_SPEED_MPS
-#define TRACK_CORNER_MAX_OUTER_RPM     650U   /* 弯道外轮最高轮速，rpm */
-#endif
-#ifndef TRACK_CORNER_MAX_INV_M
-#define TRACK_CORNER_MAX_INV_M         0.35f
-#endif
-#ifndef TRACK_CORNER_ACCEL_MPS2
-#define TRACK_CORNER_ACCEL_MPS2        1.00f
-#endif
-#ifndef TRACK_CORNER_ACCEL_INV_M
-#define TRACK_CORNER_ACCEL_INV_M       0.05f
-#endif
-
-/* 发卡弯例外：|k|>4.0（R<0.25 m）时允许速度低于 curve_min_v，
- * 最低到 0.55 m/s（≈160 rpm），以便内轮进入反刹区、按真实半径绕过去。
- * 500 rpm 下限在 R≈0.08 m 的发卡弯需要 37 m/s^2 侧向加速度，物理上不可能。 */
-#ifndef TRACK_HAIRPIN_INV_M
-#define TRACK_HAIRPIN_INV_M            4.00f
-#endif
-#ifndef TRACK_HAIRPIN_MIN_SPEED_MPS
-#define TRACK_HAIRPIN_MIN_OUTER_RPM    160U
-#endif
+/* 弯道档位速度与出弯加速（外轮最低/最高轮速窗口已删除）：
+ *   - 弯道目标速度只由上面的三档速度（直道/缓弯/急弯）给出，不再叠加外侧
+ *     轮轮速上下限；
+ *   - 弯中/出弯纵向加速固定按 TRACK_ACCEL_UP_MPS2=2.0，不再按摩擦椭圆折减
+ *     （原“出弯加速率”菜单项已删除）。 */
+#define TRACK_CURVE_SPEED_MIN_RPM    60U      /* 菜单轮速形式下限，rpm（≈0.20 m/s） */
+#define TRACK_CURVE_SPEED_MAX_RPM    880U     /* 菜单轮速形式上限，rpm（≈2.99 m/s） */
+#define TRACK_CORNER_MAX_OUTER_RPM   650U     /* 已删除外轮窗口；仅作旧 Flash 兼容默认值 */
 
 /* ---------------------------------------------------------------------------
  * 丢失曲率回传保持策略
@@ -412,8 +437,8 @@ typedef struct {
 typedef struct {
     uint8_t  stanley_enable;      /* 1=启用复合导航，0=回退纯跟踪+航向锁 */
     uint8_t  vision_lag_ms;       /* 视觉固定延迟补偿，ms (0..80) */
-    uint8_t  curve_slow_enable;   /* 1=启用急弯降速，0=关闭(单环/四环均恒速过弯) */
-    uint8_t  err_slow_pct;        /* 误差与急弯降速惩罚倍率: 0 / 30 / 60 / 100 (%) */
+    uint8_t  curve_slow_enable;   /* 1=启用曲率阈值档位降速，0=关闭(单环/四环均恒速过弯) */
+    uint8_t  err_slow_pct;        /* 跟踪误差降速力度: 0 / 30 / 60 / 100 (%) */
     uint32_t gyro_kd_x100;        /* 陀螺微分阻尼 Kd ×100 (0..1000000 -> 0..10000.00) */
     uint32_t k_psi_x100;          /* 航向合成误差增益 K_psi ×100 (不限上限，>=0) */
     uint32_t heading_kp_x100;     /* 角度环/回退航向锁 Kp ×100 (不限上限，>=0) */
@@ -421,11 +446,13 @@ typedef struct {
     uint16_t ff_gain_x100;        /* 赛道曲率前馈系数 ×100 (0..200 -> 0..2.00) */
     uint16_t vis_alpha_x100;      /* 视觉互补融合权重 ×100 (5..100 -> 0.05..1.00) */
     uint16_t v0_x100;             /* 低速软化偏置 v0 ×100 (5..100 -> 0.05..1.00) */
-    uint16_t ay_max_x100;         /* 轮胎最大向心加速度 ay_max ×100 (50..600 -> 0.50..6.00) */
-    uint16_t decel_x100;          /* 入弯减速度上限 ×100 (50..1000 -> 0.50..10.00) */
-    uint16_t accel_x100;          /* 出弯加速度上限 ×100 (50..1000 -> 0.50..10.00) */
-    uint16_t curve_min_outer_rpm;    /* 弯道外轮最低轮速，rpm (100..800，默认 500) */
-    uint16_t curve_max_outer_rpm;    /* 弯道外轮最高轮速，rpm (100..900，默认 650) */
+    uint16_t ay_max_x100;         /* 侧向加速度上限 a_lat_limit，m/s²×100 (500..2500, 步进50) */
+    uint16_t gentle_speed_x100;   /* 缓弯限速 缓弯阈值≤|κ|<急弯阈值，m/s×100 (20..300)，菜单以 rpm 显示 */
+    uint16_t sharp_speed_x100;    /* 急弯限速 |κ|≥急弯阈值，m/s×100 (20..300)，菜单以 rpm 显示 */
+    uint16_t gentle_thresh_x100;  /* 直道/缓弯曲率阈值，1/m×100 (10..300 -> 0.10..3.00，步进 5) */
+    uint16_t sharp_thresh_x100;   /* 缓弯/急弯曲率阈值，1/m×100 (10..300 -> 0.10..3.00，步进 5) */
+    uint16_t curve_min_outer_rpm;    /* 已删除外轮限制，兼容 Flash/蓝牙保留 */
+    uint16_t curve_max_outer_rpm;    /* 已删除外轮限制，兼容 Flash/蓝牙保留 */
     uint8_t  pure_stanley_enable; /* 1=纯斯坦利模式(屏蔽曲率接收,仅用横偏+航向角) */
     uint8_t  reserved[3];         /* 4 字节对齐保留，固定为 0，便于 memcmp 严格比对 */
 } TrackNavParams;
@@ -571,7 +598,7 @@ typedef struct {
     float curve_pp;             /* 视觉纯跟踪曲率原值，1/m（遥测） */
     float curve_target;         /* 硬限幅后的直通曲率，1/m */
     float curve_cmd;            /* 与 curve_target 一致（无滤波延迟） */
-    float curve_track;          /* 最新帧赛道局部曲率，1/m（仅遥测） */
+    float curve_track;          /* 近端预瞄点道路几何曲率，1/m（右/左约定同 bit2；速度降档+LQR 回查车轴） */
     float curve_far;            /* 远端预瞄曲率，1/m：仅用于入弯前提前降速，不参与转向几何 */
     uint8_t far_curve_valid;    /* 1=远端预瞄曲率有效（TYPE=1 v3 bit6） */
     float speed_cmd;            /* 本拍巡航线速度 v，m/s */
@@ -599,6 +626,16 @@ typedef struct {
     float dist_hist[TRACK_YAW_HIST_LEN];
     uint8_t hist_idx;
     uint8_t hist_fill;
+    /* 曲率-里程历史：用 d_near 前视觉报告的曲率得到“车现在所在点”的曲率，
+     * 在弯内强制 v<=sqrt(a_lat/κ)，避免长前瞻包络在连续弯里允许超速。 */
+    float curve_hist[TRACK_CURVE_HIST_LEN];
+    float curve_dist_hist[TRACK_CURVE_HIST_LEN];
+    uint8_t curve_hist_idx;
+    uint8_t curve_hist_fill;
+    /* 实际视觉帧间隔（用于每帧行程限速）；由新帧到达时刻低通估计。 */
+    uint32_t last_vision_frame_ms;
+    float vision_frame_dt;
+    uint8_t have_vision_frame;
     float anchor_yaw;           /* 最近有效视觉帧拍照时刻的历史航向，rad */
     float anchor_dist;          /* 最近有效视觉帧拍照时刻的历史里程，m */
     float heading_err;          /* 当前航向锁偏差 = κ·Δs - Δyaw，rad */
@@ -669,10 +706,12 @@ static inline void Track_NavDefaults(TrackNavParams *p)
     p->ff_gain_x100 = (uint16_t)(TRACK_STANLEY_FF_GAIN * 100.0f + 0.5f);
     p->vis_alpha_x100 = (uint16_t)(TRACK_STANLEY_VIS_ALPHA * 100.0f + 0.5f);
     p->v0_x100 = (uint16_t)(TRACK_STANLEY_V0_MPS * 100.0f + 0.5f);
-    p->ay_max_x100 = (uint16_t)(TRACK_MAX_LAT_ACCEL_MPS2 * 100.0f + 0.5f);
+    p->ay_max_x100 = (uint16_t)(TRACK_LAT_ACCEL_DEFAULT_MPS2 * 100.0f + 0.5f);
     p->heading_kp_x100 = (uint32_t)(TRACK_HEADING_KP * 100.0f + 0.5f);
-    p->decel_x100 = (uint16_t)(TRACK_DECEL_DOWN_MPS2 * 100.0f + 0.5f);
-    p->accel_x100 = (uint16_t)(TRACK_ACCEL_UP_MPS2 * 100.0f + 0.5f);
+    p->gentle_speed_x100 = (uint16_t)(TRACK_GENTLE_SPEED_DEFAULT_MPS * 100.0f + 0.5f);
+    p->sharp_speed_x100 = (uint16_t)(TRACK_SHARP_SPEED_DEFAULT_MPS * 100.0f + 0.5f);
+    p->gentle_thresh_x100 = TRACK_BAND_GENTLE_DEFAULT_X100;
+    p->sharp_thresh_x100 = TRACK_BAND_SHARP_DEFAULT_X100;
     p->curve_slow_enable = 1U;
     p->err_slow_pct = 100U;
     p->curve_min_outer_rpm = TRACK_CORNER_MIN_OUTER_RPM;

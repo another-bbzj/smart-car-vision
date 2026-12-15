@@ -324,15 +324,22 @@ namespace bird {
 
     // 阶段 4：沿边线局部法向向赛道内部偏移半个路宽，得到候选中线。
     // side=+1 从左边线向内，side=-1 从右边线向内；halfWidth 单位为鸟瞰像素。
+    // tangentSpan 是切向估计跨度（采样点数，每点 kSampleSpacing≈5 px）：
+    //   2 点跨度贴角更紧，但掩膜上 1~3 px 的黑胶带/接缝小缺口会把切向扭转 10°+，
+    //   内推 96 px 后放大成 15~20 px 的沿车道跳变（PP 曲率尖峰、预瞄点沿折线回卷）；
+    //   6 点跨度（±30 px）在圆弧上与 2 点跨度等价（弦平行于中点切线），却能把
+    //   胶带缺口引起的法向抖动压到约 1/3。控制中线使用 config::kCenterTangentSpan。
     inline std::vector<cv::Point2f> offsetToCenter(const std::vector<cv::Point2f>& edge,
-                                                    float halfWidth, int side) {
+                                                    float halfWidth, int side,
+                                                    int tangentSpan = 2) {
         std::vector<cv::Point2f> center;
         if (edge.size() < 2 || !std::isfinite(halfWidth) || halfWidth <= 0.f || (side != 1 && side != -1)) return center;
         center.reserve(edge.size());
         const int count = static_cast<int>(edge.size());
+        if (tangentSpan < 1) tangentSpan = 1;
         for (int i = 0; i < count; ++i) {
-            const int before = (i >= 2) ? i - 2 : 0;
-            const int after = (i + 2 < count) ? i + 2 : count - 1;
+            const int before = (i >= tangentSpan) ? i - tangentSpan : 0;
+            const int after = (i + tangentSpan < count) ? i + tangentSpan : count - 1;
             const cv::Point2f tangent = edge[after] - edge[before];
             const float length = static_cast<float>(cv::norm(tangent));
             if (length <= 1e-6f) continue;

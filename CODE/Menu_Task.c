@@ -217,13 +217,9 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"视觉融合权重",      MENU_NAV, NAV_ITEM_VIS_ALPHA,    0, 0, 0, 0},
     {"视觉延迟补偿",      MENU_NAV, NAV_ITEM_LAG_MS,       0, 0, 0, 0},
     {"低速软化 V0",       MENU_NAV, NAV_ITEM_V0,           0, 0, 0, 0},
-    {"向心加速度 ay",     MENU_NAV, NAV_ITEM_AY_MAX,       0, 0, 0, 0},
     {"回退航向锁 Kp",     MENU_NAV, NAV_ITEM_HEADING_KP,   0, 0, 0, 0},
-    {"入弯减速率",        MENU_NAV, NAV_ITEM_DECEL,        0, 0, 0, 0},
-    {"出弯加速率",        MENU_NAV, NAV_ITEM_ACCEL,        0, 0, 0, 0},
+    {"侧向加速度上限",    MENU_NAV, NAV_ITEM_LAT_ACCEL,    0, 0, 0, 0},
     {"急弯降速开关",      MENU_NAV, NAV_ITEM_CURVE_SLOW,   0, 0, 0, 0},
-    {"弯道最低轮速",      MENU_NAV, NAV_ITEM_MIN_V,        0, 0, 0, 0},
-    {"弯道最高轮速",      MENU_NAV, NAV_ITEM_MAX_V,        0, 0, 0, 0},
     {"降速惩罚倍率",      MENU_NAV, NAV_ITEM_ERR_SLOW,     0, 0, 0, 0},
     {"纯斯坦利开关",      MENU_NAV, NAV_ITEM_PURE_STANLEY, 0, 0, 0, 0},
     {"保存参数到Flash",   MENU_NAV, NAV_ITEM_SAVE,         0, 0, 0, 0},
@@ -1375,14 +1371,10 @@ static const NavItemSpec s_nav_specs[NAV_ITEM_SAVE] = {
     {  5U,        100U,  5U, 10U, "范围 0.05..1.00",        "视觉融合权重 | 抖动调小" }, /* NAV_ITEM_VIS_ALPHA */
     {  0U,         80U,  1U,  5U, "范围 0..80 ms",          "延迟补偿 | 过转向内切降5" }, /* NAV_ITEM_LAG_MS */
     {  5U,        100U,  5U, 10U, "范围 0.05..1.00",        "低速软化偏置 | 防低速猛摆" }, /* NAV_ITEM_V0 */
-    { 50U,        600U, 10U, 50U, "范围 0.50..6.00",        "弯道抓地极限 | 冲外线调小" }, /* NAV_ITEM_AY_MAX */
     {  0U, 0xFFFFFFFFU, 10U, 50U, "范围 不限上限 (>=0)",    "角度环航向锁 | 抖则调小" }, /* NAV_ITEM_HEADING_KP */
-    { 50U,       1000U, 10U, 50U, "范围 0.50..10.00",       "入弯刹车率 | 冲外线增大" }, /* NAV_ITEM_DECEL */
-    { 50U,       1000U, 10U, 50U, "范围 0.50..10.00",       "出弯加速率 | 出弯猛窜调小" }, /* NAV_ITEM_ACCEL */
-    {  0U,          1U,  1U,  1U, "关则单环/四环均不弯道减速", "关=恒速过弯,防U弯降速卡死" }, /* NAV_ITEM_CURVE_SLOW */
-    { 100U,       800U, 50U, 100U, "范围 100..800 rpm 外轮",   "弯道最低轮速,默认500" }, /* NAV_ITEM_MIN_V */
-    { 100U,       900U, 10U, 50U, "范围 100..900 rpm 外轮",   "弯道最高轮速,默认650" }, /* NAV_ITEM_MAX_V */
-    {  0U,          3U,  1U,  1U, "档位 0% / 30% / 60% / 100%", "误差/急弯降速力度,0%关闭" }, /* NAV_ITEM_ERR_SLOW */
+    { 500U, 2500U, 50U, 100U, "范围 5.00..25.00 m/s2",   "连续曲率限速 | 默认10.00" }, /* NAV_ITEM_LAT_ACCEL */
+    {  0U,          1U,  1U,  1U, "关则关闭曲率阈值档位降速", "关=恒速过弯,防U弯降速卡死" }, /* NAV_ITEM_CURVE_SLOW */
+    {  0U,          3U,  1U,  1U, "档位 0% / 30% / 60% / 100%", "跟踪误差降速力度,0%关闭" }, /* NAV_ITEM_ERR_SLOW */
     {  0U,          1U,  1U,  1U, "开=屏蔽曲率,仅横偏+航向角", "纯Stanley(关曲率) | 关=默认" }, /* NAV_ITEM_PURE_STANLEY */
 };
 
@@ -1411,9 +1403,9 @@ static const GuideCard s_guide_cards[GUIDE_ITEM_COUNT] = {
     {"环2 | 角速度内环",       "降角速度 Kp (-1.0)",         "电机啸叫降 Kd (-4.0)",         "特征: >5Hz细颤/电机滋滋响", "OK直达 -> 角速度环 Kp",   MENU_YAW, YAW_ITEM_KP},
     {"环3(航向) 或 环4(横向)", "先把横向 Ky 减半测试",       "还晃则降 Kpsi 或视觉权重",    "特征: 直道1~3Hz明显摆头",   "OK直达 -> 横向增益 Ky",   MENU_NAV, NAV_ITEM_K_Y},
     {"环4(横向角) 或 中心标定","增大横向增益 Ky (+0.5)",     "恒偏固定几cm查 kVehicleX",    "特征: 平行偏移回不到中线",  "OK直达 -> 横向增益 Ky",   MENU_NAV, NAV_ITEM_K_Y},
-    {"环3 / 速度规划 / 环2",   "看0xA8: 陀螺慢增角速度Kp",   "饱和/打滑降 ay、增入弯减速",  "特征: 入弯发肉直冲外线",    "OK直达 -> 向心加速度 ay", MENU_NAV, NAV_ITEM_AY_MAX},
+    {"弯道限速 / 环2",          "降侧向加速度上限",           "并查入弯发肉: 增 Kpsi",       "特征: 入弯发肉直冲外线",    "OK直达 -> 侧向加速度",    MENU_NAV, NAV_ITEM_LAT_ACCEL},
     {"环3 | 前馈与延迟补偿",   "降曲率前馈 (1.0 -> 0.90)",   "或降视觉延迟补偿 (-5 ms)",    "特征: 一进弯过转向内切",    "OK直达 -> 曲率前馈系数",  MENU_NAV, NAV_ITEM_FF_GAIN},
-    {"环1(速度环) + 出弯加速率","降出弯加速率 (2.0 -> 1.5)",  "并降速度环 Ki (0.8 -> 0.5)",  "特征: 急弯出弯往前猛窜",    "OK直达 -> 出弯加速率",    MENU_NAV, NAV_ITEM_ACCEL},
+    {"环1(速度环) + 弯道限速",  "降侧向加速度上限",           "并降速度环 Ki (0.8 -> 0.5)",  "特征: 急弯出弯往前猛窜",    "OK直达 -> 侧向加速度",    MENU_NAV, NAV_ITEM_LAT_ACCEL},
     {"单边回退 | 航向锁 Kp",   "降回退航向锁Kp (5.5->4.0)",  "或微调上位机 --lookahead",    "特征: 切到单边瞬间突抖",    "OK直达 -> 回退航向锁 Kp", MENU_NAV, NAV_ITEM_HEADING_KP},
 };
 
@@ -1439,13 +1431,10 @@ static unsigned nav_value(const TrackNavParams *n, unsigned item)
     case NAV_ITEM_VIS_ALPHA:  return n->vis_alpha_x100;
     case NAV_ITEM_LAG_MS:     return n->vision_lag_ms;
     case NAV_ITEM_V0:         return n->v0_x100;
-    case NAV_ITEM_AY_MAX:     return n->ay_max_x100;
     case NAV_ITEM_HEADING_KP: return n->heading_kp_x100;
-    case NAV_ITEM_DECEL:      return n->decel_x100;
-    case NAV_ITEM_ACCEL:      return n->accel_x100;
+    case NAV_ITEM_LAT_ACCEL: return n->ay_max_x100 ? n->ay_max_x100
+                                                     : (unsigned)(TRACK_LAT_ACCEL_DEFAULT_MPS2 * 100.0f + 0.5f);
     case NAV_ITEM_CURVE_SLOW:   return n->curve_slow_enable ? 1U : 0U;
-    case NAV_ITEM_MIN_V:        return n->curve_min_outer_rpm ? n->curve_min_outer_rpm : 500U;
-    case NAV_ITEM_MAX_V:        return n->curve_max_outer_rpm ? n->curve_max_outer_rpm : 650U;
     case NAV_ITEM_ERR_SLOW:     return err_slow_to_idx(n->err_slow_pct);
     case NAV_ITEM_PURE_STANLEY: return n->pure_stanley_enable ? 1U : 0U;
     default:                    return 0U;
@@ -1497,6 +1486,8 @@ static uint8_t nav_apply(MenuState *m, Car_Core *car, unsigned item, unsigned ca
     if (dst->ay_max_x100 == 0U) {
         Track_NavDefaults(dst);
     }
+    if (dst->gentle_thresh_x100 == 0U) dst->gentle_thresh_x100 = TRACK_BAND_GENTLE_DEFAULT_X100;
+    if (dst->sharp_thresh_x100 == 0U) dst->sharp_thresh_x100 = TRACK_BAND_SHARP_DEFAULT_X100;
     switch (item) {
     case NAV_ITEM_ENABLE:     dst->stanley_enable  = candidate ? 1U : 0U; break;
     case NAV_ITEM_K_PSI:      dst->k_psi_x100      = (uint32_t)candidate; break;
@@ -1505,13 +1496,12 @@ static uint8_t nav_apply(MenuState *m, Car_Core *car, unsigned item, unsigned ca
     case NAV_ITEM_VIS_ALPHA:  dst->vis_alpha_x100  = (uint16_t)candidate; break;
     case NAV_ITEM_LAG_MS:     dst->vision_lag_ms   = (uint8_t)candidate;  break;
     case NAV_ITEM_V0:         dst->v0_x100         = (uint16_t)candidate; break;
-    case NAV_ITEM_AY_MAX:     dst->ay_max_x100     = (uint16_t)candidate; break;
     case NAV_ITEM_HEADING_KP: dst->heading_kp_x100 = (uint32_t)candidate; break;
-    case NAV_ITEM_DECEL:      dst->decel_x100      = (uint16_t)candidate; break;
-    case NAV_ITEM_ACCEL:      dst->accel_x100      = (uint16_t)candidate; break;
+    case NAV_ITEM_LAT_ACCEL:
+        if (candidate < 500U || candidate > 2500U || ((candidate - 500U) % 50U) != 0U) return FB_INVALID;
+        dst->ay_max_x100 = (uint16_t)candidate;
+        break;
     case NAV_ITEM_CURVE_SLOW:   dst->curve_slow_enable = candidate ? 1U : 0U; break;
-    case NAV_ITEM_MIN_V:        dst->curve_min_outer_rpm  = (uint16_t)candidate; break;
-    case NAV_ITEM_MAX_V:        dst->curve_max_outer_rpm  = (uint16_t)candidate; break;
     case NAV_ITEM_ERR_SLOW:     dst->err_slow_pct      = s_err_slow_levels[candidate]; break;
     case NAV_ITEM_PURE_STANLEY: dst->pure_stanley_enable = candidate ? 1U : 0U; break;
     default:                    return FB_INVALID;
@@ -2169,7 +2159,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             style = UI_STYLE_WARN;
             snprintf(s,sizeof s,"故障 5  dt=%luus%s",(unsigned long)v->timing_fault_us,lim);
         } else if (v->fault == CAR_RACE_FAULT) {
-            static const char *const reasons[] = {"", "PIT dt", "视觉丢失", "断路超限", "绕障超限", "红障超时"};
+            static const char *const reasons[] = {"", "PIT dt", "视觉丢失", "断路超限", "绕障超限", "红障超时", "入环未响应"};
             unsigned why = (unsigned)v->race_fault_reason;
             style = UI_STYLE_WARN;
             snprintf(s,sizeof s,"故障 7  %s%s",
@@ -2684,19 +2674,11 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                 style = UI_STYLE_EDIT;
                 snprintf(s,sizeof s,"编辑 %u ms", m->candidate);
             }
-        } else if (item == NAV_ITEM_MIN_V) {
-            unsigned cand_v = m->candidate < 100U ? 100U : (m->candidate > 800U ? 800U : m->candidate);
-            if (row == 2) snprintf(s,sizeof s,"当前 %u rpm 外轮", cur);
+        } else if (item == NAV_ITEM_LAT_ACCEL) {
+            if (row == 2) snprintf(s,sizeof s,"当前 %.2f m/s2", cur / 100.0);
             if (row == 3) {
                 style = UI_STYLE_EDIT;
-                snprintf(s,sizeof s,"编辑 %u rpm 外轮", cand_v);
-            }
-        } else if (item == NAV_ITEM_MAX_V) {
-            unsigned cand_v = m->candidate < 100U ? 100U : (m->candidate > 900U ? 900U : m->candidate);
-            if (row == 2) snprintf(s,sizeof s,"当前 %u rpm 外轮", cur);
-            if (row == 3) {
-                style = UI_STYLE_EDIT;
-                snprintf(s,sizeof s,"编辑 %u rpm 外轮", cand_v);
+                snprintf(s,sizeof s,"编辑 %.2f m/s2", m->candidate / 100.0);
             }
         } else if (item == NAV_ITEM_ERR_SLOW) {
             unsigned cur_pct = s_err_slow_levels[cur < 4U ? cur : 3U];

@@ -18,6 +18,17 @@ constexpr int kMazeStallLimit = 50;
 
 // 鸟瞰边线处理
 constexpr int kSmoothRadius = 2;
+// 控制中线内推时的切向估计跨度（采样点数，1 点 = kSampleSpacing = 5 px）。
+// 2 点跨度对掩膜上 1~3 px 的黑胶带/接缝缺口过于敏感：切向被扭转 10°+，
+// 内推 96 px 后放大成 15~20 px 的沿车道跳变（PP 曲率尖峰、预瞄点回卷）。
+// 6 点跨度（±30 px）在圆弯上与 2 点等价，却能把缺口引起的法向抖动压到约 1/3。
+constexpr int kCenterTangentSpan = 6;
+// 弯道速度分档阈值（与 F407 Track_Fsm.h 的 0.50/1.20 对齐）：
+//   直道 |κ|<0.50；缓弯 0.50≤|κ|<1.20；急弯 |κ|≥1.20。
+constexpr float kCurveBandGentleMinInvM = 0.50f;
+constexpr float kCurveBandSharpMinInvM = 1.20f;
+// 急弯（|κ|≥1.20）优先内边线；缓弯/直道用几何中点中线，让车头平行中线、车身居中。
+constexpr float kCurveInnerMinInvM = kCurveBandSharpMinInvM;
 // 只抑制相邻采样点中的孤立横向尖峰；不沿整条边线做大窗口平滑。
 constexpr int kLateralMedianRadius = 1; // 1=3点中值滤波，0=关闭
 constexpr float kLateralMedianMaxDeviationPx = 4.f; // 仅替换明显偏离中值的点

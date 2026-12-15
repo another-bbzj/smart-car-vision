@@ -183,13 +183,9 @@ enum {
     NAV_ITEM_VIS_ALPHA,       /* 视觉融合权重 (0.05..1.00) */
     NAV_ITEM_LAG_MS,          /* 视觉延迟补偿 (0..80 ms) */
     NAV_ITEM_V0,              /* 低速软化 V0 (0.05..1.00 m/s) */
-    NAV_ITEM_AY_MAX,          /* 向心加速度 ay (0.50..6.00 m/s2) */
     NAV_ITEM_HEADING_KP,      /* 角度环/回退航向锁 Kp (不限上限，>=0) */
-    NAV_ITEM_DECEL,           /* 入弯减速率 (0.50..10.00 m/s2) */
-    NAV_ITEM_ACCEL,           /* 出弯加速率 (0.50..10.00 m/s2) */
-    NAV_ITEM_CURVE_SLOW,      /* 急弯降速开关 (0=恒速, 1=降速) */
-    NAV_ITEM_MIN_V,           /* 弯道最低速 (0.20..1.70 m/s) */
-    NAV_ITEM_MAX_V,           /* 弯道最高速 (0.20..3.00 m/s) */
+    NAV_ITEM_LAT_ACCEL,       /* 侧向加速度上限 a_lat_limit (5.00..25.00 m/s², 步进0.50) */
+    NAV_ITEM_CURVE_SLOW,      /* 曲率阈值降速开关 (0=恒速, 1=降速) */
     NAV_ITEM_ERR_SLOW,        /* 降速惩罚倍率 (0%/30%/60%/100%) */
     NAV_ITEM_PURE_STANLEY,    /* 纯斯坦利开关 (1=屏蔽曲率,仅用横偏+航向角) */
     NAV_ITEM_SAVE,            /* 保存参数到Flash */
@@ -222,7 +218,7 @@ enum {
     GUIDE_ITEM_OFFSET,        /* 3. 沿中线一侧偏跑   -> 横向增益 Ky / kVehicleX */
     GUIDE_ITEM_UNDERSTEER,    /* 4. 入弯迟钝往外冲   -> ay_max / 角速度 Kp */
     GUIDE_ITEM_OVERSTEER,     /* 5. 进弯猛扎弯心     -> 曲率前馈 / 延迟补偿 */
-    GUIDE_ITEM_EXIT_SURGE,    /* 6. 出弯瞬间往前窜   -> 出弯加速率 / 速度 Ki */
+    GUIDE_ITEM_EXIT_SURGE,    /* 6. 出弯瞬间往前窜   -> 弯道限速 / 速度 Ki */
     GUIDE_ITEM_SINGLE_EDGE,   /* 7. 切单边瞬间抖动   -> 回退航向锁 Kp */
     GUIDE_ITEM_COUNT
 };

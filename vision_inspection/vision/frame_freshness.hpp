@@ -10,8 +10,8 @@ struct Freshness {
     std::uint16_t ageMs = 0;
 };
 
-// 用从 capture.read 开始到发送前的本地耗时作保守门禁。
-// 这包含读取等待，但无法测量驱动在读取前已积压多久，不能当曝光时间戳。
+// 传入 imageAgeMs：capture.read 返回到发送前的本地耗时 + 标定的相机曝光→到达延迟
+// （--camera-delay-ms；未标定时为 0）。仍无法测量驱动在读取前积压的队列延迟。
 // 上限采用接收协议的 200ms；低速控制所需的更严格期限仍须单独验证。
 inline Freshness checkFreshness(double elapsedMs) {
     if (!std::isfinite(elapsedMs) || elapsedMs < 0 || elapsedMs > 200.0) return {};

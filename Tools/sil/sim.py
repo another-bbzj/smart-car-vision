@@ -65,16 +65,28 @@ class Sil:
                               [ctypes.POINTER(ctypes.c_float)] * 6
 
     def run(self, cfg, track, vision_hz=50.0, delay_ms=40.0, dt=0.005,
-            max_time=60.0, trace=False, start_lat=0.0, start_yaw=0.0):
+            max_time=60.0, trace=False, start_lat=0.0, start_yaw=0.0,
+            fixed_vision=False, set_pose_mode=None):
         xs, ys, yaws, ks, total = track
         n = len(xs)
         lib = self.lib
+        if set_pose_mode is not None and hasattr(lib, 'sil_set_pose_mode'):
+            lib.sil_set_pose_mode.argtypes = [ctypes.c_int]
+            lib.sil_set_pose_mode(1 if set_pose_mode else 0)
         lib.sil_start(cfg['rpm'])
         lib.sil_config(cfg['rpm'], cfg['lookahead'], cfg['ay'], cfg['decel'],
                        cfg['accel'], cfg['min_v'], cfg['k_psi'], cfg['k_y'],
                        cfg['ff'], cfg['heading_kp'], cfg['curve_lim'],
                        cfg['omega_lim'], cfg['yaw_kp'], cfg['yaw_ki'],
                        cfg['yaw_kd'], cfg.get('corner_max', 2.21))
+        if hasattr(lib, 'sil_set_bands') and any(
+                k in cfg for k in ('gentle_speed', 'sharp_speed', 'gentle_thresh', 'sharp_thresh')):
+            lib.sil_set_bands.argtypes = [ctypes.c_float] * 4
+            lib.sil_set_bands(cfg.get('gentle_speed', 0.0), cfg.get('sharp_speed', 0.0),
+                              cfg.get('gentle_thresh', 0.0), cfg.get('sharp_thresh', 0.0))
+        if 'lat_accel' in cfg and hasattr(lib, 'sil_set_lat_accel'):
+            lib.sil_set_lat_accel.argtypes = [ctypes.c_float]
+            lib.sil_set_lat_accel(cfg['lat_accel'])
         out = [ctypes.c_float() for _ in range(6)]
         x = xs[0] - math.sin(yaws[0]) * start_lat
         y = ys[0] + math.cos(yaws[0]) * start_lat
@@ -89,6 +101,8 @@ class Sil:
         last_speed_cmd = 0.0
         max_corner_cmd = 0.0
         max_corner_accel = 0.0
+        min_speed_cmd = 1e9
+        min_speed_cmd_after_start = 1e9
         grip = cfg.get('grip', GRIP)
         steps = int(round(max_time / dt))
         vision_every = max(1, int(round(1.0 / (vision_hz * dt))))
@@ -137,7 +151,15 @@ class Sil:
                 th0 = yaws[j0]
                 e0 = -(px - xs[j0]) * math.sin(th0) + (py - ys[j0]) * math.cos(th0)
                 psi0 = wrap(pyaw - th0)
+                # 视觉近预瞄与 Pi 同步：菜单预瞄 + 速度自适应 extra_px。
+                extra_px = min(max((v - 1.10) * 85.0, 0.0), 115.0) if v > 1.10 else 0.0
+                look_px = cfg['lookahead'] + extra_px
                 k_track = ks[j0]
+                if fixed_vision:
+                    # 2026-12-14: bit5 改为“近端预瞄点处的中线几何曲率”，
+                    # 这里按同一 lookahead+速度自适应像素取赛道曲率。
+                    a_near = min(n - 1, j0 + int(round(look_px * 0.00234375 / 0.005)))
+                    k_track = ks[a_near]
 
                 def pp_at(dist):
                     a = j0 + int(round(dist / 0.005))
@@ -152,24 +174,45 @@ class Sil:
                         return None
                     return 2.0 * ly / den
 
-                k_near = pp_at(cfg['lookahead'] * 0.00234375)
+                k_near = pp_at(look_px * 0.00234375)
                 if k_near is None:
                     k_near = k_track
                 # adaptive far samples, mirroring the Pi logic (max of actual/planned)
                 vref = max(pv, last_speed_cmd)
                 need = 0.45 if vref <= 0.6 else (vref * vref - 0.36) / 8.0 + 0.10
                 need = min(1.35, max(0.45, need))
-                k1 = pp_at(need * 0.75)
-                k2 = pp_at(need * 1.15)
-                k_far = 0.0
-                if k1 is not None and k2 is not None and k1 * k2 > 0:
-                    k_far = k2 if abs(k2) > abs(k1) else k1
-                elif k1 is not None:
-                    k_far = k1
-                elif k2 is not None:
-                    k_far = k2
-                far_ok = (cfg.get('use_far', True) and
-                          abs(k_far) > abs(k_near) + 0.25 and abs(k_far) > 0.50)
+                if fixed_vision:
+                    # 2026-12-14 vision fix: far curvature from centerline geometry
+                    # (track ks ahead), not vehicle->far pure pursuit (which contains
+                    # lateral-offset correction and falsely bends straight lines).
+                    normal_look_m = max(0.20, look_px * 0.00234375)
+                    far_start_m = max(need * 0.75, normal_look_m + 0.08)
+                    far_end_m = max(need * 1.15, far_start_m + 0.12)
+                    a1 = min(n - 1, j0 + int(round(far_start_m / 0.005)))
+                    a2 = min(n - 1, j0 + int(round(far_end_m / 0.005)))
+                    k1 = ks[a1]
+                    k2 = ks[a2]
+                    k_far = 0.0
+                    if k1 != 0.0 and k2 != 0.0 and k1 * k2 > 0:
+                        k_far = k2 if abs(k2) > abs(k1) else k1
+                    elif k1 != 0.0:
+                        k_far = k1
+                    elif k2 != 0.0:
+                        k_far = k2
+                    far_ok = (cfg.get('use_far', True) and
+                              abs(k_far) > abs(k_track) + 0.25 and abs(k_far) > 0.50)
+                else:
+                    k1 = pp_at(need * 0.75)
+                    k2 = pp_at(need * 1.15)
+                    k_far = 0.0
+                    if k1 is not None and k2 is not None and k1 * k2 > 0:
+                        k_far = k2 if abs(k2) > abs(k1) else k1
+                    elif k1 is not None:
+                        k_far = k1
+                    elif k2 is not None:
+                        k_far = k2
+                    far_ok = (cfg.get('use_far', True) and
+                              abs(k_far) > abs(k_near) + 0.25 and abs(k_far) > 0.50)
                 if trace and 1.4 < t < 2.0:
                     print(f"  [vision t={t:.2f}] j0={j0} need={need:.2f} "
                           f"k1={k1} k2={k2} kn={k_near:.3f} kf={k_far:.3f} ok={far_ok}")
@@ -191,6 +234,10 @@ class Sil:
                 max_corner_cmd = max(max_corner_cmd, speed_cmd)
             if abs(k_track) > 0.05 and speed_cmd > last_speed_cmd:
                 max_corner_accel = max(max_corner_accel, (speed_cmd - last_speed_cmd) / dt)
+            if speed_cmd < min_speed_cmd:
+                min_speed_cmd = speed_cmd
+            if t > 0.05 and speed_cmd < min_speed_cmd_after_start:
+                min_speed_cmd_after_start = speed_cmd
             last_speed_cmd = speed_cmd
 
             # yaw actuator: 20 ms delay + 40 ms first-order
@@ -227,7 +274,9 @@ class Sil:
                     avg_v=round(sum(speeds) / max(1, len(speeds)), 2),
                     last_e=round(last_e, 4),
                     corner_cmd=round(max_corner_cmd, 3),
-                    corner_acc=round(max_corner_accel, 3))
+                    corner_acc=round(max_corner_accel, 3),
+                    min_speed_cmd=round(min_speed_cmd, 3),
+                    min_speed_cmd_after_start=round(min_speed_cmd_after_start, 3))
 
 
 def base_cfg():

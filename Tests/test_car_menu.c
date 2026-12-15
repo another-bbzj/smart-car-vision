@@ -530,7 +530,7 @@ int main(void)
         assert(menu.nav.k_psi_x100 == k_psi_def + 10U);
     }
     press(&menu,&car,KEY_BACK,START_READY);
-    /* 验证 15 项滚动与急弯降速控制（降速倍率、弯道最低速、急弯降速开关、保存页）。 */
+    /* 验证导航参数项滚动与急弯降速控制（降速倍率、急弯降速开关、保存页）。 */
     press(&menu,&car,KEY_UP,START_READY);
     press(&menu,&car,KEY_UP,START_READY);
     assert(menu.item[MENU_NAV] == NAV_ITEM_SAVE);
@@ -561,26 +561,6 @@ int main(void)
     assert(menu.nav.err_slow_pct == 30U);
     press(&menu,&car,KEY_BACK,START_READY);
 
-    /* 弯道最高轮速: 默认 650 rpm -> DOWN 一次 640 rpm。 */
-    press(&menu,&car,KEY_UP,START_READY);
-    assert(menu.item[MENU_NAV] == NAV_ITEM_MAX_V);
-    press(&menu,&car,KEY_OK,START_READY);
-    assert(menu.candidate == 650U);
-    press(&menu,&car,KEY_DOWN,START_READY);
-    press(&menu,&car,KEY_OK,START_READY);
-    assert(menu.nav.curve_max_outer_rpm == 640U);
-    press(&menu,&car,KEY_BACK,START_READY);
-
-    /* 弯道最低轮速: 默认 500 rpm -> DOWN 一次 450 rpm。 */
-    press(&menu,&car,KEY_UP,START_READY);
-    assert(menu.item[MENU_NAV] == NAV_ITEM_MIN_V);
-    press(&menu,&car,KEY_OK,START_READY);
-    assert(menu.candidate == 500U);
-    press(&menu,&car,KEY_DOWN,START_READY);
-    press(&menu,&car,KEY_OK,START_READY);
-    assert(menu.nav.curve_min_outer_rpm == 450U);
-    press(&menu,&car,KEY_BACK,START_READY);
-
     /* 急弯降速开关: 默认 1 -> 切到 0 (恒速过弯)。 */
     press(&menu,&car,KEY_UP,START_READY);
     assert(menu.item[MENU_NAV] == NAV_ITEM_CURVE_SLOW);
@@ -591,10 +571,15 @@ int main(void)
     assert(menu.nav.curve_slow_enable == 0U);
     press(&menu,&car,KEY_BACK,START_READY);
 
+    /* 侧向加速度上限: 默认 10.00 m/s2 -> UP 一次 +0.50 -> 10.50。 */
     press(&menu,&car,KEY_UP,START_READY);
-    assert(menu.item[MENU_NAV] == NAV_ITEM_ACCEL);
+    assert(menu.item[MENU_NAV] == NAV_ITEM_LAT_ACCEL);
     press(&menu,&car,KEY_OK,START_READY);
-    assert(menu.candidate == 200U);
+    assert(menu.candidate == 1000U);
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.candidate == 1050U);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.nav.ay_max_x100 == 1050U);
     press(&menu,&car,KEY_BACK,START_READY);
     press(&menu,&car,KEY_BACK,START_READY);
     assert(menu.depth == 1 && menu.group == MENU_LAP1_NORMAL && menu.item[MENU_LAP1_NORMAL] == NORMAL_ITEM_NAV);

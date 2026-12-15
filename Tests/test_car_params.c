@@ -115,8 +115,9 @@ int main(void) {
     a.yaw_kp=12.35f; a.yaw_ki=4.25f;
     a.nav.stanley_enable=0U; a.nav.vision_lag_ms=25U; a.nav.gyro_kd_x100=2400U;
     a.nav.k_psi_x100=620U; a.nav.k_y_x100=310U; a.nav.ff_gain_x100=90U;
-    a.nav.vis_alpha_x100=35U; a.nav.v0_x100=30U; a.nav.ay_max_x100=180U;
-    a.nav.heading_kp_x100=400U; a.nav.decel_x100=550U; a.nav.accel_x100=150U;
+    a.nav.vis_alpha_x100=35U; a.nav.v0_x100=30U; a.nav.ay_max_x100=1050U;
+    a.nav.heading_kp_x100=400U; a.nav.gentle_speed_x100=100U; a.nav.sharp_speed_x100=70U;
+    a.nav.gentle_thresh_x100=60U; a.nav.sharp_thresh_x100=150U;
     a.nav.curve_slow_enable=0U; a.nav.err_slow_pct=30U; a.nav.curve_min_outer_rpm=450U;
     a.nav.pure_stanley_enable=1U;
     a.lap.lap1_rpm=360U; a.lap.lap1_lookahead_px=145U;
@@ -131,6 +132,7 @@ int main(void) {
     assert(got.curve_enable==0U && got.yaw_enable==0U);
     assert(fabsf(got.yaw_kp-12.35f)<0.005f && fabsf(got.yaw_ki-4.25f)<0.005f);
     assert(got.nav.curve_slow_enable==0U && got.nav.err_slow_pct==30U && got.nav.curve_min_outer_rpm==450U);
+    assert(got.nav.gentle_thresh_x100==60U && got.nav.sharp_thresh_x100==150U);
     assert(got.nav.pure_stanley_enable==1U);
     assert(memcmp(&got.nav,&a.nav,sizeof a.nav)==0);
     assert(memcmp(&got.lap,&a.lap,sizeof a.lap)==0);
@@ -142,7 +144,14 @@ int main(void) {
         CarParams bad=a;
         bad.yaw_kp=-1.0f; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
         bad=a; bad.yaw_ki=501.0f; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
-        bad=a; bad.nav.ay_max_x100=900U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
+        bad=a; bad.nav.ay_max_x100=920U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
+        bad=a; bad.nav.ay_max_x100=520U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
+        bad=a; bad.nav.gentle_speed_x100=10U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
+        bad=a; bad.nav.sharp_speed_x100=301U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
+        bad=a; bad.nav.gentle_thresh_x100=5U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
+        bad=a; bad.nav.sharp_thresh_x100=305U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
+        bad=a; bad.nav.gentle_thresh_x100=150U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID); /* 需缓弯<急弯 */
+        bad=a; bad.nav.gentle_thresh_x100=62U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID); /* 0.05 步进 */
         bad=a; bad.nav.err_slow_pct=50U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
         bad=a; bad.nav.curve_min_outer_rpm=15U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
         bad=a; bad.nav.pure_stanley_enable=2U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
@@ -180,9 +189,11 @@ int main(void) {
         wide.nav_lap2.ff_gain_x100=115U;
         wide.nav_lap2.vis_alpha_x100=55U;
         wide.nav_lap2.v0_x100=20U;
-        wide.nav_lap2.ay_max_x100=240U;
-        wide.nav_lap2.decel_x100=620U;
-        wide.nav_lap2.accel_x100=210U;
+        wide.nav_lap2.ay_max_x100=1250U;
+        wide.nav_lap2.gentle_speed_x100=90U;
+        wide.nav_lap2.sharp_speed_x100=60U;
+        wide.nav_lap2.gentle_thresh_x100=85U;
+        wide.nav_lap2.sharp_thresh_x100=190U;
         wide.nav_lap2.curve_slow_enable=1U;
         wide.nav_lap2.curve_min_outer_rpm=600U;
         wide.nav_lap2.err_slow_pct=60U;
@@ -387,7 +398,32 @@ int main(void) {
         assert(!CarParams_WriteIndex(&idx, 79U, 10));
         assert(CarParams_WriteIndex(&idx, 79U, 240));
         assert(!CarParams_WriteIndex(&idx, 79U, 901));
+        /* 侧向加速度上限（导航子项7，一圈索引38/二圈索引53）：5.00..25.00，步进0.50。 */
+        assert(CarParams_ReadIndex(&idx, 38U) == (int32_t)(TRACK_LAT_ACCEL_DEFAULT_MPS2 * 100.0f + 0.5f));
+        assert(CarParams_WriteIndex(&idx, 38U, 1350));
+        assert(idx.nav.ay_max_x100 == 1350U && CarParams_ReadIndex(&idx, 38U) == 1350);
+        assert(CarParams_WriteIndex(&idx, 53U, 600));
+        assert(idx.nav_lap2.ay_max_x100 == 600U && CarParams_ReadIndex(&idx, 53U) == 600);
+        assert(!CarParams_WriteIndex(&idx, 38U, 450));
+        assert(!CarParams_WriteIndex(&idx, 38U, 2550));
+        assert(!CarParams_WriteIndex(&idx, 38U, 525));
+
+        /* 曲率阈值索引 84-87：0.05 步进、缓弯<急弯，越界与跨越拒绝。 */
+        assert(CarParams_ReadIndex(&idx, 84U) == (int32_t)TRACK_BAND_GENTLE_DEFAULT_X100);
+        assert(CarParams_ReadIndex(&idx, 85U) == (int32_t)TRACK_BAND_SHARP_DEFAULT_X100);
+        assert(CarParams_ReadIndex(&idx, 86U) == (int32_t)TRACK_BAND_GENTLE_DEFAULT_X100);
+        assert(CarParams_ReadIndex(&idx, 87U) == (int32_t)TRACK_BAND_SHARP_DEFAULT_X100);
+        assert(CarParams_WriteIndex(&idx, 84U, 60));
+        assert(CarParams_WriteIndex(&idx, 85U, 150));
+        assert(idx.nav.gentle_thresh_x100 == 60U && idx.nav.sharp_thresh_x100 == 150U);
+        assert(CarParams_WriteIndex(&idx, 86U, 75));
+        assert(CarParams_WriteIndex(&idx, 87U, 200));
+        assert(idx.nav_lap2.gentle_thresh_x100 == 75U && idx.nav_lap2.sharp_thresh_x100 == 200U);
         assert(!CarParams_WriteIndex(&idx, 84U, 0));
+        assert(!CarParams_WriteIndex(&idx, 84U, 62));
+        assert(!CarParams_WriteIndex(&idx, 85U, 55)); /* 不能 <= 缓弯 */
+        assert(!CarParams_WriteIndex(&idx, 87U, 70)); /* 不能 <= 二圈缓弯 */
+        assert(!CarParams_WriteIndex(&idx, 88U, 0));
     }
 
     puts("PASS PID reboot, both wheels, switches/limits, unchanged, corrupt records, interrupted writes/erase, rollover, v1/v2/v3 records and BT index read/write");

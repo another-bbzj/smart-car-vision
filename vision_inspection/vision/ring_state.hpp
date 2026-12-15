@@ -116,6 +116,11 @@ inline bool isShortStraight(const std::vector<cv::Point2f>& line)
 // 判定"直道接近"的采样点数。独立常量，不随预瞄距离变化，
 // 否则调预瞄会连带改变环岛判据（隐式耦合）。32 点 ≈ 160 鸟瞰像素。
 constexpr std::size_t kStraightApproachSamples = 32;
+// 32 点窗口内至少向前的像素数。不能用 config::kLookahead：
+// 预瞄从 135 调到 200 后，5 px 重采样的 32 点最多只有 160 px，
+// straightApproach 会恒为 false，环岛入口/出环“双边直道”判据全部失效
+// （出环 OUT/END 长时间挂住，F407 继续发 Ring/环岛转速乃至进入失效保护）。
+constexpr float kStraightApproachMinForwardPx = 120.f;
 
 // 两个预瞄距离内，两条边同向延伸且宽度接近标定值，才算真的在直道上接近路口。
 inline bool straightApproach(const std::vector<cv::Point2f>& left,
@@ -125,7 +130,8 @@ inline bool straightApproach(const std::vector<cv::Point2f>& left,
     const auto leftSpan = left[kStraightApproachSamples] - left.front();
     const auto rightSpan = right[kStraightApproachSamples] - right.front();
     // 采样点须整体朝车前方（y 减小）推进足够距离。
-    if (-leftSpan.y < config::kLookahead || -rightSpan.y < config::kLookahead) return false;
+    if (-leftSpan.y < kStraightApproachMinForwardPx ||
+        -rightSpan.y < kStraightApproachMinForwardPx) return false;
     const auto direction = leftSpan + rightSpan;
     if (cv::norm(direction) <= 1e-3f) return false;
     const cv::Point2f normal = cv::Point2f(-direction.y, direction.x) / cv::norm(direction);
@@ -507,19 +513,29 @@ struct RingStateMachine {
             recoveredTimeSec = onStraight ? (recoveredTimeSec + dt) : 0.f;
             lostFrames = !measuredExit ? lostFrames + 1 : 0;
             lostTimeSec = !measuredExit ? (lostTimeSec + dt) : 0.f;
-            const bool outerStr = (!measuredExit && isLongStraight(outerLine) && yawReadyForEnd);
+            /* 上游简化库 OUT->END 只看“外侧长直连续 2 帧”，不看累计转角。
+             * 但本车测试里仍有“内侧线还在、外侧却是长直”的反向入口场景，
+             * 不能无条件放开。折中：只有实测出口成立且内侧线已经短到不足以
+             * 做 straightApproach（≤32 点，真实出环最常见）时，外侧长直
+             * 0.10 s 直接交 END；内侧线仍足够长时保留 yawReadyForEnd（290°）
+             * 防早出/防反向。
+             * 旧逻辑用 !measuredExit 把外侧长直完全排除，内侧线一消失就只剩
+             * 双侧直道路径，OUT 会一直挂住，Ring 元素/环岛转速继续发，
+             * F407 进入估计/盲行预算后停车。 */
+            const auto& innerLine = left ? leftLine : rightLine;
+            const bool outerStr = isLongStraight(outerLine) &&
+                (yawReadyForEnd || (measuredExit && innerLine.size() <= kStraightApproachSamples));
             outerStraightFrames = outerStr ? outerStraightFrames + 1 : 0;
             outerStraightTimeSec = outerStr ? (outerStraightTimeSec + dt) : 0.f;
             const float outLostLimit = (yawTracked && accumYawDeg < 310.f) ? 0.85f : 0.399f;
             // 出口角点先消失时，有内弧才允许等待车头转正，有前向外墙才切到 END。
-            const auto& innerLine = left ? leftLine : rightLine;
             const bool finishingTurn = yawTracked && exitPassedEvidence &&
                 accumYawDeg >= cfg.finishArcStartDeg && accumYawDeg < cfg.finishArcEndDeg &&
                 innerLine.size() >= 12 && lostTimeSec < cfg.finishArcMaxSec;
             const bool exitWallHandoff = yawTracked && exitPassedEvidence &&
                 accumYawDeg >= cfg.finishArcEndDeg && lostTimeSec >= outLostLimit &&
                 outerLine.size() >= 12 && outerLine[10].y < outerLine.front().y - 15.f;
-            if (recoveredTimeSec >= 0.065f || outerStraightTimeSec >= 0.165f || exitWallHandoff) {
+            if (recoveredTimeSec >= 0.065f || outerStraightTimeSec >= 0.10f || exitWallHandoff) {
                 state = left ? RingState::LeftEnd : RingState::RightEnd;
             } else if (!finishingTurn && lostTimeSec >= outLostLimit) {
                 *this = RingStateMachine{};
@@ -547,7 +563,10 @@ struct RingStateMachine {
             }
             normalRoadFrames = normalWidth ? normalRoadFrames + 1 : 0;
             normalRoadTimeSec = normalWidth ? (normalRoadTimeSec + dt) : 0.f;
-            if (recoveredTimeSec >= 0.099f || normalRoadTimeSec >= 0.165f) {
+            /* 上游 END->NONE 用“内侧先丢、再恢复 + 外侧长直”约 3 帧。
+             * 本车正常双边宽度连续 0.10 s（30 fps 约 3 帧、18 fps 约 2 帧）
+             * 即认为已回到普通直道，避免出环后长时间保持环岛转速/PID。 */
+            if (recoveredTimeSec >= 0.099f || normalRoadTimeSec >= 0.10f) {
                 *this = RingStateMachine{};
             }
             break;
