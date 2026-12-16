@@ -3,3354 +3,1234 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
-<title>蓝牙差速车调试台</title>
+<meta name="color-scheme" content="light">
+<title>差速车蓝牙调试台</title>
 <style>
-
 :root{
-  color-scheme:light;
   --bg:#f4f6f9;--panel:#fff;--panel2:#f8fafc;--line:#e2e7ee;
   --text:#19283d;--muted:#69788e;--accent:#2563eb;--accent-ink:#fff;
   --good:#16815e;--warn:#a66a12;--bad:#d6424c;
-  --left:#2878df;--right:#dc861b;--chart-grid:#e8edf3;--chart-text:#78879b;
+  --left:#2878df;--right:#dc861b;--base:#16815e;--turn:#d6424c;
+  --k-target:#7c3aed;--k-cmd:#0891b2;--k-track:#16a34a;
+  --o-ref:#f59e0b;--o-gyro:#64748b;--o-cmd:#ec4899;
+  --chart-grid:#e8edf3;--chart-text:#78879b;
   --mono:"Cascadia Mono",Consolas,monospace;
   --sans:"Segoe UI","Microsoft YaHei UI","PingFang SC",system-ui,sans-serif;
 }
 *{box-sizing:border-box}
 html,body{margin:0;padding:0}
-body{background:var(--bg);color:var(--text);font-family:var(--sans);padding:24px 32px;max-width:1600px;margin:0 auto}
+body{background:var(--bg);color:var(--text);font-family:var(--sans);padding:20px 26px;max-width:1680px;margin:0 auto}
 h1,h2,h3,p{margin:0}
-h1{font-size:18px;letter-spacing:.02em;font-weight:650}
-h2{font-size:15px;font-weight:650;display:flex;align-items:center;gap:10px}
+h1{font-size:17px;letter-spacing:.02em;font-weight:650}
+h2{font-size:14px;font-weight:650;display:flex;align-items:center;gap:10px}
 h2 small{margin-left:auto;font-size:10px;font-weight:400;color:var(--muted)}
 small{font-weight:400;color:var(--muted)}
 button,input,select{font-family:inherit}
-button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #94bbff;outline-offset:3px}
-.topbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:20px;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px 22px;box-shadow:0 3px 12px #253c5c04}
+button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #94bbff;outline-offset:2px}
+[hidden]{display:none !important}
+
+/* ---------- 顶栏 ---------- */
+.topbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:16px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px 20px;box-shadow:0 3px 12px #253c5c04}
 .brand{display:flex;gap:12px;align-items:center}
-.brand-mark{width:40px;height:40px;display:grid;place-items:center;border-radius:12px;background:var(--accent);color:#fff;font:700 17px var(--mono)}
-.brand p{font-size:11px;color:var(--muted);margin-top:5px;letter-spacing:.07em}
+.brand-mark{width:38px;height:38px;display:grid;place-items:center;border-radius:11px;background:var(--accent);color:#fff;font:700 16px var(--mono)}
+.brand p{font-size:11px;color:var(--muted);margin-top:4px;letter-spacing:.06em}
 .conn{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-.port{font:11px var(--mono);color:var(--muted);padding:8px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.btn{font-size:12px;font-weight:500;padding:9px 13px;min-height:36px;border-radius:8px;border:1px solid var(--line);background:#fff;color:var(--text);cursor:pointer;transition:background .15s,border-color .15s}
+select.baud{font:12px var(--mono);padding:8px 6px;border-radius:8px;border:1px solid var(--line);background:#fff;color:var(--text)}
+.btn{font-size:12px;font-weight:500;padding:8px 13px;min-height:34px;border-radius:8px;border:1px solid var(--line);background:#fff;color:var(--text);cursor:pointer;transition:background .15s,border-color .15s}
 .btn:hover:not(:disabled){background:#f0f5ff;border-color:#b9cefa;color:var(--accent)}
 .btn:disabled{opacity:.42;cursor:not-allowed}
-.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600;box-shadow:0 3px 8px #2563eb14}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
 .btn.primary:hover:not(:disabled){background:#1e54cc;color:#fff}
 .btn.danger{color:var(--bad);border-color:#f2c9cd;background:#fff5f5}
 .btn.danger:hover:not(:disabled){background:#ffe8ea;border-color:var(--bad);color:var(--bad)}
-.btn.big{padding:12px;font-size:13px;min-height:44px}
 .btn.small{padding:5px 10px;min-height:28px;font-size:11px}
-select.baud{font:12px var(--mono);padding:8px 6px}
-.intro{display:flex;align-items:center;justify-content:space-between;gap:18px;margin:26px 4px 22px}
-.intro h2{font-size:25px;letter-spacing:-.03em;font-weight:650}
-.intro p{font-size:12px;color:var(--muted);margin-top:8px}
-.steps{display:flex;gap:18px;font-size:11px;color:var(--muted)}
-.steps b{font:11px var(--mono);color:var(--accent);margin-right:6px}
-main{display:grid;grid-template-columns:350px minmax(0,1fr);gap:20px;align-items:start}
-.left-col,.right-col{display:flex;flex-direction:column;gap:20px;min-width:0}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px;display:flex;flex-direction:column;gap:20px;box-shadow:0 3px 12px #253c5c03;min-width:0}
-.section-index{font:11px var(--mono);color:#9aa7b8;font-weight:400}
 .pill{display:inline-flex;align-items:center;gap:7px;font-size:11px;font-weight:600;padding:6px 10px;border-radius:6px;color:var(--muted);background:#f2f5f8;white-space:nowrap}
 .pill:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;opacity:.7}
 .pill.run{color:var(--good);background:#eaf7f0}
 .pill.fault{color:var(--bad);background:#fff0f1}
 .pill.on{color:var(--accent);background:#edf3ff}
-.state-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:var(--muted);padding-bottom:16px;border-bottom:1px solid var(--line)}
-.speed-row{display:flex;align-items:center;gap:9px;font-size:12px;color:var(--muted)}
-.speed-row input[type=range]{flex:1;min-width:0;accent-color:var(--accent)}
-.speed-row input[type=number]{width:65px;font:600 15px var(--mono);text-align:center;background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:7px;padding:8px 3px}
-.dpad{display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(2,62px);gap:8px;padding:12px 22px;background:var(--panel2);border:1px solid #edf0f4;border-radius:12px}
-.dpad .key{grid-row:2}
-.dpad .key[data-key=w]{grid-row:1;grid-column:2}
-.dpad .key[data-key=a]{grid-column:1}
-.dpad .key[data-key=s]{grid-column:2}
-.dpad .key[data-key=d]{grid-column:3}
-.key{border:1px solid #dce3ec;border-bottom-width:3px;border-radius:9px;background:#fff;color:var(--text);cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;font:600 17px var(--mono);touch-action:none;user-select:none}
-.key span{font:10px var(--sans);color:var(--muted)}
-.key:hover{border-color:#aac6f7}
-.key.active{background:var(--accent);border-color:#1d54cb;color:#fff}
-.key.active span{color:#fff}
-.key.disabled{opacity:.5}
-/* 驾驶方式切换 + 虚拟摇杆 */
-.mode-switch{display:flex;gap:6px;margin:10px 0 2px}
-.mode-btn{flex:1;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);color:var(--muted);font:600 12px var(--sans);cursor:pointer}
-.mode-btn.active{background:var(--accent);border-color:#1d54cb;color:#fff}
-.stick-wrap{display:flex;flex-direction:column;align-items:center;gap:8px;padding:14px 22px;background:var(--panel2);border:1px solid #edf0f4;border-radius:12px;touch-action:none}
-.stick-wrap.disabled{opacity:.5}
-.stick-base{position:relative;width:150px;height:150px;border-radius:50%;background:radial-gradient(circle at 50% 45%,#fff,#e8eef8);border:2px solid #cdd9ea;box-shadow:inset 0 4px 12px rgba(30,60,120,.10);touch-action:none}
-.stick-base::after{content:"";position:absolute;left:50%;top:50%;width:74px;height:2px;background:#dbe4f1;transform:translate(-50%,-50%)}
-.stick-base::before{content:"";position:absolute;left:50%;top:50%;width:2px;height:74px;background:#dbe4f1;transform:translate(-50%,-50%)}
-.stick-knob{position:absolute;left:50%;top:50%;width:56px;height:56px;margin:-28px 0 0 -28px;border-radius:50%;background:linear-gradient(180deg,#7fb0ff,#3b7bff);border:1px solid #2a63d8;box-shadow:0 4px 12px rgba(30,80,200,.35);touch-action:none;will-change:transform}
-.stick-knob:active{background:linear-gradient(180deg,#a8c8ff,#4f86ff)}
-[hidden]{display:none !important}
-.actions{display:flex;flex-direction:column;gap:9px}
-.safe{display:flex;align-items:flex-start;gap:8px;font-size:11px;color:var(--muted);line-height:1.7;cursor:pointer}
-.safe input{margin:3px 0 0;accent-color:var(--accent)}
-.hint{font-size:10px;color:var(--muted);line-height:1.8}
-.wheel-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
-.wheel{background:#f7faff;border:1px solid #e6eef9;border-radius:10px;padding:18px 20px;display:grid;grid-template-columns:1fr 1fr;gap:8px 20px}
-.wheel.right{background:#fffcf6;border-color:#f4eddf}
-.wheel h3{font-size:11px;font-weight:500;color:var(--muted);grid-column:1/-1}
-.wheel .big{display:flex;align-items:baseline;gap:8px;grid-column:1/-1;margin:4px 0 9px}
-.wheel .big span{font:600 36px var(--mono);line-height:1;letter-spacing:-.04em}
-.wheel .big small{font-size:10px}
-.wheel.left .big span{color:var(--left)}
-.wheel.right .big span{color:var(--right)}
-.kv{display:flex;justify-content:space-between;gap:8px;font-size:11px;color:var(--muted)}
-.kv b{font:500 12px var(--mono);color:var(--text)}
-.kv-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;padding:2px 0}
-.kv-grid>div{display:flex;flex-direction:column;gap:8px;font-size:10px;color:var(--muted);padding-left:12px;border-left:1px solid var(--line);min-width:0}
-.kv-grid>div:first-child{border-left:0;padding-left:0}
-.kv-grid b{font:500 12px var(--mono);color:var(--text);overflow-wrap:anywhere}
+.pill.warn{color:var(--warn);background:#fdf6e8}
+
+/* ---------- 主布局 ---------- */
+main{display:grid;grid-template-columns:352px minmax(0,1fr);gap:18px;align-items:start;margin-top:18px}
+.left-col,.right-col{display:flex;flex-direction:column;gap:18px;min-width:0}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 20px;display:flex;flex-direction:column;gap:16px;box-shadow:0 3px 12px #253c5c03;min-width:0}
+.section-index{font:11px var(--mono);color:#9aa7b8;font-weight:400}
+
+/* ---------- 台架控制 ---------- */
+.state-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:var(--muted);padding-bottom:12px;border-bottom:1px solid var(--line)}
+.slider-row{display:grid;grid-template-columns:74px 1fr 76px;align-items:center;gap:9px;font-size:12px;color:var(--muted)}
+.slider-row label{white-space:nowrap}
+.slider-row input[type=range]{width:100%;min-width:0;accent-color:var(--accent)}
+.slider-row input[type=number]{width:100%;font:600 13px var(--mono);text-align:center;background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:7px;padding:7px 3px;appearance:textfield}
+.slider-row input[type=number]::-webkit-inner-spin-button{appearance:none}
+.btn-row{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+.hint{font-size:10px;color:var(--muted);line-height:1.7}
+.divider{height:1px;background:var(--line);margin:2px 0}
+.launch-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px 14px;font-size:11px;color:var(--muted)}
+.launch-grid b{display:block;font:500 12px var(--mono);color:var(--text);margin-top:2px;overflow-wrap:anywhere}
+
+/* ---------- 实时数值 ---------- */
+.value-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.tile{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:3px;min-width:0}
+.tile .label{font-size:10px;color:var(--muted);display:flex;justify-content:space-between;gap:6px}
+.tile .val{font:600 22px var(--mono);line-height:1.15;letter-spacing:-.02em}
+.tile .sub{font:10px var(--mono);color:var(--muted)}
+.tile.left .val{color:var(--left)}
+.tile.right .val{color:var(--right)}
+.tile.base .val{color:var(--base)}
+.tile.turn .val{color:var(--turn)}
+.diag-wrap{display:flex;flex-direction:column;gap:8px}
+.diag-head{font-size:11px;color:var(--muted);display:flex;align-items:center;gap:8px}
+.diag-row{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.diag-item{background:var(--panel2);border:1px solid var(--line);border-radius:9px;padding:8px 10px;min-width:0}
+.diag-item .k{font-size:10px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.diag-item .v{font:500 15px var(--mono);margin-top:2px}
+
+/* ---------- 参数编辑 ---------- */
+.param-toolbar{display:flex;gap:8px;align-items:center}
+.param-toolbar .btn{flex:1}
+.param-status{font:10px var(--mono);color:var(--muted)}
+#param-editor{display:flex;flex-direction:column;gap:7px;max-height:520px;overflow-y:auto;padding-right:4px}
+#param-editor>*{flex-shrink:0}
+.pgroup{border:1px solid var(--line);border-radius:9px;background:var(--panel2);overflow:hidden}
+.pgroup>summary{cursor:pointer;list-style:none;padding:9px 11px;font-size:12px;font-weight:600;color:var(--text);display:flex;align-items:center;gap:8px;user-select:none}
+.pgroup>summary::-webkit-details-marker{display:none}
+.pgroup>summary:before{content:"▸";font-size:10px;color:var(--muted);transition:transform .15s}
+.pgroup[open]>summary:before{transform:rotate(90deg)}
+.pgroup>summary .cnt{margin-left:auto;font:10px var(--mono);color:var(--muted);font-weight:400}
+.pbody{padding:4px 10px 10px;display:flex;flex-direction:column;gap:7px}
+.pbody>*{flex-shrink:0}
+.prow{display:grid;grid-template-columns:minmax(0,1fr) 88px;grid-template-areas:"name num" "range range";gap:3px 8px;align-items:center}
+.prow .pname{grid-area:name;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.prow .pname .punit{font:9px var(--mono);color:#9aa7b8;margin-left:4px}
+.prow input[type=number]{grid-area:num;width:100%;font:11px var(--mono);text-align:center;background:#fff;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px 2px;appearance:textfield}
+.prow input[type=number]::-webkit-inner-spin-button{appearance:none}
+.prow input[type=range]{grid-area:range;width:100%;min-width:0;accent-color:var(--accent);height:16px}
+.prow select{grid-area:num;width:100%;font:11px var(--mono);background:#fff;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px 2px}
+
+/* ---------- 图表 ---------- */
+.chart-block{display:flex;flex-direction:column;gap:6px}
+.chart-title{font-size:11px;color:var(--muted);display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.chart-title .lg{display:inline-flex;align-items:center;gap:5px;font:10px var(--mono);color:var(--muted)}
+.chart-title .sw{width:14px;height:3px;border-radius:2px;display:inline-block}
+canvas{width:100%;display:block;background:#fbfcfe;border:1px solid var(--line);border-radius:10px}
+
+/* ---------- 日志 ---------- */
+.log-card{background:var(--panel);border:1px solid var(--line);border-radius:14px;margin-top:18px;padding:0 20px 12px;box-shadow:0 3px 12px #253c5c03}
+.log-card summary{cursor:pointer;list-style:none;padding:14px 0 10px;font-size:12px;font-weight:600;display:flex;align-items:center;gap:8px}
+.log-card summary::-webkit-details-marker{display:none}
+.log-card summary:before{content:"▸";font-size:10px;color:var(--muted);transition:transform .15s}
+.log-card[open] summary:before{transform:rotate(90deg)}
+#log{font:10px var(--mono);color:var(--muted);white-space:pre-wrap;line-height:1.6;max-height:180px;overflow-y:auto}
 .bad{color:var(--bad)!important}
-.pid-tabs{display:flex;gap:5px;padding:3px;background:var(--panel2);border-radius:8px}
-.pid-tab{flex:1;background:transparent;border:0;color:var(--muted);padding:7px 6px;min-height:30px;font-size:11px}
-.pid-tab[aria-selected=true]{background:var(--panel);color:var(--accent);box-shadow:0 1px 4px #20365712}
-.pid-panel{display:flex;flex-direction:column;gap:10px}
-.pid-panel[hidden]{display:none}
-.pid-wheel{background:var(--panel2);border:1px solid var(--line);border-radius:9px;padding:9px 10px}
-.pid-wheel-head{display:flex;align-items:center;justify-content:space-between;font-size:12px;margin-bottom:4px}
-.pid-wheel-head span{font-size:10px;color:var(--muted);font-weight:400}
-.pid-row{display:grid;grid-template-columns:30px 62px minmax(0,1fr);gap:8px;align-items:center;padding:3px 0}
-.pid-row label{font:11px var(--mono);color:var(--muted)}
-.pid-row input[type=number]{width:100%;min-width:0;font:12px var(--mono);text-align:center;border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:6px;padding:6px 1px;appearance:textfield}
-.pid-row input[type=number]::-webkit-inner-spin-button{appearance:none}
-.pid-row input[type=range]{width:100%;min-width:0;accent-color:var(--accent)}
-.pid-row input:disabled{opacity:.45}
-.pid-disabled-note{font-size:10px;line-height:1.7;color:var(--warn);background:#fff8eb;border:1px solid #f0dcb4;border-radius:8px;padding:10px}
-:root[data-theme="dark"] .pid-disabled-note{background:#332b1d;border-color:#5a4a2d;color:var(--warn)}
-.actual{font:10px/1.8 var(--mono);color:var(--muted);padding:12px;background:var(--panel2);border-radius:8px}
-.stable-actions{display:flex;flex-wrap:wrap;gap:8px}
-.stable-limits{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;font-size:11px;color:var(--muted)}
-.stable-limits label{display:flex;align-items:center;gap:4px;white-space:nowrap}
-.stable-limits input[type=number]{width:58px;font:12px var(--mono);text-align:center;border:1px solid var(--line);background:var(--panel2);color:var(--text);border-radius:6px;padding:6px 2px;appearance:textfield}
-.stable-limits input[type=number]::-webkit-inner-spin-button{appearance:none}
-.stable-note{margin-top:-6px}
-.stable-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
-.stable-card{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:13px 15px;display:flex;flex-direction:column;gap:9px;min-width:0}
-.stable-card.left{border-left:3px solid var(--left)}
-.stable-card.right{border-left:3px solid var(--right)}
-.stable-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:var(--muted)}
-.stable-head b{color:var(--text);font-weight:600}
-.stable-metrics{font:11px/1.8 var(--mono);color:var(--muted);min-height:42px;overflow-wrap:anywhere}
-.stable-tables{display:flex;flex-direction:column;gap:16px}
-.stable-table-tools{display:flex;align-items:center;gap:8px}
-.stable-table-tools .btn{min-height:24px;padding:3px 8px;font-size:10px}
-.stable-table-wrap{overflow:auto;max-height:250px;border:1px solid var(--line);border-radius:9px}
-.stable-table{width:100%;border-collapse:collapse;font:10px/1.6 var(--mono);min-width:760px;font-variant-numeric:tabular-nums}
-.stable-table th,.stable-table td{padding:7px 8px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--line)}
-.stable-table th{position:sticky;top:0;z-index:1;background:var(--panel2);color:var(--muted);font-weight:500}
-.stable-table th:first-child,.stable-table td:first-child{text-align:left}
-.stable-table td:first-child{color:var(--muted)}
-.stable-table tr:last-child td{border-bottom:0}
-.stable-table td.empty{text-align:center;color:var(--muted);padding:18px}
-.pill.smooth{color:var(--good);background:#eaf7f0}
-.pill.rough{color:var(--bad);background:#fff0f1}
-.chart-head,.log-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px}
-.chart-head p{font-size:11px;color:var(--muted);margin-top:7px}
-.chart-controls{display:flex;flex-direction:column;gap:12px;border-bottom:1px solid var(--line);padding-bottom:18px}
-.curve-toolbar{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
-.curve-presets{display:flex;gap:4px;padding:3px;background:#f0f3f8;border-radius:8px}
-.curve-presets .btn{background:transparent;border:0;color:var(--muted);min-height:27px;padding:4px 10px}
-.curve-presets .btn[aria-pressed=true]{background:white;color:var(--accent);box-shadow:0 1px 4px #20365712}
-#curveCount{font:11px var(--mono);color:var(--muted)}
-.legend{display:flex;flex-wrap:wrap;gap:8px}
-.curve-option{display:flex;align-items:center;gap:7px;font-size:11px;padding:8px 10px;border:1px solid var(--line);border-radius:7px;cursor:pointer;background:white;transition:background .15s}
-.curve-option:has(input:checked){background:#f8fafd;border-color:#ccd9eb}
-.curve-option:has(input:not(:checked)){color:#8793a3;background:#fafbfc}
-.curve-option input{margin:0;width:13px;height:13px;accent-color:var(--accent);cursor:pointer}
-.curve-option i{display:block;width:16px;height:0;border-top:2px solid var(--left)}
-.curve-option i.ref{border-top-style:dashed}
-.curve-option i.right-line{border-top-color:var(--right)}
-.plot-heading{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:9px}
-.plot-heading b{font-weight:500;color:var(--text)}
-.plot-heading span{font:10px var(--mono);color:#93a0b2}
-canvas{width:100%;display:block;background:#fbfcfe;border:1px solid #edf0f5;border-radius:9px}
-#speedChart{height:236px}
-#pwmChart{height:132px}
-#yawChart{height:220px}
-.yaw-controls{display:grid;grid-template-columns:minmax(0,320px) minmax(0,1fr);gap:14px;align-items:start}
-.yaw-actions{display:flex;flex-direction:column;gap:9px;align-items:flex-start}
-.yaw-metrics{margin:2px 0 4px}
-.auto-status{display:flex;flex-direction:column;gap:6px;font-size:11px;color:var(--muted)}
-.auto-status>div{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
-.auto-status b{font:500 12px var(--mono);color:var(--text);text-align:right;overflow-wrap:anywhere}
-@media(max-width:580px){.yaw-controls{grid-template-columns:1fr}}
-.log-head label{font-size:11px;color:var(--muted);display:flex;gap:6px;align-items:center;cursor:pointer}
-.log{height:100px;overflow:auto;background:var(--panel2);border:1px solid #edf0f4;border-radius:8px;padding:12px;font:11px/1.8 var(--mono)}
-.log .line{white-space:pre-wrap;word-break:break-all}
-.log .info{color:var(--muted)}
-.log .ok{color:var(--good)}
-.log .warn{color:var(--warn)}
-.log .error{color:var(--bad)}
-.log .tx{color:var(--accent)}
-footer{margin:22px 4px 6px;font-size:11px;color:var(--muted);line-height:1.9}
-footer summary{cursor:pointer;font-weight:600;color:#4d607a;padding:6px 0}
-footer details>div{padding:12px 0}
-footer code{font:11px var(--mono);background:#eaf0f6;border-radius:4px;padding:2px 5px}
-#unsupported{display:none;background:#fff4f4;border:1px solid #f3cdd0;border-radius:10px;padding:14px;margin-top:18px;font-size:12px;line-height:1.8}
-#unsupported.show{display:block}
-#unsupported b{color:var(--bad)}
-:root[data-theme="dark"]{
-  color-scheme:dark;
-  --bg:#101720;--panel:#182230;--panel2:#1d2939;--line:#304056;
-  --text:#e3ebf7;--muted:#a0aec2;--accent:#83adff;
-  --good:#67d5a7;--warn:#f1bd6d;--bad:#ff8793;
-  --left:#6aafff;--right:#f2b35e;--chart-grid:#29364a;--chart-text:#a0aec2;
-}
-:root[data-theme="dark"] .btn,:root[data-theme="dark"] .key{background:var(--panel2);border-color:var(--line)}
-:root[data-theme="dark"] .btn:hover:not(:disabled){background:#293b56;border-color:#5477a7;color:var(--accent)}
-:root[data-theme="dark"] .btn.primary,:root[data-theme="dark"] .key.active,:root[data-theme="dark"] .brand-mark{background:#3267d3;border-color:#3267d3;color:#fff}
-:root[data-theme="dark"] .btn.primary:hover:not(:disabled){background:#4078e7;color:#fff}
-:root[data-theme="dark"] .btn.danger{background:#35232f;border-color:#70404d;color:var(--bad)}
-:root[data-theme="dark"] .btn.danger:hover:not(:disabled){background:#4b2a38;border-color:var(--bad)}
-:root[data-theme="dark"] .pill{background:#263347}
-:root[data-theme="dark"] .pill.run{background:#183c32}
-:root[data-theme="dark"] .pill.fault{background:#422733}
-:root[data-theme="dark"] .pill.on{background:#263c60}
-:root[data-theme="dark"] .pill.smooth{background:#183c32}
-:root[data-theme="dark"] .pill.rough{background:#422733}
-:root[data-theme="dark"] .dpad,:root[data-theme="dark"] .log{border-color:var(--line)}
-:root[data-theme="dark"] .wheel{background:#1b2c43;border-color:#2d4463}
-:root[data-theme="dark"] .wheel.right{background:#302b25;border-color:#4d4030}
-:root[data-theme="dark"] .pid-tab[aria-selected=true]{background:#2c3f5c;color:var(--accent)}
-:root[data-theme="dark"] .curve-presets{background:#111b29}
-:root[data-theme="dark"] .curve-presets .btn{background:transparent}
-:root[data-theme="dark"] .curve-presets .btn[aria-pressed=true]{background:#2c3f5c;color:var(--accent)}
-:root[data-theme="dark"] .curve-option{background:var(--panel2)}
-:root[data-theme="dark"] .curve-option:has(input:checked){background:#25354c;border-color:#4a6182}
-:root[data-theme="dark"] .curve-option:has(input:not(:checked)){background:#17212f;color:var(--muted)}
-:root[data-theme="dark"] canvas{background:#131e2d;border-color:var(--line)}
-:root[data-theme="dark"] footer summary{color:var(--text)}
-:root[data-theme="dark"] footer code{background:var(--panel2)}
-:root[data-theme="dark"] #unsupported{background:#35232f;border-color:#70404d}
-#btnTheme{min-width:100px}
-@media(max-width:1150px){body{padding:20px}main{grid-template-columns:320px minmax(0,1fr);gap:16px}.card{padding:18px}.kv-grid{grid-template-columns:repeat(3,1fr)}.wheel{padding:15px;column-gap:10px}.wheel .big span{font-size:30px}.steps{display:none}}
-@media(max-width:820px){body{padding:14px}.topbar{padding:16px}.conn{width:100%}.port{padding-left:0}.intro{margin:22px 2px 18px}.intro h2{font-size:22px}main{grid-template-columns:minmax(0,1fr)}.left-col{display:grid;grid-template-columns:1fr 1fr;align-items:start;gap:16px}.card{gap:16px}.wheel .big span{font-size:34px}.stable-grid{grid-template-columns:1fr}}
-@media(max-width:580px){body{padding:10px}.topbar{border-radius:12px;gap:14px}.left-col{display:flex;align-items:stretch}.conn{gap:6px}.conn .port{width:100%;max-width:none}.intro p{font-size:11px;line-height:1.8}.card{padding:18px}.wheel-grid{gap:10px}.wheel{padding:13px;grid-template-columns:1fr;gap:8px}.wheel .big{flex-wrap:wrap;margin:3px 0 8px;gap:5px}.wheel .big span{font-size:30px}.kv-grid{gap:14px 8px}.curve-option{padding:8px}.curve-presets .btn{padding:5px 9px}.curve-toolbar{gap:12px}#speedChart{height:215px}}
+.good{color:var(--good)!important}
+@media (max-width:1080px){main{grid-template-columns:1fr}.value-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.diag-row{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style>
 </head>
 <body>
 
-<div class="topbar">
+<header class="topbar">
   <div class="brand">
-    <span class="brand-mark" aria-hidden="true">C</span>
-    <div><h1>蓝牙差速车调试台</h1><p>CAR LAB / 调试工作台</p></div>
+    <div class="brand-mark">BT</div>
+    <div>
+      <h1>差速车蓝牙调试台</h1>
+      <p>台架调参 · 参数同步 · PWM 分解遥测</p>
+    </div>
   </div>
   <div class="conn">
-    <span class="pill on" title="页面协议版本">A5/A6 · 100 Hz</span>
-    <span class="port" id="portLabel">未选择串口</span>
-    <select class="btn baud" id="baudSel" title="波特率，必须与蓝牙模块和固件一致">
+    <select id="baud" class="baud" aria-label="波特率" title="与固件 BOARD_UART_BT_BAUD / JDY-31 模块一致">
       <option value="9600" selected>9600</option>
       <option value="115200">115200</option>
+      <option value="57600">57600</option>
     </select>
-    <button class="btn" id="btnChoose">选择串口</button>
-    <button class="btn primary" id="btnConnect">连接</button>
-    <button class="btn" id="btnDisconnect" disabled>断开</button>
-    <span class="pill off" id="pill">未连接</span>
-    <button class="btn" id="btnTheme" type="button" aria-label="深色模式" aria-pressed="false">☾ 深色模式</button>
+    <button id="btn-connect" class="btn primary">连接串口</button>
+    <span id="conn-pill" class="pill">未连接</span>
+    <span id="car-pill" class="pill">小车: --</span>
+    <span id="link-pill" class="pill">遥测: --</span>
   </div>
-</div>
+</header>
 
-<div id="unsupported">
-  <b>当前环境不可用 Web Serial。</b>请用桌面版 Chrome 或 Edge（117+，支持蓝牙 SPP）打开本页，并通过 <code>car_console.bat</code> 以
-  <code>http://localhost</code> 访问；Firefox / Safari 不支持串口。也可以用 <code>python Tools/car_host.py</code> 作为替代。
-</div>
-
-<div class="intro">
-  <div><h2>连接、控制与观测</h2><p>从轮速到控制输出，让底盘状态一目了然。</p></div>
-  <div class="steps"><span><b>01</b>连接串口</span><span><b>02</b>确认安全</span><span><b>03</b>使能调试</span></div>
-</div>
 <main>
-  <div class="left-col">
+  <!-- ================= 左栏 ================= -->
+  <aside class="left-col">
+
+    <!-- 台架控制 -->
     <section class="card">
-      <h2><span class="section-index">01</span>驾驶控制<small>按住方向键移动</small></h2>
+      <h2><span class="section-index">01</span> 台架控制 <small>CMD 9 子命令 2 · 完整差速链路</small></h2>
+
       <div class="state-row">
-        <span class="pill off" id="statePill">等待回传</span>
-        <span id="faultText">故障：--</span>
+        <span>小车状态</span>
+        <span id="car-state-text" class="pill">未知</span>
       </div>
-      <div class="mode-switch" role="group" aria-label="驾驶方式">
-        <button class="mode-btn active" data-mode="wasd" type="button">WASD 按键</button>
-        <button class="mode-btn" data-mode="stick" type="button">摇杆</button>
+
+      <div class="slider-row">
+        <label for="bench-speed">速度 RPM</label>
+        <input id="bench-speed-range" type="range" min="0" max="900" step="10" value="300">
+        <input id="bench-speed" type="number" min="0" max="900" step="10" value="300">
       </div>
-      <div class="speed-row">
-        <label for="rpmRange">目标转速</label>
-        <input type="range" id="rpmRange" min="20" max="900" step="5" value="60">
-        <input type="number" id="rpmInput" min="20" max="900" step="5" value="60">
-        <span>rpm</span>
+
+      <div class="slider-row">
+        <label for="bench-curv">曲率 1/m</label>
+        <input id="bench-curv-range" type="range" min="-15000" max="15000" step="50" value="0">
+        <input id="bench-curv" type="number" min="-15" max="15" step="0.05" value="0">
       </div>
-      <div class="dpad" id="dpad">
-        <button class="key" data-key="w">W<span>前进</span></button>
-        <button class="key" data-key="a">A<span>左转</span></button>
-        <button class="key" data-key="s">S<span>后退</span></button>
-        <button class="key" data-key="d">D<span>右转</span></button>
+
+      <div class="btn-row">
+        <button id="btn-bench-on" class="btn primary">启用台架</button>
+        <button id="btn-bench-off" class="btn danger">停止</button>
       </div>
-      <div class="stick-wrap" id="stickWrap" hidden>
-        <div class="stick-base" id="stickBase"><div class="stick-knob" id="stickKnob"></div></div>
-        <p class="hint">拖动摇杆：上下前进/后退，左右转向；松手回中立即停车。</p>
+      <p class="hint">台架模式会先自动 ARM，然后以设定速度与曲率运行完整差速链路（与自动完赛一致）。停止按钮等同 CMD 2 急停。</p>
+
+      <div class="divider"></div>
+
+      <h2 style="font-size:12px"><span class="section-index">02</span> 自动发车 <small>CMD 10 / A9</small></h2>
+      <div class="btn-row">
+        <button id="btn-auto-arm" class="btn">预备发车</button>
+        <button id="btn-auto-cancel" class="btn">取消预备</button>
       </div>
-      <div class="actions">
-        <button class="btn primary big" id="btnArm" disabled>使能（从零开始）</button>
-        <button class="btn danger big" id="btnStop">停止 / 清故障 [空格]</button>
+      <div class="launch-grid">
+        <div>发车条件<b id="l-cond">--</b></div>
+        <div>握手阶段<b id="l-phase">--</b></div>
+        <div>识别元素<b id="l-element">--</b></div>
+        <div>3帧确认<b id="l-confirm">--</b></div>
+        <div>自动发车<b id="l-armed">--</b></div>
+        <div>视觉链路<b id="l-vision">--</b></div>
       </div>
-      <label class="safe"><input type="checkbox" id="safeCheck">
-        已确认车轮架空或场地安全（首次使能前必须勾选）</label>
-      <p class="hint">松开方向键：双轮零速并制动。<br>窗口失焦 / 切到后台：自动停止并取消使能。</p>
     </section>
 
+    <!-- 参数编辑 -->
     <section class="card">
-      <h2><span class="section-index">02</span>自动发车 <small>与车端菜单同一套条件</small></h2>
-      <div class="actions">
-        <button class="btn primary big" id="btnAutoLaunch" disabled>自动发车（预备）</button>
-        <button class="btn" id="btnAutoCancel" disabled>取消预备</button>
+      <h2><span class="section-index">03</span> 参数编辑 <small>CMD 11 / 12 · 与 LCD 菜单同源</small></h2>
+      <div class="param-toolbar">
+        <button id="btn-read-all" class="btn small">读取全部参数</button>
+        <span id="param-status" class="param-status">未同步</span>
       </div>
-      <div class="auto-status">
-        <div><span>发车条件</span><b id="autoCond">—</b></div>
-        <div><span>视觉握手</span><b id="autoPhase">—</b></div>
-        <div><span>识别元素</span><b id="autoElement">—</b></div>
-        <div><span>赛道帧确认</span><b id="autoConfirm">0/3</b></div>
-        <div><span>状态</span><b id="autoState">未预备</b></div>
-      </div>
-      <p class="hint">预备后车端用与菜单相同的判定：连续 3 帧同会话有效赛道、曲率有效且非单边估计、置信度 ≥0.35，满足即 Car_StartRace 发车。识别到的元素（十字/环岛/红黄灯等）只显示、不阻止发车；单边估计曲率仍会阻止。STOP/PE10 取消；预备期间方向键与手动使能禁用。比赛转速沿用小车菜单“比赛转速设置”。</p>
+      <div id="param-editor"></div>
+      <p class="hint">修改立即下发并写入菜单 RAM。速度 PID 槽0 可实时生效；偏航率、导航、环岛与限幅参数在下次发车或台架启动时同步生效。写入自动节流至 5 次/秒。</p>
     </section>
 
+    <!-- 保存与状态 -->
     <section class="card">
-      <h2><span class="section-index">03</span>PID 调参 <small>停止时可写 · 内环可用</small></h2>
-      <div class="pid-tabs" role="tablist" aria-label="选择 PID 环">
-        <button class="btn small pid-tab" id="tabInner" role="tab" aria-selected="true">速度环</button>
+      <h2><span class="section-index">04</span> 保存与状态 <small>CMD 13</small></h2>
+      <div class="btn-row">
+        <button id="btn-save-flash" class="btn" disabled>保存到 Flash</button>
+        <button id="btn-stop-clear" class="btn danger">停车/清故障</button>
       </div>
-
-      <div class="pid-panel" id="pidInnerPanel" role="tabpanel" aria-labelledby="tabInner">
-        <div class="pid-wheel">
-          <div class="pid-wheel-head"><b>左轮</b><span>增量式 · 输出 PWM</span><button class="btn small" data-pid="0">写入</button></div>
-          <div class="pid-row"><label for="kp0">Kp</label><input type="number" id="kp0" min="0" max="655.35" step="0.01" value="14"><input type="range" id="kp0Range" min="0" max="20" step="0.01" value="14" aria-label="左轮 Kp 滑块"></div>
-          <div class="pid-row"><label for="ki0">Ki</label><input type="number" id="ki0" min="0" max="655.35" step="0.01" value="1"><input type="range" id="ki0Range" min="0" max="2" step="0.01" value="1" aria-label="左轮 Ki 滑块"></div>
-          <div class="pid-row"><label for="kd0">Kd</label><input type="number" id="kd0" min="0" max="655.35" step="0.01" value="0"><input type="range" id="kd0Range" min="0" max="2" step="0.01" value="0" aria-label="左轮 Kd 滑块"></div>
-        </div>
-        <div class="pid-wheel">
-          <div class="pid-wheel-head"><b>右轮</b><span>增量式 · 输出 PWM</span><button class="btn small" data-pid="1">写入</button></div>
-          <div class="pid-row"><label for="kp1">Kp</label><input type="number" id="kp1" min="0" max="655.35" step="0.01" value="14"><input type="range" id="kp1Range" min="0" max="20" step="0.01" value="14" aria-label="右轮 Kp 滑块"></div>
-          <div class="pid-row"><label for="ki1">Ki</label><input type="number" id="ki1" min="0" max="655.35" step="0.01" value="1"><input type="range" id="ki1Range" min="0" max="2" step="0.01" value="1" aria-label="右轮 Ki 滑块"></div>
-          <div class="pid-row"><label for="kd1">Kd</label><input type="number" id="kd1" min="0" max="655.35" step="0.01" value="0"><input type="range" id="kd1Range" min="0" max="2" step="0.01" value="0" aria-label="右轮 Kd 滑块"></div>
-        </div>
-        <p class="hint">内环为增量式速度 PID，Ki/Kd 沿用 5 ms 离散约定；左右轮建议写入同一组增益。</p>
+      <div class="launch-grid">
+        <div>整车状态<b id="s-state">--</b></div>
+        <div>故障记录<b id="s-fault">--</b></div>
+        <div>参数同步<b id="s-params">--</b></div>
+        <div>最后遥测<b id="s-age">--</b></div>
       </div>
-
-      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:12px 0 4px;">
-        <button class="btn small" id="btnSaveParams" type="button">保存参数到本页</button>
-        <button class="btn small" id="btnReloadParams" type="button">载入已存参数</button>
-        <span class="hint">保存在浏览器 localStorage，不写 Flash。</span>
-      </div>
-
-      <div class="actual" id="actualPid">内环 PID（本地写入）：—</div>
-
+      <p class="hint">保存到 Flash 仅在 STOP 状态可用；断电重启后参数自动恢复。</p>
     </section>
-  </div>
+  </aside>
 
-  <div class="right-col">
+  <!-- ================= 右栏 ================= -->
+  <section class="right-col">
+
+    <!-- 实时数值 -->
     <section class="card">
-      <h2><span class="section-index">04</span>实时状态<small>车端遥测</small></h2>
-      <div class="wheel-grid">
-        <div class="wheel left">
-          <h3>LEFT / 左轮</h3>
-          <div class="big"><span id="lRpm">0.0</span><small>rpm 实测</small></div>
-          <div class="kv" hidden><span>目标</span><b id="lRef">0.0</b></div>
-          <div class="kv" hidden><span>PWM</span><b id="lPwm">—</b></div>
-          <div class="kv"><span>位置</span><b id="lPos">0.00</b></div>
+      <h2><span class="section-index">05</span> 实时数值 <small>A5 100Hz · AA 20Hz · A7 2Hz</small></h2>
+
+      <div class="value-grid">
+        <div class="tile left">
+          <div class="label"><span>左轮转速</span><span>rpm</span></div>
+          <div class="val" id="v-left-rpm">0.0</div>
+          <div class="sub">实测</div>
         </div>
-        <div class="wheel right">
-          <h3>RIGHT / 右轮</h3>
-          <div class="big"><span id="rRpm">0.0</span><small>rpm 实测</small></div>
-          <div class="kv" hidden><span>目标</span><b id="rRef">0.0</b></div>
-          <div class="kv" hidden><span>PWM</span><b id="rPwm">—</b></div>
-          <div class="kv"><span>位置</span><b id="rPos">0.00</b></div>
+        <div class="tile right">
+          <div class="label"><span>右轮转速</span><span>rpm</span></div>
+          <div class="val" id="v-right-rpm">0.0</div>
+          <div class="sub">实测</div>
+        </div>
+        <div class="tile base">
+          <div class="label"><span>速度环 pwm_base</span><span>PWM</span></div>
+          <div class="val" id="v-base">0</div>
+          <div class="sub">纵向分量</div>
+        </div>
+        <div class="tile turn">
+          <div class="label"><span>角度环 turn</span><span>PWM</span></div>
+          <div class="val" id="v-turn">0</div>
+          <div class="sub">差速分量</div>
+        </div>
+        <div class="tile left">
+          <div class="label"><span>左轮输出</span><span>PWM</span></div>
+          <div class="val" id="v-out0">0</div>
+          <div class="sub">base − turn</div>
+        </div>
+        <div class="tile right">
+          <div class="label"><span>右轮输出</span><span>PWM</span></div>
+          <div class="val" id="v-out1">0</div>
+          <div class="sub">base + turn</div>
+        </div>
+        <div class="tile">
+          <div class="label"><span>台架目标</span><span>rpm</span></div>
+          <div class="val" id="v-target">0</div>
+          <div class="sub" id="v-target-sub">未启用</div>
+        </div>
+        <div class="tile">
+          <div class="label"><span>底盘速度</span><span>mm/s</span></div>
+          <div class="val" id="v-chassis">0</div>
+          <div class="sub" id="v-vcmd">cmd 0</div>
         </div>
       </div>
-      <div class="kv-grid">
-        <div><span>状态</span><b id="stateVal">--</b></div>
-        <div><span>故障</span><b id="faultVal">--</b></div>
-        <div><span>命令结果</span><b id="resultVal">--</b></div>
-        <div><span>有效帧</span><b id="framesVal">--</b></div>
-        <div><span>接收字节</span><b id="rxVal">0</b></div>
-        <div><span>回传年龄</span><b id="ageVal">--</b></div>
+
+      <div class="diag-wrap">
+        <div class="diag-head">曲率诊断（A7）</div>
+        <div class="diag-row">
+          <div class="diag-item"><div class="k">κ_target</div><div class="v" id="v-k-target">--</div></div>
+          <div class="diag-item"><div class="k">κ_cmd</div><div class="v" id="v-k-cmd">--</div></div>
+          <div class="diag-item"><div class="k">κ_track</div><div class="v" id="v-k-track">--</div></div>
+          <div class="diag-item"><div class="k">κ_far（远前瞻）</div><div class="v" id="v-k-far">--</div></div>
+        </div>
+        <div class="diag-head">角速度（A7 / A8）</div>
+        <div class="diag-row">
+          <div class="diag-item"><div class="k">ω_ref</div><div class="v" id="v-w-ref">--</div></div>
+          <div class="diag-item"><div class="k">ω_gyro</div><div class="v" id="v-w-gyro">--</div></div>
+          <div class="diag-item"><div class="k">ω_cmd</div><div class="v" id="v-w-cmd">--</div></div>
+          <div class="diag-item"><div class="k">A8 状态</div><div class="v" id="v-w-status">--</div></div>
+        </div>
       </div>
     </section>
 
-    <section class="card" id="yawCard">
-      <h2><span class="section-index">05</span>偏航率外环调试 <small>仅比赛巡线生效 · 可行驶中写入</small></h2>
-      <div class="yaw-controls">
-        <div class="pid-wheel">
-          <div class="pid-wheel-head"><b>PI 增益</b><span>ω_cmd = ω_ref + Kp·e + Ki·∫e</span></div>
-          <div class="pid-row"><label for="yawKp">Kp</label><input type="number" id="yawKp" min="0" max="655.35" step="0.01" value="0.7"><input type="range" id="yawKpRange" min="0" max="5" step="0.01" value="0.7" aria-label="偏航率 Kp 滑块"></div>
-          <div class="pid-row"><label for="yawKi">Ki</label><input type="number" id="yawKi" min="0" max="500" step="0.5" value="22"><input type="range" id="yawKiRange" min="0" max="100" step="0.5" value="22" aria-label="偏航率 Ki 滑块"></div>
-        </div>
-        <div class="yaw-actions">
-          <label class="safe"><input type="checkbox" id="yawEnable" checked> 启用偏航率环（取消则旁路 ω_cmd=ω_ref）</label>
-          <button class="btn primary" id="btnYawWrite">写入偏航率增益</button>
-          <button class="btn" id="btnYawOpen">开环辨识（Kp=Ki=0）</button>
-          <label class="safe"><input type="checkbox" id="yawStream"> 偏航率数据流 66 Hz（暂停 A5/A6/A7）</label>
-          <span class="hint" id="yawWriteStatus">先写入再发车；行驶中写入会立即生效。数据流开启后轮速遥测暂停。</span>
-        </div>
-      </div>
-      <div class="pid-wheel" id="benchPanel">
-        <div class="pid-wheel-head"><b>台架曲率注入</b><span>ω_ref = v·κ · 空旷地面 · 不要架空</span></div>
-        <div class="pid-row"><label for="benchSpeed">速度</label><input type="number" id="benchSpeed" min="0" max="400" step="10" value="150"><input type="range" id="benchSpeedRange" min="0" max="400" step="10" value="150" aria-label="台架速度 rpm"></div>
-        <div class="pid-row"><label for="benchKappa">κ</label><input type="number" id="benchKappa" min="-15" max="15" step="0.05" value="0"><input type="range" id="benchKappaRange" min="-15" max="15" step="0.05" value="0" aria-label="台架曲率 1/m"></div>
-        <div class="yaw-actions" style="flex-direction:row;flex-wrap:wrap;align-items:center;">
-          <button class="btn primary" id="btnBenchStart" disabled>启用台架</button>
-          <button class="btn danger" id="btnBenchStop" disabled>停止台架</button>
-          <span class="hint" id="benchStatus">先使能（RUN），再启用台架。</span>
-        </div>
-        <p class="hint">滑块每 50 ms 发送一次；车辆按半径 1/κ 行驶，κ=0 直行、正值左弯。速度需 ≥ 约 120 rpm 偏航率环才会介入（v ≥ 0.2 m/s）。台架会禁用方向键；网页断开后车端 1 s 租约到期自动停车。</p>
-      </div>
-      <div class="kv-grid yaw-metrics">
-        <div><span>ω_ref rad/s</span><b id="yawRefVal">—</b></div>
-        <div><span>ω_gyro rad/s</span><b id="yawGyroVal">—</b></div>
-        <div><span>ω_cmd rad/s</span><b id="yawCmdVal">—</b></div>
-        <div><span>误差 e</span><b id="yawErrVal">—</b></div>
-        <div><span>平均 |e| (5 s)</span><b id="yawMeanErr">—</b></div>
-        <div><span>状态</span><b id="yawStateVal">等待数据</b></div>
-      </div>
-      <div class="plot-heading"><b>偏航率 <small>/ rad·s⁻¹</small></b><span>最近 10 秒 · 蓝=ω_ref 绿=ω_gyro 橙=ω_cmd</span></div>
-      <canvas id="yawChart" role="img" aria-label="偏航率给定、实测与指令曲线"></canvas>
-      <div class="yaw-actions" style="flex-direction:row;flex-wrap:wrap;align-items:center;">
-        <button class="btn" id="btnYawCsv" disabled>↓ 导出偏航率 CSV</button>
-        <button class="btn danger" id="btnYawClear">清空</button>
-        <span class="hint" id="yawSamples">样本 0</span>
-      </div>
-      <p class="hint">偏航率环只在比赛巡线段、v ≥ 0.2 m/s 时生效。数据流开启后 A5/A6/A7 暂停，9600 蓝牙下仍能获得 66 Hz 的 ω 数据；关闭数据流或重新连接即恢复轮速遥测。命令 9 是比赛期间唯一允许的蓝牙命令。</p>
-    </section>
-
+    <!-- 图表 -->
     <section class="card">
-      <div class="chart-head">
-        <div><h2><span class="section-index">06</span>实时曲线</h2><p>勾选需要观察的通道，聚焦每一次变化。</p></div>
-        <button class="btn" id="btnCsv">↓ 导出 CSV</button>
-      </div>
-      <div class="chart-controls">
-        <div class="curve-toolbar">
-          <div class="curve-presets" role="group" aria-label="曲线显示预设">
-            <button class="btn small" data-curves="all" aria-pressed="true">全部</button>
-            <button class="btn small" data-curves="speed" aria-pressed="false">仅轮速</button>
-            <button class="btn small" data-curves="none" aria-pressed="false">清空</button>
-          </div>
-          <span id="curveCount" aria-live="polite">6 / 6 条曲线</span>
-        </div>
-        <div class="legend" role="group" aria-label="选择显示曲线">
-          <label class="curve-option"><input type="checkbox" data-curve="lRpm" checked><i></i>左实测</label>
-          <label class="curve-option"><input type="checkbox" data-curve="rRpm" checked><i class="right-line"></i>右实测</label>
-        </div>
-      </div>
-      <div><div class="plot-heading"><b>轮速 <small> / rpm</small></b><span>最近 10 秒 · 自动量程</span></div>
-        <canvas id="speedChart" role="img" aria-label="左右轮目标和实测轮速曲线"></canvas></div>
-      <div hidden><div class="plot-heading"><b>控制输出 <small> / PWM %</small></b><span>打包协议不回传 PWM</span></div>
-        <canvas id="pwmChart" role="img" aria-label="左右轮 PWM 输出曲线"></canvas></div>
-      <p class="hint">显示选择仅影响曲线；采集和 CSV 始终保留全部通道。</p>
-    </section>
+      <h2><span class="section-index">06</span> 实时图表 <small>10 秒滚动窗口</small></h2>
 
-    <section class="card">
-      <h2><span class="section-index">07</span>内环自动调参 <small>开环阶跃 · FOPDT + IMC/CHR</small></h2>
-      <div class="pid-wheel">
-        <div class="pid-wheel-head"><b>测试设置</b><span>车轮必须架空，调参期间不要碰车</span></div>
-        <div style="display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;font-size:11px;color:var(--muted);">
-          <label>轮 <select id="tuneWheel" class="btn small"><option value="0">左轮</option><option value="1">右轮</option></select></label>
-          <label>方法 <select id="tuneMethod" class="btn small"><option value="imc">IMC（保守）</option><option value="chr">CHR（激进）</option></select></label>
-          <label>区域 rpm <input id="tuneRegions" type="text" value="50,100,150" style="width:120px;font:12px var(--mono);padding:5px 6px;border:1px solid var(--line);border-radius:6px;background:var(--panel2);color:var(--text)"></label>
-          <label>阶跃 PWM <input id="tuneStep" type="number" value="500" min="200" max="1500" step="100" style="width:80px;font:12px var(--mono);padding:5px 6px;border:1px solid var(--line);border-radius:6px;background:var(--panel2);color:var(--text)"></label>
-          <label>基线稳定 s <input id="tuneSettle" type="number" value="1.2" min="0.8" max="2" step="0.1" style="width:70px;font:12px var(--mono);padding:5px 6px;border:1px solid var(--line);border-radius:6px;background:var(--panel2);color:var(--text)"></label>
-          <label>阶跃时长 s <input id="tuneHold" type="number" value="3" min="2" max="5" step="0.5" style="width:70px;font:12px var(--mono);padding:5px 6px;border:1px solid var(--line);border-radius:6px;background:var(--panel2);color:var(--text)"></label>
+      <div class="chart-block">
+        <div class="chart-title">转速 RPM
+          <span class="lg"><span class="sw" style="background:var(--left)"></span>左轮</span>
+          <span class="lg"><span class="sw" style="background:var(--right)"></span>右轮</span>
+          <span class="lg"><span class="sw" style="background:#9aa7b8"></span>台架目标</span>
         </div>
+        <canvas id="chart-rpm" height="150"></canvas>
       </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-        <button class="btn primary" id="btnTuneStart">开始自动调参</button>
-        <button class="btn danger" id="btnTuneAbort" disabled>中止</button>
-        <span class="hint" id="tuneStatus">等待开始</span>
-      </div>
-      <div class="stable-table-wrap" style="max-height:240px;">
-        <table class="stable-table">
-          <thead><tr><th>区域 rpm</th><th>基线 PWM</th><th>K rpm/PWM</th><th>τ s</th><th>θ s</th><th>R²</th><th>Kp</th><th>Ki</th><th>PM</th><th>GM</th><th>分数</th></tr></thead>
-          <tbody id="tuneBody"><tr><td colspan="11" class="empty">尚未运行</td></tr></tbody>
-        </table>
-      </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-        <button class="btn" id="btnTuneApply" disabled>应用选中区域</button>
-        <button class="btn" id="btnTuneSave" disabled>保存结果 CSV</button>
-        <span class="hint">结果为本地计算；应用后直接写内环 PID，不写 Flash。</span>
-      </div>
-    </section>
 
-    <section class="card">
-      <div class="chart-head">
-        <div><h2><span class="section-index">08</span>稳定点记录</h2><p>转速与 PWM 同时平稳时记录，按左右轮分别汇总。</p></div>
-        <div class="stable-actions">
-          <button class="btn" id="btnRecordStable" disabled>记录当前稳定点</button>
-          <button class="btn" id="btnExportStable" disabled>↓ 导出全部 CSV</button>
-          <button class="btn danger" id="btnClearStable" disabled>清空</button>
+      <div class="chart-block">
+        <div class="chart-title">PWM 分解（AA）
+          <span class="lg"><span class="sw" style="background:var(--left)"></span>左输出</span>
+          <span class="lg"><span class="sw" style="background:var(--right)"></span>右输出</span>
+          <span class="lg"><span class="sw" style="background:var(--base)"></span>pwm_base</span>
+          <span class="lg"><span class="sw" style="background:var(--turn)"></span>turn</span>
         </div>
+        <canvas id="chart-pwm" height="150"></canvas>
       </div>
-      <div class="stable-limits">
-        <label>转速 CV ≤ <input type="number" id="smoothCv" min="0.5" max="20" step="0.5" value="4"><span>%</span></label>
-        <label>转速 p10–90 ≤ <input type="number" id="smoothPp" min="1" max="50" step="1" value="8"><span>%</span></label>
-        <label>PWM 波动 ≤ <input type="number" id="smoothPwm" min="0.1" max="5" step="0.1" value="0.8"><span>%</span></label>
-        <label><input type="checkbox" id="autoRecord" checked> 稳定 1 s 后自动记录</label>
-      </div>
-      <p class="hint stable-note">表中转速/PWM 为 2.5 s 窗口均值；仅记录 RUN、目标稳定且漂移小的闭环点。基于 10 Hz 遥测，能发现低频抖动，不能替代 200 Hz 原始计数。重新连接会清空记录，请先导出。</p>
-      <div class="stable-grid">
-        <div class="stable-card left">
-          <div class="stable-head"><b>LEFT / 左轮</b><span class="pill off" id="lStablePill" aria-live="polite">等待回传</span></div>
-          <div class="stable-metrics" id="lStableMetrics">—</div>
-        </div>
-        <div class="stable-card right">
-          <div class="stable-head"><b>RIGHT / 右轮</b><span class="pill off" id="rStablePill" aria-live="polite">等待回传</span></div>
-          <div class="stable-metrics" id="rStableMetrics">—</div>
-        </div>
-      </div>
-      <div class="stable-tables">
-        <div>
-          <div class="plot-heading"><b>左轮记录 <small>/ L</small></b><span class="stable-table-tools"><span id="lStableCount">0 条</span><button class="btn small" id="btnExportL" disabled>↓ 导出 CSV</button></span></div>
-          <div class="stable-table-wrap">
-            <table class="stable-table">
-              <thead><tr><th>时间</th><th>转速均值 (目标)</th><th>PWM 均值</th><th>内环 Kp/Ki/Kd</th><th>平滑度 CV / p10–90 / PWMσ</th><th>样本</th></tr></thead>
-              <tbody id="stableBodyL"></tbody>
-            </table>
-          </div>
-        </div>
-        <div>
-          <div class="plot-heading"><b>右轮记录 <small>/ R</small></b><span class="stable-table-tools"><span id="rStableCount">0 条</span><button class="btn small" id="btnExportR" disabled>↓ 导出 CSV</button></span></div>
-          <div class="stable-table-wrap">
-            <table class="stable-table">
-              <thead><tr><th>时间</th><th>转速均值 (目标)</th><th>PWM 均值</th><th>内环 Kp/Ki/Kd</th><th>平滑度 CV / p10–90 / PWMσ</th><th>样本</th></tr></thead>
-              <tbody id="stableBodyR"></tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </section>
 
-    <section class="card">
-      <div class="log-head">
-        <h2><span class="section-index">09</span>连接与操作日志</h2>
-        <label><input type="checkbox" id="showTx"> 显示发送帧</label>
+      <div class="chart-block">
+        <div class="chart-title">曲率 / 角速度（A7，2Hz）
+          <span class="lg"><span class="sw" style="background:var(--k-target)"></span>κ_target</span>
+          <span class="lg"><span class="sw" style="background:#dc2626"></span>κ_far</span>
+          <span class="lg"><span class="sw" style="background:var(--k-cmd)"></span>κ_cmd</span>
+          <span class="lg"><span class="sw" style="background:var(--k-track)"></span>κ_track</span>
+          <span class="lg"><span class="sw" style="background:var(--o-ref)"></span>ω_ref</span>
+          <span class="lg"><span class="sw" style="background:var(--o-gyro)"></span>ω_gyro</span>
+          <span class="lg"><span class="sw" style="background:var(--o-cmd)"></span>ω_cmd</span>
+        </div>
+        <canvas id="chart-kappa" height="150"></canvas>
       </div>
-      <div class="log" id="log"></div>
     </section>
-  </div>
+  </section>
 </main>
 
-<footer>
-<details><summary>连接指南与调试说明</summary><div>
-  首次使用：Windows 配对 <code>JDY-31-SPP</code>（PIN 1234）→ 点「选择串口」→「连接」→ 等停止回传 → 勾选安全确认 →「使能」。<br>
-  蓝牙 SPP 需要桌面版 <b>Chrome / Edge 117+</b>；更早的浏览器或手机浏览器不会列出蓝牙串口。Win11 若配对后没有出现 COM 口，请到「更多蓝牙选项 → COM 端口」手动添加，或改用旧版「设备和打印机 → 添加设备」完成配对。<br>
-  同一 COM 口不能被其他程序（串口助手、car_host.py）同时占用。固件配置为 9600，蓝牙模块的 UART 波特率也必须设置为 9600。<br>
-  <b>页面协议：A5/A6 打包帧（速度 100 Hz / 位置 20 Hz）、A7 曲率诊断（2 Hz，页面跳过）、A8 偏航率调参（66 Hz，仅在开启数据流时占用带宽）、A9 发车状态（变化 ≤5 Hz + 1 Hz 心跳）</b>；旧 JustFloat 固件不兼容，必须重新烧录。页面里有“保存参数到本页”按钮才是新版。<br>
-  <b>自动发车：</b>「自动发车（预备）」发命令 10，车端复用菜单的 3 帧/会话/曲率/元素判定，满足后 Car_StartRace；比赛转速沿用小车菜单。进入比赛后蓝牙 STOP 会被拒绝，请用 PE10/车端菜单停车。<br>
-  <b>偏航率外环：</b>命令 9 可在比赛期间写入，是 RACE 下唯一允许的蓝牙命令；开启 A8 数据流后 A5/A6/A7 暂停，轮速/位置显示冻结，关闭数据流或断开重连后恢复。A8 有 3 s 租约，网页异常退出后自动恢复常规遥测。<br>
-  结束调试时先停止、核对停止回传，再断开串口。关闭 BAT 服务窗口不会自动关闭已打开网页的蓝牙连接。CSV 请在下次连接前导出。
-</div></details>
-</footer>
+<details class="log-card">
+  <summary>连接日志 <small id="log-count" style="margin-left:auto">0</small></summary>
+  <div id="log"></div>
+</details>
 
 <script>
 'use strict';
 
-/* ============================================================
-   协议常量（与 CODE/Car_Core.c 保持一致）
-   ============================================================ */
-const CMD_ARM = 1, CMD_STOP = 2, CMD_WHEELS = 3, CMD_PID = 4, CMD_HEARTBEAT = 5;
-const CMD_YAW = 9, CMD_AUTOLAUNCH = 10;
-const RPM_MIN = 20, RPM_MAX = 900, RPM_LIMIT = 900;
-/* 固件 PWM 限幅为满量程的 90%；打包协议不再回传 PWM。 */
-const PWM_LIMIT_PERCENT = 90;
-const HAS_PWM = false;          /* 打包协议不传 PWM */
-const TELEMETRY_FAST = 0xA5, TELEMETRY_SLOW = 0xA6, TELEMETRY_LENGTH = 7;
-const TELEMETRY_YAW = 0xA8, TELEMETRY_YAW_LENGTH = 9;
-const TELEMETRY_DIAG = 0xA7, TELEMETRY_DIAG_LENGTH = 25;
-const TELEMETRY_LAUNCH = 0xA9, TELEMETRY_LAUNCH_LENGTH = 8;
-const YAW_KP_MAX = 655.35, YAW_KI_MAX = 500;
-const YAW_STREAM_REFRESH_MS = 1000;
-const RX_STALE_MS = 350;
-const TX_PERIOD_MS = 100;
-const STOP_RETRY_MS = 150;
-const WRITE_TIMEOUT_MS = 300;
-const WINDOW_MS = 10000;
+/* =========================================================================
+ * 协议常量
+ * ========================================================================= */
+const HEAD0 = 0xC3, HEAD1 = 0x3C;
+const CMD = {
+  ARM: 1, STOP: 2, WHEELS: 3, PID: 4, HEARTBEAT: 5, OPENLOOP: 6,
+  YAW: 9, AUTOLAUNCH: 10, PARAM_WRITE: 11, PARAM_READ: 12, PARAM_SAVE: 13
+};
+/* 上行帧长度（含帧号与 XOR） */
+const FRAME_LEN = { 0xA5: 7, 0xA6: 7, 0xA7: 25, 0xA8: 9, 0xA9: 8, 0xAA: 10, 0xAB: 7 };
+const TX_TICK_MS = 100;      /* 心跳/台架刷新节拍 */
+const RENDER_MS = 50;        /* 数字面板刷新 */
+const PARAM_FLUSH_MS = 200;  /* 参数写入节流 */
+const LINK_STALE_MS = 800;   /* 遥测超时判定 */
 
-const STATES = ['停止', '运行', '故障'];
-const FAULTS = {0:'正常', 1:'通信超时', 2:'堵转/编码器无反馈', 3:'反馈方向异常',
-                4:'串口错误/溢出', 5:'控制周期异常', 6:'控制器参数/数值异常',
-                7:'比赛故障', 8:'测得转速过高'};
-const RESULTS = {0:'成功', 1:'状态不允许', 2:'参数无效', 3:'帧无效'};
+/* =========================================================================
+ * 参数元数据（82 项，与固件 CarParams_ReadIndex 索引一一对应）
+ * min/max/step 均为“原始值”单位；scale=100 表示显示值 = 原始值/100
+ * ========================================================================= */
+const PARAM_GROUPS = [
+  { name: '圈速 / 预瞄', params: [
+    { idx: 0, name: '一圈常态转速', min: 20, max: 900, step: 10, unit: 'rpm', scale: 1 },
+    { idx: 1, name: '一圈常态预瞄', min: 1, max: 500, step: 1, unit: 'px', scale: 1 },
+    { idx: 2, name: '一圈环岛转速', min: 20, max: 900, step: 10, unit: 'rpm', scale: 1 },
+    { idx: 3, name: '一圈环岛预瞄', min: 1, max: 500, step: 1, unit: 'px', scale: 1 },
+    { idx: 4, name: '二圈常态转速', min: 20, max: 900, step: 10, unit: 'rpm', scale: 1 },
+    { idx: 5, name: '二圈常态预瞄', min: 1, max: 500, step: 1, unit: 'px', scale: 1 },
+    { idx: 6, name: '二圈环岛转速', min: 20, max: 900, step: 10, unit: 'rpm', scale: 1 },
+    { idx: 7, name: '二圈环岛预瞄', min: 1, max: 500, step: 1, unit: 'px', scale: 1 },
+    { idx: 8, name: '数独区转速', min: 20, max: 900, step: 10, unit: 'rpm', scale: 1 },
+    { idx: 9, name: '数独预瞄', min: 1, max: 500, step: 1, unit: 'px', scale: 1 },
+    { idx: 10, name: '黄线转速', min: 20, max: 900, step: 10, unit: 'rpm', scale: 1 },
+    { idx: 79, name: '断路目标转速', min: 0, max: 900, step: 5, unit: 'rpm (0=随圈速)', scale: 1,
+      snap: v => (v !== 0 && v < 20) ? 20 : v },
+    { idx: 80, name: '外轮差速系数', min: 0, max: 200, step: 5, unit: '%', scale: 1,
+      snap: (v, all) => (v === 0 && all[81] === 0) ? 100 : v },
+    { idx: 81, name: '内轮差速系数', min: 0, max: 200, step: 5, unit: '%', scale: 1,
+      snap: (v, all) => (v === 0 && all[80] === 0) ? 100 : v }
+  ]},
+  { name: '速度 PID（四槽）', params: [
+    { idx: 11, name: '槽0 一圈常态 Kp', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 12, name: '槽0 一圈常态 Ki', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 13, name: '槽0 一圈常态 Kd', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 14, name: '槽1 一圈环岛 Kp', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 15, name: '槽1 一圈环岛 Ki', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 16, name: '槽1 一圈环岛 Kd', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 17, name: '槽2 二圈常态 Kp', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 18, name: '槽2 二圈常态 Ki', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 19, name: '槽2 二圈常态 Kd', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 20, name: '槽3 二圈环岛 Kp', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 21, name: '槽3 二圈环岛 Ki', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 22, name: '槽3 二圈环岛 Kd', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 }
+  ]},
+  { name: '偏航率（一圈）', params: [
+    { idx: 23, name: '启用', min: 0, max: 1, step: 1, unit: '', scale: 1 },
+    { idx: 24, name: 'Kp', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 25, name: 'Ki', min: 0, max: 50000, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 26, name: 'Kd (gyro)', min: 0, max: 1000000, step: 100, unit: '×0.01', scale: 100 }
+  ]},
+  { name: '偏航率（二圈）', params: [
+    { idx: 27, name: '启用', min: 0, max: 1, step: 1, unit: '', scale: 1 },
+    { idx: 28, name: 'Kp', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 29, name: 'Ki', min: 0, max: 50000, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 30, name: 'Kd (gyro)', min: 0, max: 1000000, step: 100, unit: '×0.01', scale: 100 }
+  ]},
+  { name: '导航（一圈）', params: [
+    { idx: 31, name: 'Stanley 启用', min: 0, max: 1, step: 1, unit: '', scale: 1 },
+    { idx: 32, name: 'k_psi', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 33, name: 'k_y', min: 0, max: 1500, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 34, name: 'ff_gain', min: 0, max: 200, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 35, name: 'vis_alpha', min: 5, max: 100, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 36, name: 'vision_lag', min: 0, max: 80, step: 1, unit: 'ms', scale: 1 },
+    { idx: 37, name: 'v0', min: 5, max: 100, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 39, name: 'heading_kp', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 38, name: '侧向加速度上限', min: 500, max: 2500, step: 50, unit: 'm/s²', scale: 100 },
+    { idx: 42, name: '急弯降速开关', min: 0, max: 1, step: 1, unit: '', scale: 1 },
+    { idx: 44, name: '误差降速', min: 0, max: 100, step: 30, unit: '%', scale: 1, options: [0, 30, 60, 100] },
+    { idx: 45, name: '纯 Stanley', min: 0, max: 1, step: 1, unit: '', scale: 1 }
+  ]},
+  { name: '导航（二圈）', params: [
+    { idx: 46, name: 'Stanley 启用', min: 0, max: 1, step: 1, unit: '', scale: 1 },
+    { idx: 47, name: 'k_psi', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 48, name: 'k_y', min: 0, max: 1500, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 49, name: 'ff_gain', min: 0, max: 200, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 50, name: 'vis_alpha', min: 5, max: 100, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 51, name: 'vision_lag', min: 0, max: 80, step: 1, unit: 'ms', scale: 1 },
+    { idx: 52, name: 'v0', min: 5, max: 100, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 54, name: 'heading_kp', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 53, name: '侧向加速度上限', min: 500, max: 2500, step: 50, unit: 'm/s²', scale: 100 },
+    { idx: 57, name: '急弯降速开关', min: 0, max: 1, step: 1, unit: '', scale: 1 },
+    { idx: 59, name: '误差降速', min: 0, max: 100, step: 30, unit: '%', scale: 1, options: [0, 30, 60, 100] },
+    { idx: 60, name: '纯 Stanley', min: 0, max: 1, step: 1, unit: '', scale: 1 }
+  ]},
+  { name: '转向限幅（四槽）', params: [
+    { idx: 61, name: '槽0 曲率限幅', min: 1000, max: 25000, step: 100, unit: '×0.001/m', scale: 1 },
+    { idx: 62, name: '槽0 角速度限幅', min: 1000, max: 25000, step: 100, unit: '×0.001', scale: 1 },
+    { idx: 63, name: '槽1 曲率限幅', min: 1000, max: 25000, step: 100, unit: '×0.001/m', scale: 1 },
+    { idx: 64, name: '槽1 角速度限幅', min: 1000, max: 25000, step: 100, unit: '×0.001', scale: 1 },
+    { idx: 65, name: '槽2 曲率限幅', min: 1000, max: 25000, step: 100, unit: '×0.001/m', scale: 1 },
+    { idx: 66, name: '槽2 角速度限幅', min: 1000, max: 25000, step: 100, unit: '×0.001', scale: 1 },
+    { idx: 67, name: '槽3 曲率限幅', min: 1000, max: 25000, step: 100, unit: '×0.001/m', scale: 1 },
+    { idx: 68, name: '槽3 角速度限幅', min: 1000, max: 25000, step: 100, unit: '×0.001', scale: 1 }
+  ]},
+  { name: '环岛 PID（一圈）', params: [
+    { idx: 69, name: 'yaw Kp', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 70, name: 'yaw Ki', min: 0, max: 50000, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 71, name: 'gyro Kd', min: 0, max: 1000000, step: 100, unit: '×0.01', scale: 100 },
+    { idx: 72, name: 'k_psi', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 73, name: 'k_y', min: 0, max: 1500, step: 1, unit: '×0.01', scale: 100 }
+  ]},
+  { name: '环岛 PID（二圈）', params: [
+    { idx: 74, name: 'yaw Kp', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 75, name: 'yaw Ki', min: 0, max: 50000, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 76, name: 'gyro Kd', min: 0, max: 1000000, step: 100, unit: '×0.01', scale: 100 },
+    { idx: 77, name: 'k_psi', min: 0, max: 65535, step: 1, unit: '×0.01', scale: 100 },
+    { idx: 78, name: 'k_y', min: 0, max: 1500, step: 1, unit: '×0.01', scale: 100 }
+  ]}
+];
+const PARAM_COUNT = 88;
+const PARAM_META = {};
+PARAM_GROUPS.forEach(g => g.params.forEach(p => { PARAM_META[p.idx] = p; }));
 
-const $ = id => document.getElementById(id);
+const LAUNCH_CONDITIONS = ['可以发车', '需先停车', '车辆运动', '等待结果', '未启用视觉', '未绑定会话', '无赛道帧', '视觉错误', '无道路确认', '新会话'];
+const LAUNCH_PHASES = ['视觉关闭', '离线', '等待HELLO', '数据陈旧', '已绑定', '错误'];
+const LAUNCH_ELEMENTS = ['无', '环岛', '十字', '断路', '绿灯', '黄灯', '红灯', '终点', 'Tag', '斑马线'];
 
-/* ============================================================
-   协议编解码
-   ============================================================ */
-function crc8(bytes) {
-  let crc = 0;
-  for (const b of bytes) {
-    crc ^= b;
-    for (let i = 0; i < 8; i++) {
-      crc = (crc & 0x80) ? (((crc << 1) ^ 0x07) & 0xff) : ((crc << 1) & 0xff);
-    }
-  }
-  return crc & 0xff;
-}
-
-function frame(cmd, data = []) {
-  const body = [cmd, data.length, ...data];
-  return new Uint8Array([0xc3, 0x3c, ...body, crc8(body)]);
-}
-
-function wheelsFrame(left, right) {
-  left = Math.max(-RPM_LIMIT, Math.min(RPM_LIMIT, Math.round(left)));
-  right = Math.max(-RPM_LIMIT, Math.min(RPM_LIMIT, Math.round(right)));
-  app.target.l = left;         /* 目标只在本地上位机记录，遥测不再回传 */
-  app.target.r = right;
-  return frame(CMD_WHEELS, [
-    (left >> 8) & 0xff, left & 0xff,
-    (right >> 8) & 0xff, right & 0xff
-  ]);
-}
-
-function pidFrame(wheel, kp, ki, kd) {
-  const vals = [kp, ki, kd].map(x => Math.round(x * 100));
-  if (vals.some(v => !Number.isFinite(v) || v < 0 || v > 65535)) {
-    throw new Error('PID 必须在 0~655.35 之间');
-  }
-  return frame(CMD_PID, [
-    wheel,
-    (vals[0] >> 8) & 0xff, vals[0] & 0xff,
-    (vals[1] >> 8) & 0xff, vals[1] & 0xff,
-    (vals[2] >> 8) & 0xff, vals[2] & 0xff
-  ]);
-}
-
-/* 命令 9：子命令 0=写增益，1=开关 A8 数据流；负载固定 7 字节。 */
-function yawFrame(subcmd, arg, kp = 0, ki = 0) {
-  const vals = [kp, ki].map(x => Math.round(x * 100));
-  if (vals.some(v => !Number.isFinite(v) || v < 0 || v > 65535)) {
-    throw new Error('偏航率增益必须在 0~655.35 之间');
-  }
-  return frame(CMD_YAW, [
-    subcmd & 0xff, arg & 1,
-    (vals[0] >> 8) & 0xff, vals[0] & 0xff,
-    (vals[1] >> 8) & 0xff, vals[1] & 0xff,
-    0
-  ]);
-}
-
-function yawGainFrame(enable, kp, ki) { return yawFrame(0, enable, kp, ki); }
-function yawStreamFrame(on) { return yawFrame(1, on ? 1 : 0, 0, 0); }
-
-/* 命令 9 子命令 2：台架，使能 + 速度 rpm + 曲率（0.001/m，int16）。 */
-/* 命令 10：网页预备自动发车，1 字节开关。 */
-function autoLaunchFrame(on) { return frame(CMD_AUTOLAUNCH, [on ? 1 : 0]); }
-
-function yawBenchFrame(enable, speedRpm, kappaMilli) {
-  const speed = Math.max(0, Math.min(900, Math.round(speedRpm))) & 0xffff;
-  const kappa = Math.max(-15000, Math.min(15000, Math.round(kappaMilli))) & 0xffff;
-  return frame(CMD_YAW, [
-    2, enable ? 1 : 0,
-    (speed >> 8) & 0xff, speed & 0xff,
-    (kappa >> 8) & 0xff, kappa & 0xff,
-    0
-  ]);
-}
-
-function hex(bytes) {
-  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join(' ').toUpperCase();
-}
-
-/* ============================================================
-   状态
-   ============================================================ */
-const app = {
-  port: null,
-  reader: null,
-  writer: null,
-  readLoopPromise: null,
-  connected: false,
-  connecting: false,
-  choosing: false,
-  disconnecting: false,
-  armEpoch: 0,
-  txQueue: [],
-  txBusy: false,
-  armed: false,
-  pendingArm: false,
-  armSentAt: 0,
-  stopRetries: 0,
-  stopTimer: 0,
-  lastRx: 0,
-  lastSample: null,
-  lastFast: null,
-  lastSlow: null,
-  fastCount: 0,
-  lastState: null,
-  uiTick: 0,
-  target: {l: 0, r: 0},
-  keys: new Set(),
-  mode: 'wasd',
-  stick: {x: 0, y: 0, active: false},
-  stickSent: {l: null, r: null, t: 0},
-  stickPending: null,
-  stickTimer: 0,
-  rpm: 60,
-  rxBytes: 0,
-  txCount: 0,
-  series: [],
-  rows: [],
-  yawSeries: [],
-  yawRows: [],
-  yawLast: null,
-  yawStream: false,
-  yawStreamAt: 0,
-  a5SinceStream: 0,
-  yawStatus: 0,
-  bench: {on: false, timer: 0, startedAt: 0},
-  auto: {armed: false, pending: 0, cond: 0, phase: 0, flags: 0,
-         element: 0xff, confirm: 0, state: 0},
-  connectAt: 0,
-  linkWarned: false,
-  noTelemetryWarned: false,
-  autoRecord: true,
-  stablePoints: [],
-  smoothState: {
-    0: {pass: false, since: 0, lastRecordAt: 0, lastPoint: null, metrics: null},
-    1: {pass: false, since: 0, lastRecordAt: 0, lastPoint: null, metrics: null}
-  }
+/* =========================================================================
+ * 运行状态
+ * ========================================================================= */
+const S = {
+  port: null, writer: null, reader: null, connected: false,
+  carState: 0,
+  rpm: [0, 0],
+  pwm: { out0: 0, out1: 0, base: 0, turn: 0 },
+  diag: { kTarget: 0, kFar: 0, kCmd: 0, kTrack: 0, wRef: 0, wGyro: 0, wCmd: 0, vCmd: 0, chassis: 0 },
+  yaw: { ref: 0, gyro: 0, cmd: 0, status: 0 },
+  launch: { cond: 0, phase: 0, flags: 0, element: 0xFF, confirm: 0 },
+  params: new Array(PARAM_COUNT).fill(null),
+  paramsGot: 0,
+  bench: { enabled: false, speed: 300, curvature: 0 },
+  autoArmed: false,
+  lastRxAt: 0
 };
 
-let rxBuf = new Uint8Array(0);
-
-/* 自动调参状态与结果（网页本地）。 */
-app.tuning = {active: false, phase: 'idle'};
-app.tuneResults = [];
-app.tuneSelected = -1;
-
-/* ============================================================
-   DOM
-   ============================================================ */
-const btnChoose = $('btnChoose'), btnConnect = $('btnConnect'), btnDisconnect = $('btnDisconnect');
-const baudSel = $('baudSel');
-const btnArm = $('btnArm'), btnStop = $('btnStop'), safeCheck = $('safeCheck');
-const btnAutoLaunch = $('btnAutoLaunch'), btnAutoCancel = $('btnAutoCancel');
-const autoCondEl = $('autoCond'), autoPhaseEl = $('autoPhase'), autoElementEl = $('autoElement');
-const autoConfirmEl = $('autoConfirm'), autoStateEl = $('autoState');
-const portLabel = $('portLabel'), pill = $('pill');
-const rpmRange = $('rpmRange'), rpmInput = $('rpmInput');
-const statePill = $('statePill'), faultText = $('faultText');
-const lRpm = $('lRpm'), lRef = $('lRef'), lPwm = $('lPwm');
-const rRpm = $('rRpm'), rRef = $('rRef'), rPwm = $('rPwm');
-const stateVal = $('stateVal'), faultVal = $('faultVal'), resultVal = $('resultVal');
-const framesVal = $('framesVal'), rxVal = $('rxVal'), ageVal = $('ageVal');
-const actualPid = $('actualPid');
-const lPos = $('lPos'), rPos = $('rPos');
-const logEl = $('log'), showTx = $('showTx'), btnCsv = $('btnCsv');
-const speedChart = $('speedChart'), pwmChart = $('pwmChart'), yawChart = $('yawChart');
-const yawKp = $('yawKp'), yawKi = $('yawKi'), yawKpRange = $('yawKpRange'), yawKiRange = $('yawKiRange');
-const yawEnable = $('yawEnable'), yawStream = $('yawStream');
-const btnYawWrite = $('btnYawWrite'), btnYawOpen = $('btnYawOpen'), btnYawCsv = $('btnYawCsv'), btnYawClear = $('btnYawClear');
-const yawWriteStatus = $('yawWriteStatus'), yawRefVal = $('yawRefVal'), yawGyroVal = $('yawGyroVal');
-const yawCmdVal = $('yawCmdVal'), yawErrVal = $('yawErrVal'), yawMeanErr = $('yawMeanErr');
-const yawStateVal = $('yawStateVal'), yawSamples = $('yawSamples');
-const benchSpeed = $('benchSpeed'), benchSpeedRange = $('benchSpeedRange');
-const benchKappa = $('benchKappa'), benchKappaRange = $('benchKappaRange');
-const btnBenchStart = $('btnBenchStart'), btnBenchStop = $('btnBenchStop'), benchStatusEl = $('benchStatus');
-const btnRecordStable = $('btnRecordStable'), btnExportStable = $('btnExportStable'), btnClearStable = $('btnClearStable');
-const smoothCv = $('smoothCv'), smoothPp = $('smoothPp'), smoothPwm = $('smoothPwm'), autoRecord = $('autoRecord');
-const lStablePill = $('lStablePill'), rStablePill = $('rStablePill');
-const lStableMetrics = $('lStableMetrics'), rStableMetrics = $('rStableMetrics');
-const stableBodyL = $('stableBodyL'), stableBodyR = $('stableBodyR');
-const lStableCount = $('lStableCount'), rStableCount = $('rStableCount');
-const btnExportL = $('btnExportL'), btnExportR = $('btnExportR');
-const tuneWheel = $('tuneWheel'), tuneMethod = $('tuneMethod');
-const tuneRegions = $('tuneRegions'), tuneStep = $('tuneStep');
-const tuneSettle = $('tuneSettle'), tuneHold = $('tuneHold');
-const btnTuneStart = $('btnTuneStart'), btnTuneAbort = $('btnTuneAbort');
-const tuneStatusEl = $('tuneStatus'), tuneBody = $('tuneBody');
-const btnTuneApply = $('btnTuneApply'), btnTuneSave = $('btnTuneSave');
-
-/* 打包遥测不再回传 PWM：隐藏 PWM 曲线卡片和对应图例。 */
-if (!HAS_PWM && pwmChart) {
-  const pwmCard = pwmChart.closest('div');
-  if (pwmCard) pwmCard.style.display = 'none';
-  document.querySelectorAll('[data-curve="lPwm"], [data-curve="rPwm"]').forEach(input => {
-    const label = input.closest('label');
-    if (label) label.style.display = 'none';
-  });
+/* =========================================================================
+ * 工具函数
+ * ========================================================================= */
+function crc8(bytes) {
+  let c = 0;
+  for (const b of bytes) {
+    c ^= b;
+    for (let i = 0; i < 8; i++) c = (c & 0x80) ? ((c << 1) ^ 0x07) & 0xFF : (c << 1) & 0xFF;
+  }
+  return c;
 }
+function buildFrame(cmd, data = []) {
+  const body = [cmd, data.length, ...data];
+  return new Uint8Array([HEAD0, HEAD1, ...body, crc8(body)]);
+}
+function readI16(d, o) {
+  const v = (d[o] << 8) | d[o + 1];
+  return v >= 0x8000 ? v - 0x10000 : v;
+}
+function readI32(d, o) {
+  return (d[o] << 24) | (d[o + 1] << 16) | (d[o + 2] << 8) | d[o + 3];
+}
+function xorOk(f, len) {
+  let x = 0;
+  for (let i = 0; i < len - 1; i++) x ^= f[i];
+  return (x & 0xFF) === f[len - 1];
+}
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+function fmt1(v) { return (Math.round(v * 10) / 10).toFixed(1); }
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
-const SMOOTH_WINDOW_MS = 2500, SMOOTH_MIN_SAMPLES = 12, SMOOTH_MIN_SPAN_MS = 1500;
-const SMOOTH_DWELL_MS = 1000, SMOOTH_COOLDOWN_MS = 2000;
-
-if (!('serial' in navigator) || window.isSecureContext === false) $('unsupported').classList.add('show');
-
-/* ============================================================
-   日志
-   ============================================================ */
-function log(msg, kind = 'info') {
-  const line = document.createElement('div');
-  line.className = 'line ' + kind;
-  const t = new Date().toLocaleTimeString('zh-CN', {hour12: false});
-  line.textContent = `[${t}] ${msg}`;
-  logEl.appendChild(line);
-  while (logEl.children.length > 120) logEl.removeChild(logEl.firstChild);
+/* =========================================================================
+ * 日志
+ * ========================================================================= */
+const logEl = document.getElementById('log');
+const logCountEl = document.getElementById('log-count');
+let logLines = [];
+function log(msg) {
+  const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  logLines.push(`[${t}] ${msg}`);
+  if (logLines.length > 200) logLines.shift();
+  logEl.textContent = logLines.slice(-50).join('\n');
   logEl.scrollTop = logEl.scrollHeight;
+  logCountEl.textContent = String(logLines.length);
 }
 
-/* ============================================================
-   发送
-   ============================================================ */
-function deadline(promise, ms = WRITE_TIMEOUT_MS) {
-  let timer;
-  return Promise.race([promise, new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error('串口操作超时')), ms);
-  })]).finally(() => clearTimeout(timer));
+/* =========================================================================
+ * 串口连接
+ * ========================================================================= */
+let txChain = Promise.resolve();
+function sendRaw(bytes) {
+  txChain = txChain.then(async () => {
+    if (!S.writer) return;
+    await S.writer.write(bytes);
+  }).catch(e => log('发送错误: ' + e.message));
+  return txChain;
 }
-
-function discardQueued() {
-  for (const item of app.txQueue.splice(0)) item.resolve(false);
-}
-
-function send(bytes) {
-  if (!app.writer || !app.connected || app.disconnecting) return Promise.resolve(false);
-  if (bytes[2] === CMD_STOP) discardQueued();
-  if (bytes[2] === CMD_WHEELS) {
-    app.txQueue = app.txQueue.filter(item => {
-      if (item.bytes[2] !== bytes[2]) return true;
-      item.resolve(false);
-      return false;
-    });
-  }
-  // Bound non-motion traffic too (e.g. repeated PID clicks).
-  if (app.txQueue.length >= 8) return Promise.resolve(false);
-  return new Promise(resolve => {
-    app.txQueue.push({bytes, resolve});
-    pumpTx();
-  });
-}
-
-async function pumpTx() {
-  if (app.txBusy || !app.connected || app.disconnecting) return;
-  const item = app.txQueue.shift();
-  if (!item) return;
-  const writer = app.writer;
-  app.txBusy = true;
-  try {
-    await deadline(writer.write(item.bytes));
-    app.txCount++;
-    if (showTx.checked) log('TX ' + hex(item.bytes), 'tx');
-    item.resolve(app.connected && !app.disconnecting && writer === app.writer);
-  } catch (err) {
-    item.resolve(false);
-    log('发送失败：' + err.message, 'error');
-    void disconnect(false);
-  } finally {
-    app.txBusy = false;
-    pumpTx();
-  }
-}
-
-/* ============================================================
-   连接 / 断开
-   ============================================================ */
-async function choosePort() {
-  if (app.connected || app.disconnecting || app.choosing) return false;
-  if (!('serial' in navigator)) { log('浏览器不支持 Web Serial', 'error'); return false; }
-  app.choosing = true;
-  updateButtons();
-  try {
-    app.port = await navigator.serial.requestPort();
-    portLabel.textContent = portInfo();
-    log('已选择串口', 'ok');
-    updateButtons();
-    return true;
-  } catch (err) {
-    if (err.name !== 'NotFoundError') log('选择串口失败：' + err.message, 'error');
-    return false;
-  } finally {
-    app.choosing = false;
-    updateButtons();
-  }
-}
-
-function portInfo() {
-  try {
-    const info = app.port.getInfo();
-    if (info.usbVendorId) {
-      return `USB ${info.usbVendorId.toString(16).padStart(4, '0')}:` +
-             `${(info.usbProductId || 0).toString(16).padStart(4, '0')}`;
-    }
-  } catch (_) {}
-  return '串口已选择（蓝牙 / 系统串口）';
+function sendFrame(cmd, data) { return sendRaw(buildFrame(cmd, data || [])); }
+function sendText(text) {
+  const enc = new TextEncoder();
+  return sendRaw(enc.encode(text));
 }
 
 async function connect() {
-  if (app.connected || app.connecting || app.disconnecting || app.choosing) return;
-  if (!('serial' in navigator)) { log('浏览器不支持 Web Serial', 'error'); return; }
-  // 先占住 connecting 再等待用户选口，否则连点两次会同时走到 port.open，
-  // 第二次失败后会把第一次刚打开的端口关掉。
-  app.connecting = true;
-  updateButtons();
+  if (!('serial' in navigator)) { log('浏览器不支持 Web Serial，请使用 Chrome/Edge'); return; }
   try {
-    if (!app.port && !(await choosePort())) return;
-    const baud = Number(baudSel.value);
-    if (!Number.isFinite(baud) || baud <= 0) { log('波特率无效', 'error'); return; }
-    await app.port.open({
-      baudRate: baud, dataBits: 8, stopBits: 1,
-      parity: 'none', flowControl: 'none'
+    S.port = await navigator.serial.requestPort();
+    await S.port.open({
+      baudRate: Number(document.getElementById('baud').value),
+      dataBits: 8, stopBits: 1, parity: 'none', flowControl: 'none'
     });
-    app.writer = app.port.writable.getWriter();
-    app.connected = true;
-    app.lastRx = 0;
-    app.lastSample = null;
-    app.lastFast = null;
-    app.lastSlow = null;
-    app.fastCount = 0;
-    app.lastState = null;
-    app.uiTick = 0;
-    app.target = {l: 0, r: 0};
-    app.linkWarned = false;
-    app.noTelemetryWarned = false;
-    app.connectAt = performance.now();
-    rxBuf = new Uint8Array(0);
-    app.rxBytes = 0;
-    app.txCount = 0;
-    app.series = [];
-    app.rows = [];
-    app.yawStream = false;
-    app.a5SinceStream = 0;
-    app.yawStatus = 0;
-    clearInterval(app.bench.timer);
-    app.bench.timer = 0;
-    app.bench.on = false;
-    resetAutoUi();
-    clearYawLog();
-    syncYawStreamUi();
-    if (app.stablePoints.length) log('重新连接：已清空上一轮稳定点记录，请先导出', 'info');
-    app.stablePoints = [];
-    for (const st of Object.values(app.smoothState)) {
-      st.since = 0;
-      st.lastRecordAt = 0;
-      st.lastPoint = null;
-      st.metrics = null;
-    }
-    renderStableTables();
-    resetTelemetryUi();
-    pill.textContent = '已连接';
-    pill.className = 'pill on';
-    portLabel.textContent = portInfo();
-    log(`已连接，${baud} 8N1，正在发送 STOP`, 'ok');
-    updateButtons();
-    app.readLoopPromise = readLoop().catch(err => {
-      if (app.connected) {
-        log('接收循环异常：' + err.message, 'error');
-        disconnect(false);
-      }
-    });
-    stop();
-    /* 上一次会话可能停在 A8 数据流；等 STOP 重发队列清空后再关闭数据流，
-     * 避免被 STOP 的 discardQueued 丢掉。 */
-    setTimeout(() => {
-      if (app.connected && !app.yawStream) send(yawStreamFrame(false));
-    }, 500);
-  } catch (err) {
-    log('连接失败：' + err.message + '（检查 COM 口是否被占用）', 'error');
-    try { if (app.writer) app.writer.releaseLock(); } catch (_) {}
-    app.writer = null;
-    app.connected = false;
-    try { if (app.port && app.port.readable) await app.port.close(); } catch (_) {}
-  } finally {
-    app.connecting = false;
-    updateButtons();
+    S.writer = S.port.writable.getWriter();
+    S.connected = true;
+    log('已连接，波特率 ' + document.getElementById('baud').value);
+    updateConnUI();
+
+    /* 先切回二进制遥测（万一上次是手机文本模式），再请求全参数 */
+    await sendText('BIN\r\n');
+    await sleep(250);
+    log('请求全部参数（CMD 12）');
+    sendFrame(CMD.PARAM_READ, [0xFF]);
+
+    readLoop();
+  } catch (e) {
+    log('连接失败: ' + e.message);
+    updateConnUI();
   }
 }
 
-async function disconnect(sendStop = true) {
-  if (app.disconnecting) return;
-  app.disconnecting = true;
-  const wasConnected = app.connected;
-  const port = app.port, writer = app.writer;
-  app.connected = false;
-  app.armEpoch++;
-  app.armed = false;
-  app.pendingArm = false;
-  app.stopRetries = 0;
-  if (app.tuning.active) {
-    app.tuning.active = false;
-    tuneStatus('连接断开，已中止');
-    btnTuneStart.disabled = false;
-    btnTuneAbort.disabled = true;
-  }
-  app.keys.clear();
-  clearTimeout(app.stopTimer);
-  discardQueued();
-  updateButtons();
-
-  if (sendStop && writer) {
-    try { await deadline(writer.write(yawBenchFrame(0, 0, 0))); } catch (_) {}
-    try { await deadline(writer.write(yawStreamFrame(false))); } catch (_) {}
-    try { await deadline(writer.write(frame(CMD_STOP))); } catch (_) {}
-  }
-  try { if (app.reader) await deadline(app.reader.cancel()); } catch (_) {}
-  try { if (app.readLoopPromise) await deadline(app.readLoopPromise); } catch (_) {}
-  app.readLoopPromise = null;
-  try { if (writer) await deadline(writer.abort()); } catch (_) {}
-  try { if (writer) writer.releaseLock(); } catch (_) {}
-  app.writer = null;
-  try { if (port) await deadline(port.close()); } catch (err) {
-    log('端口清理失败，请重新选择串口：' + err.message, 'warn');
-    app.port = null;
-    portLabel.textContent = '请重新选择串口';
-  }
-  app.reader = null;
-  app.disconnecting = false;
-
-  pill.textContent = '未连接';
-  pill.className = 'pill off';
-  app.lastSample = null;
-  app.lastFast = null;
-  app.lastSlow = null;
-  app.fastCount = 0;
-  app.lastState = null;
-  app.target = {l: 0, r: 0};
-  app.lastRx = 0;
-  app.series = [];
-  app.yawStream = false;
-  app.a5SinceStream = 0;
-  app.yawStatus = 0;
-  clearInterval(app.bench.timer);
-  app.bench.timer = 0;
-  app.bench.on = false;
-  resetAutoUi();
-  clearYawLog();
-  syncYawStreamUi();
-  resetTelemetryUi();
-  markCharts();
-  if (wasConnected) log('已断开，可用「导出 CSV」保存本次数据', 'info');
-  updateButtons();
+async function disconnect() {
+  S.connected = false;
+  updateConnUI();
+  try { if (S.reader) await S.reader.cancel(); } catch (e) { /* 已释放 */ }
+  try { if (S.writer) { S.writer.releaseLock(); S.writer = null; } } catch (e) { /* 已释放 */ }
+  try { if (S.port) { await S.port.close(); S.port = null; } } catch (e) { /* 端口可能已断开 */ }
+  S.reader = null;
+  log('已断开');
 }
 
 async function readLoop() {
-  const port = app.port;
-  while (port.readable) {
-    const reader = port.readable.getReader();
-    app.reader = reader;
-    try {
-      while (app.connected) {
-        const {value, done} = await reader.read();
-        if (done) break;
-        if (value && value.length) {
-          app.rxBytes += value.length;
-          rxVal.textContent = app.rxBytes.toLocaleString('zh-CN');
-          feed(value);
-        }
-      }
-    } catch (err) {
-      if (app.connected) {
-        log('接收失败：' + err.message, 'error');
-        setTimeout(() => { if (app.connected) disconnect(false); }, 0);
-      }
-    } finally {
-      try { reader.releaseLock(); } catch (_) {}
-      app.reader = null;
-    }
-    break;
-  }
-  // EOF may not be accompanied by a navigator.serial disconnect event.
-  if (app.connected) {
-    log('串口接收已结束，正在断开', 'warn');
-    setTimeout(() => { if (app.connected && app.port === port) void disconnect(false); }, 0);
-  }
-}
-
-if ('serial' in navigator) {
-  navigator.serial.addEventListener('disconnect', event => {
-    if (event.target === app.port) {
-      log('串口已断开（设备或蓝牙链路丢失）', 'error');
-      if (app.connected) disconnect(false);
-    }
-  });
-}
-
-/* ============================================================
-   回传解析：打包二进制帧（不再使用 JustFloat）
-     A5 | 左 rpm i16 | 右 rpm i16 | 状态 | XOR            7 B, 100 Hz
-     A6 | 左位置 i16(0.01 rev) | 右位置 i16 | 状态 | XOR  7 B, 20 Hz
-     A7 | 曲率诊断 25 B（本页只跳过，不参与绘图）
-     A8 | ω_ref i16 | ω_gyro i16 | ω_cmd i16 | 状态 | XOR  9 B, 66.7 Hz
-   ============================================================ */
-function frameLength(type) {
-  if (type === TELEMETRY_FAST || type === TELEMETRY_SLOW) return TELEMETRY_LENGTH;
-  if (type === TELEMETRY_YAW) return TELEMETRY_YAW_LENGTH;
-  if (type === TELEMETRY_DIAG) return TELEMETRY_DIAG_LENGTH;
-  if (type === TELEMETRY_LAUNCH) return TELEMETRY_LAUNCH_LENGTH;
-  return 0;
-}
-
-function frameChecksum(chunk, length) {
-  let x = 0;
-  for (let i = 0; i < length - 1; i++) x ^= chunk[i];
-  return x & 0xff;
-}
-
-function readI16(chunk, offset) {
-  const raw = (chunk[offset] << 8) | chunk[offset + 1];
-  return (raw & 0x8000) ? raw - 0x10000 : raw;
-}
-
-function feed(bytes) {
-  const merged = new Uint8Array(rxBuf.length + bytes.length);
-  merged.set(rxBuf);
-  merged.set(bytes, rxBuf.length);
-  rxBuf = merged;
-
-  while (rxBuf.length >= 1) {
-    const type = rxBuf[0];
-    const length = frameLength(type);
-    if (!length) {
-      rxBuf = rxBuf.slice(1);
-      continue;
-    }
-    if (rxBuf.length < length) break;
-    const chunk = rxBuf.slice(0, length);
-    if (frameChecksum(chunk, length) !== chunk[length - 1]) {
-      rxBuf = rxBuf.slice(1);
-      continue;
-    }
-    rxBuf = rxBuf.slice(length);
-    if (type === TELEMETRY_FAST) {
-      const state = chunk[5];
-      if (state > 2) continue;
-      updateFast(readI16(chunk, 1), readI16(chunk, 3), state);
-    } else if (type === TELEMETRY_SLOW) {
-      const state = chunk[5];
-      if (state > 2) continue;
-      updateSlow(readI16(chunk, 1) / 100, readI16(chunk, 3) / 100, state);
-    } else if (type === TELEMETRY_YAW) {
-      updateYaw(readI16(chunk, 1), readI16(chunk, 3), readI16(chunk, 5), chunk[7]);
-    } else if (type === TELEMETRY_LAUNCH) {
-      updateLaunch(chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6]);
-    }
-    /* A7 只跳过；需要的偏航率字段已由 A8 提供。 */
-  }
-
-  if (rxBuf.length > 4096) rxBuf = new Uint8Array(0);   /* 长时间无有效帧，防止缓冲无限增长 */
-}
-
-/* 兼容旧 UI 的 18 元素数组：0 状态、1 故障码(无)、2/3 左目标/实测、
- * 4/5 右目标/实测、6/7 PWM(无)、8 结果(无)、9 帧数、10~15 本地增益、
- * 16/17 左右位置。目标、增益、帧数都由网页自己维护。 */
-function buildSample(state) {
-  const gl = innerGains(0), gr = innerGains(1);
-  const fast = app.lastFast, slow = app.lastSlow;
-  return [
-    state, 0, app.target.l, fast ? fast.l : 0,
-    app.target.r, fast ? fast.r : 0,
-    0, 0, -1, app.fastCount,
-    gl.kp, gl.ki, gl.kd, gr.kp, gr.ki, gr.kd,
-    slow ? slow.l : 0, slow ? slow.r : 0
-  ];
-}
-
-function updateFast(left, right, state) {
-  /* A8 与 A5 互斥：连续收到 A5 说明固件已关闭偏航率数据流（关闭开关或租约
-   * 到期）。开启后的 600 ms 内仍可能有在途 A5，先不翻转开关；超过 600 ms
-   * 后也要连续 3 帧才判定，避免单帧残留误判。 */
-  if (app.yawStream) {
-    if (performance.now() - app.yawStreamAt > 600) {
-      if (++app.a5SinceStream >= 3) {
-        app.a5SinceStream = 0;
-        app.yawStream = false;
-        syncYawStreamUi();
-        log('偏航率数据流已结束，轮速遥测恢复', 'info');
-      }
-    }
-  }
-  app.lastFast = {l: left, r: right};
-  app.fastCount++;
-  onSample(buildSample(state), state, true);
-}
-
-function updateSlow(leftPos, rightPos, state) {
-  app.lastSlow = {l: leftPos, r: rightPos};
-  onSample(buildSample(state), state, false);
-}
-
-/* A8：ω_ref / ω_gyro / ω_cmd（mrad/s）+ 状态位。 */
-function yawStatusText(status) {
-  const parts = [status & 1 ? '环启用' : '环旁路', status & 2 ? '陀螺有效' : '陀螺失效'];
-  if (status & 4) parts.push('指令饱和');
-  if (status & 8) parts.push('修正饱和');
-  if (status & 16) parts.push('比赛');
-  else if (status & 32) parts.push('运行');
-  else parts.push('停止');
-  if (status & 64) parts.push('巡线');
-  if (status & 128) parts.push('有故障记录');
-  return parts.join(' · ');
-}
-
-function updateYaw(refm, gyrom, cmdm, status) {
-  const now = performance.now();
-  app.lastRx = now;
-  app.linkWarned = false;
-  app.noTelemetryWarned = false;
-  app.a5SinceStream = 0;
-  app.yawStatus = status;
-  const ref = refm / 1000, gyro = gyrom / 1000, cmd = cmdm / 1000;
-  const err = ref - gyro;
-  app.yawLast = {t: now, ref, gyro, cmd, err, status};
-  app.yawSeries.push(app.yawLast);
-  if (app.yawSeries.length > 1200) app.yawSeries.splice(0, app.yawSeries.length - 1200);
-  const rel = (now - app.connectAt) / 1000;
-  app.yawRows.push([rel.toFixed(3), ref.toFixed(4), gyro.toFixed(4), cmd.toFixed(4), err.toFixed(4), status]);
-  if (app.yawRows.length > 200000) app.yawRows.shift();
-
-  yawRefVal.textContent = ref.toFixed(3);
-  yawGyroVal.textContent = gyro.toFixed(3);
-  yawCmdVal.textContent = cmd.toFixed(3);
-  yawErrVal.textContent = err.toFixed(3);
-  yawErrVal.classList.toggle('bad', Math.abs(err) > 0.15);
-  yawStateVal.textContent = yawStatusText(status);
-  yawSamples.textContent = `样本 ${app.yawRows.length}`;
-  btnYawCsv.disabled = app.yawRows.length === 0;
-
-  /* 最近 5 s 的平均/最大跟踪误差；阶跃超调请导出 CSV 后用脚本分析。 */
-  const pts = app.yawSeries.filter(p => p.t >= now - 5000);
-  let sum = 0, max = 0;
-  for (const p of pts) {
-    const a = Math.abs(p.err);
-    sum += a;
-    if (a > max) max = a;
-  }
-  yawMeanErr.textContent = pts.length ? (sum / pts.length).toFixed(3) : '—';
-  yawMeanErr.title = pts.length ? `最近 5 s 最大 |e| = ${max.toFixed(3)} rad/s` : '';
-
-  /* 比赛模式会拒绝台架命令；若状态位显示已进入比赛，立即收起本地台架。 */
-  if ((status & 16) && app.bench.on) {
-    void stopBench(false);
-    log('已进入比赛模式，台架自动退出', 'warn');
-  }
-
-  /* 偏航率流模式下没有 A5，用 A8 状态位维持顶层状态灯。 */
-  if (status & 32) {
-    statePill.textContent = '运行';
-    statePill.className = 'pill run';
-    stateVal.textContent = '运行';
-  } else {
-    statePill.textContent = '停止';
-    statePill.className = 'pill off';
-    stateVal.textContent = '停止';
-    if (app.armed) {
-      app.armed = false;
-      app.pendingArm = false;
-      app.keys.clear();
-      updateDriveButtons();
-    }
-    /* 台架启动后可能还有几帧在途的旧状态，600 ms 后才判定为已离开 RUN。 */
-    if (app.bench.on && now - app.bench.startedAt > 600) {
-      void stopBench(false);
-      log('台架已自动退出：车辆已离开 RUN 状态', 'warn');
-    }
-  }
-  markCharts();
-}
-
-/* ============================================================
-   自动发车：A9 状态帧（与车端菜单同源的条件/握手/元素/确认数）
-   ============================================================ */
-const LAUNCH_CONDITIONS = [
-  '条件就绪,可发车', '请先停车或清故障', '车轮仍在转动', '正在求解数独结果',
-  '视觉功能已关闭', '等待视觉握手', '视觉无新帧', '视觉协议错误',
-  '等待有效赛道', '等待视觉新会话'
-];
-const LAUNCH_PHASES = ['视觉已关闭', '链路离线', '等待握手', '握手后无帧', '已绑定', '协议错误'];
-/* 与 Proto_Vision.h 的 VISION_ELEMENT_* 顺序一致；255 表示无新鲜观测。 */
-const LAUNCH_ELEMENTS = ['无', '环岛', '十字', '断路', '绿灯', '黄灯', '红灯', '终点', 'Tag', '斑马线'];
-
-function updateLaunch(cond, phase, flags, element, confirm, state) {
-  const now = performance.now();
-  app.lastRx = now;
-  app.linkWarned = false;
-  app.noTelemetryWarned = false;
-  app.auto.cond = cond;
-  app.auto.phase = phase;
-  app.auto.flags = flags;
-  app.auto.element = element;
-  app.auto.confirm = confirm;
-  app.auto.state = state;
-  app.auto.armed = (flags & 1) !== 0;
-
-  const race = (flags & 8) !== 0;
-  const fault = (flags & 16) !== 0;
-  autoCondEl.textContent = LAUNCH_CONDITIONS[cond] || `条件 ${cond}`;
-  autoPhaseEl.textContent = (flags & 2) ? (LAUNCH_PHASES[phase] || `阶段 ${phase}`) : '视觉已关闭';
-  autoElementEl.textContent = element === 0xff ? '无数据'
-    : (LAUNCH_ELEMENTS[element] || `元素 ${element}`);
-  autoConfirmEl.textContent = `${Math.min(3, confirm)}/3`;
-  let text;
-  if (race) text = '已发车 · 比赛模式';
-  else if (app.auto.armed) text = '等待视觉就绪，就绪后自动发车';
-  else if (state === 0) text = '未预备';
-  else if (state === 2) text = '故障';
-  else text = '手动运行';
-  if (fault) text += ' · 有故障记录';
-  autoStateEl.textContent = text;
-  autoStateEl.classList.toggle('bad', fault);
-
-  if (app.auto.armed) {
-    app.auto.pending = 0;
-  }
-
-  if (race) {
-    /* 比赛模式：手动驾驶与手动 ARM 都无意义，STOP 也会被固件拒绝。 */
-    if (app.armed) {
-      app.armed = false;
-      app.pendingArm = false;
-      app.keys.clear();
-    }
-    updateDriveButtons();
-  }
-
-  syncAutoUi();
-  updateButtons();
-}
-
-function syncAutoUi() {
-  if (!btnAutoLaunch) return;
-  const connected = app.connected && !app.connecting && !app.disconnecting;
-  const stopped = app.auto.state === 0;
-  const canArm = connected && safeCheck.checked && !app.armed && !app.pendingArm &&
-                 !app.bench.on && !app.tuning.active && !app.auto.armed &&
-                 app.auto.pending === 0 && stopped;
-  btnAutoLaunch.disabled = app.auto.armed ? true : !canArm;
-  btnAutoLaunch.textContent = app.auto.armed ? '等待视觉就绪…' : '自动发车（预备）';
-  if (btnAutoCancel) btnAutoCancel.disabled = !(app.auto.armed || app.auto.pending);
-}
-
-function resetAutoUi() {
-  app.auto = {armed: false, pending: 0, cond: 0, phase: 0, flags: 0,
-              element: 0xff, confirm: 0, state: 0};
-  autoCondEl.textContent = '—';
-  autoPhaseEl.textContent = '—';
-  autoElementEl.textContent = '—';
-  autoConfirmEl.textContent = '0/3';
-  autoStateEl.textContent = '未预备';
-  autoStateEl.classList.remove('bad');
-  syncAutoUi();
-}
-
-async function toggleAutoLaunch(on) {
-  if (!app.connected) { log('未连接，无法自动发车', 'warn'); return; }
-  if (on) {
-    if (!safeCheck.checked) { log('先勾选安全确认再预备发车', 'warn'); return; }
-    if (app.armed || app.pendingArm) { log('先停止手动驾驶，再预备自动发车', 'warn'); return; }
-    if (app.bench.on || app.tuning.active) { log('台架/调参进行中，不能预备发车', 'warn'); return; }
-    if ((app.auto.flags & 8) || (app.yawStatus & 16)) {
-      log('车辆已在比赛模式，不能重复预备', 'warn');
-      return;
-    }
-    if (app.auto.state !== 0 ||
-        (app.lastSample && Math.round(app.lastSample[0]) !== 0)) {
-      log('请先停车再预备自动发车', 'warn');
-      return;
-    }
-    if (await send(autoLaunchFrame(1))) {
-      app.auto.pending = performance.now();
-      log('已请求自动发车：车端等待视觉就绪，满足条件后自动发车', 'info');
-      syncAutoUi();
-      updateButtons();
-    } else {
-      log('自动发车命令发送失败', 'error');
-    }
-  } else {
-    const ok = await send(autoLaunchFrame(0));
-    app.auto.pending = 0;
-    app.auto.armed = false;
-    log(ok ? '已取消自动发车预备' : '取消命令发送失败', ok ? 'ok' : 'error');
-    syncAutoUi();
-    updateButtons();
-  }
-}
-
-function onSample(v, state, isFast) {
-  const now = performance.now();
-  app.lastRx = now;
-  app.linkWarned = false;
-  app.lastSample = v;
-
-  if (state === 1 && app.pendingArm) {
-    app.armed = true;
-    app.pendingArm = false;
-    log('已进入运行状态，可以驾驶', 'ok');
-  }
-  if (state !== 1) {
-    app.armed = false;
-    app.keys.clear();
-    if (app.bench.on) void stopBench(false);
-    updateDriveButtons();
-    if (state === 2) app.pendingArm = false;
-  }
-
-  const changed = app.lastState !== state;
-  app.lastState = state;
-
-  stateVal.textContent = STATES[state] || String(state);
-  faultVal.textContent = state === 2 ? '故障' : '正常';
-  resultVal.textContent = '—';
-  framesVal.textContent = app.fastCount;
-  rxVal.textContent = app.rxBytes.toLocaleString('zh-CN');
-
-  statePill.textContent = STATES[state] || '未知';
-  statePill.className = 'pill ' + (state === 1 ? 'run' : state === 2 ? 'fault' : 'off');
-  faultText.textContent = '故障：' + (state === 2 ? '有（无故障码回传）' : '无');
-  faultText.classList.toggle('bad', state === 2);
-
-  lRpm.textContent = v[3].toFixed(1);
-  lRef.textContent = v[2].toFixed(1);
-  lPwm.textContent = HAS_PWM ? (v[6].toFixed(1) + '%') : '—';
-  rRpm.textContent = v[5].toFixed(1);
-  rRef.textContent = v[4].toFixed(1);
-  rPwm.textContent = HAS_PWM ? (v[7].toFixed(1) + '%') : '—';
-  lPos.textContent = v[16].toFixed(2);
-  rPos.textContent = v[17].toFixed(2);
-
-  actualPid.textContent =
-    `内环 PID（本地写入）：左 ${v[10].toFixed(2)} / ${v[11].toFixed(2)} / ${v[12].toFixed(2)}　` +
-    `右 ${v[13].toFixed(2)} / ${v[14].toFixed(2)} / ${v[15].toFixed(2)}`;
-
-  if (isFast) {
-    app.series.push({t: now, state, lRef: v[2], lRpm: v[3], rRef: v[4], rRpm: v[5], lPwm: 0, rPwm: 0});
-    if (app.series.length > 1200) app.series.splice(0, app.series.length - 1200);
-
-    const rel = (now - app.connectAt) / 1000;
-    app.rows.push([rel.toFixed(3), ...v.map(x => Number(x.toFixed(3)))]);
-    if (app.rows.length > 200000) app.rows.shift();
-  }
-
-  if (isFast && app.tuning.active) {
-    const tr = app.tuning;
-    const rpm = tr.wheel ? v[5] : v[3];
-    if (tr.phase === 'baseline') tr.y0Samples.push(rpm);
-    else if (tr.phase === 'step') tr.samples.push({t: now - tr.stepStart, y: rpm});
-  }
-
-  markCharts();
-  app.uiTick++;
-  if (changed || app.uiTick % 5 === 0) {
-    updateStableUi(state, now, true);
-    updateButtons();
-  }
-}
-
-/* ============================================================
-   按钮状态
-   ============================================================ */
-function updateButtons() {
-  const busy = app.connecting || app.disconnecting || app.choosing;
-  const supported = 'serial' in navigator && window.isSecureContext !== false;
-  btnConnect.disabled = !supported || app.connected || busy;
-  btnDisconnect.disabled = !app.connected || busy;
-  btnChoose.disabled = !supported || app.connected || busy;
-  baudSel.disabled = app.connected || busy;
-  const fresh = app.lastSample && (performance.now() - app.lastRx) < RX_STALE_MS;
-  const stopped = fresh && Math.round(app.lastSample[0]) === 0;
-  const autoLocked = app.auto.armed || app.auto.pending > 0 || (app.auto.flags & 8) !== 0;
-  btnArm.disabled = !app.connected || busy || !stopped || app.armed || app.pendingArm ||
-                    app.stopRetries > 0 || !safeCheck.checked || app.yawStream || autoLocked;
-  /* 比赛期间固件拒绝蓝牙 STOP；用 A8/A9 状态位明确提示，避免误以为能停。 */
-  if (btnStop) {
-    btnStop.disabled = (app.yawStream && (app.yawStatus & 16) !== 0) ||
-                       (app.auto.flags & 8) !== 0;
-  }
-
-  const canTune = app.connected && !busy && stopped && !app.armed && !app.pendingArm &&
-                  !app.stopRetries;
-  for (const wheel of [0, 1]) {
-    for (const name of ['kp', 'ki', 'kd']) {
-      const input = paramInput(wheel, name), range = paramRange(wheel, name);
-      if (input) input.disabled = !canTune;
-      if (range) range.disabled = !canTune;
-    }
-  }
-  document.querySelectorAll('[data-pid]').forEach(b => b.disabled = !canTune);
-
-  /* 偏航率增益允许在停止/运行/比赛中写；数据流租约刷新不依赖 A5。 */
-  const yawBusy = !app.connected || busy;
-  for (const el of [yawKp, yawKi, yawKpRange, yawKiRange, yawEnable]) {
-    if (el) el.disabled = yawBusy;
-  }
-  if (btnYawWrite) btnYawWrite.disabled = yawBusy;
-  if (btnYawOpen) btnYawOpen.disabled = yawBusy;
-  syncYawStreamUi();
-  syncBenchUi();
-  syncAutoUi();
-
-  updateDriveButtons();
-}
-
-function updateDriveButtons() {
-  const locked = app.yawStream || app.bench.on || app.auto.armed || app.auto.pending > 0 ||
-                 (app.auto.flags & 8) !== 0;
-  const armed = app.armed && !locked;
-  document.querySelectorAll('[data-key]').forEach(b => {
-    b.classList.toggle('disabled', !armed);
-    b.classList.toggle('active', armed && app.keys.has(b.dataset.key));
-  });
-  const wrap = document.getElementById('stickWrap');
-  if (wrap) {
-    wrap.classList.toggle('disabled', !armed);
-    if (wrap.style) wrap.style.pointerEvents = armed ? '' : 'none';
-  }
-}
-
-function resetTelemetryUi() {
-  statePill.textContent = '等待回传';
-  statePill.className = 'pill off';
-  faultText.textContent = '故障：--';
-  faultText.classList.remove('bad');
-  stateVal.textContent = faultVal.textContent = resultVal.textContent = '--';
-  framesVal.textContent = ageVal.textContent = '--';
-  ageVal.classList.remove('bad');
-  lRpm.textContent = lRef.textContent = rRpm.textContent = rRef.textContent = '0.0';
-  lPwm.textContent = rPwm.textContent = '—';
-  lPos.textContent = rPos.textContent = '0.00';
-  actualPid.textContent = '内环 PID（本地写入）：—';
-  rxVal.textContent = '0';
-  resetStableUi();
-}
-
-/* ============================================================
-   驾驶
-   ============================================================ */
-function clampRpm(value) {
-  if (!Number.isFinite(value)) return 60;
-  return Math.max(RPM_MIN, Math.min(RPM_MAX, Math.round(value)));
-}
-
-function drive() {
-  if (app.tuning.active) return;   /* 调参期间只发开环命令，避免 WHEELS 清掉开环 */
-  if (app.bench.on) return;        /* 台架模式由 20 Hz 曲率命令独占轮速目标 */
-  if (app.auto.armed || app.auto.pending > 0 || (app.auto.flags & 8)) return;
-  if (!app.armed) return;
-  if (app.mode === 'stick') driveFromStick();
-  else driveFromKeys();
-}
-
-/* WASD 按键/按钮：二值输入，松手即停。 */
-function driveFromKeys() {
-  const rpm = clampRpm(app.rpm);
-  const forward = (app.keys.has('w') ? 1 : 0) - (app.keys.has('s') ? 1 : 0);
-  const turnLeft = (app.keys.has('a') ? 1 : 0) - (app.keys.has('d') ? 1 : 0);
-  const turn = turnLeft * (forward ? 0.6 : 1);
-  let left = forward - turn;
-  let right = forward + turn;
-  const scale = Math.max(1, Math.abs(left), Math.abs(right));
-  left = Math.round(left * rpm / scale);
-  right = Math.round(right * rpm / scale);
-  send(wheelsFrame(left, right));
-}
-
-/* 摇杆：连续量输入，X 转向、Y 前进，死区 8%，内轮不反转。 */
-function driveFromStick() {
-  const rpm = clampRpm(app.rpm);
-  const dz = 0.08;
-  let fwd = app.stick.y;
-  let turnX = app.stick.x;
-  if (Math.abs(fwd) < dz) fwd = 0;
-  if (Math.abs(turnX) < dz) turnX = 0;
-  const turn = turnX * (Math.abs(fwd) > 0.05 ? 0.6 : 1);
-  let left = fwd - turn;
-  let right = fwd + turn;
-  const scale = Math.max(1, Math.abs(left), Math.abs(right));
-  left = Math.round(left * rpm / scale);
-  right = Math.round(right * rpm / scale);
-  sendStick(left, right, false);
-}
-
-/* 摇杆发送节流：20 ms 一帧，变化不足 1 rpm 不发；被节流的最新值补发一次。 */
-const STICK_TX_MS = 20;
-function sendStick(left, right, force) {
-  const now = performance.now();
-  const due = app.stickSent.t + STICK_TX_MS;
-  if (!force && now < due) {
-    app.stickPending = {left, right};
-    if (!app.stickTimer) {
-      app.stickTimer = setTimeout(() => {
-        app.stickTimer = 0;
-        const pending = app.stickPending;
-        app.stickPending = null;
-        if (pending) sendStick(pending.left, pending.right, true);
-      }, due - now);
-    }
-    return;
-  }
-  if (!force && left === app.stickSent.l && right === app.stickSent.r) return;
-  app.stickSent.l = left;
-  app.stickSent.r = right;
-  app.stickSent.t = now;
-  send(wheelsFrame(left, right));
-}
-
-function resetStick(sendIdle) {
-  app.stick.x = 0;
-  app.stick.y = 0;
-  app.stick.active = false;
-  const knob = document.getElementById('stickKnob');
-  if (knob && knob.style) knob.style.transform = 'translate(0px,0px)';
-  if (sendIdle && app.armed) sendStick(0, 0, true);
-}
-
-function setDriveMode(mode) {
-  if (mode !== 'stick' && mode !== 'wasd') return;
-  if (mode === app.mode) return;
-  app.mode = mode;
-  app.keys.clear();
-  updateDriveButtons();
-  resetStick(false);
-  const dpad = document.getElementById('dpad');
-  const wrap = document.getElementById('stickWrap');
-  if (dpad) dpad.hidden = mode !== 'wasd';
-  if (wrap) wrap.hidden = mode !== 'stick';
-  document.querySelectorAll('[data-mode]').forEach(b => {
-    b.classList.toggle('active', b.dataset.mode === mode);
-  });
-  /* 切换输入源时先发一帧 0/0，避免上一种输入的残留速度。 */
-  if (app.armed) sendStick(0, 0, true);
-}
-
-function pressKey(key, pressed) {
-  if (app.tuning.active) return;
-  if (pressed) {
-    if (!app.armed) {
-      if (app.connected && app.lastSample && Math.round(app.lastSample[0]) === 0) {
-        log('请先点击「使能」再驾驶', 'warn');
-      }
-      return;
-    }
-    app.keys.add(key);
-  } else {
-    app.keys.delete(key);
-  }
-  updateDriveButtons();
-  drive();
-}
-
-function setRpm(value) {
-  app.rpm = clampRpm(value);
-  rpmRange.value = app.rpm;
-  rpmInput.value = app.rpm;
-}
-
-/* ============================================================
-   使能 / 停止 / PID
-   ============================================================ */
-async function arm() {
-  if (!app.connected || app.disconnecting || app.connecting) { log('请先连接串口', 'warn'); return; }
-  if (app.armed || app.pendingArm) return;
-  /* 手动使能优先：取消网页自动发车预备（固件收到 ARM 也会清除）。 */
-  app.auto.pending = 0;
-  app.auto.armed = false;
-  if (app.stopRetries > 0) { log('正在重发 STOP，稍后再使能', 'warn'); return; }
-  const s = app.lastSample;
-  if (!s || (performance.now() - app.lastRx) > RX_STALE_MS || Math.round(s[0]) !== 0) {
-    log('请等待「停止」状态回传后再使能', 'warn');
-    return;
-  }
-  if (!safeCheck.checked) {
-    log('请先勾选「已确认车轮架空或场地安全」', 'warn');
-    safeCheck.focus();
-    return;
-  }
-  app.keys.clear();
-  app.target = {l: 0, r: 0};
-  const epoch = ++app.armEpoch;
-  app.pendingArm = true;
-  app.armSentAt = performance.now();
-  updateButtons();
-  const sent = await send(frame(CMD_ARM));
-  if (epoch !== app.armEpoch) return;
-  if (!sent) {
-    app.pendingArm = false;
-  } else if (app.pendingArm) {
-    log('ARM 已发送，等待运行状态回传', 'info');
-  }
-  updateButtons();
-}
-
-function stop() {
-  app.armEpoch++;
-  void stopBench(false);       /* STOP 命令会在固件侧退出台架 */
-  app.auto.pending = 0;        /* STOP 命令会在固件侧清除自动发车预备 */
-  app.auto.armed = false;
-  if ((app.yawStream && (app.yawStatus & 16)) || (app.auto.flags & 8)) {
-    log('比赛模式：固件会拒绝蓝牙 STOP，请用 PE10 或车端菜单停车', 'warn');
-  }
-  if (app.tuning.active) {
-    app.tuning.active = false;
-    tuneStatus('已停止');
-    btnTuneStart.disabled = false;
-    btnTuneAbort.disabled = true;
-    btnTuneApply.disabled = !app.tuneResults.length;
-    btnTuneSave.disabled = !app.tuneResults.length;
-  }
-  app.armed = false;
-  app.pendingArm = false;
-  app.keys.clear();
-  app.target = {l: 0, r: 0};
-  app.stick.active = false;
-  app.stick.x = 0;
-  app.stick.y = 0;
-  app.stickPending = null;
-  app.stickSent.l = null;
-  app.stopRetries = 0;
-  clearTimeout(app.stopTimer);
-  updateDriveButtons();
-  if (!app.connected) {
-    log('未连接，无法发送 STOP', 'warn');
-    updateButtons();
-    return;
-  }
-  app.stopRetries = 2;
-  send(frame(CMD_STOP));
-  const retry = () => {
-    if (app.stopRetries <= 0) return;
-    app.stopRetries--;
-    send(frame(CMD_STOP));
-    if (app.stopRetries > 0) app.stopTimer = setTimeout(retry, STOP_RETRY_MS);
-    updateButtons();
-  };
-  app.stopTimer = setTimeout(retry, STOP_RETRY_MS);
-  log('请求 STOP，含两次间隔重发；请核对停止回传', 'info');
-  updateButtons();
-}
-
-async function writePid(wheel) {
-  const s = app.lastSample;
-  if (!app.connected || !s || (performance.now() - app.lastRx) > RX_STALE_MS ||
-      Math.round(s[0]) !== 0 || app.armed || app.pendingArm || app.stopRetries ||
-      app.disconnecting) {
-    log('先停止并收到停止回传后再写 PID', 'warn');
-    return false;
-  }
-  const read = id => {
-    const raw = $(id).value.trim();
-    return raw === '' ? NaN : Number(raw);
-  };
-  const kp = read(`kp${wheel}`), ki = read(`ki${wheel}`), kd = read(`kd${wheel}`);
-  const gains = [kp, ki, kd];
-  if (!gains.every(x => Number.isFinite(x) && x >= 0 && x <= 655.35)) {
-    log('PID 必须在 0~655.35 之间', 'warn');
-    return false;
-  }
-  if (gains.some(x => Math.abs(x * 100 - Math.round(x * 100)) > 1e-6)) {
-    log('PID 最多两位小数', 'warn');
-    return false;
-  }
+  const reader = S.port.readable.getReader();
+  S.reader = reader;
+  let buf = new Uint8Array(0);
   try {
-    if (await send(pidFrame(wheel, kp, ki, kd))) {
-      saveParams(true);
-      log(`${wheel ? '右' : '左'}轮内环 PID 已发送：${kp} / ${ki} / ${kd}（直接写入，无回读；已存本页）`, 'info');
-      return true;
+    while (S.connected) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || !value.length) continue;
+      const merged = new Uint8Array(buf.length + value.length);
+      merged.set(buf, 0); merged.set(value, buf.length);
+      buf = parseFrames(merged);
+      if (buf.length > 8192) buf = buf.subarray(buf.length - 4096);
     }
-    log('PID 未发送成功，请检查连接后重试', 'error');
-  } catch (err) {
-    log(err.message, 'error');
-  }
-  return false;
-}
-
-/* ============================================================
-   PID 输入框 / 滑块
-   ============================================================ */
-const PID_PARAMS = {
-  kp: {max: 20, step: 0.01},
-  ki: {max: 2, step: 0.01},
-  kd: {max: 2, step: 0.01}
-};
-
-function paramInput(wheel, name) { return $(`${name}${wheel}`); }
-function paramRange(wheel, name) { return $(`${name}${wheel}Range`); }
-
-function setParam(wheel, name, value) {
-  const input = paramInput(wheel, name), range = paramRange(wheel, name);
-  if (!input || !range || !Number.isFinite(value)) return;
-  value = Math.round(Math.max(0, Math.min(655.35, value)) * 100) / 100;
-  input.value = String(value);
-  const max = Math.max(PID_PARAMS[name].max, value);
-  range.max = String(max);
-  range.value = String(Math.min(value, max));
-}
-
-function readParam(wheel, name) {
-  const raw = String(paramInput(wheel, name).value).trim();
-  return raw === '' ? NaN : Number(raw);
-}
-
-/* 参数保存在浏览器 localStorage，不写固件 Flash。 */
-const PARAM_KEY = 'car-console-params-v1';
-
-function collectParams() {
-  const inner = [0, 1].map(w => ['kp', 'ki', 'kd'].map(n => Number($(`${n}${w}`).value) || 0));
-  const yaw = {kp: Number(yawKp.value) || 0, ki: Number(yawKi.value) || 0, enable: !!yawEnable.checked,
-               benchSpeed: Number(benchSpeed.value) || 0, benchKappa: Number(benchKappa.value) || 0};
-  return {version: 1, inner, yaw};
-}
-
-function saveParams(silent = false) {
-  try {
-    localStorage.setItem(PARAM_KEY, JSON.stringify(collectParams()));
-    if (!silent) log('参数已保存到本页（localStorage），不写 Flash', 'ok');
-  } catch (err) {
-    log('参数保存失败：' + err.message, 'error');
+  } catch (e) {
+    if (S.connected) log('读取错误: ' + e.message);
+  } finally {
+    try { reader.releaseLock(); } catch (_) {}
+    if (S.reader === reader) S.reader = null;
+    if (S.connected) { S.connected = false; updateConnUI(); }
   }
 }
 
-function loadParams(silent = false) {
-  try {
-    const raw = localStorage.getItem(PARAM_KEY);
-    if (!raw) {
-      if (!silent) log('本页没有已保存的参数', 'warn');
-      return;
+/* 上行帧：无帧头，首字节为帧号，末字节为 XOR 校验 */
+function parseFrames(buf) {
+  let pos = 0;
+  while (pos < buf.length) {
+    const id = buf[pos];
+    const len = FRAME_LEN[id];
+    if (!len) { pos++; continue; }
+    if (buf.length - pos < len) break;
+    const frame = buf.subarray(pos, pos + len);
+    if (!xorOk(frame, len)) { pos++; continue; }
+    handleFrame(frame);
+    pos += len;
+  }
+  return buf.subarray(pos);
+}
+
+function handleFrame(f) {
+  S.lastRxAt = performance.now();
+  switch (f[0]) {
+    case 0xA5: {
+      S.rpm[0] = readI16(f, 1);
+      S.rpm[1] = readI16(f, 3);
+      S.carState = f[5];
+      chartRpm.push('l', S.rpm[0]);
+      chartRpm.push('r', S.rpm[1]);
+      break;
     }
-    const p = JSON.parse(raw);
-    if (!p || !Array.isArray(p.inner)) return;
-    for (const w of [0, 1]) {
-      ['kp', 'ki', 'kd'].forEach((n, i) => {
-        const v = Number(p.inner[w] && p.inner[w][i]);
-        if (Number.isFinite(v)) setParam(w, n, v);
-      });
+    case 0xA6:
+      break; /* 位置帧暂不显示 */
+    case 0xA7: {
+      S.diag.kTarget = readI16(f, 1) / 1000;
+      S.diag.kFar = readI16(f, 3) / 1000;   /* 远端预瞄曲率（v3 新增） */
+      S.diag.kCmd = readI16(f, 5) / 1000;
+      S.diag.kTrack = readI16(f, 7) / 1000;
+      S.diag.wRef = readI16(f, 12) / 1000;
+      S.diag.wGyro = readI16(f, 14) / 1000;
+      S.diag.wCmd = readI16(f, 16) / 1000;
+      S.diag.vCmd = readI16(f, 18) / 1000;
+      S.diag.chassis = readI16(f, 20) / 1000;
+      chartKappa.push('kt', S.diag.kTarget);
+      chartKappa.push('kf', S.diag.kFar);
+      chartKappa.push('kc', S.diag.kCmd);
+      chartKappa.push('ktr', S.diag.kTrack);
+      chartKappa.push('wr', S.diag.wRef);
+      chartKappa.push('wg', S.diag.wGyro);
+      chartKappa.push('wc', S.diag.wCmd);
+      break;
     }
-    if (p.yaw) {
-      const kp = Number(p.yaw.kp), ki = Number(p.yaw.ki);
-      if (Number.isFinite(kp)) {
-        yawKp.value = String(Math.min(YAW_KP_MAX, Math.max(0, kp)));
-        yawKpRange.max = String(Math.max(5, Number(yawKp.value)));
-        yawKpRange.value = yawKp.value;
+    case 0xA8: {
+      S.yaw.ref = readI16(f, 1) / 1000;
+      S.yaw.gyro = readI16(f, 3) / 1000;
+      S.yaw.cmd = readI16(f, 5) / 1000;
+      S.yaw.status = f[7];
+      break;
+    }
+    case 0xA9: {
+      S.launch.cond = f[1];
+      S.launch.phase = f[2];
+      S.launch.flags = f[3];
+      S.launch.element = f[4];
+      S.launch.confirm = f[5];
+      S.autoArmed = !!(f[3] & 0x01);
+      break;
+    }
+    case 0xAA: {
+      S.pwm.out0 = readI16(f, 1);
+      S.pwm.out1 = readI16(f, 3);
+      S.pwm.base = readI16(f, 5);
+      S.pwm.turn = readI16(f, 7);
+      chartPwm.push('o0', S.pwm.out0);
+      chartPwm.push('o1', S.pwm.out1);
+      chartPwm.push('base', S.pwm.base);
+      chartPwm.push('turn', S.pwm.turn);
+      break;
+    }
+    case 0xAB: {
+      const idx = f[1];
+      const value = readI32(f, 2);
+      if (idx < PARAM_COUNT) {
+        if (S.params[idx] === null) S.paramsGot++;
+        S.params[idx] = value;
+        updateParamRow(idx, value);
+        updateParamStatus();
       }
-      if (Number.isFinite(ki)) {
-        yawKi.value = String(Math.min(YAW_KI_MAX, Math.max(0, ki)));
-        yawKiRange.max = String(Math.max(100, Number(yawKi.value)));
-        yawKiRange.value = yawKi.value;
-      }
-      if (typeof p.yaw.enable === 'boolean') yawEnable.checked = p.yaw.enable;
-      const bs = Number(p.yaw.benchSpeed), bk = Number(p.yaw.benchKappa);
-      if (Number.isFinite(bs)) {
-        benchSpeed.value = String(Math.max(0, Math.min(400, bs)));
-        benchSpeedRange.value = benchSpeed.value;
-      }
-      if (Number.isFinite(bk)) {
-        benchKappa.value = String(Math.max(-15, Math.min(15, bk)));
-        benchKappaRange.value = benchKappa.value;
-      }
-    }
-    if (!silent) log('已从本页载入参数（仅填入输入框，未写入小车）', 'ok');
-  } catch (err) {
-    if (!silent) log('参数载入失败：' + err.message, 'warn');
-  }
-}
-
-function bindParam(wheel, name) {
-  const input = paramInput(wheel, name), range = paramRange(wheel, name);
-  if (!input || !range) return;
-  input.addEventListener('input', () => {
-    const value = Number(input.value);
-    if (!Number.isFinite(value)) return;
-    const max = Math.max(PID_PARAMS[name].max, value);
-    range.max = String(max);
-    range.value = String(Math.min(Math.max(value, 0), max));
-  });
-  input.addEventListener('change', () => setParam(wheel, name, Number(input.value)));
-  range.addEventListener('input', () => setParam(wheel, name, Number(range.value)));
-}
-
-/* ============================================================
-   偏航率外环：输入、写入、A8 数据流
-   ============================================================ */
-function yawParamValue(input, max) {
-  const raw = String(input.value).trim();
-  const value = raw === '' ? NaN : Number(raw);
-  return Number.isFinite(value) ? Math.min(max, Math.max(0, value)) : 0;
-}
-
-function syncYawRange(input, range, max) {
-  const value = yawParamValue(input, max);
-  input.value = String(Math.round(value * 100) / 100);
-  const hi = Math.max(max === YAW_KP_MAX ? 5 : 100, value);
-  range.max = String(hi);
-  range.value = String(Math.min(value, hi));
-}
-
-function yawGains(openLoop = false) {
-  const kp = openLoop ? 0 : Number(yawKp.value);
-  const ki = openLoop ? 0 : Number(yawKi.value);
-  if (!Number.isFinite(kp) || !Number.isFinite(ki) ||
-      kp < 0 || kp > YAW_KP_MAX || ki < 0 || ki > YAW_KI_MAX) {
-    throw new Error(`偏航率增益范围 Kp 0~${YAW_KP_MAX}，Ki 0~${YAW_KI_MAX}`);
-  }
-  if (Math.abs(kp * 100 - Math.round(kp * 100)) > 1e-6 ||
-      Math.abs(ki * 100 - Math.round(ki * 100)) > 1e-6) {
-    throw new Error('偏航率增益最多两位小数');
-  }
-  return {kp, ki};
-}
-
-function syncYawStreamUi() {
-  if (yawStream) yawStream.checked = app.yawStream;
-  if (yawStream) yawStream.disabled = !app.connected || app.connecting || app.disconnecting || app.bench.on;
-  if (app.yawStream) {
-    yawWriteStatus.textContent = '偏航率数据流已开启：轮速遥测暂停，约 1 s 自动续租。';
-  } else {
-    yawWriteStatus.textContent = '先写入再发车；行驶中写入会立即生效。数据流开启后轮速遥测暂停。';
-  }
-}
-
-async function writeYaw(openLoop = false) {
-  if (!app.connected) { log('未连接，无法写入偏航率增益', 'warn'); return; }
-  let gains;
-  try { gains = yawGains(openLoop); } catch (err) { log(err.message, 'warn'); return; }
-  if (app.armed && !app.tuning.active) {
-    log('手动驾驶中不要改偏航率增益，请先停车', 'warn');
-    return;
-  }
-  const racing = (app.yawStatus & 16) !== 0;
-  if (racing && typeof window !== 'undefined' && typeof window.confirm === 'function' &&
-      !window.confirm('比赛行驶中修改偏航率增益会立即生效，确定写入？')) {
-    return;
-  }
-  try {
-    if (await send(yawGainFrame(openLoop ? 1 : (yawEnable.checked ? 1 : 0), gains.kp, gains.ki))) {
-      if (openLoop) {
-        yawKp.value = '0'; yawKi.value = '0';
-        yawKpRange.value = '0'; yawKiRange.value = '0';
-        yawEnable.checked = true;
-      }
-      saveParams(true);
-      const race = (app.yawStatus & 16) !== 0;
-      log(`偏航率增益已发送：Kp=${gains.kp} Ki=${gains.ki} ${openLoop || !yawEnable.checked ? '（旁路）' : '（启用）'}` +
-          (race ? '；比赛行驶中，立即生效' : ''), race ? 'warn' : 'ok');
-      syncYawStreamUi();
-    } else {
-      log('偏航率增益发送失败', 'error');
-    }
-  } catch (err) {
-    log(err.message, 'error');
-  }
-}
-
-/* 直接发 A8 数据流开关并同步本地状态；台架启用时即使 armed 也允许。 */
-async function applyYawStream(on) {
-  if (!(await send(yawStreamFrame(on)))) return false;
-  app.yawStream = on;
-  app.yawStreamAt = performance.now();
-  app.a5SinceStream = 0;
-  if (!on) app.yawSeries = [];
-  syncYawStreamUi();
-  return true;
-}
-
-async function setYawStream(on) {
-  if (!app.connected) { syncYawStreamUi(); return; }
-  if (on && app.armed && !app.bench.on) {
-    log('先停车再开启偏航率数据流，避免丢失轮速回传', 'warn');
-    syncYawStreamUi();
-    return;
-  }
-  try {
-    if (await applyYawStream(on)) {
-      log(on ? '偏航率数据流已开启（A5/A6/A7 暂停）' : '偏航率数据流已关闭', on ? 'info' : 'ok');
-    } else {
-      log('偏航率数据流开关发送失败', 'error');
-    }
-  } catch (err) {
-    log(err.message, 'error');
-  }
-  syncYawStreamUi();
-}
-
-function clearYawLog() {
-  app.yawSeries = [];
-  app.yawRows = [];
-  app.yawLast = null;
-  yawRefVal.textContent = yawGyroVal.textContent = yawCmdVal.textContent = yawErrVal.textContent = '—';
-  yawMeanErr.textContent = '—';
-  yawSamples.textContent = '样本 0';
-  yawStateVal.textContent = '等待数据';
-  btnYawCsv.disabled = true;
-  markCharts();
-}
-
-/* ============================================================
-   偏航率台架：速度 + 曲率滑块，20 Hz 下发命令 9 子命令 2
-   ============================================================ */
-function benchValues() {
-  const speed = Math.max(0, Math.min(400, Number(benchSpeed.value) || 0));
-  const kappa = Math.max(-15, Math.min(15, Number(benchKappa.value) || 0));
-  return {speed, kappa};
-}
-
-function syncBenchUi() {
-  const on = app.bench.on;
-  if (btnBenchStart) {
-    btnBenchStart.disabled = !(app.connected && app.armed && !app.pendingArm &&
-                               !on && safeCheck.checked);
-  }
-  if (btnBenchStop) btnBenchStop.disabled = !on;
-  if (!benchStatusEl) return;
-  if (on) {
-    const {speed, kappa} = benchValues();
-    benchStatusEl.textContent = `台架运行：${Math.round(speed)} rpm，κ=${kappa.toFixed(2)} /m`;
-  } else if (app.connected && app.armed) {
-    benchStatusEl.textContent = '台架待命：启用后立即按当前速度行驶';
-  } else {
-    benchStatusEl.textContent = '先使能（RUN），再启用台架。';
-  }
-}
-
-function benchTick() {
-  if (!app.bench.on || !app.connected) return;
-  const {speed, kappa} = benchValues();
-  send(yawBenchFrame(1, speed, kappa * 1000));
-  syncBenchUi();
-}
-
-async function startBench() {
-  if (!app.connected) { log('未连接，无法启用台架', 'warn'); return; }
-  if (app.tuning.active) { log('内环自动调参进行中，不能启用台架', 'warn'); return; }
-  if (app.yawStatus & 16) { log('比赛模式不允许台架接管，请先停车', 'warn'); return; }
-  if (!app.armed) { log('先点“使能”进入 RUN，再启用台架', 'warn'); return; }
-  const fast = app.lastFast || {l: 0, r: 0};
-  if (Math.abs(fast.l) > 10 || Math.abs(fast.r) > 10) {
-    log('车轮未停住（>10 rpm），不能启用台架', 'warn');
-    return;
-  }
-  const {speed, kappa} = benchValues();
-  /* 先置本地台架标志，阻止 100 ms 周期在 await 期间发 WHEELS
-   * （命令 3 会让固件退出台架）。发送失败再回退。 */
-  app.bench.on = true;
-  app.bench.startedAt = performance.now();
-  syncBenchUi();
-  if (!app.yawStream && !(await applyYawStream(true))) {
-    app.bench.on = false;
-    log('台架需要 A8 反馈，但数据流开启失败', 'error');
-    syncBenchUi();
-    return;
-  }
-  if (!(await send(yawBenchFrame(1, speed, kappa * 1000)))) {
-    app.bench.on = false;
-    log('台架启用命令发送失败', 'error');
-    syncBenchUi();
-    return;
-  }
-  clearInterval(app.bench.timer);
-  app.bench.timer = setInterval(benchTick, 50);
-  log(`台架已启用：${Math.round(speed)} rpm，κ=${kappa.toFixed(2)} /m；拖动滑块实时改曲率`, 'ok');
-  syncBenchUi();
-  updateButtons();
-}
-
-async function stopBench(sendDisable = true) {
-  clearInterval(app.bench.timer);
-  app.bench.timer = 0;
-  if (!app.bench.on) { syncBenchUi(); return; }
-  app.bench.on = false;
-  if (sendDisable && app.connected) await send(yawBenchFrame(0, 0, 0));
-  syncBenchUi();
-  updateButtons();
-}
-
-/* ============================================================
-   曲线
-   ============================================================ */
-const CURVES = [
-  {key:'lRpm', group:'speed', side:'left', dash:[], width:2},
-  {key:'rRpm', group:'speed', side:'right', dash:[], width:2}
-];
-const visibleCurves = new Set(CURVES.map(curve => curve.key));
-
-function setCurveVisible(key, visible) {
-  if (!CURVES.some(curve => curve.key === key)) return;
-  if (visible) visibleCurves.add(key);
-  else visibleCurves.delete(key);
-  syncCurveControls();
-  markCharts();
-}
-
-function selectCurves(preset) {
-  if (!['all','speed','pwm','none'].includes(preset)) return;
-  visibleCurves.clear();
-  for (const curve of CURVES) {
-    if (preset === 'all' || curve.group === preset) visibleCurves.add(curve.key);
-  }
-  syncCurveControls();
-  markCharts();
-}
-
-function syncCurveControls() {
-  document.querySelectorAll('[data-curve]').forEach(input => {
-    input.checked = visibleCurves.has(input.dataset.curve);
-  });
-  document.querySelectorAll('[data-curves]').forEach(button => {
-    const preset = button.dataset.curves;
-    const selected = CURVES.every(curve => visibleCurves.has(curve.key) ===
-      (preset === 'all' || curve.group === preset));
-    button.setAttribute('aria-pressed', String(selected));
-  });
-  $('curveCount').textContent = `${visibleCurves.size} / ${CURVES.length} 条曲线`;
-}
-
-let chartDirty = false;
-function markCharts() {
-  if (chartDirty) return;
-  chartDirty = true;
-  requestAnimationFrame(() => {
-    chartDirty = false;
-    drawSpeedChart();
-    drawPwmChart();
-    drawYawChart();
-  });
-}
-
-function chartColors() {
-  const css = getComputedStyle(document.documentElement);
-  return {
-    grid: (css.getPropertyValue('--chart-grid') || '#e8edf3').trim(),
-    text: (css.getPropertyValue('--chart-text') || '#78879b').trim(),
-    left: (css.getPropertyValue('--left') || '#2878df').trim(),
-    right: (css.getPropertyValue('--right') || '#dc861b').trim(),
-    accent: (css.getPropertyValue('--accent') || '#2563eb').trim(),
-    good: (css.getPropertyValue('--good') || '#16815e').trim(),
-    warn: (css.getPropertyValue('--warn') || '#a66a12').trim()
-  };
-}
-
-function setTheme(theme, remember = true) {
-  theme = theme === 'dark' ? 'dark' : 'light';
-  document.documentElement.dataset.theme = theme;
-  const dark = theme === 'dark';
-  $('btnTheme').textContent = dark ? '☀ 浅色模式' : '☾ 深色模式';
-  $('btnTheme').setAttribute('aria-pressed', String(dark));
-  $('btnTheme').title = dark ? '切换为浅色模式' : '切换为深色模式';
-  if (remember) {
-    try { localStorage.setItem('car-console-theme', theme); } catch (_) {}
-  }
-  markCharts();
-}
-
-function setupCanvas(canvas) {
-  const dpr = window.devicePixelRatio || 1;
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(1, rect.width), h = Math.max(1, rect.height);
-  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-  }
-  const ctx = canvas.getContext('2d');
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return {ctx, w, h};
-}
-
-function polyline(ctx, points, color, width, dash) {
-  ctx.save();
-  ctx.strokeStyle = color;
-  ctx.lineWidth = width;
-  ctx.lineJoin = 'round';
-  ctx.setLineDash(dash || []);
-  ctx.beginPath();
-  let started = false;
-  for (const p of points) {
-    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) { started = false; continue; }
-    if (!started) { ctx.moveTo(p.x, p.y); started = true; }
-    else ctx.lineTo(p.x, p.y);
-  }
-  ctx.stroke();
-  ctx.restore();
-}
-
-function drawSpeedChart() { drawChart(speedChart, 'speed', 60, 20); }
-function drawPwmChart() { if (!HAS_PWM) return; drawChart(pwmChart, 'pwm', 20, 10); }
-
-function drawChart(canvas, group, minimum, step) {
-  const COLOR = chartColors();
-  const {ctx, w, h} = setupCanvas(canvas);
-  ctx.clearRect(0, 0, w, h);
-  const pad = {l:46, r:16, t:16, b:26};
-  const iw = w - pad.l - pad.r, ih = h - pad.t - pad.b;
-  const curves = CURVES.filter(curve => curve.group === group && visibleCurves.has(curve.key));
-  const now = app.series.length ? app.series[app.series.length - 1].t : 0;
-  const pts = app.series.filter(sample => sample.t >= now - WINDOW_MS);
-  let maxAbs = minimum;
-  for (const sample of pts) {
-    for (const curve of curves) maxAbs = Math.max(maxAbs, Math.abs(sample[curve.key]));
-  }
-  const yMax = Math.ceil(maxAbs / step) * step;
-  ctx.strokeStyle = COLOR.grid;
-  ctx.fillStyle = COLOR.text;
-  ctx.font = '10px "Cascadia Mono", Consolas, monospace';
-  ctx.textAlign = 'right';
-  ctx.textBaseline = 'middle';
-  ctx.lineWidth = 1;
-  for (let value = -yMax; value <= yMax; value += yMax / 2) {
-    const y = pad.t + ih / 2 - value / yMax * ih / 2;
-    ctx.beginPath(); ctx.moveTo(pad.l,y); ctx.lineTo(w-pad.r,y); ctx.stroke();
-    ctx.fillText(String(Math.round(value)),pad.l-10,y);
-  }
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'alphabetic';
-  for (let seconds = -10; seconds <= 0; seconds += 2) {
-    const x = pad.l + (seconds+10)/10 * iw;
-    ctx.beginPath(); ctx.moveTo(x,pad.t); ctx.lineTo(x,h-pad.b); ctx.stroke();
-    ctx.fillText(seconds === 0 ? '现在' : `${seconds}s`, x, h-8);
-  }
-  if (!curves.length || !pts.length) {
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.font = '12px "Segoe UI", "Microsoft YaHei UI", sans-serif';
-    ctx.fillText(!curves.length ? '未选择曲线 · 勾选上方通道以显示' : '等待车辆回传数据', pad.l+iw/2, pad.t+ih/2);
-    return;
-  }
-  for (const curve of curves) {
-    const points = pts.map(sample => ({
-      x:pad.l+(sample.t-(now-WINDOW_MS))/WINDOW_MS*iw,
-      y:pad.t+ih/2-sample[curve.key]/yMax*ih/2
-    }));
-    polyline(ctx,points,COLOR[curve.side],curve.width,curve.dash);
-  }
-}
-
-/* 偏航率专用曲线：ω_ref（蓝）/ ω_gyro（绿）/ ω_cmd（橙），单位 rad/s。 */
-function drawYawChart() {
-  if (!yawChart || typeof yawChart.getContext !== 'function') return;
-  const COLOR = chartColors();
-  const {ctx, w, h} = setupCanvas(yawChart);
-  ctx.clearRect(0, 0, w, h);
-  const pad = {l:46, r:16, t:16, b:26};
-  const iw = w - pad.l - pad.r, ih = h - pad.t - pad.b;
-  const series = app.yawSeries;
-  const now = series.length ? series[series.length - 1].t : 0;
-  const pts = series.filter(sample => sample.t >= now - WINDOW_MS);
-  let maxAbs = 1;
-  for (const sample of pts) {
-    maxAbs = Math.max(maxAbs, Math.abs(sample.ref), Math.abs(sample.gyro), Math.abs(sample.cmd));
-  }
-  const yMax = Math.ceil(maxAbs / 0.5) * 0.5;
-
-  ctx.strokeStyle = COLOR.grid;
-  ctx.fillStyle = COLOR.text;
-  ctx.font = '10px "Cascadia Mono", Consolas, monospace';
-  ctx.textAlign = 'right';
-  ctx.textBaseline = 'middle';
-  ctx.lineWidth = 1;
-  for (let value = -yMax; value <= yMax; value += yMax / 2) {
-    const y = pad.t + ih / 2 - value / yMax * ih / 2;
-    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
-    ctx.fillText(value.toFixed(1), pad.l - 10, y);
-  }
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'alphabetic';
-  for (let seconds = -10; seconds <= 0; seconds += 2) {
-    const x = pad.l + (seconds + 10) / 10 * iw;
-    ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, h - pad.b); ctx.stroke();
-    ctx.fillText(seconds === 0 ? '现在' : `${seconds}s`, x, h - 8);
-  }
-  if (!pts.length) {
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.font = '12px "Segoe UI", "Microsoft YaHei UI", sans-serif';
-    ctx.fillText('等待偏航率数据 · 勾选“偏航率数据流”', pad.l + iw / 2, pad.t + ih / 2);
-    return;
-  }
-  for (const [key, color] of [['ref', COLOR.accent], ['gyro', COLOR.good], ['cmd', COLOR.warn]]) {
-    const points = pts.map(sample => ({
-      x: pad.l + (sample.t - (now - WINDOW_MS)) / WINDOW_MS * iw,
-      y: pad.t + ih / 2 - sample[key] / yMax * ih / 2
-    }));
-    polyline(ctx, points, color, 2);
-  }
-}
-
-/* ============================================================
-   稳定点记录：PWM / 转速平滑度判定
-   ============================================================ */
-function meanOf(values) {
-  let sum = 0;
-  for (const value of values) sum += value;
-  return values.length ? sum / values.length : 0;
-}
-
-function stdOf(values, mean) {
-  if (values.length < 2) return 0;
-  let sum = 0;
-  for (const value of values) sum += (value - mean) * (value - mean);
-  return Math.sqrt(sum / values.length);
-}
-
-function percentileOf(values, p) {
-  if (!values.length) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const index = Math.min(sorted.length - 1, Math.max(0, Math.round(p * (sorted.length - 1))));
-  return sorted[index];
-}
-
-function slopeOf(xs, ys) {
-  if (xs.length < 2) return 0;
-  const mx = meanOf(xs), my = meanOf(ys);
-  let denominator = 0, numerator = 0;
-  for (let i = 0; i < xs.length; i++) {
-    denominator += (xs[i] - mx) * (xs[i] - mx);
-    numerator += (xs[i] - mx) * (ys[i] - my);
-  }
-  return denominator ? numerator / denominator : 0;
-}
-
-function readSmoothLimits() {
-  const clamp = (element, fallback, low, high) => {
-    const raw = element ? String(element.value).trim() : '';
-    const value = raw === '' ? NaN : Number(raw);
-    return Number.isFinite(value) ? Math.min(high, Math.max(low, value)) : fallback;
-  };
-  return {
-    cv: clamp(smoothCv, 4, 0.1, 50),
-    pp: clamp(smoothPp, 8, 0.5, 100),
-    pwm: clamp(smoothPwm, 0.8, 0.05, 20)
-  };
-}
-
-/* 只使用页面已有的 10 Hz 遥测；窗口内必须同处 RUN、目标稳定且跟踪误差合理。 */
-function computeSmooth(series, side, now) {
-  const refKey = side === 'L' ? 'lRef' : 'rRef';
-  const rpmKey = side === 'L' ? 'lRpm' : 'rRpm';
-  const pwmKey = side === 'L' ? 'lPwm' : 'rPwm';
-  const points = series.filter(point => point.t >= now - SMOOTH_WINDOW_MS);
-  const result = {
-    samples: points.length,
-    span: points.length ? (points[points.length - 1].t - points[0].t) / 1000 : 0,
-    pass: false, reason: '数据不足',
-    rpm: 0, ref: 0, pwm: 0, cv: 0, pp: 0, pwmStd: 0, slope: 0, pwmSlope: 0
-  };
-  if (points.length < SMOOTH_MIN_SAMPLES || result.span * 1000 < SMOOTH_MIN_SPAN_MS) return result;
-  if (points.some(point => point.state !== 1)) { result.reason = '非运行状态'; return result; }
-
-  const rpms = points.map(point => point[rpmKey]);
-  const refs = points.map(point => point[refKey]);
-  const pwms = points.map(point => point[pwmKey]);
-  const rpm = meanOf(rpms), ref = meanOf(refs), pwm = meanOf(pwms);
-  const absRpm = Math.abs(rpm);
-  result.rpm = rpm;
-  result.ref = ref;
-  result.pwm = pwm;
-
-  if (absRpm < 20) { result.reason = '转速过低'; return result; }
-  if (Math.max(...refs) - Math.min(...refs) > 2) { result.reason = '目标变化中'; return result; }
-  if (Math.abs(rpm - ref) > Math.max(4, absRpm * 0.05)) { result.reason = '跟踪偏差大'; return result; }
-  if (HAS_PWM && (pwm < 2 || pwm > 88)) { result.reason = 'PWM 接近边界'; return result; }
-
-  result.cv = 100 * stdOf(rpms, rpm) / absRpm;
-  result.pp = 100 * (percentileOf(rpms, 0.9) - percentileOf(rpms, 0.1)) / absRpm;
-  result.pwmStd = stdOf(pwms, pwm);
-  const seconds = points.map(point => point.t / 1000);
-  result.slope = slopeOf(seconds, rpms);
-  result.pwmSlope = slopeOf(seconds, pwms);
-
-  const limits = readSmoothLimits();
-  const failed = [];
-  if (result.cv > limits.cv) failed.push('CV');
-  if (result.pp > limits.pp) failed.push('p10–90');
-  if (HAS_PWM && result.pwmStd > limits.pwm) failed.push('PWMσ');
-  if (Math.abs(result.slope) > 3) failed.push('转速漂移');
-  if (HAS_PWM && Math.abs(result.pwmSlope) > 0.3) failed.push('PWM漂移');
-  if (failed.length) { result.reason = '抖动：' + failed.join(' / '); return result; }
-
-  result.pass = true;
-  result.reason = '平滑';
-  return result;
-}
-
-function innerGains(wheel) {
-  const suffix = wheel ? '1' : '0';
-  return {
-    kp: Number($('kp' + suffix).value) || 0,
-    ki: Number($('ki' + suffix).value) || 0,
-    kd: Number($('kd' + suffix).value) || 0
-  };
-}
-
-
-/* ============================================================
-   内环自动调参：开环阶跃 -> FOPDT 辨识 -> IMC/CHR -> 质量评分
-   原理：
-     1. 在某个工作点先用基线 PWM 把车轮稳住，绕开静摩擦死区；
-     2. 叠加一个 PWM 阶跃，记录 100 Hz 转速响应；
-     3. 拟合 K·e^(-θs)/(τs+1)，θ/τ 用网格搜索，K 由终值差/阶跃幅值得到；
-     4. 用 IMC 或 CHR 公式算 PI，再换算成固件的 5 ms 离散 Ki；
-     5. 用 R²、相位裕度、增益裕度、参数合理性给出 0~100 分。
-   ============================================================ */
-function tuneStatus(text) { if (tuneStatusEl) tuneStatusEl.textContent = text; }
-function tuneLog(msg, kind = 'info') { log('[调参] ' + msg, kind); }
-
-function openloopFrame(wheel, pwm) {
-  pwm = Math.max(-3000, Math.min(3000, Math.round(pwm)));
-  return frame(6, [wheel, (pwm >> 8) & 0xff, pwm & 0xff]);
-}
-
-function tuneRegionsList() {
-  return String(tuneRegions.value).split(',')
-    .map(s => Number(s.trim()))
-    .filter(v => Number.isFinite(v) && v >= 20 && v <= 250)
-    .slice(0, 4);
-}
-
-function tuneBaseline(wheel, rpm, step) {
-  const dead = wheel ? 247 : 200;
-  const gain = wheel ? 10.93 : 10.98;
-  const base = Math.round(dead + gain * rpm);
-  return Math.max(0, Math.min(base, 3000 - step));
-}
-
-function tuneStart() {
-  if (!app.connected) { tuneLog('请先连接串口', 'warn'); return; }
-  if (app.tuning.active) return;
-  if (app.armed || app.pendingArm) { tuneLog('请先停止再开始', 'warn'); return; }
-  if (!safeCheck.checked) { tuneLog('请先勾选安全确认', 'warn'); safeCheck.focus(); return; }
-  const state = app.lastSample ? Math.round(app.lastSample[0]) : null;
-  if (state !== 0 || performance.now() - app.lastRx > RX_STALE_MS) {
-    tuneLog('请先停车并等到“停止”状态回传', 'warn');
-    return;
-  }
-  const regions = tuneRegionsList();
-  if (!regions.length) { tuneLog('区域转速无效（20~250 rpm，逗号分隔）', 'warn'); return; }
-  const step = Math.round(Number(tuneStep.value));
-  const settle = Number(tuneSettle.value), hold = Number(tuneHold.value);
-  if (!(step >= 200 && step <= 1500)) { tuneLog('阶跃 PWM 需在 200~1500', 'warn'); return; }
-  if (!(settle >= 0.8 && settle <= 2 && hold >= 2 && hold <= 5)) {
-    tuneLog('时间参数超出范围', 'warn');
-    return;
-  }
-  const wheel = Number(tuneWheel.value) ? 1 : 0;
-  app.tuning = {
-    active: true, phase: 'prepare', wheel, method: tuneMethod.value,
-    regions: regions.map(rpm => ({rpm, baseline: tuneBaseline(wheel, rpm, step)})),
-    index: 0, step, settleMs: settle * 1000, holdMs: hold * 1000,
-    baselinePwm: 0, stepPwm: 0, baselineStart: 0, stepStart: 0, armAt: 0,
-    startedAt: performance.now(), armSent: false,
-    y0Samples: [], samples: [], y0: 0
-  };
-  app.tuneResults = [];
-  app.tuneSelected = -1;
-  renderTuneResults();
-  app.keys.clear();
-  updateDriveButtons();
-  btnTuneStart.disabled = true;
-  btnTuneAbort.disabled = false;
-  btnTuneApply.disabled = true;
-  btnTuneSave.disabled = true;
-  tuneStatus('准备：等待使能');
-  tuneLog(`开始：${wheel ? '右' : '左'}轮，区域 ${regions.join('/')} rpm，阶跃 ${step} PWM`, 'info');
-}
-
-function sendTuneOpenLoop(pwm) {
-  if (!app.tuning.active) return;
-  send(openloopFrame(app.tuning.wheel, pwm));
-}
-
-function tuningTick() {
-  const t = app.tuning;
-  if (!t || !t.active) return;
-  const now = performance.now();
-  const state = app.lastSample ? Math.round(app.lastSample[0]) : null;
-
-  if (state === 2) { tuningAbort('控制器故障'); return; }
-
-  if (t.phase === 'prepare') {
-    if (state === 0 && now - app.lastRx < RX_STALE_MS && app.stopRetries === 0) {
-      if (!t.armSent) {
-        t.armSent = true;
-        t.armAt = now;
-        t.phase = 'arm';
-        tuneStatus('等待使能确认');
-        void arm();
-      }
-    } else if (now - t.startedAt > 3000) {
-      tuningAbort('准备超时：收不到停止状态');
-    }
-    return;
-  }
-
-  if (t.phase === 'arm') {
-    if (app.armed) {
-      t.phase = 'baseline';
-      t.baselinePwm = t.regions[t.index].baseline;
-      t.baselineStart = now;
-      t.y0Samples = [];
-      t.samples = [];
-      sendTuneOpenLoop(t.baselinePwm);
-      tuneStatus(`区域 ${t.index + 1}/${t.regions.length}：基线 ${t.baselinePwm} PWM 稳定中`);
-    } else if (now - t.armAt > 1500) {
-      tuningAbort('ARM 未确认');
-    }
-    return;
-  }
-
-  if (t.phase === 'baseline') {
-    sendTuneOpenLoop(t.baselinePwm);
-    if (now - t.baselineStart >= t.settleMs) {
-      t.y0 = meanOf(t.y0Samples.slice(-40));
-      t.phase = 'step';
-      t.stepStart = now;
-      t.stepPwm = t.baselinePwm + t.step;
-      t.samples = [];
-      sendTuneOpenLoop(t.stepPwm);
-      tuneStatus(`区域 ${t.index + 1}/${t.regions.length}：阶跃 +${t.step} PWM 中`);
-    }
-    return;
-  }
-
-  if (t.phase === 'step') {
-    sendTuneOpenLoop(t.stepPwm);
-    if (now - t.stepStart >= t.holdMs) finishTuneRegion();
-  }
-}
-
-function fitFopdt(samples, y0, du) {
-  if (!samples || samples.length < 20 || !(du > 0)) return null;
-  const tail = samples.slice(-Math.max(10, Math.floor(samples.length * 0.2)));
-  const yEnd = meanOf(tail.map(s => s.y));
-  const K = (yEnd - y0) / du;
-  if (!(K > 1e-4 && K < 2)) return null;
-
-  let best = null;
-  for (let theta = 0; theta <= 0.3; theta += 0.01) {
-    for (let tau = 0.02; tau <= 1.5; tau += 0.02) {
-      let sse = 0;
-      for (const s of samples) {
-        const tt = s.t - theta;
-        const yhat = tt <= 0 ? y0 : y0 + K * du * (1 - Math.exp(-tt / tau));
-        const e = s.y - yhat;
-        sse += e * e;
-      }
-      if (!best || sse < best.sse) best = {theta, tau, sse};
-    }
-  }
-
-  const meanY = meanOf(samples.map(s => s.y));
-  let sst = 0;
-  for (const s of samples) sst += (s.y - meanY) * (s.y - meanY);
-  const r2 = sst > 0 ? 1 - best.sse / sst : 0;
-  return {K, tau: best.tau, theta: best.theta, r2, y0, yEnd, du};
-}
-
-function tuneGains(fit, method) {
-  const {K, tau, theta} = fit;
-  if (!(K > 1e-4 && tau > 0 && theta >= 0)) return null;
-  let kp, ti;
-  if (method === 'chr') {
-    kp = 0.6 * tau / (K * Math.max(theta, 0.02));
-    ti = tau;
-  } else {
-    const lambda = Math.max(0.5 * tau, 3 * theta);
-    kp = tau / (K * (lambda + theta));
-    ti = tau;
-  }
-  kp *= 0.7;                       /* 安全系数，抵消模型误差和测速滞后 */
-  let ki = (kp / ti) * 0.005;      /* 连续 Ki -> 5 ms 离散 Ki */
-  let limited = false;
-  if (kp > 14) { kp = 14; limited = true; }
-  if (ki > 2) { ki = 2; limited = true; }
-  return {kp, ki, kd: 0, limited};
-}
-
-function tuneMargins(fit, gains) {
-  const {K, tau, theta} = fit;
-  const kp = gains.kp;
-  const kiC = gains.ki / 0.005;
-  const magAt = w => Math.hypot(kp, kiC / w) * K / Math.hypot(1, w * tau);
-  const phaseAt = w => -Math.PI / 2 + Math.atan(w * kp / kiC) -
-                       Math.atan(w * tau) - w * theta;
-
-  let wc = 0;
-  for (let w = 0.05; w < 3000; w *= 1.005) {
-    if (magAt(w) <= 1) { wc = w; break; }
-  }
-  if (!wc) return {pm: 0, gm: 0, wc: 0};
-  const pm = 180 + phaseAt(wc) * 180 / Math.PI;
-
-  let gm = Infinity;
-  for (let w = wc; w < 6000; w *= 1.005) {
-    if (phaseAt(w) <= -Math.PI) {
-      gm = -20 * Math.log10(magAt(w));
       break;
     }
   }
-  return {pm, gm, wc};
 }
 
-function tuneScore(fit, gains, margins) {
-  let score = 0;
-  const reasons = [];
-  score += Math.max(0, Math.min(1, (fit.r2 - 0.8) / 0.18)) * 40;
-  if (fit.r2 < 0.9) reasons.push('拟合 R² 低');
-
-  if (margins.pm >= 45 && margins.pm <= 70) score += 30;
-  else if (margins.pm >= 35 && margins.pm < 45) { score += 20; reasons.push('相位裕度偏低'); }
-  else if (margins.pm > 70 && margins.pm <= 90) { score += 20; reasons.push('偏保守'); }
-  else reasons.push('相位裕度 ' + margins.pm.toFixed(0) + '°');
-
-  if (Number.isFinite(margins.gm) && margins.gm >= 6) score += 10;
-  else reasons.push('增益裕度不足');
-
-  if (!gains.limited) score += 20;
-  else reasons.push('增益被上限限制');
-
-  return {score: Math.max(0, Math.min(100, Math.round(score))), reasons};
+/* =========================================================================
+ * 发送封装：ARM / STOP / 台架 / 自动发车 / 参数
+ * ========================================================================= */
+async function arm() { log('CMD 1 ARM'); await sendFrame(CMD.ARM); }
+async function stopCar() {
+  log('CMD 2 STOP');
+  S.bench.enabled = false;
+  await sendFrame(CMD.STOP);
+  updateBenchUI();
 }
 
-function finishTuneRegion() {
-  const t = app.tuning;
-  const region = t.regions[t.index];
-  if (!(t.y0 > 5)) {
-    tuningAbort('基线转速太低：检查车轮是否架空、开环命令是否生效');
-    return;
+function sendBenchFrame() {
+  const speed = Math.round(clamp(S.bench.speed, 0, 900));
+  const curv = Math.round(clamp(S.bench.curvature, -15000, 15000));
+  const cv = curv < 0 ? curv + 0x10000 : curv;
+  const data = [2, S.bench.enabled ? 1 : 0,
+    (speed >> 8) & 0xFF, speed & 0xFF,
+    (cv >> 8) & 0xFF, cv & 0xFF, 0];
+  sendFrame(CMD.YAW, data);
+}
+
+async function enableBench() {
+  if (!S.connected) { log('未连接，无法启用台架'); return; }
+  if (S.carState !== 1) {
+    log('台架前先 ARM');
+    await arm();
+    await sleep(200);
   }
-  const fit = fitFopdt(t.samples, t.y0, t.step);
-  if (!fit) { tuningAbort('拟合失败：数据不足或响应太小'); return; }
-  const gains = tuneGains(fit, t.method);
-  if (!gains) { tuningAbort('增益计算失败：K/τ/θ 不合理'); return; }
-  const margins = tuneMargins(fit, gains);
-  const score = tuneScore(fit, gains, margins);
-
-  app.tuneResults.push({
-    wheel: t.wheel, regionRpm: t.y0, targetRpm: region.rpm,
-    baselinePwm: t.baselinePwm, stepPwm: t.step,
-    K: fit.K, tau: fit.tau, theta: fit.theta, r2: fit.r2, wc: margins.wc,
-    kp: gains.kp, ki: gains.ki, kd: gains.kd, limited: gains.limited,
-    pm: margins.pm, gm: margins.gm, score: score.score, reasons: score.reasons
-  });
-  tuneLog(`区域 ${region.rpm}（实测 ${t.y0.toFixed(1)} rpm）：K=${fit.K.toFixed(4)} ` +
-          `τ=${fit.tau.toFixed(3)} θ=${fit.theta.toFixed(3)} R²=${fit.r2.toFixed(3)} ` +
-          `→ Kp=${gains.kp.toFixed(2)} Ki=${gains.ki.toFixed(2)} ` +
-          `PM=${margins.pm.toFixed(0)}° 分数 ${score.score}`,
-          score.score >= 70 ? 'ok' : 'warn');
-  renderTuneResults();
-
-  t.index++;
-  if (t.index < t.regions.length) {
-    t.phase = 'baseline';
-    t.baselinePwm = t.regions[t.index].baseline;
-    t.baselineStart = performance.now();
-    t.y0Samples = [];
-    t.samples = [];
-    sendTuneOpenLoop(t.baselinePwm);
-    tuneStatus(`区域 ${t.index + 1}/${t.regions.length}：基线稳定中`);
-  } else {
-    tuningFinish();
-  }
+  S.bench.enabled = true;
+  log(`台架启动: ${S.bench.speed} rpm, 曲率 ${(S.bench.curvature / 1000).toFixed(2)} 1/m`);
+  sendBenchFrame();
+  updateBenchUI();
 }
 
-function tuningFinish() {
-  const t = app.tuning;
-  t.active = false;
-  send(openloopFrame(t.wheel, 0));
-  stop();
-  tuneStatus('完成：已发送 STOP，可应用或保存结果');
-  btnTuneStart.disabled = false;
-  btnTuneAbort.disabled = true;
-  btnTuneApply.disabled = !app.tuneResults.length;
-  btnTuneSave.disabled = !app.tuneResults.length;
-  try { localStorage.setItem('car-console-tune-v1', JSON.stringify(app.tuneResults)); } catch (_) {}
-  tuneLog('自动调参完成', 'ok');
+function disableBench() {
+  S.bench.enabled = false;
+  log('台架停止');
+  sendBenchFrame();
+  updateBenchUI();
 }
 
-function tuningAbort(reason) {
-  if (!app.tuning || !app.tuning.active) return;
-  const t = app.tuning;
-  t.active = false;
-  send(openloopFrame(t.wheel, 0));
-  stop();
-  tuneStatus('已中止：' + reason);
-  tuneLog('中止：' + reason, 'error');
-  btnTuneStart.disabled = false;
-  btnTuneAbort.disabled = true;
-  btnTuneApply.disabled = !app.tuneResults.length;
-  btnTuneSave.disabled = !app.tuneResults.length;
+function setAutoLaunch(on) {
+  log('CMD 10 自动发车 ' + (on ? '预备' : '取消'));
+  sendFrame(CMD.AUTOLAUNCH, [on ? 1 : 0]);
+  S.autoArmed = on;
 }
 
-function renderTuneResults() {
-  if (!tuneBody) return;
-  tuneBody.replaceChildren();
-  if (!app.tuneResults.length) {
-    const row = document.createElement('tr');
-    const cell = document.createElement('td');
-    cell.colSpan = 11;
-    cell.className = 'empty';
-    cell.textContent = '尚未运行';
-    row.appendChild(cell);
-    tuneBody.appendChild(row);
-    return;
-  }
-  app.tuneResults.forEach((r, index) => {
-    const row = document.createElement('tr');
-    const cells = [
-      r.regionRpm.toFixed(1),
-      String(r.baselinePwm),
-      r.K.toFixed(4),
-      r.tau.toFixed(3),
-      r.theta.toFixed(3),
-      r.r2.toFixed(3),
-      r.kp.toFixed(2),
-      r.ki.toFixed(2),
-      r.pm.toFixed(0) + '°',
-      Number.isFinite(r.gm) ? r.gm.toFixed(1) + ' dB' : '∞',
-      String(r.score)
-    ];
-    for (const text of cells) {
-      const cell = document.createElement('td');
-      cell.textContent = text;
-      row.appendChild(cell);
-    }
-    row.title = `目标 ${r.targetRpm} rpm；${r.reasons.length ? r.reasons.join('；') : '通过'}`;
-    row.style.cursor = 'pointer';
-    row.addEventListener('click', () => {
-      app.tuneSelected = index;
-      [...tuneBody.children].forEach((el, i) => {
-        el.style.background = i === index ? 'var(--panel2)' : '';
-      });
-      btnTuneApply.disabled = false;
-    });
-    tuneBody.appendChild(row);
+function saveFlash() {
+  if (S.carState !== 0) { log('保存到 Flash 需要 STOP 状态'); return; }
+  log('CMD 13 保存参数到 Flash');
+  sendFrame(CMD.PARAM_SAVE);
+}
+
+function readAllParams() {
+  log('CMD 12 读取全部参数');
+  sendFrame(CMD.PARAM_READ, [0xFF]);
+}
+
+/* 参数写入队列（节流 5 次/秒） */
+const pendingWrites = new Map();
+function queueParamWrite(idx, raw) {
+  pendingWrites.set(idx, raw);
+}
+function flushParamWrites() {
+  if (!S.connected || pendingWrites.size === 0) return;
+  const items = [...pendingWrites.entries()];
+  pendingWrites.clear();
+  /* 逐帧错开 12 ms 发送：固件每拍只保留一个待写槽，连发会互相覆盖。 */
+  items.forEach(([idx, raw], i) => {
+    setTimeout(() => {
+      if (!S.connected) return;
+      const u = raw < 0 ? raw + 0x100000000 : raw;
+      sendFrame(CMD.PARAM_WRITE, [idx,
+        (u >>> 24) & 0xFF, (u >>> 16) & 0xFF, (u >>> 8) & 0xFF, u & 0xFF]);
+    }, i * 12);
   });
 }
 
-async function tuneApply() {
-  const r = app.tuneResults[app.tuneSelected];
-  if (!r) { tuneLog('先点击选择一行结果', 'warn'); return; }
-  if (!app.connected || app.armed || app.pendingArm) {
-    tuneLog('先停止并取消使能再应用', 'warn');
-    return;
-  }
-  const state = app.lastSample ? Math.round(app.lastSample[0]) : null;
-  if (state !== 0 || performance.now() - app.lastRx > RX_STALE_MS) {
-    tuneLog('等待“停止”状态回传后再应用', 'warn');
-    return;
-  }
-  const sent = await send(pidFrame(r.wheel, r.kp, r.ki, r.kd));
-  if (!sent) { tuneLog('应用失败：发送未成功', 'error'); return; }
-  setParam(r.wheel, 'kp', r.kp);
-  setParam(r.wheel, 'ki', r.ki);
-  setParam(r.wheel, 'kd', 0);
-  saveParams(true);
-  tuneLog(`已应用${r.wheel ? '右' : '左'}轮 Kp=${r.kp.toFixed(2)} ` +
-          `Ki=${r.ki.toFixed(2)} Kd=0（直接写入，无回读）`, 'ok');
+/* =========================================================================
+ * 参数编辑器
+ * ========================================================================= */
+const paramUI = {};
+
+function scaledText(p, raw) {
+  if (p.scale === 100) return (raw / 100).toFixed(2);
+  return String(raw);
+}
+function rawFromInput(p, text) {
+  const v = Number(text);
+  if (!isFinite(v)) return null;
+  return Math.round(v * p.scale);
 }
 
-function tuneSaveCsv() {
-  if (!app.tuneResults.length) return;
-  const header = ['wheel', 'region_rpm', 'target_rpm', 'baseline_pwm', 'step_pwm',
-                  'K_rpm_per_pwm', 'tau_s', 'theta_s', 'r2', 'kp', 'ki', 'kd',
-                  'limited', 'pm_deg', 'gm_db', 'score', 'reasons'];
-  const lines = [header.join(',')];
-  for (const r of app.tuneResults) {
-    lines.push([
-      r.wheel, r.regionRpm.toFixed(1), r.targetRpm, r.baselinePwm, r.stepPwm,
-      r.K.toFixed(6), r.tau.toFixed(4), r.theta.toFixed(4), r.r2.toFixed(4),
-      r.kp.toFixed(3), r.ki.toFixed(4), r.kd.toFixed(2), r.limited ? 1 : 0,
-      r.pm.toFixed(1), Number.isFinite(r.gm) ? r.gm.toFixed(2) : '',
-      r.score, '"' + r.reasons.join('; ') + '"'
-    ].join(','));
-  }
-  const blob = new Blob(['﻿' + lines.join('\n')], {type: 'text/csv;charset=utf-8'});
-  const anchor = document.createElement('a');
-  anchor.href = URL.createObjectURL(blob);
-  anchor.download = `car_tune_${new Date().toISOString().replace(/[:.]/g, '-')}.csv`;
-  anchor.style.display = 'none';
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  setTimeout(() => URL.revokeObjectURL(anchor.href), 1000);
-  try { localStorage.setItem('car-console-tune-v1', JSON.stringify(app.tuneResults)); } catch (_) {}
-  tuneLog('结果已保存到本页并导出 CSV', 'ok');
-}
+function buildParamEditor() {
+  const root = document.getElementById('param-editor');
+  root.innerHTML = '';
+  PARAM_GROUPS.forEach((group, gi) => {
+    const det = document.createElement('details');
+    det.className = 'pgroup';
+    if (gi === 0) det.open = true;
+    const sum = document.createElement('summary');
+    sum.innerHTML = `${group.name}<span class="cnt">${group.params.length}</span>`;
+    det.appendChild(sum);
 
-function renderSmoothStatus(wheel, metrics) {
-  const pillEl = wheel ? rStablePill : lStablePill;
-  const metricsEl = wheel ? rStableMetrics : lStableMetrics;
-  pillEl.textContent = metrics.pass ? '平滑' : (metrics.reason.startsWith('抖动') ? '抖动' : metrics.reason);
-  pillEl.title = metrics.reason;
-  pillEl.className = 'pill ' + (metrics.pass ? 'smooth' : (metrics.reason.startsWith('抖动') ? 'rough' : 'off'));
-  if (!metrics.samples) {
-    metricsEl.textContent = `${metrics.reason} · 样本 0`;
-    metricsEl.title = metrics.reason;
-    return;
-  }
-  metricsEl.textContent =
-    `${metrics.rpm.toFixed(1)} rpm · ` +
-    (HAS_PWM ? `PWM ${metrics.pwm.toFixed(1)}% · ` : '') +
-    `CV ${metrics.cv.toFixed(1)}% · p10–90 ${metrics.pp.toFixed(1)}% · ` +
-    (HAS_PWM ? `PWMσ ${metrics.pwmStd.toFixed(2)}% · ` : '') +
-    `n ${metrics.samples}`;
-  metricsEl.title =
-    `窗口 ${metrics.span.toFixed(1)} s；目标 ${metrics.ref.toFixed(1)} rpm；` +
-    `转速斜率 ${metrics.slope.toFixed(1)} rpm/s` +
-    (HAS_PWM ? `；PWM 斜率 ${metrics.pwmSlope.toFixed(2)} %/s` : '');
-}
+    const body = document.createElement('div');
+    body.className = 'pbody';
 
-function updateStableButtons() {
-  const anyPass = !!(app.smoothState[0].metrics && app.smoothState[0].metrics.pass) ||
-                  !!(app.smoothState[1].metrics && app.smoothState[1].metrics.pass);
-  const hasLeft = app.stablePoints.some(point => point.motor === 'L');
-  const hasRight = app.stablePoints.some(point => point.motor === 'R');
-  btnRecordStable.disabled = !app.connected || !anyPass;
-  btnExportStable.disabled = !app.stablePoints.length;
-  btnExportL.disabled = !hasLeft;
-  btnExportR.disabled = !hasRight;
-  btnClearStable.disabled = !app.stablePoints.length;
-}
+    group.params.forEach(p => {
+      const row = document.createElement('div');
+      row.className = 'prow';
 
-function updateStableUi(state, now, allowRecord) {
-  for (const wheel of [0, 1]) {
-    const side = wheel ? 'R' : 'L';
-    const smooth = app.smoothState[wheel];
-    let metrics;
-    if (!app.connected) metrics = {pass: false, reason: '未连接', samples: 0};
-    else if (state == null) metrics = {pass: false, reason: '等待回传', samples: 0};
-    else if (state !== 1) metrics = {pass: false, reason: '已停止', samples: 0};
-    else metrics = computeSmooth(app.series, side, now);
+      const name = document.createElement('div');
+      name.className = 'pname';
+      name.innerHTML = `${p.name}<span class="punit">${p.unit || ''}</span>`;
 
-    smooth.pass = !!metrics.pass;
-    smooth.metrics = metrics;
-    if (allowRecord) {
-      if (!metrics.pass) smooth.since = 0;
-      else if (!smooth.since) smooth.since = now;
-    }
-    renderSmoothStatus(wheel, metrics);
+      let control;
+      if (p.options) {
+        control = document.createElement('select');
+        p.options.forEach(opt => {
+          const o = document.createElement('option');
+          o.value = String(opt); o.textContent = String(opt);
+          control.appendChild(o);
+        });
+      } else if (p.min === 0 && p.max === 1 && p.step === 1) {
+        control = document.createElement('select');
+        [['0', '禁用'], ['1', '启用']].forEach(([v, t]) => {
+          const o = document.createElement('option');
+          o.value = v; o.textContent = t;
+          control.appendChild(o);
+        });
+      } else {
+        control = document.createElement('input');
+        control.type = 'number';
+        control.min = String(p.min / p.scale);
+        control.max = String(p.max / p.scale);
+        control.step = String(p.step / p.scale);
+        control.placeholder = '—';
+      }
 
-    if (allowRecord && metrics.pass && app.autoRecord && state === 1 &&
-        smooth.since && now - smooth.since >= SMOOTH_DWELL_MS &&
-        now - smooth.lastRecordAt >= SMOOTH_COOLDOWN_MS &&
-        shouldRecordStable(wheel, metrics)) {
-      recordStablePoint(wheel, metrics, now);
-    }
-  }
-  updateStableButtons();
-}
+      row.appendChild(name);
+      row.appendChild(control);
 
-function shouldRecordStable(wheel, metrics) {
-  const last = app.smoothState[wheel].lastPoint;
-  if (!last) return true;
-  const gains = innerGains(wheel);
-  const sameGains = Math.abs(gains.kp - last.inner.kp) < 1e-6 &&
-                    Math.abs(gains.ki - last.inner.ki) < 1e-6 &&
-                    Math.abs(gains.kd - last.inner.kd) < 1e-6;
-  return Math.abs(metrics.rpm - last.rpm) > Math.max(2, Math.abs(metrics.rpm) * 0.02) ||
-         Math.abs(metrics.pwm - last.pwm) > 0.3 || !sameGains;
-}
+      const isSelect = control.tagName === 'SELECT';
+      let range = null;
+      if (!isSelect) {
+        range = document.createElement('input');
+        range.type = 'range';
+        range.min = String(p.min);
+        range.max = String(p.max);
+        range.step = String(p.step);
+        row.appendChild(range);
+      }
 
-function recordStablePoint(wheel, metrics, now) {
-  const side = wheel ? 'R' : 'L';
-  const point = {
-    motor: side,
-    motorName: wheel ? '右轮' : '左轮',
-    wall: new Date().toLocaleTimeString('zh-CN', {hour12: false}),
-    runS: (now - app.connectAt) / 1000,
-    rpm: metrics.rpm,
-    ref: metrics.ref,
-    pwm: metrics.pwm,
-    inner: innerGains(wheel),
-    cv: metrics.cv,
-    pp: metrics.pp,
-    pwmStd: metrics.pwmStd,
-    rpmSlope: metrics.slope,
-    pwmSlope: metrics.pwmSlope,
-    samples: metrics.samples,
-    windowS: metrics.span
-  };
-  app.stablePoints.push(point);
-  if (app.stablePoints.length > 500) app.stablePoints.shift();
-  const smooth = app.smoothState[wheel];
-  smooth.lastRecordAt = now;
-  smooth.lastPoint = {rpm: point.rpm, pwm: point.pwm, inner: point.inner};
-  renderStableTables();
-  log(`记录${point.motorName}稳定点：${point.rpm.toFixed(1)} rpm，PWM ${point.pwm.toFixed(1)}%，CV ${point.cv.toFixed(1)}%`, 'ok');
-}
-
-function appendStableCell(row, text, className = '', title = '') {
-  const cell = document.createElement('td');
-  if (className) cell.className = className;
-  if (title) cell.title = title;
-  cell.textContent = text;
-  row.appendChild(cell);
-}
-
-function renderStableTables() {
-  for (const wheel of [0, 1]) {
-    const side = wheel ? 'R' : 'L';
-    const body = wheel ? stableBodyR : stableBodyL;
-    const rows = app.stablePoints.filter(point => point.motor === side)
-      .sort((a, b) => a.rpm - b.rpm || a.runS - b.runS);
-    body.replaceChildren();
-    if (!rows.length) {
-      const row = document.createElement('tr');
-      const cell = document.createElement('td');
-      cell.colSpan = 6;
-      cell.className = 'empty';
-      cell.textContent = '暂无记录';
-      row.appendChild(cell);
       body.appendChild(row);
-    } else {
-      for (const point of rows) {
-        const row = document.createElement('tr');
-        appendStableCell(row, point.wall, '', `运行 +${point.runS.toFixed(1)} s`);
-        appendStableCell(row, `${point.rpm.toFixed(1)} (${point.ref.toFixed(1)})`);
-        appendStableCell(row, `${point.pwm.toFixed(2)}%`);
-        appendStableCell(row, `${point.inner.kp.toFixed(2)} / ${point.inner.ki.toFixed(2)} / ${point.inner.kd.toFixed(2)}`);
-        appendStableCell(row, `${point.cv.toFixed(1)}% / ${point.pp.toFixed(1)}% / ${point.pwmStd.toFixed(2)}%`);
-        appendStableCell(row, `${point.samples} / ${point.windowS.toFixed(1)}s`);
-        body.appendChild(row);
+      paramUI[p.idx] = { row, control, range, p, isSelect };
+
+      if (isSelect) {
+        control.addEventListener('change', () => {
+          const raw = Number(control.value);
+          S.params[p.idx] = raw;
+          queueParamWrite(p.idx, raw);
+        });
+      } else {
+        control.addEventListener('change', () => {
+          let raw = rawFromInput(p, control.value);
+          if (raw === null) { syncParamRow(p.idx); return; }
+          raw = clamp(raw, p.min, p.max);
+          if (p.snap) raw = p.snap(raw, S.params);
+          control.value = scaledText(p, raw);
+          range.value = String(raw);
+          S.params[p.idx] = raw;
+          queueParamWrite(p.idx, raw);
+        });
+        range.addEventListener('input', () => {
+          let raw = Number(range.value);
+          if (p.snap) raw = p.snap(raw, S.params);
+          range.value = String(raw);
+          control.value = scaledText(p, raw);
+          S.params[p.idx] = raw;
+          queueParamWrite(p.idx, raw);
+        });
+      }
+    });
+
+    det.appendChild(body);
+    root.appendChild(det);
+  });
+}
+
+function syncParamRow(idx) {
+  const ui = paramUI[idx];
+  if (!ui) return;
+  const raw = S.params[idx];
+  if (raw === null) return;
+  const { p, control, range } = ui;
+  if (ui.isSelect) {
+    control.value = String(raw);
+  } else {
+    if (document.activeElement !== control) control.value = scaledText(p, raw);
+    if (range && document.activeElement !== range) range.value = String(raw);
+  }
+}
+
+function updateParamRow(idx) { syncParamRow(idx); }
+
+function updateParamStatus() {
+  const el = document.getElementById('param-status');
+  el.textContent = `${S.paramsGot}/${PARAM_COUNT}`;
+  el.className = 'param-status' + (S.paramsGot >= PARAM_COUNT ? ' good' : '');
+  const sp = document.getElementById('s-params');
+  sp.textContent = `${S.paramsGot}/${PARAM_COUNT}`;
+}
+
+/* =========================================================================
+ * 图表引擎
+ * ========================================================================= */
+const CHART_WINDOW_MS = 10000;
+
+class Chart {
+  constructor(canvas, series) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.series = series;
+    this.data = {};
+    series.forEach(s => { this.data[s.key] = []; });
+    this.resize();
+    window.addEventListener('resize', () => this.resize());
+  }
+  resize() {
+    const dpr = window.devicePixelRatio || 1;
+    const w = this.canvas.clientWidth || 600;
+    const h = parseInt(this.canvas.getAttribute('height'), 10) || 150;
+    this.canvas.width = Math.round(w * dpr);
+    this.canvas.height = Math.round(h * dpr);
+    this.canvas.style.height = h + 'px';
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.w = w; this.h = h;
+  }
+  push(key, v) {
+    const arr = this.data[key];
+    if (!arr) return;
+    arr.push({ t: performance.now(), v });
+  }
+  prune(now) {
+    const cutoff = now - CHART_WINDOW_MS * 1.4;
+    for (const k in this.data) {
+      const arr = this.data[k];
+      let p = 0;
+      while (p < arr.length && arr[p].t < cutoff) p++;
+      if (p > 0) arr.splice(0, p);
+    }
+  }
+  draw(now) {
+    const ctx = this.ctx, w = this.w, h = this.h;
+    if (!w || !h) return;
+    ctx.clearRect(0, 0, w, h);
+    const padL = 40, padR = 10, padT = 10, padB = 16;
+    const plotW = w - padL - padR, plotH = h - padT - padB;
+    if (plotW <= 10 || plotH <= 10) return;
+
+    const t1 = now, t0 = now - CHART_WINDOW_MS;
+    let vmin = Infinity, vmax = -Infinity;
+    for (const k in this.data) {
+      for (const pt of this.data[k]) {
+        if (pt.t < t0) continue;
+        if (pt.v < vmin) vmin = pt.v;
+        if (pt.v > vmax) vmax = pt.v;
       }
     }
-    (wheel ? rStableCount : lStableCount).textContent = `${rows.length} 条`;
-  }
-  updateStableButtons();
-}
+    if (!isFinite(vmin) || !isFinite(vmax)) { vmin = -1; vmax = 1; }
+    if (vmax - vmin < 1e-6) { vmin -= 1; vmax += 1; }
+    const pad = (vmax - vmin) * 0.12;
+    vmin -= pad; vmax += pad;
+    if (vmin > 0) vmin = 0;
+    if (vmax < 0) vmax = 0;
 
-function resetStableUi() {
-  for (const wheel of [0, 1]) {
-    const smooth = app.smoothState[wheel];
-    smooth.pass = false;
-    smooth.since = 0;
-    smooth.metrics = null;
-    const pillEl = wheel ? rStablePill : lStablePill;
-    const metricsEl = wheel ? rStableMetrics : lStableMetrics;
-    pillEl.textContent = app.connected ? '等待回传' : '未连接';
-    pillEl.className = 'pill off';
-    metricsEl.textContent = '—';
-    metricsEl.title = '';
-  }
-  updateStableButtons();
-}
+    const xOf = t => padL + (t - t0) / (t1 - t0) * plotW;
+    const yOf = v => padT + (vmax - v) / (vmax - vmin) * plotH;
 
-function recordCurrentStable() {
-  if (!app.connected) { log('未连接，不能记录稳定点', 'warn'); return; }
-  const state = app.lastSample ? Math.round(app.lastSample[0]) : null;
-  if (state !== 1) { log('只能在 RUN 状态记录稳定点', 'warn'); return; }
-  const now = performance.now();
-  let recorded = 0;
-  for (const wheel of [0, 1]) {
-    const metrics = app.smoothState[wheel].metrics;
-    if (metrics && metrics.pass) {
-      recordStablePoint(wheel, metrics, now);
-      recorded++;
-    } else {
-      log(`${wheel ? '右轮' : '左轮'}当前不平滑：${metrics ? metrics.reason : '数据不足'}`, 'warn');
+    const cs = getComputedStyle(document.documentElement);
+    ctx.strokeStyle = cs.getPropertyValue('--chart-grid').trim() || '#e8edf3';
+    ctx.fillStyle = cs.getPropertyValue('--chart-text').trim() || '#78879b';
+    ctx.lineWidth = 1;
+    ctx.font = '9px Consolas,monospace';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    const rows = 4;
+    for (let i = 0; i <= rows; i++) {
+      const v = vmin + (vmax - vmin) * i / rows;
+      const y = yOf(v);
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + plotW, y); ctx.stroke();
+      ctx.fillText(formatAxis(v), padL - 5, y);
     }
-  }
-  if (!recorded) log('当前没有满足平滑条件的轮子；等待稳定或放宽阈值', 'warn');
-}
-
-function exportStableCsv(side = null) {
-  const points = side ? app.stablePoints.filter(point => point.motor === side) : app.stablePoints;
-  if (!points.length) {
-    log(side ? `没有${side === 'L' ? '左轮' : '右轮'}记录可导出` : '没有稳定点记录可导出', 'warn');
-    return;
-  }
-  const header = ['motor', 'motor_name', 'wall_time', 'run_s', 'rpm', 'ref_rpm', 'pwm_pct',
-                  'inner_kp', 'inner_ki', 'inner_kd',
-                  'rpm_cv_pct', 'rpm_p10_p90_pct', 'pwm_std_pct', 'rpm_slope_rpm_s', 'pwm_slope_pct_s',
-                  'samples', 'window_s'];
-  const lines = [header.join(',')];
-  const ordered = [...points].sort((a, b) => a.motor.localeCompare(b.motor) || a.runS - b.runS);
-  for (const point of ordered) {
-    lines.push([
-      point.motor, `"${point.motorName}"`, point.wall, point.runS.toFixed(1),
-      point.rpm.toFixed(1), point.ref.toFixed(1), point.pwm.toFixed(2),
-      point.inner.kp.toFixed(2), point.inner.ki.toFixed(2), point.inner.kd.toFixed(2),
-      point.cv.toFixed(2), point.pp.toFixed(2), point.pwmStd.toFixed(3),
-      point.rpmSlope.toFixed(2), point.pwmSlope.toFixed(3),
-      point.samples, point.windowS.toFixed(1)
-    ].join(','));
-  }
-  const blob = new Blob(['﻿' + lines.join('\n')], {type: 'text/csv;charset=utf-8'});
-  const anchor = document.createElement('a');
-  anchor.href = URL.createObjectURL(blob);
-  const suffix = side ? `_${side === 'L' ? 'left' : 'right'}` : '_all';
-  anchor.download = `car_stable${suffix}_${new Date().toISOString().replace(/[:.]/g, '-')}.csv`;
-  anchor.style.display = 'none';
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  setTimeout(() => URL.revokeObjectURL(anchor.href), 1000);
-  log(`已导出 ${points.length} 条${side ? (side === 'L' ? '左轮' : '右轮') : ''}稳定点记录`, 'ok');
-}
-
-function clearStablePoints() {
-  if (!app.stablePoints.length) return;
-  if (!confirm('清空全部稳定点记录？建议先导出。')) return;
-  app.stablePoints = [];
-  for (const smooth of Object.values(app.smoothState)) {
-    smooth.lastPoint = null;
-    smooth.lastRecordAt = 0;
-    smooth.since = 0;
-  }
-  renderStableTables();
-  log('已清空稳定点记录', 'info');
-}
-
-/* ============================================================
-   CSV
-   ============================================================ */
-function exportCsv() {
-  if (!app.rows.length) { log('没有回传数据可导出', 'warn'); return; }
-  const header = ['time_s', 'state', 'fault', 'left_ref', 'left_rpm', 'right_ref', 'right_rpm',
-                  'left_pwm', 'right_pwm', 'result', 'frames',
-                  'left_kp', 'left_ki', 'left_kd', 'right_kp', 'right_ki', 'right_kd',
-                  'left_pos', 'right_pos'];
-  const lines = [header.join(',')];
-  for (const r of app.rows) lines.push(r.join(','));
-  const blob = new Blob([lines.join('\n')], {type: 'text/csv;charset=utf-8'});
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `car_run_${new Date().toISOString().replace(/[:.]/g, '-')}.csv`;
-  a.style.display = 'none';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  log(`已导出 ${app.rows.length} 行 CSV`, 'ok');
-}
-
-function exportYawCsv() {
-  if (!app.yawRows.length) { log('没有偏航率数据可导出', 'warn'); return; }
-  const header = ['time_s', 'omega_ref', 'omega_gyro', 'omega_cmd', 'error', 'status'];
-  const lines = [header.join(',')];
-  for (const r of app.yawRows) lines.push(r.join(','));
-  const blob = new Blob([lines.join('\n')], {type: 'text/csv;charset=utf-8'});
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `yaw_tune_${new Date().toISOString().replace(/[:.]/g, '-')}.csv`;
-  a.style.display = 'none';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  log(`已导出 ${app.yawRows.length} 行偏航率 CSV`, 'ok');
-}
-
-/* ============================================================
-   事件
-   ============================================================ */
-btnChoose.addEventListener('click', choosePort);
-btnConnect.addEventListener('click', connect);
-btnDisconnect.addEventListener('click', () => disconnect(true));
-btnArm.addEventListener('click', arm);
-btnStop.addEventListener('click', stop);
-btnAutoLaunch.addEventListener('click', () => toggleAutoLaunch(true));
-btnAutoCancel.addEventListener('click', () => toggleAutoLaunch(false));
-btnCsv.addEventListener('click', exportCsv);
-btnYawWrite.addEventListener('click', () => writeYaw(false));
-btnYawOpen.addEventListener('click', () => writeYaw(true));
-btnYawCsv.addEventListener('click', exportYawCsv);
-btnYawClear.addEventListener('click', clearYawLog);
-yawStream.addEventListener('change', () => setYawStream(yawStream.checked));
-yawKp.addEventListener('change', () => syncYawRange(yawKp, yawKpRange, YAW_KP_MAX));
-yawKi.addEventListener('change', () => syncYawRange(yawKi, yawKiRange, YAW_KI_MAX));
-yawKpRange.addEventListener('input', () => { yawKp.value = yawKpRange.value; });
-yawKiRange.addEventListener('input', () => { yawKi.value = yawKiRange.value; });
-btnBenchStart.addEventListener('click', startBench);
-btnBenchStop.addEventListener('click', () => stopBench(true));
-benchSpeedRange.addEventListener('input', () => {
-  benchSpeed.value = benchSpeedRange.value;
-  syncBenchUi();
-});
-benchKappaRange.addEventListener('input', () => {
-  benchKappa.value = benchKappaRange.value;
-  syncBenchUi();
-});
-benchSpeed.addEventListener('change', () => {
-  const {speed} = benchValues();
-  benchSpeed.value = String(Math.round(speed));
-  benchSpeedRange.value = benchSpeed.value;
-  syncBenchUi();
-});
-benchKappa.addEventListener('change', () => {
-  const {kappa} = benchValues();
-  benchKappa.value = String(Math.round(kappa * 100) / 100);
-  benchKappaRange.value = benchKappa.value;
-  syncBenchUi();
-});
-btnRecordStable.addEventListener('click', recordCurrentStable);
-btnExportStable.addEventListener('click', () => exportStableCsv());
-btnExportL.addEventListener('click', () => exportStableCsv('L'));
-btnExportR.addEventListener('click', () => exportStableCsv('R'));
-btnClearStable.addEventListener('click', clearStablePoints);
-$('btnSaveParams').addEventListener('click', () => saveParams(false));
-$('btnReloadParams').addEventListener('click', () => loadParams(false));
-btnTuneStart.addEventListener('click', tuneStart);
-btnTuneAbort.addEventListener('click', () => tuningAbort('用户中止'));
-btnTuneApply.addEventListener('click', tuneApply);
-btnTuneSave.addEventListener('click', tuneSaveCsv);
-autoRecord.addEventListener('change', () => {
-  app.autoRecord = autoRecord.checked;
-  log(app.autoRecord ? '自动记录已开启' : '自动记录已关闭', 'info');
-});
-for (const input of [smoothCv, smoothPp, smoothPwm]) {
-  input.addEventListener('input', () => {
-    const state = app.lastSample ? Math.round(app.lastSample[0]) : null;
-    updateStableUi(state, performance.now(), false);
-  });
-}
-safeCheck.addEventListener('change', () => {
-  // 撤回安全确认时立即停止，避免“确认已取消但车还在跑”。
-  if (!safeCheck.checked && app.connected && (app.armed || app.pendingArm)) {
-    log('已取消安全确认，自动停止', 'warn');
-    stop();
-  }
-  updateButtons();
-});
-
-rpmRange.addEventListener('input', () => setRpm(parseInt(rpmRange.value, 10)));
-rpmInput.addEventListener('change', () => setRpm(parseInt(rpmInput.value, 10)));
-setRpm(60);
-
-document.querySelectorAll('[data-pid]').forEach(btn => {
-  btn.addEventListener('click', () => writePid(parseInt(btn.dataset.pid, 10)));
-});
-
-for (const wheel of [0, 1]) {
-  for (const name of ['kp', 'ki', 'kd']) {
-    bindParam(wheel, name);
-    setParam(wheel, name, Number(paramInput(wheel, name).value));
-  }
-}
-loadParams(true);              /* 启动时填入本页已保存的参数（不自动写入小车） */
-syncYawRange(yawKp, yawKpRange, YAW_KP_MAX);
-syncYawRange(yawKi, yawKiRange, YAW_KI_MAX);
-syncYawStreamUi();
-syncBenchUi();
-resetAutoUi();
-
-/* 模式按钮：WASD 与摇杆互斥，默认 WASD。 */
-document.querySelectorAll('[data-mode]').forEach(btn => {
-  btn.addEventListener('click', () => setDriveMode(btn.dataset.mode));
-});
-
-/* 虚拟摇杆：按下捕获指针，拖动更新向量，松手回中并立即发 0/0。 */
-const stickBase = document.getElementById('stickBase');
-if (stickBase) {
-  const stickUpdate = event => {
-    const rect = stickBase.getBoundingClientRect();
-    let dx = (event.clientX - (rect.left + rect.width / 2)) / (rect.width / 2);
-    let dy = ((rect.top + rect.height / 2) - event.clientY) / (rect.height / 2);
-    const len = Math.hypot(dx, dy);
-    if (len > 1) { dx /= len; dy /= len; }
-    app.stick.x = dx;
-    app.stick.y = dy;
-    const knob = document.getElementById('stickKnob');
-    if (knob && knob.style) knob.style.transform = 'translate(' + (dx * 46).toFixed(1) + 'px,' + (-dy * 46).toFixed(1) + 'px)';
-    drive();
-  };
-  stickBase.addEventListener('pointerdown', event => {
-    event.preventDefault();
-    if (!app.armed) {
-      if (app.connected && app.lastSample && Math.round(app.lastSample[0]) === 0) log('请先点击「使能」再驾驶', 'warn');
-      return;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (let s = 0; s <= 5; s++) {
+      const t = t0 + (t1 - t0) * s / 5;
+      const x = xOf(t);
+      ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + plotH); ctx.stroke();
+      ctx.fillText(((t - t1) / 1000).toFixed(0) + 's', x, padT + plotH + 3);
     }
-    try { stickBase.setPointerCapture(event.pointerId); } catch (_) {}
-    app.stick.active = true;
-    stickUpdate(event);
-  });
-  stickBase.addEventListener('pointermove', event => {
-    if (!app.stick.active) return;
-    event.preventDefault();
-    stickUpdate(event);
-  });
-  ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(name => {
-    stickBase.addEventListener(name, () => {
-      if (!app.stick.active) return;
-      resetStick(true);
+
+    ctx.lineWidth = 1.6;
+    this.series.forEach(s => {
+      const arr = this.data[s.key];
+      if (!arr || arr.length < 2) return;
+      ctx.strokeStyle = s.color;
+      ctx.setLineDash(s.dash ? [4, 3] : []);
+      ctx.beginPath();
+      let started = false;
+      for (const pt of arr) {
+        if (pt.t < t0) continue;
+        const x = xOf(pt.t), y = yOf(pt.v);
+        if (!started) { ctx.moveTo(x, y); started = true; }
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
     });
-  });
+  }
 }
 
-document.querySelectorAll('[data-key]').forEach(btn => {
-  const key = btn.dataset.key;
-  const down = e => {
-    e.preventDefault();
-    try { btn.setPointerCapture(e.pointerId); } catch (_) {}
-    pressKey(key, true);
-  };
-  const up = () => pressKey(key, false);
-  btn.addEventListener('pointerdown', down);
-  btn.addEventListener('pointerup', up);
-  btn.addEventListener('pointercancel', up);
-  btn.addEventListener('lostpointercapture', up);
-});
-
-const KEYMAP = {w: 'w', a: 'a', s: 's', d: 'd',
-                arrowup: 'w', arrowleft: 'a', arrowdown: 's', arrowright: 'd'};
-
-function keyName(event) {
-  const k = (event.key || '').toLowerCase();
-  if (KEYMAP[k]) return KEYMAP[k];
-  const c = (event.code || '').toLowerCase();
-  return KEYMAP[c] || (/^key[wasd]$/.test(c) ? c.slice(3) : null);
+function formatAxis(v) {
+  const a = Math.abs(v);
+  if (a >= 1000) return (v / 1000).toFixed(1) + 'k';
+  if (a >= 100) return v.toFixed(0);
+  if (a >= 10) return v.toFixed(1);
+  return v.toFixed(2);
 }
 
-function inFormField(event) {
-  const target = event.target;
-  return !!(target && target.matches && target.matches('input, select, textarea'));
-}
+const chartRpm = new Chart(document.getElementById('chart-rpm'), [
+  { key: 'l', color: '#2878df' },
+  { key: 'r', color: '#dc861b' },
+  { key: 'tgt', color: '#9aa7b8', dash: true }
+]);
+const chartPwm = new Chart(document.getElementById('chart-pwm'), [
+  { key: 'o0', color: '#2878df' },
+  { key: 'o1', color: '#dc861b' },
+  { key: 'base', color: '#16815e' },
+  { key: 'turn', color: '#d6424c' }
+]);
+const chartKappa = new Chart(document.getElementById('chart-kappa'), [
+  { key: 'kt', color: '#7c3aed' },
+  { key: 'kf', color: '#dc2626', dash: true },
+  { key: 'kc', color: '#0891b2' },
+  { key: 'ktr', color: '#16a34a' },
+  { key: 'wr', color: '#f59e0b', dash: true },
+  { key: 'wg', color: '#64748b', dash: true },
+  { key: 'wc', color: '#ec4899', dash: true }
+]);
 
-document.addEventListener('keydown', event => {
-  // 空格永远是急停，即使焦点在输入框里；数字输入框不需要输入空格。
-  if (event.code === 'Space') {
-    event.preventDefault();
-    if (!event.repeat) stop();
-    return;
-  }
-  if (inFormField(event)) return;
-  const key = keyName(event);
-  if (key) {
-    event.preventDefault();
-    /* 摇杆模式下键盘不参与驾驶，避免两个输入源互相覆盖。 */
-    if (app.mode === 'stick') return;
-    if (!event.repeat) pressKey(key, true);
-  }
-});
-
-document.addEventListener('keyup', event => {
-  // 释放必须无条件处理：否则按住 W 时把焦点切到输入框再松手，
-  // W 会永远留在按键集合里，车会一直前进。
-  const key = keyName(event);
-  if (key) pressKey(key, false);
-});
-
-// 编辑输入框前先撤销所有驾驶键，避免残留按键。
-document.addEventListener('focusin', event => {
-  if (!inFormField(event) || !app.keys.size) return;
-  app.keys.clear();
-  updateDriveButtons();
-  drive();
-});
-
-window.addEventListener('blur', () => {
-  if (app.connected) {
-    log('窗口失焦，自动停止', 'warn');
-    stop();
-  }
-});
-
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden && app.connected) stop();
-});
-
-window.addEventListener('beforeunload', () => {
-  app.armed = false;
-  app.pendingArm = false;
-  app.armEpoch++;
-  discardQueued();
-  if (app.writer) {
-    try { app.writer.write(frame(CMD_STOP)).catch(() => {}); } catch (_) {}
-  }
-});
-
-window.addEventListener('resize', markCharts);
-document.querySelectorAll('[data-curve]').forEach(input => {
-  input.addEventListener('change', () => setCurveVisible(input.dataset.curve, input.checked));
-});
-document.querySelectorAll('[data-curves]').forEach(button => {
-  button.addEventListener('click', () => selectCurves(button.dataset.curves));
-});
-syncCurveControls();
-renderStableTables();
-resetStableUi();
-renderTuneResults();
-
-/* ============================================================
-   100 ms 周期：发送轮速、超时保护、按钮刷新
-   ============================================================ */
-let heartbeatTick = 0;
-setInterval(() => {
-  if (!app.connected) return;
-  const age = app.lastRx ? performance.now() - app.lastRx : Infinity;
-
-  if (app.auto.pending && performance.now() - app.auto.pending > 800 && !app.auto.armed) {
-    app.auto.pending = 0;
-    log('自动发车请求未被车端确认：请确认车辆处于停止状态', 'warn');
-    syncAutoUi();
-    updateButtons();
-  }
-
-  if (!app.lastSample && !app.yawLast && !app.noTelemetryWarned &&
-      performance.now() - app.connectAt > 3500) {
-    app.noTelemetryWarned = true;
-    log(app.rxBytes ? '已收到字节，但 2 秒内没有有效回传帧：检查波特率、固件和数据格式' : '已连接但 2 秒内没有收到字节：检查车端发送、接线、蓝牙配对和 COM 口', 'warn');
-  }
-
-  if ((app.armed || app.pendingArm) && age > RX_STALE_MS) {
-    if (!app.linkWarned) {
-      app.linkWarned = true;
-      log('回传中断超过 350 ms，已发送停止', 'error');
-    }
-    stop();
-  }
-
-  if (app.pendingArm && performance.now() - app.armSentAt > 1000) {
-    log('未收到运行状态确认，请求停止', 'warn');
-    stop();
-  }
-
-  if (app.tuning.active) {
-    tuningTick();
-    heartbeatTick = 0;
-  } else if (app.bench.on) {
-    /* 台架命令由 20 Hz 定时器发送；这里只 1 Hz 续租 A8 数据流。 */
-    if (++heartbeatTick >= 10) {
-      heartbeatTick = 0;
-      send(yawStreamFrame(true));
-    }
-  } else if (app.armed) {
-    drive();
-    heartbeatTick = 0;
-  } else if (app.yawStream) {
-    /* A8 数据流 3 s 租约：1 Hz 续租；网页崩溃后固件会自动恢复 A5/A6/A7。 */
-    if (++heartbeatTick >= 10) {
-      heartbeatTick = 0;
-      send(yawStreamFrame(true));
-    }
-  } else if (!app.pendingArm) {
-    /* 空闲时 1 Hz 发 HEARTBEAT：让 F407 菜单能区分“已连接但未使能”
-     * 和“真的断开”，同时不参与任何运动控制。 */
-    if (++heartbeatTick >= 10) {
-      heartbeatTick = 0;
-      send(frame(CMD_HEARTBEAT));
-    }
+/* =========================================================================
+ * UI 更新
+ * ========================================================================= */
+function updateConnUI() {
+  const pill = document.getElementById('conn-pill');
+  const btn = document.getElementById('btn-connect');
+  if (S.connected) {
+    pill.textContent = '已连接';
+    pill.className = 'pill on';
+    btn.textContent = '断开';
+    btn.classList.remove('primary');
   } else {
-    heartbeatTick = 0;
+    pill.textContent = '未连接';
+    pill.className = 'pill';
+    btn.textContent = '连接串口';
+    btn.classList.add('primary');
+  }
+  updateButtons();
+}
+
+function updateButtons() {
+  document.getElementById('btn-save-flash').disabled = !S.connected || S.carState !== 0;
+  document.getElementById('btn-bench-on').disabled = !S.connected;
+  document.getElementById('btn-bench-off').disabled = !S.connected;
+  document.getElementById('btn-auto-arm').disabled = !S.connected || S.carState !== 0;
+  document.getElementById('btn-auto-cancel').disabled = !S.connected;
+  document.getElementById('btn-read-all').disabled = !S.connected;
+  document.getElementById('btn-stop-clear').disabled = !S.connected;
+}
+
+function updateBenchUI() {
+  const on = document.getElementById('btn-bench-on');
+  on.textContent = S.bench.enabled ? '运行中…' : '启用台架';
+  document.getElementById('v-target-sub').textContent = S.bench.enabled ? '台架运行' : '未启用';
+}
+
+const CAR_STATE_TEXT = ['STOP', 'RUN', 'FAULT'];
+function renderPanel() {
+  const link = document.getElementById('link-pill');
+  if (!S.connected) { link.textContent = '遥测: --'; link.className = 'pill'; }
+  else {
+    const age = performance.now() - S.lastRxAt;
+    if (S.lastRxAt === 0) { link.textContent = '遥测: 等待'; link.className = 'pill warn'; }
+    else if (age > LINK_STALE_MS) { link.textContent = '遥测: 超时'; link.className = 'pill fault'; }
+    else { link.textContent = '遥测: OK'; link.className = 'pill run'; }
+    document.getElementById('s-age').textContent = S.lastRxAt === 0 ? '--' : (age / 1000).toFixed(1) + ' s';
   }
 
-  if (age === Infinity) {
-    ageVal.textContent = '--';
-  } else {
-    ageVal.textContent = (age / 1000).toFixed(2) + ' s';
-    ageVal.classList.toggle('bad', age > RX_STALE_MS);
-  }
+  const cs = S.carState;
+  const carPill = document.getElementById('car-pill');
+  const stateText = document.getElementById('car-state-text');
+  const st = CAR_STATE_TEXT[cs] || '--';
+  stateText.textContent = st;
+  stateText.className = 'pill ' + (cs === 1 ? 'run' : cs === 2 ? 'fault' : '');
+  carPill.textContent = '小车: ' + st;
+  carPill.className = 'pill ' + (cs === 1 ? 'run' : cs === 2 ? 'fault' : '');
+  document.getElementById('s-state').textContent = st;
+
+  const hasFault = !!(S.launch.flags & 0x10);
+  const sf = document.getElementById('s-fault');
+  sf.textContent = hasFault ? '有记录' : '无';
+  sf.className = hasFault ? 'bad' : '';
+
+  document.getElementById('v-left-rpm').textContent = fmt1(S.rpm[0]);
+  document.getElementById('v-right-rpm').textContent = fmt1(S.rpm[1]);
+  document.getElementById('v-base').textContent = String(Math.round(S.pwm.base));
+  document.getElementById('v-turn').textContent = String(Math.round(S.pwm.turn));
+  document.getElementById('v-out0').textContent = String(Math.round(S.pwm.out0));
+  document.getElementById('v-out1').textContent = String(Math.round(S.pwm.out1));
+  document.getElementById('v-target').textContent = S.bench.enabled ? String(Math.round(S.bench.speed)) : '0';
+  document.getElementById('v-chassis').textContent = fmt1(S.diag.chassis);
+  document.getElementById('v-vcmd').textContent = 'cmd ' + fmt1(S.diag.vCmd);
+
+  document.getElementById('v-k-target').textContent = S.diag.kTarget.toFixed(3);
+  document.getElementById('v-k-cmd').textContent = S.diag.kCmd.toFixed(3);
+  document.getElementById('v-k-track').textContent = S.diag.kTrack.toFixed(3);
+  document.getElementById('v-k-far').textContent = S.diag.kFar.toFixed(3);
+
+  const a8 = S.yaw.status !== 0;
+  document.getElementById('v-w-ref').textContent = (a8 ? S.yaw.ref : S.diag.wRef).toFixed(3);
+  document.getElementById('v-w-gyro').textContent = (a8 ? S.yaw.gyro : S.diag.wGyro).toFixed(3);
+  document.getElementById('v-w-cmd').textContent = (a8 ? S.yaw.cmd : S.diag.wCmd).toFixed(3);
+  document.getElementById('v-w-status').textContent = a8 ? S.yaw.status.toString(16).padStart(2, '0') : '--';
+
+  document.getElementById('l-cond').textContent = LAUNCH_CONDITIONS[S.launch.cond] || String(S.launch.cond);
+  document.getElementById('l-phase').textContent = LAUNCH_PHASES[S.launch.phase] || String(S.launch.phase);
+  document.getElementById('l-element').textContent =
+    S.launch.element === 0xFF ? '无' : (LAUNCH_ELEMENTS[S.launch.element] || String(S.launch.element));
+  document.getElementById('l-confirm').textContent = S.launch.confirm + ' / 3';
+  document.getElementById('l-armed').textContent = (S.launch.flags & 0x01) ? '已预备' : '未预备';
+  const visionOn = (S.launch.flags & 0x02) ? ((S.launch.flags & 0x20) ? '在线' : '等待') : '未启用';
+  const visionFault = (S.launch.flags & 0x40) ? ' (串口故障)' : '';
+  document.getElementById('l-vision').textContent = visionOn + visionFault;
 
   updateButtons();
-}, TX_PERIOD_MS);
+}
 
-/* 首次提示 */
-let savedTheme = 'light';
-try { savedTheme = localStorage.getItem('car-console-theme') || 'light'; } catch (_) {}
-setTheme(savedTheme, false);
-$('btnTheme').addEventListener('click', () => {
-  setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
-});
-markCharts();
-updateButtons();
-log('调试台就绪。先配对蓝牙并选择出站 COM 口，再点击「连接」。', 'info');
-(function browserHint() {
-  const match = (navigator.userAgent || '').match(/Chrome\/(\d+)/);
-  if (match && Number(match[1]) < 117) {
-    log('浏览器内核低于 117，可能看不到蓝牙 SPP 串口；建议升级 Chrome / Edge', 'warn');
+/* =========================================================================
+ * 定时器
+ * ========================================================================= */
+function txTick() {
+  if (!S.connected) return;
+  sendFrame(CMD.HEARTBEAT);
+  if (S.bench.enabled) {
+    sendBenchFrame();
+    chartRpm.push('tgt', S.bench.speed);
   }
-})();
+}
+
+function flushTick() { flushParamWrites(); }
+
+let lastDraw = 0;
+function drawLoop(now) {
+  requestAnimationFrame(drawLoop);
+  if (now - lastDraw < 33) return;
+  lastDraw = now;
+  const t = performance.now();
+  chartRpm.prune(t); chartPwm.prune(t); chartKappa.prune(t);
+  chartRpm.draw(t); chartPwm.draw(t); chartKappa.draw(t);
+}
+
+/* =========================================================================
+ * 事件绑定
+ * ========================================================================= */
+function bindEvents() {
+  document.getElementById('btn-connect').addEventListener('click', () => {
+    if (S.connected) disconnect(); else connect();
+  });
+
+  const spRange = document.getElementById('bench-speed-range');
+  const spNum = document.getElementById('bench-speed');
+  const applySpeed = v => {
+    S.bench.speed = clamp(Math.round(v) || 0, 0, 900);
+    spRange.value = String(S.bench.speed);
+    spNum.value = String(S.bench.speed);
+    if (S.bench.enabled) sendBenchFrame();
+  };
+  spRange.addEventListener('input', () => applySpeed(Number(spRange.value)));
+  spNum.addEventListener('change', () => applySpeed(Number(spNum.value)));
+
+  const cvRange = document.getElementById('bench-curv-range');
+  const cvNum = document.getElementById('bench-curv');
+  const applyCurv = milli => {
+    S.bench.curvature = clamp(Math.round(milli) || 0, -15000, 15000);
+    cvRange.value = String(S.bench.curvature);
+    cvNum.value = (S.bench.curvature / 1000).toFixed(2);
+    if (S.bench.enabled) sendBenchFrame();
+  };
+  cvRange.addEventListener('input', () => applyCurv(Number(cvRange.value)));
+  cvNum.addEventListener('change', () => applyCurv(Number(cvNum.value) * 1000));
+
+  document.getElementById('btn-bench-on').addEventListener('click', enableBench);
+  document.getElementById('btn-bench-off').addEventListener('click', disableBench);
+  document.getElementById('btn-auto-arm').addEventListener('click', () => setAutoLaunch(true));
+  document.getElementById('btn-auto-cancel').addEventListener('click', () => setAutoLaunch(false));
+  document.getElementById('btn-save-flash').addEventListener('click', saveFlash);
+  document.getElementById('btn-stop-clear').addEventListener('click', stopCar);
+  document.getElementById('btn-read-all').addEventListener('click', readAllParams);
+
+  if ('serial' in navigator) {
+    navigator.serial.addEventListener('disconnect', e => {
+      if (S.port && e.target === S.port) {
+        S.connected = false;
+        updateConnUI();
+        log('串口已断开');
+      }
+    });
+  }
+}
+
+/* =========================================================================
+ * 启动
+ * ========================================================================= */
+buildParamEditor();
+bindEvents();
+updateConnUI();
+updateBenchUI();
+updateParamStatus();
+setInterval(txTick, TX_TICK_MS);
+setInterval(flushTick, PARAM_FLUSH_MS);
+setInterval(renderPanel, RENDER_MS);
+requestAnimationFrame(drawLoop);
+log('调试台就绪。默认 9600 与固件一致；改 115200 需同步修改固件 BOARD_UART_BT_BAUD 和 JDY-31 模块波特率。');
 </script>
 </body>
 </html>

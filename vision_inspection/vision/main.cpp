@@ -18,9 +18,12 @@
 #include "sudoku_reader.hpp"
 #include "frame_freshness.hpp"
 #include <cstdlib>
+#include <cstring>
+#include <sstream>
 #include <optional>
 #include <atomic>
 #include <cerrno>
+#include <csignal>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -35,8 +38,169 @@
 
 namespace fs = std::filesystem;
 
+namespace {
+volatile std::sig_atomic_t g_stopRequested = 0;
+void onTerminateSignal(int) { g_stopRequested = 1; }
+} // namespace
+
 #ifdef __linux__
 namespace {
+
+// V4L2 控制项一律按 control ID 操作，不依赖驱动导出的名字：不同内核/驱动会
+// 把同一个 CID 显示成 auto_exposure 或 exposure_auto、exposure_time_absolute
+// 或 exposure_absolute。每次写入后回读校验，失败时打印 errno 和菜单项，
+// 避免出现“v4l2-ctl 没报错，但曝光其实没变”的情况。
+struct V4l2Ctrl {
+    bool present = false;
+    std::uint32_t id = 0;
+    std::string name;
+    std::uint32_t type = 0;
+    std::uint32_t flags = 0;
+    int minimum = 0;
+    int maximum = 0;
+    int step = 1;
+    int defaultValue = 0;
+    int value = 0;
+};
+
+bool v4l2GetCtrl(int fd, const V4l2Ctrl& ctrl, int& value) {
+    if (!ctrl.present) return false;
+    v4l2_control c{};
+    c.id = ctrl.id;
+    if (::ioctl(fd, VIDIOC_G_CTRL, &c) != 0) return false;
+    value = c.value;
+    return true;
+}
+
+bool v4l2QueryCtrl(int fd, std::uint32_t id, V4l2Ctrl& ctrl) {
+    ctrl = V4l2Ctrl{};
+    v4l2_queryctrl q{};
+    q.id = id;
+    if (::ioctl(fd, VIDIOC_QUERYCTRL, &q) != 0) return false;
+    if (q.flags & V4L2_CTRL_FLAG_DISABLED) return false;
+    ctrl.present = true;
+    ctrl.id = id;
+    ctrl.name = reinterpret_cast<const char*>(q.name);
+    ctrl.type = q.type;
+    ctrl.flags = q.flags;
+    ctrl.minimum = q.minimum;
+    ctrl.maximum = q.maximum;
+    ctrl.step = q.step > 0 ? q.step : 1;
+    ctrl.defaultValue = q.default_value;
+    v4l2GetCtrl(fd, ctrl, ctrl.value);
+    return true;
+}
+
+int v4l2ClampValue(const V4l2Ctrl& ctrl, int requested) {
+    // 菜单项的值是离散标签，不是连续量：不能把“Aperture Priority(3)”夹到
+    // 只有两项菜单的 max(1) 上，否则会把“自动”写成“手动”还误报成功。
+    if (ctrl.type == V4L2_CTRL_TYPE_MENU ||
+        ctrl.type == V4L2_CTRL_TYPE_INTEGER_MENU) {
+        return requested;
+    }
+    int value = requested;
+    if (value < ctrl.minimum) value = ctrl.minimum;
+    if (value > ctrl.maximum) value = ctrl.maximum;
+    if (ctrl.step > 1) {
+        const int offset = value - ctrl.minimum;
+        value = ctrl.minimum + (offset / ctrl.step) * ctrl.step;
+    }
+    return value;
+}
+
+std::string v4l2MenuText(int fd, const V4l2Ctrl& ctrl) {
+    if (ctrl.type != V4L2_CTRL_TYPE_MENU &&
+        ctrl.type != V4L2_CTRL_TYPE_INTEGER_MENU) {
+        return {};
+    }
+    std::ostringstream out;
+    for (int i = ctrl.minimum; i <= ctrl.maximum; ++i) {
+        v4l2_querymenu menu{};
+        menu.id = ctrl.id;
+        menu.index = static_cast<std::uint32_t>(i);
+        if (::ioctl(fd, VIDIOC_QUERYMENU, &menu) != 0) continue;
+        if (ctrl.type == V4L2_CTRL_TYPE_MENU) {
+            out << i << '=' << reinterpret_cast<const char*>(menu.name) << ' ';
+        } else {
+            out << i << '=' << static_cast<long long>(menu.value) << ' ';
+        }
+    }
+    return out.str();
+}
+
+struct V4l2SetResult {
+    bool ok = false;
+    int applied = 0;
+    std::string error;
+};
+
+V4l2SetResult v4l2SetCtrlVerified(int fd, V4l2Ctrl& ctrl, int requested) {
+    V4l2SetResult result;
+    if (!ctrl.present) {
+        result.error = "control not present";
+        return result;
+    }
+    const int target = v4l2ClampValue(ctrl, requested);
+    if (target != requested) {
+        std::cerr << "[camera] " << ctrl.name << ": requested " << requested
+                  << ", clamped to " << target << " (range " << ctrl.minimum
+                  << ".." << ctrl.maximum << " step " << ctrl.step << ")\n";
+    }
+    v4l2_control c{};
+    c.id = ctrl.id;
+    c.value = target;
+    int rc = ::ioctl(fd, VIDIOC_S_CTRL, &c);
+    if (rc != 0 && (errno == EAGAIN || errno == EBUSY || errno == EIO)) {
+        // 部分 UVC 摄像头刚重新枚举/刚切手动曝光时需要短暂稳定窗口。
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        rc = ::ioctl(fd, VIDIOC_S_CTRL, &c);
+    }
+    if (rc != 0) {
+        const int err = errno;
+        // OpenCV 可能已经通过自己的 fd 写成功；此 fd 的 S_CTRL 被 EBUSY 拒绝时，
+        // 只要回读到目标值就按成功处理，避免误报。
+        int current = 0;
+        if (v4l2GetCtrl(fd, ctrl, current) && current == target) {
+            ctrl.value = current;
+            result.applied = current;
+            result.ok = true;
+            return result;
+        }
+        result.error = "VIDIOC_S_CTRL errno=" + std::to_string(err) +
+                       " (" + std::strerror(err) + ")";
+        return result;
+    }
+    int readback = 0;
+    if (!v4l2GetCtrl(fd, ctrl, readback)) {
+        result.error = "write accepted but readback failed";
+        return result;
+    }
+    ctrl.value = readback;
+    result.applied = readback;
+    if (readback != target) {
+        result.error = "requested " + std::to_string(target) +
+                       " but readback " + std::to_string(readback);
+        return result;
+    }
+    result.ok = true;
+    return result;
+}
+
+void v4l2Report(int fd, const char* what, const V4l2Ctrl& ctrl,
+                const V4l2SetResult& result) {
+    if (result.ok) {
+        std::cerr << "[camera] " << what << ": " << ctrl.name << '=' << result.applied
+                  << " (range " << ctrl.minimum << ".." << ctrl.maximum;
+        if (ctrl.step > 1) std::cerr << " step " << ctrl.step;
+        std::cerr << ")\n";
+        return;
+    }
+    std::cerr << "[camera] " << what << " FAILED: " << ctrl.name << ": "
+              << result.error << " (range " << ctrl.minimum << ".." << ctrl.maximum
+              << " step " << ctrl.step << " current " << ctrl.value << ")\n";
+    const std::string menu = v4l2MenuText(fd, ctrl);
+    if (!menu.empty()) std::cerr << "[camera]   menu: " << menu << '\n';
+}
 
 struct V4l2ControlSnapshot {
     bool captured = false;
@@ -46,90 +210,213 @@ struct V4l2ControlSnapshot {
     int dynamicFramerate = 0;
     bool hasExposureAbs = false;
     int exposureAbs = 0;
+    bool hasExposure = false;
+    int exposure = 0;
     bool hasGain = false;
     int gain = 0;
 };
-
-bool v4l2GetCtrl(int fd, std::uint32_t id, int& value) {
-    v4l2_control ctrl{};
-    ctrl.id = id;
-    if (::ioctl(fd, VIDIOC_G_CTRL, &ctrl) != 0) return false;
-    value = ctrl.value;
-    return true;
-}
-
-bool v4l2SetCtrl(int fd, std::uint32_t id, int value) {
-    v4l2_control ctrl{};
-    ctrl.id = id;
-    ctrl.value = value;
-    if (::ioctl(fd, VIDIOC_S_CTRL, &ctrl) == 0) return true;
-    if (errno == EAGAIN || errno == EBUSY || errno == EIO) {
-        // 部分 UVC 摄像头刚重新枚举或刚切手动曝光时需要短暂稳定窗口。
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        return ::ioctl(fd, VIDIOC_S_CTRL, &ctrl) == 0;
-    }
-    return false;
-}
 
 V4l2ControlSnapshot readV4l2Controls(int cameraIndex) {
     V4l2ControlSnapshot snap;
     const std::string dev = "/dev/video" + std::to_string(cameraIndex);
     const int fd = ::open(dev.c_str(), O_RDWR | O_NONBLOCK);
     if (fd < 0) return snap;
+    V4l2Ctrl ctrl;
 #ifdef V4L2_CID_EXPOSURE_AUTO
-    snap.hasAutoExposure = v4l2GetCtrl(fd, V4L2_CID_EXPOSURE_AUTO, snap.autoExposure);
+    if (v4l2QueryCtrl(fd, V4L2_CID_EXPOSURE_AUTO, ctrl)) {
+        snap.hasAutoExposure = true;
+        snap.autoExposure = ctrl.value;
+    }
 #endif
 #ifdef V4L2_CID_EXPOSURE_AUTO_PRIORITY
-    snap.hasDynamicFramerate = v4l2GetCtrl(fd, V4L2_CID_EXPOSURE_AUTO_PRIORITY, snap.dynamicFramerate);
+    if (v4l2QueryCtrl(fd, V4L2_CID_EXPOSURE_AUTO_PRIORITY, ctrl)) {
+        snap.hasDynamicFramerate = true;
+        snap.dynamicFramerate = ctrl.value;
+    }
 #endif
 #ifdef V4L2_CID_EXPOSURE_ABSOLUTE
-    snap.hasExposureAbs = v4l2GetCtrl(fd, V4L2_CID_EXPOSURE_ABSOLUTE, snap.exposureAbs);
+    if (v4l2QueryCtrl(fd, V4L2_CID_EXPOSURE_ABSOLUTE, ctrl)) {
+        snap.hasExposureAbs = true;
+        snap.exposureAbs = ctrl.value;
+    }
+#endif
+#ifdef V4L2_CID_EXPOSURE
+    if (v4l2QueryCtrl(fd, V4L2_CID_EXPOSURE, ctrl)) {
+        snap.hasExposure = true;
+        snap.exposure = ctrl.value;
+    }
 #endif
 #ifdef V4L2_CID_GAIN
-    snap.hasGain = v4l2GetCtrl(fd, V4L2_CID_GAIN, snap.gain);
+    if (v4l2QueryCtrl(fd, V4L2_CID_GAIN, ctrl)) {
+        snap.hasGain = true;
+        snap.gain = ctrl.value;
+    }
 #endif
-    ::close(fd);
     snap.captured = snap.hasAutoExposure || snap.hasDynamicFramerate ||
-                    snap.hasExposureAbs || snap.hasGain;
+                    snap.hasExposureAbs || snap.hasExposure || snap.hasGain;
+    ::close(fd);
     return snap;
 }
 
-void applyV4l2Controls(int cameraIndex, const V4l2ControlSnapshot& snap) {
-    if (!snap.captured) return;
+struct V4l2ApplyResult {
+    bool attempted = false;
+    bool ok = true;
+    int autoExposure = -1;
+    int exposure = -1;
+    int gain = -1;
+    int dynamicFramerate = -1;
+};
+
+V4l2ApplyResult applyV4l2Controls(int cameraIndex, const V4l2ControlSnapshot& req) {
+    V4l2ApplyResult result;
+    if (!req.captured) return result;
     const std::string dev = "/dev/video" + std::to_string(cameraIndex);
     const int fd = ::open(dev.c_str(), O_RDWR | O_NONBLOCK);
-    if (fd < 0) return;
-    // 先在当前模式（USB 重枚举后默认为自动曝光）尝试关掉动态降帧，再切手动曝光并写快门与增益；
-    // 若切回自动曝光则再补写一次 exposure_dynamic_framerate，防止 60fps 被 UVC 拖成 8fps。
-#ifdef V4L2_CID_EXPOSURE_AUTO_PRIORITY
-    if (snap.hasDynamicFramerate) {
-        v4l2SetCtrl(fd, V4L2_CID_EXPOSURE_AUTO_PRIORITY, snap.dynamicFramerate);
+    if (fd < 0) {
+        const int err = errno;
+        result.attempted = true;
+        result.ok = false;
+        std::cerr << "[camera] v4l2 open " << dev << " failed: errno=" << err
+                  << " (" << std::strerror(err) << ")\n";
+        return result;
     }
-#endif
+    result.attempted = true;
+
+    V4l2Ctrl autoExp, dynFps, expAbs, expRel, gain;
 #ifdef V4L2_CID_EXPOSURE_AUTO
-    if (snap.hasAutoExposure) {
-        v4l2SetCtrl(fd, V4L2_CID_EXPOSURE_AUTO, snap.autoExposure);
-    }
+    v4l2QueryCtrl(fd, V4L2_CID_EXPOSURE_AUTO, autoExp);
+#endif
+#ifdef V4L2_CID_EXPOSURE_AUTO_PRIORITY
+    v4l2QueryCtrl(fd, V4L2_CID_EXPOSURE_AUTO_PRIORITY, dynFps);
 #endif
 #ifdef V4L2_CID_EXPOSURE_ABSOLUTE
-    const bool manualMode = !snap.hasAutoExposure ||
-        snap.autoExposure == static_cast<int>(V4L2_EXPOSURE_MANUAL);
-    if (snap.hasExposureAbs && manualMode) {
-        v4l2SetCtrl(fd, V4L2_CID_EXPOSURE_ABSOLUTE, snap.exposureAbs);
-    }
+    v4l2QueryCtrl(fd, V4L2_CID_EXPOSURE_ABSOLUTE, expAbs);
+#endif
+#ifdef V4L2_CID_EXPOSURE
+    v4l2QueryCtrl(fd, V4L2_CID_EXPOSURE, expRel);
 #endif
 #ifdef V4L2_CID_GAIN
-    if (snap.hasGain) {
-        v4l2SetCtrl(fd, V4L2_CID_GAIN, snap.gain);
-    }
+    v4l2QueryCtrl(fd, V4L2_CID_GAIN, gain);
 #endif
-#ifdef V4L2_CID_EXPOSURE_AUTO_PRIORITY
-    if (snap.hasDynamicFramerate && snap.hasAutoExposure &&
-        snap.autoExposure != static_cast<int>(V4L2_EXPOSURE_MANUAL)) {
-        v4l2SetCtrl(fd, V4L2_CID_EXPOSURE_AUTO_PRIORITY, snap.dynamicFramerate);
+
+    // 先关动态降帧，再切手动/自动曝光，最后写快门与增益；每一步都回读。
+    const bool dynRequested = req.hasDynamicFramerate;
+    const bool dynAvailable = dynFps.present;
+    bool dynOk = false;
+    if (dynRequested) {
+        if (!dynFps.present) {
+            std::cerr << "[camera] dynamic framerate control not supported; cannot force it off\n";
+            result.ok = false;
+        } else {
+            const auto set = v4l2SetCtrlVerified(fd, dynFps, req.dynamicFramerate);
+            if (set.ok) {
+                v4l2Report(fd, "exposure_dynamic_framerate", dynFps, set);
+                dynOk = true;
+                result.dynamicFramerate = set.applied;
+            }
+            // 失败不在这里判死：某些相机只在手动/自动模式切换后才允许写该项，
+            // 下面会在模式切换完成后再重试并统一报告。
+        }
     }
+
+    if (req.hasAutoExposure) {
+        if (!autoExp.present) {
+            const bool manualRequested =
+                req.autoExposure == static_cast<int>(V4L2_EXPOSURE_MANUAL);
+            // 有些相机只暴露曝光时间、不暴露 auto_exposure；手动请求仍可写绝对曝光。
+            if (!(manualRequested && (expAbs.present || expRel.present))) {
+                std::cerr << "[camera] auto exposure control not supported; cannot switch mode\n";
+                result.ok = false;
+            }
+        } else {
+            int target = req.autoExposure;
+            auto set = v4l2SetCtrlVerified(fd, autoExp, target);
+            if (!set.ok && target == static_cast<int>(V4L2_EXPOSURE_APERTURE_PRIORITY)) {
+                // 有些驱动只暴露 Auto Mode(0) 或 Shutter Priority(2)，没有 Aperture Priority(3)。
+                for (const int candidate : {static_cast<int>(V4L2_EXPOSURE_AUTO),
+                                            static_cast<int>(V4L2_EXPOSURE_SHUTTER_PRIORITY)}) {
+                    set = v4l2SetCtrlVerified(fd, autoExp, candidate);
+                    if (set.ok) break;
+                }
+            }
+            v4l2Report(fd, "auto_exposure", autoExp, set);
+            if (set.ok) result.autoExposure = set.applied; else result.ok = false;
+        }
+    }
+
+    // 切换曝光模式后，部分驱动才把曝光时间控制项从 inactive/disabled 变为可写；
+    // 重新查询一次，避免把“暂时不可用”误判成“不存在”。
+    if (!expAbs.present) {
+#ifdef V4L2_CID_EXPOSURE_ABSOLUTE
+        v4l2QueryCtrl(fd, V4L2_CID_EXPOSURE_ABSOLUTE, expAbs);
 #endif
+    }
+    if (!expRel.present) {
+#ifdef V4L2_CID_EXPOSURE
+        v4l2QueryCtrl(fd, V4L2_CID_EXPOSURE, expRel);
+#endif
+    }
+
+    const bool manualMode = autoExp.present &&
+        autoExp.value == static_cast<int>(V4L2_EXPOSURE_MANUAL);
+    if (req.hasExposureAbs) {
+        if (!autoExp.present || manualMode) {
+            if (expAbs.present) {
+                const auto set = v4l2SetCtrlVerified(fd, expAbs, req.exposureAbs);
+                v4l2Report(fd, "exposure_time_absolute", expAbs, set);
+                if (set.ok) result.exposure = set.applied; else result.ok = false;
+            } else if (expRel.present) {
+                std::cerr << "[camera] exposure_time_absolute absent; falling back to "
+                             "V4L2_CID_EXPOSURE (driver-specific unit)\n";
+                const auto set = v4l2SetCtrlVerified(fd, expRel, req.exposureAbs);
+                v4l2Report(fd, "exposure", expRel, set);
+                if (set.ok) result.exposure = set.applied; else result.ok = false;
+            } else {
+                std::cerr << "[camera] manual exposure requested, but this camera exposes "
+                             "neither exposure_time_absolute nor exposure\n";
+                result.ok = false;
+            }
+        } else {
+            std::cerr << "[camera] cannot set exposure_time_absolute while auto exposure "
+                         "is still active (auto_exposure=" << autoExp.value << ")\n";
+            result.ok = false;
+        }
+    } else if (req.hasExposure) {
+        if (expRel.present) {
+            const auto set = v4l2SetCtrlVerified(fd, expRel, req.exposure);
+            v4l2Report(fd, "exposure", expRel, set);
+            if (set.ok) result.exposure = set.applied; else result.ok = false;
+        } else {
+            std::cerr << "[camera] exposure control not supported\n";
+            result.ok = false;
+        }
+    }
+
+    if (req.hasGain) {
+        if (!gain.present) {
+            std::cerr << "[camera] gain control not supported; cannot set --camera-gain\n";
+            result.ok = false;
+        } else {
+            const auto set = v4l2SetCtrlVerified(fd, gain, req.gain);
+            v4l2Report(fd, "gain", gain, set);
+            if (set.ok) result.gain = set.applied; else result.ok = false;
+        }
+    }
+
+    // 切换模式后重试/确认动态降帧：自动曝光模式必须在切回后再写一次，
+    // 手动模式则在第一次写失败时补一次。只有最终仍失败才判错。
+    if (dynRequested && dynAvailable &&
+        (!dynOk || (autoExp.present &&
+                    autoExp.value != static_cast<int>(V4L2_EXPOSURE_MANUAL)))) {
+        const auto set = v4l2SetCtrlVerified(fd, dynFps, req.dynamicFramerate);
+        v4l2Report(fd, dynOk ? "exposure_dynamic_framerate (auto confirm)"
+                             : "exposure_dynamic_framerate (retry)", dynFps, set);
+        dynOk = set.ok;
+        if (set.ok) result.dynamicFramerate = set.applied;
+    }
+    if (dynRequested && dynAvailable && !dynOk) result.ok = false;
     ::close(fd);
+    return result;
 }
 
 } // namespace
@@ -154,7 +441,7 @@ struct Arguments {
     bool publishCurvature = false; // 显式开启曲率观测，默认关闭。
     bool publishPose = true; // 开启曲率上报时，默认同时发道路横偏 (bit0)、航向 (bit1) 与赛道曲率 (bit5, TYPE=1 v2)。
     bool enableMpc = true; // Step 2 默认开启 10 步盲区记忆约束 LTV-MPC（--no-mpc 可切回 Step 1 Frenet LQR）。
-    float mpcInnerCorridorM = 0.06f; // --mpc-inner-corridor M：环岛内侧安全走廊硬上限（米）。
+    float mpcInnerCorridorM = 0.045f; // --mpc-inner-corridor M：环岛内侧安全走廊硬上限（米）。
     bool singleEdgePreview = false; // 显式允许普通赛道单边内推，仅作本地预瞄。
     // 单边推算曲率按“实测”发布（不带 bit4）。控制端将不再对它做 200 ms 衰减兜底，
     // 属于安全语义变更，默认关闭，需与 F407 侧一起确认后再开。
@@ -175,6 +462,7 @@ struct Arguments {
     int cameraExposure = 0; // 未指定时不动驱动曝光；指定 0=恢复自动曝光，>0=手动快门（0.1ms）。
     bool cameraExposureSpecified = false; // 是否显式传了 --camera-exposure；未传时保留 v4l2-ctl 设置。
     int cameraGain = -1; // -1=不改驱动默认增益；>=0 时显式设置 V4L2 增益。
+    bool cameraProbe = false; // --camera-probe：应用曝光/增益、回读并打印画面亮度后退出。
     bool sudoku = false; // 显式开启数独识别；默认关闭，避免持续占用 CPU。
     int sudokuEvery = 2; // 每 N 帧做一次数独识别（实车 --camera 模式在独立后台核异步执行，不阻塞 60fps 主循迹）。
     int opencvThreads = 0; // 0=OpenCV 默认；>0 时 cv::setNumThreads。Zero 3 上可试 1 降低多线程争用。
@@ -184,8 +472,10 @@ void usage() {
     std::cout << "Usage: ./vision (--image FILE | --video FILE | --camera INDEX) [options]\n"
         "  --camera-mjpg        explicitly request MJPG after opening a live camera\n"
         "  --camera-fps N       request N fps from the camera driver (0 = leave default)\n"
-        "  --camera-exposure N  omitted = keep v4l2 setting; 0 = reset auto; >0 = manual shutter (0.1ms)\n"
-        "  --camera-gain N      set V4L2 camera gain (default -1 = keep driver default)\n"
+        "  --camera-exposure N  omitted = keep v4l2 setting; 0 = auto; >0 = manual shutter (0.1ms);\n"
+        "                       writes V4L2 CIDs and verifies readback (no control-name dependency)\n"
+        "  --camera-gain N      set V4L2 camera gain and verify readback (omit = keep driver value)\n"
+        "  --camera-probe       apply exposure/gain, print readback and mean luma, then exit\n"
         "  --opencv-threads N   OpenCV thread count (0 = default; try 1 on Orange Pi Zero 3)\n"
         "  --race               enable curvature, obstacle, sudoku; live camera requests MJPG 60fps (auto-exposure)\n"
         "  --mode hsv|gray       default hsv; gray uses the assessment pipeline\n"
@@ -224,7 +514,7 @@ void usage() {
         "  --no-publish-elements  block curvature in ring/cross elements (bench only)\n"
         "  --no-pose            disable TYPE=1 v2 road pose (bit0/bit1) and track curvature (bit5)\n"
         "  --mpc / --no-mpc     enable (default on Step 2) or disable 10-step constrained LTV-MPC\n"
-        "  --mpc-inner-corridor M  roundabout inner-side hard corridor bound in meters (default 0.06)\n"
+        "  --mpc-inner-corridor M  roundabout inner-side hard corridor bound in meters (default 0.045)\n"
         "No actuator commands are transmitted. Inputs must be 640x480.\n";
 }
 
@@ -265,6 +555,7 @@ Arguments parse(int argc, char** argv) {
             a.cameraExposureSpecified = true;
         }
         else if (key == "--camera-gain") a.cameraGain = integer(value(), "--camera-gain", 0);
+        else if (key == "--camera-probe") a.cameraProbe = true;
         else if (key == "--opencv-threads") a.opencvThreads = integer(value(), "--opencv-threads", 0);
         else if (key == "--mode") {
             const auto v = value();
@@ -428,6 +719,16 @@ void printVisionStatus(int frame, const FrameResult& result, const ProcessOption
 // 本程序只分析图像，不向电机或底盘发送控制命令。
 int main(int argc, char** argv) {
     try {
+#ifdef __linux__
+        // 关键防断联保护：
+        //   1) 忽略 SIGHUP：电脑休眠、合盖、WiFi 抖动导致 SSH 断开时，绝不杀掉车上运行的 ./vision；
+        //   2) 忽略 SIGPIPE：TCP 图传断连或 SSH 终端管道关闭后，写 stdout/socket 绝不终止进程；
+        //   3) SIGINT / SIGTERM 置位优雅退出标志，确保相机与日志正常收尾。
+        std::signal(SIGHUP, SIG_IGN);
+        std::signal(SIGPIPE, SIG_IGN);
+        std::signal(SIGINT, onTerminateSignal);
+        std::signal(SIGTERM, onTerminateSignal);
+#endif
         if (argc == 2 && std::string(argv[1]) == "--help") { usage(); return 0; }
         const auto args = parse(argc, argv);
         // Orange Pi Zero 3 是 4 核 A53：主循迹 + 相机 + 数独 worker 已经占 3 个核，
@@ -468,12 +769,19 @@ int main(int argc, char** argv) {
         options.curvature.publishSingleEdge = args.singleEdgeSend;
         options.curvature.publishElements = args.publishElements;
         options.curvature.publishPose = args.publishPose;
+        // --no-pose 同时关闭 bit0/bit1/bit5；正常模式下即使 MPC 抑制 bit0/bit1，
+        // bit5 仍单独发送给 F407 做速度规划（真实道路曲率）。
+        options.curvature.publishTrackCurvature = args.publishPose;
         options.enableMpc = args.enableMpc;
         options.mpcConfig.ringInnerCorridorM = args.mpcInnerCorridorM;
         if (args.status)
             std::cout << "[vision] mpc=" << (options.enableMpc ? "on" : "off")
                       << " inner_corridor_m=" << options.mpcConfig.ringInnerCorridorM << '\n';
-        if (args.singleEdgeSend)
+        if (args.singleEdgeTrusted)
+            std::cerr << "Single-edge estimates are published as MEASURED (no bit4, confidence 1000); "
+                         "F407 will NOT degrade them. Use --single-edge-send instead when a dropped edge "
+                         "must stay degraded.\n";
+        else if (args.singleEdgeSend)
             std::cerr << "Single-edge estimates will be published as TYPE=1 bit4 with confidence 450; "
                          "F407 treats them as degraded (0.18 m/s, no restart, no gap recovery).\n";
         if (args.publishCurvature && args.singleEdgePreview && !args.singleEdgeSend)
@@ -490,7 +798,7 @@ int main(int argc, char** argv) {
         cv::Mat image;
         // 相机打开/配置抽成可重复调用的函数：启动失败也要保活并退避重试，
         // 否则拔了相机的车会表现为"香橙派不在线"而不是"相机无法确认"。
-        const int cameraIndex = args.source == "--camera" ? integer(args.path, "--camera", 0) : -1;
+        int cameraIndex = args.source == "--camera" ? integer(args.path, "--camera", 0) : -1;
 #ifdef __linux__
         // 首次成功打开相机时自动快照当前 V4L2 曝光/增益/动态降帧参数；
         // 若运行中发生 USB 瞬断（errno=19 No such device）重连，即使外部通过 v4l2-ctl 配置
@@ -500,7 +808,26 @@ int main(int argc, char** argv) {
 #endif
         const auto openCamera = [&](bool isReopen) -> bool {
             capture.release();
-            if (!capture.open(cameraIndex, cv::CAP_V4L2)) return false;
+            if (!capture.open(cameraIndex, cv::CAP_V4L2)) {
+                /* 摄像头重新枚举后 /dev/videoN 可能变化：按索引 0..7 自动扫描一次。
+                 * v4l2-ctl 的曝光设置仍以实际打开的节点为准，失败时仅退回默认曝光。 */
+                const int requested = cameraIndex;
+                bool found = false;
+                if (cameraIndex >= 0) {
+                    for (int idx = 0; idx < 8; ++idx) {
+                        if (idx == requested) continue;
+                        if (capture.open(idx, cv::CAP_V4L2)) {
+                            cameraIndex = idx;
+                            found = true;
+                            break;
+                        }
+                        capture.release();
+                    }
+                }
+                if (!found) return false;
+                std::cerr << "[camera] index " << requested << " failed; using /dev/video"
+                          << cameraIndex << "\n";
+            }
             // 仅按需请求 MJPG；它不能修复 USB 降速或驱动本身不出帧的问题。
             if (args.cameraMjpg && !capture.set(cv::CAP_PROP_FOURCC,
                 cv::VideoWriter::fourcc('M', 'J', 'P', 'G'))) {
@@ -514,10 +841,14 @@ int main(int argc, char** argv) {
             if (args.cameraFps > 0) capture.set(cv::CAP_PROP_FPS, args.cameraFps);
             if (args.cameraExposureSpecified) {
                 if (args.cameraExposure > 0) {
-                    capture.set(cv::CAP_PROP_AUTO_EXPOSURE, 1.0); // V4L2_EXPOSURE_MANUAL
+                    // OpenCV 4.6 的 V4L2 后端默认 normalizePropRange=false，
+                    // CAP_PROP_AUTO_EXPOSURE 直接取 V4L2 menu 原值：1=Manual、3=Aperture Priority。
+                    // 只有设置 OPENCV_VIDEOIO_V4L_RANGE_NORMALIZED=1 时才是 0.25/0.75 的归一化约定。
+                    // 下面还会用 VIDIOC_S_CTRL 按 control ID 再写一次并回读，OpenCV 这里只是兜底。
+                    capture.set(cv::CAP_PROP_AUTO_EXPOSURE, 1.0);
                     capture.set(cv::CAP_PROP_EXPOSURE, static_cast<double>(args.cameraExposure));
                 } else {
-                    capture.set(cv::CAP_PROP_AUTO_EXPOSURE, 3.0); // V4L2_EXPOSURE_APERTURE_PRIORITY (auto)
+                    capture.set(cv::CAP_PROP_AUTO_EXPOSURE, 3.0);
                 }
             }
             if (args.cameraGain >= 0) {
@@ -528,41 +859,56 @@ int main(int argc, char** argv) {
             // 既让驱动永不断流（真 60fps），又通过覆盖最新帧槽把排队延迟压在 1 帧以内。
             const bool bufferAccepted = capture.set(cv::CAP_PROP_BUFFERSIZE, 2);
             int dynFpsReported = -1;
+            int v4l2AutoExposure = -1;
+            int v4l2Exposure = -1;
+            int v4l2Gain = -1;
             bool restoredAfterReopen = false;
 #ifdef __linux__
             {
-                V4l2ControlSnapshot toApply;
+                V4l2ControlSnapshot requested;
                 if (isReopen && savedV4l2.captured) {
-                    toApply = savedV4l2;
+                    requested = savedV4l2;
                     restoredAfterReopen = true;
                 }
                 if (args.cameraExposureSpecified) {
-                    toApply.hasAutoExposure = true;
-                    toApply.autoExposure = (args.cameraExposure > 0)
+                    const bool manual = args.cameraExposure > 0;
+                    requested.hasAutoExposure = true;
+                    requested.autoExposure = manual
                         ? static_cast<int>(V4L2_EXPOSURE_MANUAL)
                         : static_cast<int>(V4L2_EXPOSURE_APERTURE_PRIORITY);
-                    if (args.cameraExposure > 0) {
-                        toApply.hasExposureAbs = true;
-                        toApply.exposureAbs = args.cameraExposure;
-                        toApply.hasDynamicFramerate = true;
-                        toApply.dynamicFramerate = 0;
+                    if (manual) {
+                        requested.hasExposureAbs = true;
+                        requested.exposureAbs = args.cameraExposure;
+                        requested.hasDynamicFramerate = true;
+                        requested.dynamicFramerate = 0;
                     }
-                    toApply.captured = true;
+                    requested.captured = true;
                 }
                 if (args.cameraGain >= 0) {
-                    toApply.hasGain = true;
-                    toApply.gain = args.cameraGain;
-                    toApply.captured = true;
+                    requested.hasGain = true;
+                    requested.gain = args.cameraGain;
+                    requested.captured = true;
                 }
                 if (args.cameraFps >= 30) {
-                    toApply.hasDynamicFramerate = true;
-                    toApply.dynamicFramerate = 0;
-                    toApply.captured = true;
+                    requested.hasDynamicFramerate = true;
+                    requested.dynamicFramerate = 0;
+                    requested.captured = true;
                 }
-                if (toApply.captured) {
-                    applyV4l2Controls(cameraIndex, toApply);
+                if (requested.captured) {
+                    const V4l2ApplyResult applied =
+                        applyV4l2Controls(cameraIndex, requested);
+                    if (args.cameraExposureSpecified && !applied.ok) {
+                        std::cerr << "[camera] ERROR: --camera-exposure "
+                                  << args.cameraExposure
+                                  << " was not fully applied; see the FAILED lines above. "
+                                     "The image may still use the previous exposure.\n";
+                    }
                 }
                 const auto currentV4l2 = readV4l2Controls(cameraIndex);
+                if (currentV4l2.hasAutoExposure) v4l2AutoExposure = currentV4l2.autoExposure;
+                if (currentV4l2.hasExposureAbs) v4l2Exposure = currentV4l2.exposureAbs;
+                else if (currentV4l2.hasExposure) v4l2Exposure = currentV4l2.exposure;
+                if (currentV4l2.hasGain) v4l2Gain = currentV4l2.gain;
                 if (currentV4l2.hasDynamicFramerate) dynFpsReported = currentV4l2.dynamicFramerate;
                 if (!savedV4l2.captured && currentV4l2.captured) {
                     savedV4l2 = currentV4l2;
@@ -583,9 +929,12 @@ int main(int argc, char** argv) {
                       << capture.get(cv::CAP_PROP_FRAME_WIDTH) << 'x'
                       << capture.get(cv::CAP_PROP_FRAME_HEIGHT) << " fourcc=" << fourcc
                       << ", fps=" << capture.get(cv::CAP_PROP_FPS)
-                      << ", auto_exp=" << capture.get(cv::CAP_PROP_AUTO_EXPOSURE)
-                      << ", exp=" << capture.get(cv::CAP_PROP_EXPOSURE)
-                      << ", gain=" << capture.get(cv::CAP_PROP_GAIN)
+                      << ", auto_exp=" << v4l2AutoExposure
+                      << ", exp=" << v4l2Exposure
+                      << ", gain=" << v4l2Gain
+                      << ", cv_auto_exp=" << capture.get(cv::CAP_PROP_AUTO_EXPOSURE)
+                      << ", cv_exp=" << capture.get(cv::CAP_PROP_EXPOSURE)
+                      << ", cv_gain=" << capture.get(cv::CAP_PROP_GAIN)
                       << ", dyn_fps=" << dynFpsReported
                       << ", buffer_size_2_accepted=" << bufferAccepted
                       << (restoredAfterReopen ? ", v4l2_restored=1" : "") << '\n';
@@ -597,9 +946,44 @@ int main(int argc, char** argv) {
         } else if (args.source == "--video") {
             if (!capture.open(args.path)) throw std::runtime_error("Cannot open video: " + args.path);
         } else if (!openCamera(false)) {
+            if (args.cameraProbe) {
+                std::cerr << "[camera] probe: cannot open camera " << cameraIndex << '\n';
+                return 1;
+            }
             // 相机暂时不可用不退进程：主循环会继续发 CAMERA_STATUS=0 并周期重试。
             std::cerr << "[camera] cannot open camera " << cameraIndex
                       << " at startup; staying alive and retrying. Check v4l2-ctl --list-devices.\n";
+        }
+        if (args.cameraProbe) {
+            if (args.source != "--camera")
+                throw std::invalid_argument("--camera-probe requires --camera");
+            if (!capture.isOpened()) return 1;
+            cv::Mat probe;
+            double lumaSum = 0.0;
+            int frames = 0;
+            for (int i = 0; i < 10; ++i) {
+                if (!capture.read(probe) || probe.empty()) break;
+                if (i < 2) continue; // 丢掉切换曝光后的旧帧
+                const cv::Scalar mean = cv::mean(probe);
+                lumaSum += 0.114 * mean[0] + 0.587 * mean[1] + 0.299 * mean[2];
+                ++frames;
+            }
+            const double luma = frames > 0 ? lumaSum / frames : -1.0;
+            std::cerr << "[camera] probe: frames=" << frames;
+            if (luma >= 0.0) std::cerr << " mean_luma=" << static_cast<int>(luma + 0.5);
+            std::cerr << " (0..255)\n";
+#ifdef __linux__
+            const auto after = readV4l2Controls(cameraIndex);
+            std::cerr << "[camera] probe readback after stream: auto_exp="
+                      << (after.hasAutoExposure ? after.autoExposure : -1)
+                      << ", exp=" << (after.hasExposureAbs ? after.exposureAbs
+                                        : (after.hasExposure ? after.exposure : -1))
+                      << ", gain=" << (after.hasGain ? after.gain : -1)
+                      << ", dyn_fps=" << (after.hasDynamicFramerate ? after.dynamicFramerate : -1)
+                      << '\n';
+#endif
+            capture.release();
+            return luma >= 0.0 ? 0 : 1;
         }
         // 阶段 2：按需启用远程看图，并准备本次运行的输出目录和逐帧 CSV。
         // 输出目录必须是新目录，避免误覆盖已有测试结果。
@@ -654,12 +1038,16 @@ int main(int argc, char** argv) {
         std::array<sudoku::Grid3, 4> tileLatchedCopy{};
         sudoku::Grid6 dashPuzzle{}, dashPreview{}, dashSolution{}, dashSolvedBoard{};
         bool dashHasSolution = false;
+        bool dashHasUniqueSolution = false;
+        std::uint8_t dashAckedMask = 0U;
         std::vector<int> dashTagIds;
         std::vector<std::vector<cv::Point2f>> dashTagCorners;
+        std::vector<float> dashTagSizes;
         std::uint64_t dashTagsAtMs = 0;
         double dashFps = 0.0;
         double dashSudokuMs = 0.0;
         std::uint32_t lastLinkSession = 0;
+        std::uint32_t sudokuSession = visionSession;
         bool lastAutonomous = false;
         sudoku::TagZone lastTagZone{};
         std::uint64_t lastTagZoneMs = 0;
@@ -669,17 +1057,34 @@ int main(int argc, char** argv) {
         std::ofstream csv;
         std::ofstream sudokuCsv;
         std::ofstream statusCsv;
+        const bool liveCamera = args.source == "--camera";
+        bool imageSaveDisabled = false;
+        bool csvWriteDisabled = false;
+        auto checkCsv = [&](std::ofstream& stream) {
+            if (csvWriteDisabled || stream) return;
+            if (!liveCamera) throw std::runtime_error("CSV write failed");
+            csvWriteDisabled = true;
+            std::cerr << "[warn] CSV write failed (disk full?): disabling further CSV writes; vision continues running\n";
+        };
         if (!args.output.empty()) {
-            if (!fs::create_directory(args.output)) throw std::runtime_error("Output directory already exists");
+            std::error_code ec;
+            if (!fs::create_directory(args.output, ec)) {
+                if (!liveCamera) throw std::runtime_error(ec ? ec.message() : "Output directory already exists");
+                imageSaveDisabled = csvWriteDisabled = true;
+                std::cerr << "[warn] Cannot create new output directory; continuing without PNG or CSV saves\n";
+            }
+        }
+        if (!args.output.empty() && !csvWriteDisabled) {
+
             csv.open(fs::path(args.output) / "frames.csv");
-            if (!csv) throw std::runtime_error("Cannot create frames.csv");
+            checkCsv(csv);
             csv << "frame,source_ms,arrival_us,exposure_us,processing_ms,mode,seed_found,seed_y,blue_support,left_points,right_points,cross,ring,side,preview_found,pp_valid,lateral_m,curvature,steering_deg,gap_phase,gap_fault,gap_distance_m,gap_heading_hold,gap_hold_last_steering,gap_speed_mps,obstacle_count,obstacle_color,obstacle_x,obstacle_y,obstacle_area_px,obstacle_confidence,obstacle_stable,obstacle_event_id,obstacle_phase,obstacle_action,obstacle_event_color,obstacle_event_x,obstacle_event_y,obstacle_event_confidence,obstacle_command_valid,obstacle_fault,wire_valid_mask,wire_curvature_milli,wire_confidence,wire_element,wire_distance_mm,zebra_near_mm,zebra_far_mm,zebra_confirmed,sudoku_ms,tile_mask,yaw_source,accum_yaw_deg\n";
             statusCsv.open(fs::path(args.output) / "status.csv");
-            if (!statusCsv) throw std::runtime_error("Cannot create status.csv");
+            checkCsv(statusCsv);
             statusCsv << "rx_us,seq,has_v5,uptime_ms,yaw_mrad,gyro_mrad_s,motion_flags,motion_epoch,omega_ref_mrad_s,speed_cmd_mmps,odom_mm,speed_mmps\n";
             if (tileReader) {
                 sudokuCsv.open(fs::path(args.output) / "sudoku.csv");
-                if (!sudokuCsv) throw std::runtime_error("Cannot create sudoku.csv");
+                checkCsv(sudokuCsv);
                 sudokuCsv << "frame,tile,c0,c1,c2,c3,c4,c5,c6,c7,c8,age_ms,sent\n";
             }
         }
@@ -774,6 +1179,8 @@ int main(int argc, char** argv) {
             cv::Mat pendingFrame;
             Clock::time_point pendingStamp{};
             int pendingFrameIndex = 0;
+            bool pendingHotZone = false;
+            int pendingExpectedTile = -1;
             bool hasPending = false;
             bool busy = false;
             std::deque<AsyncSudokuBatch> results;
@@ -795,6 +1202,8 @@ int main(int argc, char** argv) {
                     cv::Mat jobFrame;
                     Clock::time_point jobStamp{};
                     int jobFrameIndex = 0;
+                    bool jobHotZone = false;
+                    int jobExpectedTile = -1;
                     std::uint32_t gen = 0;
                     {
                         std::unique_lock<std::mutex> lock(sudokuWorker.mutex);
@@ -805,6 +1214,8 @@ int main(int argc, char** argv) {
                         jobFrame = std::move(sudokuWorker.pendingFrame);
                         jobStamp = sudokuWorker.pendingStamp;
                         jobFrameIndex = sudokuWorker.pendingFrameIndex;
+                        jobHotZone = sudokuWorker.pendingHotZone;
+                        jobExpectedTile = sudokuWorker.pendingExpectedTile;
                         sudokuWorker.hasPending = false;
                         sudokuWorker.busy = true;
                         gen = sudokuGeneration.load(std::memory_order_relaxed);
@@ -816,7 +1227,7 @@ int main(int argc, char** argv) {
                     batch.generation = gen;
                     {
                         std::lock_guard<std::mutex> readerLock(sudokuReaderMutex);
-                        batch.confirmed = tileReader->readAll(jobFrame);
+                        batch.confirmed = tileReader->readAll(jobFrame, sudoku::Config{}, jobHotZone, jobExpectedTile);
                         batch.elapsedMs = std::chrono::duration<double, std::milli>(Clock::now() - tS0).count();
                         batch.ids = tileReader->lastIds();
                         batch.corners = tileReader->lastCorners();
@@ -878,18 +1289,59 @@ int main(int argc, char** argv) {
             dashSolution.fill(0);
             dashSolvedBoard.fill(0);
             dashHasSolution = false;
+            dashHasUniqueSolution = false;
+            dashAckedMask = 0U;
             dashTagIds.clear();
             dashTagCorners.clear();
+            dashTagSizes.clear();
             dashTagsAtMs = 0;
         };
+        // 完赛停车后后台自动重绑新会话时调用：保留已识别/已解出的数独展示结果，
+        // 只作废在途异步任务并停掉旧会话的 TYPE=2 重发，避免把上一场的旧块发进新会话。
+        auto stopSudokuResendAndWorkers = [&] {
+            if (tileReader) {
+                sudokuGeneration.fetch_add(1, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lock(sudokuWorker.mutex);
+                sudokuWorker.hasPending = false;
+                sudokuWorker.pendingFrame.release();
+                sudokuWorker.results.clear();
+            }
+            tileNextResendMs.fill(0U);
+            tileResendCount.fill(0U);
+            tileUpgradeResends.fill(0U);
+        };
         std::string lastPhaseText;
+        std::string lastUartError;
+        int uartConsecutiveErrors = 0;
+        auto safeUartCall = [&](auto&& fn) -> bool {
+            try {
+                fn();
+                uartConsecutiveErrors = 0;
+                return true;
+            } catch (const std::exception& ex) {
+                ++uartConsecutiveErrors;
+                if (lastUartError != ex.what()) {
+                    lastUartError = ex.what();
+                    std::cerr << "[link] UART error (ignored, vision stays alive): " << ex.what() << '\n';
+                }
+                if (visionSender && uartConsecutiveErrors >= 5) {
+                    uartConsecutiveErrors = 0;
+                    try {
+                        visionSender->reopen();
+                        std::cerr << "[link] UART reopened automatically\n";
+                    } catch (const std::exception&) {
+                    }
+                }
+                return false;
+            }
+        };
         double processTotalMs = 0;
         auto reportStart = start;
         int reportFrames = 0, reportValid = 0, uartSent = 0, uartStale = 0, reportSudokuRuns = 0;
         double reportCaptureMs = 0, reportProcessingMs = 0, reportSudokuMs = 0;
         // 阶段 3：逐帧处理。记录来源时间和处理耗时；CSV 对每帧留档，
         // 图片按 saveEvery 抽样，减少长视频产生的磁盘占用。
-        while (args.maxFrames == 0 || frames < args.maxFrames) {
+        while (!g_stopRequested && (args.maxFrames == 0 || frames < args.maxFrames)) {
             // 串口握手节拍放在取帧之前：相机故障时状态机仍要推进，
             // 否则 F407 复位后永远等不到重绑。
             if (visionSender && handshake) {
@@ -899,12 +1351,13 @@ int main(int argc, char** argv) {
                         const std::int64_t rxUs = std::chrono::duration_cast<std::chrono::microseconds>(
                             Clock::now() - start).count();
                         ringMotionBuffer.push(status, rxUs);
-                        if (statusCsv.is_open()) {
+                        if (!csvWriteDisabled && statusCsv.is_open()) {
                             statusCsv << rxUs << ',' << status.seq << ',' << static_cast<int>(status.hasV5) << ','
                                       << status.uptimeMs << ',' << status.yawMrad << ',' << status.gyroMradS << ','
                                       << static_cast<int>(status.motionFlags) << ',' << static_cast<int>(status.motionEpoch) << ','
                                       << status.omegaRefMradS << ',' << status.speedCmdMmps << ','
                                       << status.odomMm << ',' << status.speedMmps << '\n';
+                            checkCsv(statusCsv);
                         }
                         if (status.hasSpeed) lastSpeedAtMs = now;
                         handshake->observe(status, now, [](std::uint32_t, std::uint32_t) {
@@ -919,14 +1372,31 @@ int main(int argc, char** argv) {
                         });
                     });
                     visionSender->setSession(handshake->session());
-                    // 新会话（换一场比赛/重绑）或 F407 进入自主 RUN（新一轮发车）：
-                    // 清空数独锁存与重发状态，避免把上一场的旧块带进新比赛。
+                    // 新一轮自主发车（Autonomous 0->1）：清空数独锁存、求解结果与重发状态。
+                    // 完赛停车后 F407 关会话触发的后台自动重绑（STOP 态会话切换）：
+                    // 绝不清空已识别/已解出的数独结果（保留给裁判/仪表盘查看），
+                    // 仅作废在途异步任务并清重发计时，防止把上一场的旧块发进新会话。
                     const bool autonomous = handshake->status() &&
+                        handshake->status()->state == vision_link::F407State::Run &&
                         (handshake->status()->flags & vision_link::Autonomous);
-                    if (tileReader && (handshake->session() != lastLinkSession ||
-                                       (autonomous && !lastAutonomous))) {
-                        resetSudokuState();
-                        lastLinkSession = handshake->session();
+                    const bool hasV3Status = handshake->status() && handshake->status()->hasV3;
+                    if (tileReader) {
+                        if (autonomous && !lastAutonomous) {
+                            resetSudokuState();
+                            lastLinkSession = handshake->session();
+                            sudokuSession = handshake->session();
+                        } else if (handshake->session() != lastLinkSession) {
+                            const bool firstBind = (lastLinkSession == 0U);
+                            lastLinkSession = handshake->session();
+                            if (firstBind) {
+                                sudokuSession = handshake->session();
+                            } else if (!hasV3Status && !dashHasUniqueSolution) {
+                                resetSudokuState();
+                                sudokuSession = handshake->session();
+                            } else {
+                                stopSudokuResendAndWorkers();
+                            }
+                        }
                     }
                     lastAutonomous = autonomous;
                     const std::string phase = handshake->phase(now);
@@ -1007,6 +1477,8 @@ int main(int argc, char** argv) {
             }
             options.ringSpeedMps = 0.f;
             options.ringSpeedKnown = false;
+            options.speedCmdMps = 0.f;
+            options.speedCmdKnown = false;
             options.gyroRateRadSec = 0.f;
             options.gyroRateValid = false;
             options.ringMotion = {};
@@ -1035,25 +1507,46 @@ int main(int argc, char** argv) {
                 hasPrevExposureUs = true;
             }
             options.lap = 0;
+            options.sudokuZoneActive = false;
+            bool f407SudokuActive = false;
             float activeLookahead = args.lookaheadPx;
             float activeRingLookahead = args.ringLookaheadPx;
-            if (handshake && handshake->status()) {
+            const bool f407HasStatus = handshake && handshake->status().has_value();
+            const bool f407HasV3 = f407HasStatus && handshake->status()->hasV3;
+            const bool f407Autonomous = f407HasStatus &&
+                handshake->status()->state == vision_link::F407State::Run &&
+                (handshake->status()->flags & vision_link::Autonomous) != 0;
+            const bool f407FinishPending = f407HasStatus &&
+                (handshake->status()->flags & vision_link::FinishPending) != 0;
+            const std::uint8_t ackedMask = f407HasV3 ? handshake->status()->tileMask : 0U;
+            if (f407HasStatus) {
                 const auto& st = *handshake->status();
                 if (!options.ringSpeedKnown && st.hasSpeed && linkMs() - lastSpeedAtMs <= 2 * vision_link::kStatusPeriodMs) {
                     options.ringSpeedMps = static_cast<float>(st.speedMmps) * 0.001f;
                     options.ringSpeedKnown = true;
                 }
-                if (st.hasV3) options.lap = st.lap;
+                if (st.hasV5) {
+                    // 规划车速比瞬时车速更适合估算刹车距离（加速过程中也能提前看到弯）。
+                    options.speedCmdMps = std::clamp(
+                        static_cast<float>(st.speedCmdMmps) * 0.001f, 0.f, 3.5f);
+                    options.speedCmdKnown = true;
+                }
+                if (st.hasV3) {
+                    options.lap = f407Autonomous ? st.lap : 0;
+                    if (sudokuSession == handshake->session()) dashAckedMask = st.tileMask;
+                }
                 if (st.hasV4) {
-                    const bool isLap2 = (st.lap >= 2);
+                    const bool isLap2 = (options.lap >= 2);
                     const std::uint16_t basePx = isLap2 ? st.lap2LookaheadPx : st.lap1LookaheadPx;
                     const std::uint16_t ringPx = isLap2 ? st.lap2RingLookaheadPx : st.lap1RingLookaheadPx;
                     if (basePx > 0) activeLookahead = static_cast<float>(basePx);
                     if (ringPx > 0) activeRingLookahead = static_cast<float>(ringPx);
-                    const bool localSudokuVisible = (st.lap >= 2 && st.tileMask != 0x0FU &&
+                    const bool localSudokuVisible = (f407Autonomous && options.lap >= 2 && st.tileMask != 0x0FU &&
                         lastTagZone.visible && linkMs() - lastTagZoneMs <= 350);
-                    const bool f407SudokuActive = (st.activeFlags & vision_link::ActiveSudokuZone) != 0;
-                    if ((f407SudokuActive || localSudokuVisible) && st.sudokuLookaheadPx > 0) {
+                    f407SudokuActive = f407Autonomous &&
+                        (st.activeFlags & vision_link::ActiveSudokuZone) != 0;
+                    options.sudokuZoneActive = f407SudokuActive || localSudokuVisible;
+                    if (options.sudokuZoneActive && st.sudokuLookaheadPx > 0) {
                         activeLookahead = static_cast<float>(st.sudokuLookaheadPx);
                     }
                 }
@@ -1064,27 +1557,79 @@ int main(int argc, char** argv) {
              * - 没有 --vision-uart（离线回放）：允许，便于台架测试；
              * - 接了 UART 但 F407 还没发 STATUS：不跑。Zero 3 上 ArUco+MLP 很吃 CPU，
              *   台架/启动阶段不应把主循迹拖到 10 fps；
-             * - STATUS v3：只在 lap>=2 跑；旧 v2 F407 拿不到圈数，保持兼容。 */
+             * - STATUS v3+：仅在自主比赛运行中（RUN+Autonomous）且 lap>=2 跑，
+             *   完赛停车（STOP）后即使旧固件仍报 lap=2 也绝不重新开启数独；
+             * - 本场已唯一解算成功且 F407 已 ACK(0x0F) 后直接锁定停止扫描，
+             *   避免过第 3 条斑马线再次看到数独板时重复识别或覆盖已有答案。 */
+            const bool sudokuSolvedAndAcked = handshake && dashHasUniqueSolution &&
+                (!f407HasV3 || ackedMask == 0x0FU);
             const bool sudokuLapOk = !handshake ||
-                (handshake->status() &&
-                 (!handshake->status()->hasV3 || options.lap >= 2));
+                (f407HasStatus &&
+                 !sudokuSolvedAndAcked &&
+                 (!f407HasV3 || (f407Autonomous && options.lap >= 2)));
             sudokuMsLast = 0.0;
             auto result = img_handle(current, false, options);
-            // 第二圈数独区：看到任意数独 Tag（0..7）即向 F407 发 Element::Tag 触发 100 rpm 限速；
-            // 优先附带地面反投影前向距离，远端超出鸟瞰表时仍发 Element::Tag（不置 DistanceValid）以第一时间限速；
-            // 全部 4/4 子块均获 F407 ACK 后停止发射 Tag，使车辆平滑恢复巡航。
-            const std::uint8_t ackedMask =
-                (handshake && handshake->status() && handshake->status()->hasV3)
-                ? handshake->status()->tileMask : 0U;
-            if (options.lap >= 2 && ackedMask != 0x0FU && lastTagZone.visible &&
-                linkMs() - lastTagZoneMs <= 350 &&
-                result.wireObservation.element == vision_link::Element::None) {
+            // 第二圈数独区：放行全部 4 块自由识别（严禁阻塞后续块导致前移漏锁），
+            // 上报 Tag 优先级：1) 任意未确认块的 Tag（同块双 Tag 同现优先近端奇数 Tag，仅见顶角偶数 Tag 原样报距）；
+            //                  2) 若画面只剩已确认块的 Tag 也照常上报，告知 F407“前方仍在数独区内，继续往前走”！
+            // 全部 4/4 子块均获 F407 ACK（ackedMask == 0x0F）后停止发射 Tag。
+            // 不再按顺位拦截后续块：车在数独状态一直往前走，沿途见到哪块都能立刻识别确认。
+            const int strictExpectedTile = -1;
+            sudoku::TagZone reportTagZone = lastTagZone;
+            if (f407Autonomous && options.lap >= 2 && ackedMask != 0x0FU && linkMs() - dashTagsAtMs <= 350 && !dashTagIds.empty()) {
+                sudoku::TagZone p0{}, pUnconf{}, pConf{};
+                bool p0HasOdd = false, pUnconfHasOdd = false;
+                int pUnconfBestTile = 99;
+                int pConfBestTile = -1;
+                for (std::size_t i = 0; i < dashTagIds.size() && i < dashTagCorners.size() && i < dashTagSizes.size(); ++i) {
+                    const int id = dashTagIds[i];
+                    const auto& quad = dashTagCorners[i];
+                    if (id < 0 || id > 7 || quad.size() != 4) continue;
+                    const int tileIdx = id / 2;
+                    const float sz = dashTagSizes[i];
+                    const bool isOdd = (id & 1) != 0;
+                    const bool unconfirmed = (ackedMask & (1U << tileIdx)) == 0U;
+                    std::array<cv::Point2f, 4> pts{quad[0], quad[1], quad[2], quad[3]};
+                    std::sort(pts.begin(), pts.end(), [](const cv::Point2f& a, const cv::Point2f& b) {
+                        return a.y < b.y;
+                    });
+                    const cv::Point2f bottom = (pts[2] + pts[3]) * 0.5f;
+                    if (tileIdx == 0 && unconfirmed) {
+                        if (!p0.visible || (isOdd && !p0HasOdd) || (isOdd == p0HasOdd && sz > p0.pixelSize)) {
+                            p0 = sudoku::TagZone{true, id, sz, bottom};
+                            p0HasOdd = isOdd;
+                        }
+                    } else if (unconfirmed) {
+                        if (!pUnconf.visible || tileIdx < pUnconfBestTile ||
+                            (tileIdx == pUnconfBestTile && ((isOdd && !pUnconfHasOdd) || (isOdd == pUnconfHasOdd && sz > pUnconf.pixelSize)))) {
+                            pUnconf = sudoku::TagZone{true, id, sz, bottom};
+                            pUnconfBestTile = tileIdx;
+                            pUnconfHasOdd = isOdd;
+                        }
+                    } else {
+                        if (!pConf.visible || tileIdx > pConfBestTile || (tileIdx == pConfBestTile && sz > pConf.pixelSize)) {
+                            pConf = sudoku::TagZone{true, id, sz, bottom};
+                            pConfBestTile = tileIdx;
+                        }
+                    }
+                }
+                if (p0.visible) reportTagZone = p0;
+                else if (pUnconf.visible) reportTagZone = pUnconf;
+                else if (pConf.visible) reportTagZone = pConf;
+            }
+            const bool allowTagOverride =
+                (result.wireObservation.element == vision_link::Element::None) ||
+                (f407SudokuActive &&
+                 (result.wireObservation.element == vision_link::Element::Cross ||
+                  result.wireObservation.element == vision_link::Element::Ring));
+            if (f407Autonomous && options.lap >= 2 && ackedMask != 0x0FU && reportTagZone.visible &&
+                linkMs() - lastTagZoneMs <= 350 && allowTagOverride) {
                 result.wireObservation.element = vision_link::Element::Tag;
-                result.wireObservation.tagId = static_cast<std::uint8_t>(lastTagZone.id);
+                result.wireObservation.tagId = static_cast<std::uint8_t>(reportTagZone.id);
                 result.wireObservation.confidence = 800;
-                const int tx = std::clamp(static_cast<int>(std::lround(lastTagZone.bottomCenter.x)),
+                const int tx = std::clamp(static_cast<int>(std::lround(reportTagZone.bottomCenter.x)),
                                           0, config::kInputWidth - 1);
-                const int ty = std::clamp(static_cast<int>(std::lround(lastTagZone.bottomCenter.y)),
+                const int ty = std::clamp(static_cast<int>(std::lround(reportTagZone.bottomCenter.y)),
                                           0, config::kInputHeight - 1);
                 const float bx = UndistInverseMapW[ty][tx];
                 const float by = UndistInverseMapH[ty][tx];
@@ -1103,13 +1648,18 @@ int main(int argc, char** argv) {
             valid += result.pursuit.valid;
             if (visionSender && handshake) {
                 // 超时就跳过本帧，绝不把实际 >200ms 的旧图伪装成 200ms。
-                const auto freshness = vision_link::checkFreshness(
-                    std::chrono::duration<double, std::milli>(Clock::now() - captureStart).count());
+                // --camera-delay-ms 是标定的“曝光→帧到达”延迟：把它并入 AGE，
+                // F407 的斑马线/位姿延迟补偿才会按真实曝光时刻回推，而不是只到帧到达。
+                const double imageAgeMs =
+                    std::chrono::duration<double, std::milli>(Clock::now() - captureStart).count() +
+                    ((args.source == "--camera") ? static_cast<double>(args.cameraDelayMs) : 0.0);
+                const auto freshness = vision_link::checkFreshness(imageAgeMs);
                 // 只有已绑定（或显式 legacy 兜底）才发 TYPE=1；
                 // 注意 STATUS 断流时仍保持已绑定会话继续发送，不中断比赛。
                 if (freshness.send && vision_link::maySendBusiness(*handshake)) {
-                    visionSender->sendTrack(freshness.ageMs, result.wireObservation);
-                    ++uartSent;
+                    if (safeUartCall([&] { visionSender->sendTrack(freshness.ageMs, result.wireObservation); })) {
+                        ++uartSent;
+                    }
                 } else if (!freshness.send) ++uartStale;
             }
             // 数独识别：
@@ -1118,6 +1668,8 @@ int main(int argc, char** argv) {
             // - 离线图片/视频模式：保持同步逐帧确定性执行，确保 CSV 与逐帧回放严格对齐。
             auto handleSudokuBatch = [&](const AsyncSudokuBatch& batch) {
                 if (batch.generation != sudokuGeneration.load(std::memory_order_relaxed)) return;
+                if (sudokuSolvedAndAcked) return;
+                if (handshake && f407HasV3 && !f407Autonomous && !f407FinishPending) return;
                 // 主线程只使用批次快照，不直接读 tileReader，避免与异步 worker 竞争。
                 tileLatchedFlag = batch.latched;
                 tileLatchedCopy = batch.latchedCells;
@@ -1144,20 +1696,29 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (batch.hasConfirmedBoard && (!dashHasSolution || batch.confirmedBoard != dashSolvedBoard)) {
+                if (batch.hasConfirmedBoard && (!dashHasUniqueSolution || batch.confirmedBoard != dashSolvedBoard)) {
                     dashPuzzle = batch.confirmedBoard;
                     dashSolvedBoard = batch.confirmedBoard;
-                    auto solved = batch.confirmedBoard;
-                    if (sudoku::solve(solved)) {
-                        dashSolution = solved;
+                    auto uniqueSolved = batch.confirmedBoard;
+                    if (sudoku::solveUnique(uniqueSolved)) {
+                        dashSolution = uniqueSolved;
                         dashHasSolution = true;
+                        dashHasUniqueSolution = true;
                     } else {
-                        dashSolution.fill(0);
-                        dashHasSolution = false;
+                        auto anySolved = batch.confirmedBoard;
+                        if (sudoku::solve(anySolved)) {
+                            dashSolution = anySolved;
+                            dashHasSolution = true;
+                        } else {
+                            dashSolution.fill(0);
+                            dashHasSolution = false;
+                        }
+                        dashHasUniqueSolution = false;
                     }
                 }
                 dashTagIds = batch.ids;
                 dashTagCorners = batch.corners;
+                dashTagSizes = batch.sizes;
                 dashTagsAtMs = linkMs();
                 lastTagZone = batch.zone;
                 lastTagZoneMs = dashTagsAtMs;
@@ -1167,25 +1728,30 @@ int main(int argc, char** argv) {
                     const auto age = std::chrono::duration<double, std::milli>(Clock::now() - batch.capturedAt).count();
                     // TYPE=2 不受 200 ms 处理年龄限制；离线回放没有发送器时 sent 恒为 false。
                     const bool sendable = visionSender && handshake &&
-                        vision_link::maySendBusiness(*handshake);
+                        vision_link::maySendBusiness(*handshake) &&
+                        (!f407HasV3 || f407Autonomous || f407FinishPending) &&
+                        (sudokuSession == 0U || sudokuSession == handshake->session());
                     if (sendable) {
-                        visionSender->sendTile(static_cast<std::uint16_t>(std::min(age, 65535.0)),
-                                               tile.index, tile.cells);
-                        const auto slot = static_cast<std::size_t>(tile.index);
-                        tileResendCount[slot] = 1U;
-                        tileUpgradeResends[slot] = 2U;
-                        tileNextResendMs[slot] = static_cast<std::uint32_t>(linkMs()) + 250U;
+                        if (safeUartCall([&] {
+                            visionSender->sendTile(static_cast<std::uint16_t>(std::min(age, 65535.0)),
+                                                   tile.index, tile.cells);
+                        })) {
+                            const auto slot = static_cast<std::size_t>(tile.index);
+                            tileResendCount[slot] = 1U;
+                            tileUpgradeResends[slot] = 2U;
+                            tileNextResendMs[slot] = static_cast<std::uint32_t>(linkMs()) + 250U;
+                        }
                     }
                     if (args.status) {
                         std::cout << "[sudoku] tile=" << int(tile.index) << " cells=";
                         for (auto v : tile.cells) std::cout << int(v);
                         std::cout << " age_ms=" << age << " sent=" << sendable << std::endl;
                     }
-                    if (sudokuCsv.is_open()) {
+                    if (!csvWriteDisabled && sudokuCsv.is_open()) {
                         sudokuCsv << batch.frameIndex << ',' << int(tile.index);
                         for (auto v : tile.cells) sudokuCsv << ',' << int(v);
                         sudokuCsv << ',' << age << ',' << sendable << '\n';
-                        if (!sudokuCsv) throw std::runtime_error("Sudoku CSV write failed");
+                        checkCsv(sudokuCsv);
                     }
                 }
                 if (args.status) {
@@ -1257,28 +1823,31 @@ int main(int argc, char** argv) {
                 reportSudokuMs += batch.elapsedMs;
                 ++reportSudokuRuns;
             };
+            const int sudokuEveryEff = f407SudokuActive ? 1 : args.sudokuEvery;
             if (asyncSudokuEnabled) {
                 std::deque<AsyncSudokuBatch> readyBatches;
                 {
                     std::lock_guard<std::mutex> lock(sudokuWorker.mutex);
                     if (!sudokuWorker.results.empty()) readyBatches.swap(sudokuWorker.results);
-                    if (sudokuLapOk && frames % args.sudokuEvery == 0 &&
+                    if (sudokuLapOk && frames % sudokuEveryEff == 0 &&
                         !sudokuWorker.busy && !sudokuWorker.hasPending) {
                         sudokuWorker.pendingFrame = current.clone();
                         sudokuWorker.pendingStamp = captureStart;
                         sudokuWorker.pendingFrameIndex = frames;
+                        sudokuWorker.pendingHotZone = f407SudokuActive;
+                        sudokuWorker.pendingExpectedTile = strictExpectedTile;
                         sudokuWorker.hasPending = true;
                         sudokuWorker.cv.notify_one();
                     }
                 }
                 for (const auto& batch : readyBatches) handleSudokuBatch(batch);
-            } else if (sudokuLapOk && tileReader && frames % args.sudokuEvery == 0) {
+            } else if (sudokuLapOk && tileReader && frames % sudokuEveryEff == 0) {
                 const auto sudokuStart = Clock::now();
                 AsyncSudokuBatch batch;
                 batch.capturedAt = captureStart;
                 batch.frameIndex = frames;
                 batch.generation = sudokuGeneration.load(std::memory_order_relaxed);
-                batch.confirmed = tileReader->readAll(current);
+                batch.confirmed = tileReader->readAll(current, sudoku::Config{}, f407SudokuActive, strictExpectedTile);
                 batch.elapsedMs = std::chrono::duration<double, std::milli>(Clock::now() - sudokuStart).count();
                 batch.ids = tileReader->lastIds();
                 batch.corners = tileReader->lastCorners();
@@ -1295,9 +1864,13 @@ int main(int argc, char** argv) {
             }
             // TYPE=2 周期重发：已确认块每 500 ms 重发一次，直到 F407 STATUS v3 的 tile_mask 确认。
             // 旧 F407（只发 v2）没有 tile_mask，按次数上限停止，不会无限刷。
-            if (visionSender && handshake && vision_link::maySendBusiness(*handshake)) {
-                const std::uint8_t acked =
-                    (handshake->status() && handshake->status()->hasV3) ? handshake->status()->tileMask : 0U;
+            // 仅在当前比赛会话仍处于自主运行或完赛收尾窗内才允许重发，绝不把上一场旧块发进新会话。
+            const bool sudokuResendAllowed = visionSender && handshake &&
+                vision_link::maySendBusiness(*handshake) &&
+                (!f407HasV3 || f407Autonomous || f407FinishPending) &&
+                (sudokuSession == 0U || sudokuSession == handshake->session());
+            if (sudokuResendAllowed) {
+                const std::uint8_t acked = ackedMask;
                 const std::uint32_t nowMs = static_cast<std::uint32_t>(linkMs());
                 for (int i = 0; i < 4; ++i) {
                     const auto slot = static_cast<std::size_t>(i);
@@ -1307,9 +1880,12 @@ int main(int argc, char** argv) {
                     /* ack 丢失/对端重开后 tile_mask 会掉回 0；next=0 表示“立即补发”。 */
                     if (tileNextResendMs[slot] == 0U) tileNextResendMs[slot] = nowMs;
                     if (nowMs >= tileNextResendMs[slot] && (tileUpgradeResends[slot] > 0U || tileResendCount[slot] < 10U)) {
-                        visionSender->sendTile(0U, static_cast<std::uint8_t>(i), tileLatchedCopy[slot]);
-                        if (tileUpgradeResends[slot] > 0U) --tileUpgradeResends[slot];
-                        if (!isAcked) ++tileResendCount[slot];
+                        if (safeUartCall([&] {
+                            visionSender->sendTile(0U, static_cast<std::uint8_t>(i), tileLatchedCopy[slot]);
+                        })) {
+                            if (tileUpgradeResends[slot] > 0U) --tileUpgradeResends[slot];
+                            if (!isAcked) ++tileResendCount[slot];
+                        }
                         tileNextResendMs[slot] = nowMs + (tileUpgradeResends[slot] > 0U ? 250U : 500U);
                     }
                 }
@@ -1333,7 +1909,8 @@ int main(int argc, char** argv) {
                 dt.lap = options.lap;
                 if (handshake && handshake->status() && handshake->status()->hasV3) {
                     dt.odomM = static_cast<float>(handshake->status()->odomMm) * 0.001f;
-                    dt.f407TileMask = handshake->status()->tileMask;
+                    dt.f407TileMask = (sudokuSession == handshake->session())
+                        ? handshake->status()->tileMask : dashAckedMask;
                 }
                 dt.speedMps = options.ringSpeedMps;
                 dt.speedKnown = options.ringSpeedKnown;
@@ -1376,7 +1953,7 @@ int main(int argc, char** argv) {
             }
             // 阶段 4：记录结构化逐帧指标并按指定间隔保存输入和中间结果，
             // 这样既能定位某帧误检，也能控制长录像占用空间。
-            if (csv.is_open()) {
+            if (!csvWriteDisabled && csv.is_open()) {
                 csv << frames << ',' << sourceMs << ',' << arrivalUs << ',' << exposureUs << ',' << ms << ','
                     << (args.mode == TrackMode::Hsv ? "hsv" : "gray") << ','
                     << result.seedFound << ',' << result.seedY << ',' << result.blueSupport << ','
@@ -1410,16 +1987,25 @@ int main(int argc, char** argv) {
                     << ',' << result.zebra.confirmed << ',' << sudokuMsLast
                     << ',' << static_cast<int>(statusTileMask)
                     << ',' << result.ringYawSource << ',' << result.ringAccumYawDeg << '\n';
-                if (!csv) throw std::runtime_error("CSV write failed");
-                if (frames % args.saveEvery == 0) {
-                    const std::string prefix = cv::format("%06d_", frames);
-                    auto save = [&](const char* suffix, const cv::Mat& picture) {
-                        if (!picture.empty() && !cv::imwrite((fs::path(args.output) / (prefix + suffix + ".png")).string(), picture))
-                            throw std::runtime_error("Image write failed");
-                    };
-                    save("input", current); save("mask", result.mask); save("blue", result.blueMask);
-                    save("edges", result.overlay); save("bird", result.birdImage); save("obstacles", result.obstacles.overlay);
-                }
+                checkCsv(csv);
+            }
+            if (!args.output.empty() && !imageSaveDisabled && frames % args.saveEvery == 0) {
+                const std::string prefix = cv::format("%06d_", frames);
+                auto save = [&](const char* suffix, const cv::Mat& picture) {
+                    if (imageSaveDisabled || picture.empty()) return;
+                    try {
+                        if (cv::imwrite((fs::path(args.output) / (prefix + suffix + ".png")).string(), picture)) return;
+                    } catch (const std::exception&) {
+                        if (!liveCamera) throw;
+                    }
+                    if (!liveCamera) throw std::runtime_error("Image write failed");
+                    imageSaveDisabled = true;
+                    std::cerr << "[warn] Image write failed (disk full?): disabling further PNG saves; vision continues running\n";
+
+                };
+                save("input", current); save("mask", result.mask); save("blue", result.blueMask);
+                save("edges", result.overlay); save("bird", result.birdImage); save("obstacles", result.obstacles.overlay);
+
             }
             ++frames;
             // 每秒报告实际循环帧率、采集等待和算法耗时，便于 Zero 3 上定位瓶颈。
@@ -1445,6 +2031,9 @@ int main(int argc, char** argv) {
                           << '/' << static_cast<int>(std::lround(options.ringLookaheadPx));
                 if (handshake) std::cout << " link=" << handshake->phase(linkMs());
                 std::cout << std::endl;
+                /* SSH 终端断开后 stdout 写失败会置 failbit：清掉标志继续稳定运行，绝不卡死。 */
+                if (!std::cout) std::cout.clear();
+                if (!std::cerr) std::cerr.clear();
                 reportFrames = reportValid = uartSent = uartStale = reportSudokuRuns = 0;
                 reportCaptureMs = reportProcessingMs = reportSudokuMs = 0;
                 reportStart = reportNow;
@@ -1466,9 +2055,14 @@ int main(int argc, char** argv) {
             }
         }
         // 收尾阶段：显式刷新日志并汇总帧数、有效预瞄帧数和平均处理耗时。
-        if (csv.is_open()) { csv.flush(); if (!csv) throw std::runtime_error("CSV flush failed"); }
-        if (statusCsv.is_open()) { statusCsv.flush(); if (!statusCsv) throw std::runtime_error("Status CSV flush failed"); }
-        if (sudokuCsv.is_open()) { sudokuCsv.flush(); if (!sudokuCsv) throw std::runtime_error("Sudoku CSV flush failed"); }
+        for (auto* stream : {&csv, &statusCsv, &sudokuCsv}) {
+            if (!csvWriteDisabled && stream->is_open()) {
+                stream->flush();
+                checkCsv(*stream);
+            }
+        }
+
+
         std::cout << "frames=" << frames << " pp_valid_frames=" << valid
                   << " mean_processing_ms=" << (frames ? processTotalMs / frames : 0)
                   << " (not a real-vehicle success rate)\n";

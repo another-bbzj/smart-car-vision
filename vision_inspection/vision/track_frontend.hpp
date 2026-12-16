@@ -19,7 +19,7 @@ struct FrontendConfig {
     int blueMaxH = 135;
     int blueMinS = 70;
     int blueMinV = 30;
-    int closeKernel = 3;        // 1 disables closing; use a small odd kernel.
+    int closeKernel = 5;        // 1 disables closing; 5 bridges ~4 px black tape seams on the white lane.
     int maxHoleArea = 8000;     // fill enclosed non-blue holes (covers 10cm disc even near camera); 0 disables.
     double seedTopRatio = 0.55; // do not acquire distant track across a gap.
     double minRunRatio = 0.12;
@@ -212,31 +212,160 @@ inline void findSeed(Observation& out, const FrontendConfig& c) {
 }
 
 // 阶段 3b：桥接赛道内部非蓝低饱和墨迹（斑马线黑白条、30×30cm 数独格线/数字/AprilTag 黑块）。
-// 仅在“两侧均紧贴白路”或“斑马线同行已检出 >=3 条内部黑条且单侧贴蓝底”时按行桥接，
-// 绝不跨越蓝底断路/蓝孔，也绝不把赛道外暗背景当白路。
+// 仅在“两侧均紧贴白路”或“斑马线同行已检出 >=3 条内部黑条、单侧贴蓝底且经纵向白路透视插值/白底支撑校验
+// 确属赛道内边条（绝非赛道外蓝底上的黑色固定胶带）”时按行桥接，绝不跨越蓝底断路/蓝孔，也绝不把赛道外黑胶带当白路。
 inline void bridgeOnTrackBlackInk(cv::Mat& mask, const cv::Mat& blue, const cv::Mat& hsv) {
     if (mask.empty() || blue.empty() || hsv.empty()) return;
     const int rows = mask.rows, cols = mask.cols;
     constexpr int kMaxInteriorInkPx = 110;
     constexpr int kMaxEdgeStripePx = 56;
+    constexpr int kMaxVertScanPx = 260;
+    cv::Mat origMask; // 仅在真正遇到贴边黑条候选时惰性拷贝，普通赛道零开销。
+
+    auto ensureOrig = [&]() {
+        if (origMask.empty()) origMask = mask.clone();
+    };
+
+    // 在 origMask 中寻找第 y 行最靠近 refX 的白路与蓝底直接相接（无黑胶带缺口）的干净边线横坐标。
+    auto findCleanEdgeAtRow = [&](int ry, bool isLeft, int refX, int& outEdgeX) -> bool {
+        const uchar* om = origMask.ptr<uchar>(ry);
+        const uchar* bm = blue.ptr<uchar>(ry);
+        const int lo = std::max(1, refX - 90);
+        const int hi = std::min(cols - 2, refX + 90);
+        int bestX = -1;
+        int bestDist = 1000000;
+        for (int x = lo; x <= hi; ++x) {
+            if (!om[x]) continue;
+            if (isLeft) {
+                if (om[x - 1]) continue;
+                // 左侧干净白-蓝边界：紧邻左侧 1..3 px 即为蓝底，不含黑胶带间隙。
+                bool directBlue = false;
+                for (int k = 1; k <= 3 && x - k >= 0; ++k) {
+                    if (bm[x - k]) { directBlue = true; break; }
+                }
+                if (!directBlue) continue;
+            } else {
+                if (om[x + 1]) continue;
+                bool directBlue = false;
+                for (int k = 1; k <= 3 && x + k < cols; ++k) {
+                    if (bm[x + k]) { directBlue = true; break; }
+                }
+                if (!directBlue) continue;
+            }
+            const int d = std::abs(x - refX);
+            if (d < bestDist) { bestDist = d; bestX = x; }
+        }
+        if (bestX < 0) return false;
+        outEdgeX = bestX;
+        return true;
+    };
+
+    // 校验贴边暗段 [x0, x1] 中真正属于赛道内部（而非伸入蓝底的外部固定黑胶带）的像素区间并桥接。
+    auto bridgeValidatedEdgeStripe = [&](int y, int x0, int x1, bool isLeft) {
+        ensureOrig();
+        uchar* mRow = mask.ptr<uchar>(y);
+        const int roadEdgeX = isLeft ? (x1 + 1) : (x0 - 1);
+        int yUp = -1, xUp = -1, yDn = -1, xDn = -1;
+        for (int dy = 2; dy <= kMaxVertScanPx; ++dy) {
+            if (yUp < 0 && y - dy >= 0 && findCleanEdgeAtRow(y - dy, isLeft, roadEdgeX, xUp)) {
+                yUp = y - dy;
+            }
+            if (yDn < 0 && y + dy < rows && findCleanEdgeAtRow(y + dy, isLeft, roadEdgeX, xDn)) {
+                yDn = y + dy;
+            }
+            if (yUp >= 0 && yDn >= 0) break;
+        }
+        bool hasInterp = (yUp >= 0 && yDn >= 0 && yDn > yUp);
+        int interpLimit = roadEdgeX;
+        if (hasInterp) {
+            const float t = static_cast<float>(y - yUp) / static_cast<float>(yDn - yUp);
+            const float ex = static_cast<float>(xUp) + t * static_cast<float>(xDn - xUp);
+            // 留 1 px 量化容差，严格贴合上下干净白-蓝边界的直线透视插值：
+            // 既完整桥接透视斜坡上的最外侧斑马线黑条（消除红/蓝边线内凹扭曲），又一刀切净伸入蓝底的外部黑胶带。
+            interpLimit = isLeft ? static_cast<int>(std::floor(ex)) - 1
+                                 : static_cast<int>(std::ceil(ex)) + 1;
+        } else if (yUp >= 0 || yDn >= 0) {
+            // 斑马线紧贴画面上沿/下沿仅一侧可见干净白路时，用同侧相距 12..40 px 的第二条干净边推算透视斜率。
+            const int y1 = (yUp >= 0) ? yUp : yDn;
+            const int x1Clean = (yUp >= 0) ? xUp : xDn;
+            const int dir = (yUp >= 0) ? -1 : +1;
+            int y2 = -1, x2Clean = -1;
+            for (int d2 = 12; d2 <= 40; d2 += 4) {
+                const int yy = y1 + dir * d2;
+                if (yy >= 0 && yy < rows && findCleanEdgeAtRow(yy, isLeft, x1Clean, x2Clean)) {
+                    y2 = yy;
+                    break;
+                }
+            }
+            if (y2 >= 0 && y2 != y1) {
+                const float slope = static_cast<float>(x2Clean - x1Clean) / static_cast<float>(y2 - y1);
+                const float clampedSlope = std::clamp(slope, -1.2f, 1.2f);
+                const float ex = static_cast<float>(x1Clean) + clampedSlope * static_cast<float>(y - y1);
+                interpLimit = isLeft ? static_cast<int>(std::floor(ex)) - 1
+                                     : static_cast<int>(std::ceil(ex)) + 1;
+                hasInterp = true;
+            }
+        }
+
+        auto colSupportedByWhite = [&](int xc) -> bool {
+            bool whiteUp = false, blueUp = false;
+            for (int yy = y - 1; yy >= std::max(0, y - kMaxVertScanPx); --yy) {
+                if (origMask.at<uchar>(yy, xc)) { whiteUp = true; break; }
+                if (blue.at<uchar>(yy, xc)) { blueUp = true; break; }
+            }
+            bool whiteDn = false, blueDn = false;
+            for (int yy = y + 1; yy <= std::min(rows - 1, y + kMaxVertScanPx); ++yy) {
+                if (origMask.at<uchar>(yy, xc)) { whiteDn = true; break; }
+                if (blue.at<uchar>(yy, xc)) { blueDn = true; break; }
+            }
+            if (blueUp && blueDn) return false;
+            return whiteUp || whiteDn;
+        };
+
+        if (isLeft) {
+            const int maxReach = std::max(x0, x1 - kMaxEdgeStripePx + 1);
+            for (int xc = x1; xc >= x0; --xc) {
+                if (hasInterp) {
+                    if (xc < interpLimit) break;
+                } else {
+                    if (xc < maxReach || !colSupportedByWhite(xc)) break;
+                }
+                mRow[xc] = 255;
+            }
+        } else {
+            const int maxReach = std::min(x1, x0 + kMaxEdgeStripePx - 1);
+            for (int xc = x0; xc <= x1; ++xc) {
+                if (hasInterp) {
+                    if (xc > interpLimit) break;
+                } else {
+                    if (xc > maxReach || !colSupportedByWhite(xc)) break;
+                }
+                mRow[xc] = 255;
+            }
+        }
+    };
+
     for (int y = 0; y < rows; ++y) {
         uchar* mRow = mask.ptr<uchar>(y);
         const uchar* bRow = blue.ptr<uchar>(y);
         const cv::Vec3b* hRow = hsv.ptr<cv::Vec3b>(y);
         int bridgedInRow = 0;
-        int edgeCandStart = -1, edgeCandEnd = -1;
+        int leftEdgeStart = -1, leftEdgeEnd = -1;
+        int rightEdgeStart = -1, rightEdgeEnd = -1;
         for (int x = 0; x < cols;) {
             if (mRow[x] || bRow[x]) { ++x; continue; }
             const int x0 = x;
-            bool allLowSat = true;
+            int highChromaPx = 0;
             while (x < cols && !mRow[x] && !bRow[x]) {
                 const int s = hRow[x][1], v = hRow[x][2];
                 const int chroma = (s * v) >> 8;
-                if (chroma > 52 && s > 95) allLowSat = false;
+                if (chroma > 52 && s > 95) ++highChromaPx;
                 ++x;
             }
             const int x1 = x - 1;
             const int w = x1 - x0 + 1;
+            // 允许蓝-黑交界 1..2 px 抗锯齿色溢，仍严格拦截黄/红/绿高彩度路障。
+            const bool allLowSat = (highChromaPx <= 2 && highChromaPx * 5 <= w);
             if (!allLowSat) continue;
             const bool leftWhite = (x0 > 0 && mRow[x0 - 1] != 0);
             const bool rightWhite = (x1 + 1 < cols && mRow[x1 + 1] != 0);
@@ -245,17 +374,15 @@ inline void bridgeOnTrackBlackInk(cv::Mat& mask, const cv::Mat& blue, const cv::
             if (leftWhite && rightWhite && w <= kMaxInteriorInkPx) {
                 std::memset(mRow + x0, 255, static_cast<std::size_t>(w));
                 ++bridgedInRow;
-            } else if (((leftWhite && rightBlue) || (leftBlue && rightWhite)) && w <= kMaxEdgeStripePx) {
-                if (bridgedInRow >= 3) {
-                    std::memset(mRow + x0, 255, static_cast<std::size_t>(w));
-                } else if (edgeCandStart < 0) {
-                    edgeCandStart = x0;
-                    edgeCandEnd = x1;
-                }
+            } else if (leftBlue && rightWhite && w <= kMaxEdgeStripePx * 2) {
+                if (leftEdgeStart < 0) { leftEdgeStart = x0; leftEdgeEnd = x1; }
+            } else if (leftWhite && rightBlue && w <= kMaxEdgeStripePx * 2) {
+                rightEdgeStart = x0; rightEdgeEnd = x1;
             }
         }
-        if (bridgedInRow >= 3 && edgeCandStart >= 0) {
-            std::memset(mRow + edgeCandStart, 255, static_cast<std::size_t>(edgeCandEnd - edgeCandStart + 1));
+        if (bridgedInRow >= 3) {
+            if (leftEdgeStart >= 0) bridgeValidatedEdgeStripe(y, leftEdgeStart, leftEdgeEnd, true);
+            if (rightEdgeStart >= 0) bridgeValidatedEdgeStripe(y, rightEdgeStart, rightEdgeEnd, false);
         }
     }
 }
@@ -371,9 +498,11 @@ inline Observation segment(const cv::Mat& bgr, const FrontendConfig& c) {
             const int h = p[0], s = p[1], v = p[2];
             const int chroma = (s * v) >> 8;
             wRow[x] = (s <= wMaxS && v >= wMinV) ? 255 : 0;
-            // 实物冷色顶灯下黑色斑马线胶带/数独黑墨呈 H≈110, S≈115, V≈36（彩度 chroma 仅 14~24），
-            // 而真实蓝底 PVC 彩度在暗光/短快门下也在 28~160；使用 chroma>=26 既杜绝黑胶带误判蓝底，又兼容低曝深蓝底！
-            bRow[x] = (h >= bMinH && h <= bMaxH && s >= bMinS && v >= bMinV && chroma >= 26) ? 255 : 0;
+            // 实物冷色顶灯下，带反光的黑色斑马线胶带与数独黑墨呈 H≈95..106, S≈90..150, V≈34..72
+            // （彩度 chroma 可达 26..32）；而真实蓝底 PVC 在阴影暗光下仍具高饱和（S>=158, chroma>=42）
+            // 或较高亮度（V>=80, chroma>=30）。分档彩度门槛彻底阻止反光黑条被误判为蓝底！
+            const int minBlueChroma = (v < 80 && s < 158) ? 36 : 30;
+            bRow[x] = (h >= bMinH && h <= bMaxH && s >= bMinS && v >= bMinV && chroma >= minBlueChroma) ? 255 : 0;
         }
     }
     // 形态学直接写到 roadMask，省掉 whiteMask 的整帧 clone。

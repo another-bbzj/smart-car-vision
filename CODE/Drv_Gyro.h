@@ -25,7 +25,7 @@
  * 外设：MPU6050（I²C）
  * 功能：采样周期、零偏标定样本数、静止判定、角度死区与安装方向。
  * 取值说明：
- *   GYRO_POLL_MS             5 ms（200 Hz）：正常运行采样周期，与控制中断同频；
+ *   GYRO_POLL_MS             2 ms（500 Hz）：正常运行过采样周期，消除与 5 ms 控制中断同频拍频丢步；
  *   GYRO_CALIB_POLL_MS       1 ms（1000 Hz）：标定阶段与 MPU6050 1 kHz ODR 对齐；
  *   GYRO_WARMUP_SAMPLES      25 个样本（约 25 ms）：丢弃唤醒初期瞬态读数；
  *   GYRO_BIAS_SAMPLES        2000 个样本（2000 × 1 ms ≈ 2.0 s）：高精度求零偏；
@@ -36,7 +36,7 @@
  *   GYRO_STALE_MS            40 ms：超过它认为陀螺数据过期，巡线不再信任；
  *   GYRO_SIGN                1.0：车体逆时针为正；若装反改成 -1.0。
  * ------------------------------------------------------------------------- */
-#define GYRO_POLL_MS                 5U     /* 正常运行采样间隔，毫秒（200 Hz） */
+#define GYRO_POLL_MS                 2U     /* 正常运行过采样间隔，毫秒（500 Hz，消除 5 ms 节拍拍频滞后） */
 #define GYRO_CALIB_POLL_MS           1U     /* 零偏标定采样间隔，毫秒（1000 Hz） */
 #define GYRO_WARMUP_SAMPLES          25U    /* 标定前丢弃的唤醒预热样本数 */
 #define GYRO_BIAS_SAMPLES            2000U  /* 冷启动 2 秒零偏标定样本个数（1000 Hz × 2 s） */

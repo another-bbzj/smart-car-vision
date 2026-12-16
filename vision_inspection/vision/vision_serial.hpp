@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <termios.h>
+#include <poll.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <optional>
@@ -98,32 +99,15 @@ inline bool maySendBusiness(const Handshake& handshake) { return handshake.canTr
 class SerialSender {
 public:
     SerialSender(const std::string& device, std::uint32_t session)
-        : session_(session) {
+        : device_(device), session_(session) {
         if (device.empty() || session == 0) throw std::invalid_argument("Serial device and nonzero session are required");
-        fd_ = ::open(device.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
-        if (fd_ < 0) throw std::runtime_error("Cannot open vision UART: " + std::string(std::strerror(errno)));
-        termios tty{};
-        if (tcgetattr(fd_, &tty) != 0) {
-            const int err = errno;
-            close();
-            throw std::runtime_error("tcgetattr failed on " + device + ": " + std::strerror(err) +
-                " (UART not enabled or wrong device; check active ports via 'dmesg | grep tty' or 'ls /dev/ttyS* /dev/ttyUSB*')");
-        }
-        cfmakeraw(&tty);
-        cfsetispeed(&tty, B115200);
-        cfsetospeed(&tty, B115200);
-        tty.c_cflag |= (CLOCAL | CREAD);
-        tty.c_cflag &= ~CSTOPB;
-        tty.c_cflag &= ~PARENB;
-        tty.c_cflag &= ~CSIZE;
-        tty.c_cflag |= CS8;
-#ifdef CRTSCTS
-        tty.c_cflag &= ~CRTSCTS;
-#endif
-        tty.c_cc[VMIN] = 0;
-        tty.c_cc[VTIME] = 0;
-        if (tcsetattr(fd_, TCSANOW, &tty) != 0) { close(); throw std::runtime_error("tcsetattr failed"); }
-        tcflush(fd_, TCIOFLUSH);
+        openPort();
+    }
+
+    void reopen() {
+        close();
+        rx_.clear();
+        openPort();
     }
 
     SerialSender(const SerialSender&) = delete;
@@ -188,24 +172,70 @@ public:
     }
 
 private:
+    void openPort() {
+        fd_ = ::open(device_.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+        if (fd_ < 0) throw std::runtime_error("Cannot open vision UART " + device_ + ": " + std::string(std::strerror(errno)));
+        if (!::isatty(fd_)) {
+            close();
+            throw std::runtime_error("Vision UART is not a TTY: " + device_ +
+                                     " (check /dev/ttyS*, /dev/ttyUSB*, or the UART overlay)");
+        }
+        termios tty{};
+        if (tcgetattr(fd_, &tty) != 0) {
+            const int err = errno;
+            close();
+            throw std::runtime_error("tcgetattr failed on " + device_ + ": " + std::strerror(err) +
+                " (UART not enabled or wrong device; check active ports via 'dmesg | grep tty' or 'ls /dev/ttyS* /dev/ttyUSB*')");
+        }
+        cfmakeraw(&tty);
+        cfsetispeed(&tty, B115200);
+        cfsetospeed(&tty, B115200);
+        tty.c_cflag |= (CLOCAL | CREAD);
+        tty.c_cflag &= ~CSTOPB;
+        tty.c_cflag &= ~PARENB;
+        tty.c_cflag &= ~CSIZE;
+        tty.c_cflag |= CS8;
+#ifdef CRTSCTS
+        tty.c_cflag &= ~CRTSCTS;
+#endif
+        tty.c_cc[VMIN] = 0;
+        tty.c_cc[VTIME] = 0;
+        if (tcsetattr(fd_, TCSANOW, &tty) != 0) { close(); throw std::runtime_error("tcsetattr failed"); }
+        tcflush(fd_, TCIOFLUSH);
+    }
+
     void close() {
         if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
     }
 
     void writeAll(const std::vector<std::uint8_t>& bytes) {
         std::size_t offset = 0;
+        int eagainRetries = 0;
         while (offset < bytes.size()) {
             const ssize_t n = ::write(fd_, bytes.data() + offset, bytes.size() - offset);
-            if (n > 0) { offset += static_cast<std::size_t>(n); continue; }
+            if (n > 0) {
+                offset += static_cast<std::size_t>(n);
+                eagainRetries = 0;
+                continue;
+            }
             if (n < 0 && errno == EINTR) continue;
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                // Never wait indefinitely behind a stale vision queue.
+                /* 串口 FIFO 瞬时满：已发出半帧时短等 2 ms 补完防截断，首字节忙时最多短等 1 次后优雅丢帧。 */
+                const int maxRetries = (offset > 0) ? 6 : 1;
+                if (eagainRetries++ < maxRetries) {
+                    pollfd pfd{};
+                    pfd.fd = fd_;
+                    pfd.events = POLLOUT;
+                    (void)::poll(&pfd, 1, 2);
+                    continue;
+                }
                 throw std::runtime_error("Vision UART would block; drop frame rather than queue stale data");
             }
             throw std::runtime_error("Vision UART write failed: " + std::string(std::strerror(errno)));
         }
     }
 
+    std::string device_;
     std::vector<std::uint8_t> rx_;
     int fd_ = -1;
     std::uint32_t session_;

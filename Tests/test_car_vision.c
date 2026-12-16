@@ -433,6 +433,53 @@ static void test_last_reject(void)
     }
 }
 
+/* TYPE=1 v3：bit6=FarCurvatureValid，远端预瞄曲率占用偏移 16（16B 帧禁止 bit6）。 */
+static void test_far_curvature_v3(void)
+{
+    const uint32_t session = 88;
+    uint8_t data[18] = {0};
+    uint8_t f[VIS_MAX_FRAME];
+    CarVision v;
+    CarVisionObservation o;
+    unsigned n;
+
+    CarVision_Init(&v);
+    n = make_frame(f, 0, 0, session, 0, NULL, 0); feed(&v, f, n, 10, 1);
+
+    /* v1/v2 的 16B 载荷不允许 bit6。 */
+    data[1] = VISION_CURVATURE_VALID | VISION_FAR_CURVATURE_VALID;
+    n = make_frame_v(2, f, 1, 1, session, 0, data, 16); feed(&v, f, n, 20, 0);
+    assert(v.last_reject == VISION_REJECT_PAYLOAD);
+
+    /* v3：近端 1.5 /m、赛道 0.8 /m、远端 3.0 /m。 */
+    data[0] = 0; data[1] = VISION_CURVATURE_VALID | VISION_TRACK_CURVATURE_VALID |
+                           VISION_FAR_CURVATURE_VALID;
+    data[8] = 0x05; data[9] = 0xDC;
+    data[14] = 0x03; data[15] = 0x20;
+    data[16] = 0x0B; data[17] = 0xB8;
+    n = make_frame_v(3, f, 1, 2, session, 0, data, 18); feed(&v, f, n, 30, 0);
+    assert(CarVision_GetObservation(&v, 30, &o));
+    assert(o.valid_mask == (VISION_CURVATURE_VALID | VISION_TRACK_CURVATURE_VALID |
+                            VISION_FAR_CURVATURE_VALID));
+    assert(o.far_curvature_inv_m > 2.999f && o.far_curvature_inv_m < 3.001f);
+
+    /* bit6 未置位时远端字段必须为 0。 */
+    data[1] = VISION_CURVATURE_VALID | VISION_TRACK_CURVATURE_VALID;
+    n = make_frame_v(3, f, 1, 3, session, 0, data, 18); feed(&v, f, n, 40, 0);
+    assert(v.last_reject == VISION_REJECT_PAYLOAD);
+
+    data[16] = 0; data[17] = 0;
+    n = make_frame_v(3, f, 1, 4, session, 0, data, 18); feed(&v, f, n, 50, 0);
+    assert(CarVision_GetObservation(&v, 50, &o));
+    assert(o.far_curvature_inv_m == 0.0f);
+
+    /* 远端曲率越界拒绝（20001 = 0x4E21）。 */
+    data[1] = VISION_CURVATURE_VALID | VISION_FAR_CURVATURE_VALID;
+    data[16] = 0x4E; data[17] = 0x21;
+    n = make_frame_v(3, f, 1, 5, session, 0, data, 18); feed(&v, f, n, 60, 0);
+    assert(v.last_reject == VISION_REJECT_PAYLOAD);
+}
+
 int main(void)
 {
     CarVision v; CarVisionObservation o; CarVisionTile tile;
@@ -442,6 +489,7 @@ int main(void)
     test_status_golden();
     test_tile_age_exempt();
     test_track_curvature_v2();
+    test_far_curvature_v3();
     test_last_reject();
     uint8_t f[64],data[16]={0,15,3,132,0,50,0,100,0,20,6,255,0,80,0,0};
     unsigned n; uint16_t crc=0xffff; const uint8_t *s=(const uint8_t *)"123456789";

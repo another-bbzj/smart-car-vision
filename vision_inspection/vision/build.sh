@@ -52,7 +52,11 @@ if [ "$(uname -m)" = "aarch64" ]; then
 fi
 
 # 缓存目录默认放到 /tmp，既保留 PCH + LUT 极速热编译，又避免 140 MB .gch 塞满源码目录
-BUILD_DIR="${VISION_BUILD_DIR:-/tmp/smart_car_vision_build}"
+DEFAULT_BUILD_DIR="${HOME:-/tmp}/.cache/smart_car_vision_build"
+if [[ -z "${HOME:-}" ]] || ! mkdir -p "$DEFAULT_BUILD_DIR" 2>/dev/null; then
+    DEFAULT_BUILD_DIR="/tmp/smart_car_vision_build"
+fi
+BUILD_DIR="${VISION_BUILD_DIR:-$DEFAULT_BUILD_DIR}"
 OUT_DIR="${VISION_OUT_DIR:-.}"
 mkdir -p "$BUILD_DIR" "$OUT_DIR"
 

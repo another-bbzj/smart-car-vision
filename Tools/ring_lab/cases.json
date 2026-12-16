@@ -1,0 +1,78 @@
+{
+  "description": "Closed-loop PVC roundabout test suites (Section 1 & Section 6)",
+  "vehicle_defaults": {
+    "vehicle_x": 315.0,
+    "vehicle_y": 510.0,
+    "lookahead_px": 130.0,
+    "ring_lookahead_px": 95.0,
+    "single_edge_trusted": true,
+    "single_edge_arc_extend": true,
+    "publish_curvature": true,
+    "publish_elements": true,
+    "publish_pose": true,
+    "enable_mpc": true,
+    "f407_ring_rpm_default": 220.0
+  },
+  "scenarios": {
+    "ring_right": {
+      "kind": "scenario",
+      "scenario_name": "ring_right",
+      "side": 1,
+      "spawn": [2.25, 2.20, 0.0],
+      "max_sim_s": 16.0,
+      "dropout_s": { "entry": 2.0, "inside": 4.2, "exit": 6.4 }
+    },
+    "ring_left": {
+      "kind": "scenario",
+      "scenario_name": "ring_left",
+      "side": -1,
+      "spawn": [2.25, 3.80, 0.0],
+      "max_sim_s": 16.0,
+      "dropout_s": { "entry": 2.0, "inside": 4.2, "exit": 6.4 }
+    },
+    "h21_upper_ring": {
+      "kind": "h21",
+      "mirror_y": false,
+      "side": 1,
+      "spawn": [0.95, 1.502, 0.0],
+      "max_sim_s": 14.0,
+      "dropout_s": { "entry": 1.2, "inside": 3.0, "exit": 4.6 }
+    },
+    "h21_upper_ring_left": {
+      "kind": "h21",
+      "mirror_y": true,
+      "side": -1,
+      "spawn": [0.95, 6.498, 0.0],
+      "max_sim_s": 14.0,
+      "dropout_s": { "entry": 1.2, "inside": 3.0, "exit": 4.6 }
+    },
+    "h21_lower_ring": {
+      "kind": "h21",
+      "mirror_y": false,
+      "side": 1,
+      "spawn": [6.45, 6.492, 3.141592653589793],
+      "max_sim_s": 14.0,
+      "dropout_s": { "entry": 1.2, "inside": 2.8, "exit": 4.3 }
+    },
+    "h21_lower_ring_left": {
+      "kind": "h21",
+      "mirror_y": true,
+      "side": -1,
+      "spawn": [6.45, 1.508, 3.141592653589793],
+      "max_sim_s": 14.0,
+      "dropout_s": { "entry": 1.2, "inside": 2.8, "exit": 4.3 }
+    }
+  },
+  "negatives": {
+    "cross": { "kind": "scenario", "scenario_name": "cross", "spawn": [2.0, 3.0, 0.0], "goal_x": 6.6, "max_sim_s": 8.0 },
+    "oval": { "kind": "scenario", "scenario_name": "oval", "spawn": [4.5, 1.2, 3.141592653589793], "max_sim_s": 8.0 },
+    "s_bend": { "kind": "scenario", "scenario_name": "s_bend", "spawn": [4.5, 1.35, 3.141592653589793], "max_sim_s": 8.0 }
+  },
+  "smoke_grid": {
+    "speeds_mps": [0.8, 1.2, 1.6],
+    "lat_offsets_m": [-0.04, 0.0, 0.04],
+    "yaw_offsets_deg": [-10.0, 0.0, 10.0],
+    "fps": 18.0,
+    "delay_ms": 45.0
+  }
+}

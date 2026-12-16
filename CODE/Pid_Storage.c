@@ -228,6 +228,31 @@ static uint8_t err_slow_decode(uint32_t code) {
     }
 }
 
+/* 把一对合法曲率阈值 (gentle < sharp) 组合编号为 0..1710 的 11 位码，
+ * 利用有序约束在 Flash 中比单独存两个 6 位码省 1 位。 */
+static uint32_t thresh_pair_encode(uint16_t gentle_x100, uint16_t sharp_x100) {
+    uint32_t g = ((uint32_t)gentle_x100 - TRACK_BAND_THRESH_MIN_X100) / TRACK_BAND_THRESH_STEP_X100;
+    uint32_t sc = ((uint32_t)sharp_x100 - TRACK_BAND_THRESH_MIN_X100) / TRACK_BAND_THRESH_STEP_X100;
+    uint32_t rank = 0U, i;
+    for (i = 0U; i < g; i++) rank += 58U - i;
+    rank += sc - g - 1U;
+    return rank;
+}
+
+static void thresh_pair_decode(uint32_t rank, uint16_t *gentle_x100, uint16_t *sharp_x100) {
+    uint32_t g = 0U, sc;
+    while (g < 58U) {
+        const uint32_t cnt = 58U - g;
+        if (rank < cnt) break;
+        rank -= cnt;
+        g++;
+    }
+    sc = g + 1U + rank;
+    if (sc > 58U) sc = 58U;
+    *gentle_x100 = (uint16_t)(TRACK_BAND_THRESH_MIN_X100 + g * TRACK_BAND_THRESH_STEP_X100);
+    *sharp_x100 = (uint16_t)(TRACK_BAND_THRESH_MIN_X100 + sc * TRACK_BAND_THRESH_STEP_X100);
+}
+
 static int valid_nav(const TrackNavParams *n) {
     return n->stanley_enable <= 1U &&
            n->vision_lag_ms <= 80U &&
@@ -236,13 +261,23 @@ static int valid_nav(const TrackNavParams *n) {
            n->ff_gain_x100 <= 200U &&
            n->vis_alpha_x100 >= 5U && n->vis_alpha_x100 <= 100U &&
            n->v0_x100 >= 5U && n->v0_x100 <= 100U &&
-           n->ay_max_x100 >= 50U && n->ay_max_x100 <= 600U &&
-           n->decel_x100 >= 50U && n->decel_x100 <= 1000U &&
-           n->accel_x100 >= 50U && n->accel_x100 <= 1000U &&
+           n->ay_max_x100 >= 250U && n->ay_max_x100 <= 2500U &&
+           (n->ay_max_x100 % 50U) == 0U &&
+           n->gentle_speed_x100 >= 20U && n->gentle_speed_x100 <= 300U &&
+           n->sharp_speed_x100 >= 20U && n->sharp_speed_x100 <= 300U &&
+           n->gentle_thresh_x100 >= TRACK_BAND_THRESH_MIN_X100 &&
+           n->gentle_thresh_x100 <= TRACK_BAND_THRESH_MAX_X100 &&
+           ((n->gentle_thresh_x100 - TRACK_BAND_THRESH_MIN_X100) % TRACK_BAND_THRESH_STEP_X100) == 0U &&
+           n->sharp_thresh_x100 >= TRACK_BAND_THRESH_MIN_X100 &&
+           n->sharp_thresh_x100 <= TRACK_BAND_THRESH_MAX_X100 &&
+           ((n->sharp_thresh_x100 - TRACK_BAND_THRESH_MIN_X100) % TRACK_BAND_THRESH_STEP_X100) == 0U &&
+           n->gentle_thresh_x100 < n->sharp_thresh_x100 &&
            n->curve_slow_enable <= 1U &&
            (n->err_slow_pct == 0U || n->err_slow_pct == 30U ||
             n->err_slow_pct == 60U || n->err_slow_pct == 100U) &&
-           n->curve_min_v_x100 >= 20U && n->curve_min_v_x100 <= 95U &&
+           n->curve_min_outer_rpm >= 100U && n->curve_min_outer_rpm <= 800U &&
+           n->curve_max_outer_rpm >= 100U && n->curve_max_outer_rpm <= 900U &&
+           n->curve_min_outer_rpm <= n->curve_max_outer_rpm &&
            n->pure_stanley_enable <= 1U;
 }
 
@@ -376,11 +411,15 @@ static int nav_equal(const TrackNavParams *a, const TrackNavParams *b) {
            quantize_step(a->ff_gain_x100, 5U) == quantize_step(b->ff_gain_x100, 5U) &&
            quantize_step(a->vis_alpha_x100, 5U) == quantize_step(b->vis_alpha_x100, 5U) &&
            quantize_step(a->v0_x100, 5U) == quantize_step(b->v0_x100, 5U) &&
-           quantize_step(a->ay_max_x100, 10U) == quantize_step(b->ay_max_x100, 10U) &&
-           quantize_step(a->decel_x100, 10U) == quantize_step(b->decel_x100, 10U) &&
-           quantize_step(a->accel_x100, 10U) == quantize_step(b->accel_x100, 10U) &&
-           quantize_step((uint16_t)(a->curve_min_v_x100 - 20U), 5U) ==
-               quantize_step((uint16_t)(b->curve_min_v_x100 - 20U), 5U) &&
+           quantize_step(a->ay_max_x100, 50U) == quantize_step(b->ay_max_x100, 50U) &&
+           quantize_step(a->gentle_speed_x100, 10U) == quantize_step(b->gentle_speed_x100, 10U) &&
+           quantize_step(a->sharp_speed_x100, 10U) == quantize_step(b->sharp_speed_x100, 10U) &&
+           a->gentle_thresh_x100 == b->gentle_thresh_x100 &&
+           a->sharp_thresh_x100 == b->sharp_thresh_x100 &&
+           quantize_step((uint16_t)(a->curve_min_outer_rpm - 100U), 50U) ==
+               quantize_step((uint16_t)(b->curve_min_outer_rpm - 100U), 50U) &&
+           quantize_step((uint16_t)(a->curve_max_outer_rpm - 100U), 5U) ==
+               quantize_step((uint16_t)(b->curve_max_outer_rpm - 100U), 5U) &&
            a->curve_slow_enable == b->curve_slow_enable &&
            err_slow_encode(a->err_slow_pct) == err_slow_encode(b->err_slow_pct) &&
            a->pure_stanley_enable == b->pure_stanley_enable;
@@ -520,16 +559,21 @@ static void decode_v6_core_words(const uint32_t *r, CarParams *p) {
 
     p->nav.vision_lag_ms=(uint8_t)(r[12]&0x7FU);
     p->nav.v0_x100=(uint16_t)(((r[12]>>7)&0x1FU)*5U);
-    p->nav.ay_max_x100=(uint16_t)(((r[12]>>12)&0x3FU)*10U);
+    /* v13 起该 6 位改存 a_lat_limit（步进 0.5 m/s²）；旧记录在 decode_v7 用默认 10 m/s²。 */
     p->nav.k_y_x100=(uint16_t)(((r[12]>>18)&0xFFU)*10U);
     p->nav.curve_slow_enable=((r[12]>>26)&1U) ? 0U : 1U;
-    p->nav.curve_min_v_x100=(uint16_t)(20U + (((r[12]>>27)&0x0FU)*5U));
+    p->nav.curve_min_outer_rpm=(r[1]>=10U && r[1]<=13U)?(uint16_t)(100U+(((r[12]>>27)&0x0FU)*50U)):(uint16_t)TRACK_CORNER_MIN_OUTER_RPM;
     p->nav.pure_stanley_enable=(uint8_t)((r[12]>>31)&1U);
 
     p->curve.curve_limit_milli=(uint16_t)((r[13]&0xFFU)*100U);
     p->curve.omega_limit_milli=(uint16_t)(((r[13]>>8)&0xFFU)*100U);
-    p->nav.decel_x100=(uint16_t)(((r[13]>>16)&0x7FU)*10U);
-    p->nav.accel_x100=(uint16_t)(((r[13]>>23)&0x7FU)*10U);
+    p->nav.gentle_speed_x100=(uint16_t)(((r[13]>>16)&0x7FU)*10U);
+    p->nav.sharp_speed_x100=(uint16_t)(((r[13]>>23)&0x7FU)*10U);
+    if (r[1] <= 10U) {
+        /* v4..v10 这两个槽是已删除的入弯减速率/出弯加速率，不能当速度用。 */
+        p->nav.gentle_speed_x100=(uint16_t)(TRACK_GENTLE_SPEED_DEFAULT_MPS*100.0f+0.5f);
+        p->nav.sharp_speed_x100=(uint16_t)(TRACK_SHARP_SPEED_DEFAULT_MPS*100.0f+0.5f);
+    }
     p->nav.err_slow_pct=err_slow_decode((r[13]>>30)&3U);
 }
 
@@ -625,13 +669,13 @@ static int decode(const uint32_t *r,CarParams *p) {
         p->nav.ay_max_x100=(uint16_t)(((r[12]>>12)&0x3FU)*10U);
         p->nav.heading_kp_x100=(uint16_t)(((r[12]>>18)&0xFFU)*10U);
         p->nav.curve_slow_enable=((r[12]>>26)&1U) ? 0U : 1U;
-        p->nav.curve_min_v_x100=(uint16_t)(20U + (((r[12]>>27)&0x0FU)*5U));
+        p->nav.curve_min_outer_rpm=(r[1]>=10U && r[1]<=13U)?(uint16_t)(100U+(((r[12]>>27)&0x0FU)*50U)):(uint16_t)TRACK_CORNER_MIN_OUTER_RPM;
         p->nav.pure_stanley_enable=(uint8_t)((r[12]>>31)&1U);
 
         p->curve.curve_limit_milli=(uint16_t)((r[13]&0xFFU)*100U);
         p->curve.omega_limit_milli=(uint16_t)(((r[13]>>8)&0xFFU)*100U);
-        p->nav.decel_x100=(uint16_t)(((r[13]>>16)&0x7FU)*10U);
-        p->nav.accel_x100=(uint16_t)(((r[13]>>23)&0x7FU)*10U);
+        p->nav.gentle_speed_x100=(uint16_t)(TRACK_GENTLE_SPEED_DEFAULT_MPS*100.0f+0.5f);
+        p->nav.sharp_speed_x100=(uint16_t)(TRACK_SHARP_SPEED_DEFAULT_MPS*100.0f+0.5f);
         p->nav.err_slow_pct=err_slow_decode((r[13]>>30)&3U);
     } else if(r[1]==6U && (r[3]&0xFFU)==10U && (r[3]>>16)==0U) {
         /* v6：无上限速度环 Kp / 角速度环 Kp（16b 自适应编码）与 Kpsi / 航向锁 Kp（11b 自适应编码），
@@ -647,8 +691,14 @@ static int decode(const uint32_t *r,CarParams *p) {
 /* 解码 128 字节（32 字）v7 记录：支持四态独立速度环/转向限幅、一二圈独立常态 PID/导航、一二圈独立环岛 PID。 */
 static int decode_v7(const uint32_t r[32], CarParams *p) {
     unsigned s;
-    if (r[0] != PID_PARAM_MAGIC || r[1] != 7U ||
-        (r[3] & 0xFFU) != 32U || (r[3] >> 16) != 0U ||
+    if (r[0] != PID_PARAM_MAGIC ||
+        (r[1] != 7U && r[1] != 8U && r[1] != 9U && r[1] != 10U && r[1] != 11U && r[1] != 12U && r[1] != 13U) ||
+        (r[3] & 0xFFU) != 32U ||
+        (r[1] != 9U && r[1] != 10U && r[1] != 11U && r[1] != 12U && r[1] != 13U && (r[3] >> 16) != 0U) ||
+        ((r[1] == 9U || r[1] == 10U || r[1] == 11U || r[1] == 12U || r[1] == 13U) &&
+         (((r[3] >> 16) & 0xFFU) > 160U || ((r[3] >> 24) & 0xFFU) > 160U)) ||
+        ((r[1] == 10U || r[1] == 11U || r[1] == 12U || r[1] == 13U) &&
+         (((r[12] >> 27) & 0x0FU) > 14U || ((r[21] >> 27) & 0x0FU) > 14U)) ||
         r[31] != PID_PARAM_COMMIT || r[30] != crc_words(r, 30U)) {
         return 0;
     }
@@ -692,16 +742,19 @@ static int decode_v7(const uint32_t r[32], CarParams *p) {
 
     p->nav_lap2.vision_lag_ms       = (uint8_t)(r[21] & 0x7FU);
     p->nav_lap2.v0_x100             = (uint16_t)(((r[21] >> 7) & 0x1FU) * 5U);
-    p->nav_lap2.ay_max_x100         = (uint16_t)(((r[21] >> 12) & 0x3FU) * 10U);
     p->nav_lap2.k_y_x100            = (uint16_t)(((r[21] >> 18) & 0xFFU) * 10U);
     p->nav_lap2.curve_slow_enable   = ((r[21] >> 26) & 1U) ? 0U : 1U;
-    p->nav_lap2.curve_min_v_x100    = (uint16_t)(20U + (((r[21] >> 27) & 0x0FU) * 5U));
+    p->nav_lap2.curve_min_outer_rpm    = (r[1]>=10U && r[1]<=13U) ? (uint16_t)(100U + (((r[21] >> 27) & 0x0FU) * 50U)) : (uint16_t)TRACK_CORNER_MIN_OUTER_RPM;
     p->nav_lap2.pure_stanley_enable = (uint8_t)((r[21] >> 31) & 1U);
 
     p->curve_slot[2].curve_limit_milli = (uint16_t)((r[22] & 0xFFU) * 100U);
     p->curve_slot[2].omega_limit_milli = (uint16_t)(((r[22] >> 8) & 0xFFU) * 100U);
-    p->nav_lap2.decel_x100             = (uint16_t)(((r[22] >> 16) & 0x7FU) * 10U);
-    p->nav_lap2.accel_x100             = (uint16_t)(((r[22] >> 23) & 0x7FU) * 10U);
+    p->nav_lap2.gentle_speed_x100      = (uint16_t)(((r[22] >> 16) & 0x7FU) * 10U);
+    p->nav_lap2.sharp_speed_x100       = (uint16_t)(((r[22] >> 23) & 0x7FU) * 10U);
+    if (r[1] <= 10U) {
+        p->nav_lap2.gentle_speed_x100 = (uint16_t)(TRACK_GENTLE_SPEED_DEFAULT_MPS * 100.0f + 0.5f);
+        p->nav_lap2.sharp_speed_x100  = (uint16_t)(TRACK_SHARP_SPEED_DEFAULT_MPS * 100.0f + 0.5f);
+    }
     p->nav_lap2.err_slow_pct           = err_slow_decode((r[22] >> 30) & 3U);
 
     p->nav_lap2.vis_alpha_x100         = (uint16_t)((r[23] & 0x1FU) * 5U);
@@ -717,7 +770,7 @@ static int decode_v7(const uint32_t r[32], CarParams *p) {
     p->ring_lap[0].yaw_kp_x100 = gain16_decode_x100((uint16_t)(r[24] & 0xFFFFU));
     p->ring_lap[0].yaw_ki_x100 = (uint16_t)(r[24] >> 16);
     p->ring_lap[0].k_psi_x100  = gain16_decode_x100((uint16_t)(r[25] & 0xFFFFU));
-    p->ring_lap[0].k_y_x100    = (uint16_t)(r[25] >> 16);
+    p->ring_lap[0].k_y_x100    = (uint16_t)((r[25] >> 16) & 0x7FFU);
     p->ring_lap[0].gyro_kd_x100 = gain16_decode_x100((uint16_t)(r[28] & 0xFFFFU));
 
     p->ring_lap[1].rpm         = p->lap.lap2_ring_rpm;
@@ -725,7 +778,7 @@ static int decode_v7(const uint32_t r[32], CarParams *p) {
     p->ring_lap[1].yaw_kp_x100 = gain16_decode_x100((uint16_t)(r[26] & 0xFFFFU));
     p->ring_lap[1].yaw_ki_x100 = (uint16_t)(r[26] >> 16);
     p->ring_lap[1].k_psi_x100  = gain16_decode_x100((uint16_t)(r[27] & 0xFFFFU));
-    p->ring_lap[1].k_y_x100    = (uint16_t)(r[27] >> 16);
+    p->ring_lap[1].k_y_x100    = (uint16_t)((r[27] >> 16) & 0x7FFU);
     p->ring_lap[1].gyro_kd_x100 = gain16_decode_x100((uint16_t)(r[28] >> 16));
 
     /* r[29] 扩展打包（旧 v7 全 0 无缝兼容）：
@@ -747,6 +800,32 @@ static int decode_v7(const uint32_t r[32], CarParams *p) {
         p->nav_lap2.gyro_kd_x100 = kd11_decode_x100(kd2_code);
     }
 
+    if (r[1] == 10U || r[1] == 11U || r[1] == 12U || r[1] == 13U) {
+        p->nav.curve_max_outer_rpm = (uint16_t)(100U + ((r[3] >> 16) & 0xFFU) * 5U);
+        p->nav_lap2.curve_max_outer_rpm = (uint16_t)(100U + ((r[3] >> 24) & 0xFFU) * 5U);
+    }
+
+    if (r[1] == 13U) {
+        /* v13：侧向加速度上限 a_lat_limit（字段 ay_max_x100，250..2500，步进50）
+         * 复用原 ay 的 6 位槽：code = a_lat_x100/50（5..50）。 */
+        p->nav.ay_max_x100 = (uint16_t)(((r[12] >> 12) & 0x3FU) * 50U);
+        p->nav_lap2.ay_max_x100 = (uint16_t)(((r[21] >> 12) & 0x3FU) * 50U);
+    }
+    if (r[1] == 12U || r[1] == 13U) {
+        /* v12/v13：每圈单独保存旧曲率阈值兼容字段（不参与控制）。 */
+        (void)0;
+        uint32_t pair1 = ((r[13] >> 26) & 0xFU) | (((r[25] >> 27) & 0x1FU) << 4) |
+                         (((r[23] >> 11) & 3U) << 9);
+        uint32_t pair2 = ((r[22] >> 26) & 0xFU) | (((r[27] >> 27) & 0x1FU) << 4) |
+                         (((r[23] >> 13) & 3U) << 9);
+        p->nav.gentle_speed_x100  = (uint16_t)(((r[13] >> 16) & 0x1FU) * 10U);
+        p->nav.sharp_speed_x100   = (uint16_t)(((r[13] >> 21) & 0x1FU) * 10U);
+        p->nav_lap2.gentle_speed_x100  = (uint16_t)(((r[22] >> 16) & 0x1FU) * 10U);
+        p->nav_lap2.sharp_speed_x100   = (uint16_t)(((r[22] >> 21) & 0x1FU) * 10U);
+        thresh_pair_decode(pair1, &p->nav.gentle_thresh_x100, &p->nav.sharp_thresh_x100);
+        thresh_pair_decode(pair2, &p->nav_lap2.gentle_thresh_x100, &p->nav_lap2.sharp_thresh_x100);
+    }
+
     return valid(p);
 }
 
@@ -760,7 +839,7 @@ static int chunk_not_erased(const uint32_t r[16]) {
 
 /*
  * 函数名称：scan
- * 函数功能：扫描两个扇区，兼容 64 字节旧记录（v1..v6）与 128 字节双块记录（v7），
+ * 函数功能：扫描两个扇区，兼容 64 字节旧记录（v1..v6）与 128 字节双块记录（v7/v8），
  *           统计每区已用长度，并挑出序号最新的一条有效记录。
  */
 static int scan(const CarParamsIO *io,Scan *s) {
@@ -773,7 +852,7 @@ static int scan(const CarParamsIO *io,Scan *s) {
         for(off=0;off<io->sector_bytes;off+=64) {
             if(!io->read(io->ctx,bank,off,r)) return 0;
             if(chunk_not_erased(r)) s->used[bank]=off+64;
-            if(r[0]==PID_PARAM_MAGIC && r[1]==7U && off+128<=io->sector_bytes) {
+            if(r[0]==PID_PARAM_MAGIC && (r[1]==7U || r[1]==8U || r[1]==9U || r[1]==10U || r[1]==11U || r[1]==12U || r[1]==13U) && off+128<=io->sector_bytes) {
                 if(!io->read(io->ctx,bank,off+64,r+16)) return 0;
                 if(chunk_not_erased(r+16)) s->used[bank]=off+128;
                 if(decode_v7(r,&p) && (!s->found || (r[2]!=s->sequence && r[2]-s->sequence<0x80000000U))) {
@@ -819,6 +898,7 @@ int CarParams_Load(const CarParamsIO *io,CarParams *p) {
 CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
     Scan s;
     uint32_t r[32],check[32],off;
+    uint32_t th_pair1, th_pair2;
     unsigned bank,i;
     if(!valid(p)) return PARAMS_INVALID;
     if(!scan(io,&s) || !io->program || !io->erase || io->sector_bytes < 128U) return PARAMS_ERROR;
@@ -830,9 +910,13 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
         if(s.used[bank] && !io->erase(io->ctx,bank)) return PARAMS_ERROR;
     }
     memset(r,0xff,sizeof r);
-    /* v7 128 字节双块记录：w[0..13] 与 v6 完全同口径，w[14..29] 存四态速度环/限幅 + 二圈常态 + 双环岛 PID。 */
-    r[0]=PID_PARAM_MAGIC; r[1]=7U; r[2]=s.found?s.sequence+1U:1U;
-    r[3]=32U | (((uint32_t)rpm_encode_step5(p->lap.yellow_rpm) + 1U) << 8);
+    th_pair1 = thresh_pair_encode(p->nav.gentle_thresh_x100, p->nav.sharp_thresh_x100);
+    th_pair2 = thresh_pair_encode(p->nav_lap2.gentle_thresh_x100, p->nav_lap2.sharp_thresh_x100);
+    /* v13 128 字节双块记录：复用 v12 布局，6 位 ay 槽改存侧向加速度上限 (m/s²×100/50)。 */
+    r[0]=PID_PARAM_MAGIC; r[1]=13U; r[2]=s.found?s.sequence+1U:1U;
+    r[3]=32U | (((uint32_t)rpm_encode_step5(p->lap.yellow_rpm) + 1U) << 8) |
+         (((uint32_t)quantize_step((uint16_t)(p->nav.curve_max_outer_rpm - 100U), 5U) & 0xFFU) << 16) |
+         (((uint32_t)quantize_step((uint16_t)(p->nav_lap2.curve_max_outer_rpm - 100U), 5U) & 0xFFU) << 24);
     r[4]=(uint32_t)gain16_encode(p->gain[0][0]) | ((uint32_t)u16_round100(p->gain[0][1]) << 16);
     r[5]=(uint32_t)u16_round100(p->gain[0][2]) | ((uint32_t)gain16_encode(p->gain[1][0]) << 16);
     r[6]=(uint32_t)u16_round100(p->gain[1][1]) | ((uint32_t)u16_round100(p->gain[1][2]) << 16);
@@ -858,18 +942,25 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
           ((uint32_t)(p->curve_enable?1U:0U) << 29) |
           ((uint32_t)(p->yaw_enable?1U:0U) << 30) |
           ((uint32_t)(p->nav.stanley_enable?1U:0U) << 31);
-    r[12]=((uint32_t)p->nav.vision_lag_ms & 0x7FU) |
-          (((uint32_t)quantize_step(p->nav.v0_x100, 5U) & 0x1FU) << 7) |
-          (((uint32_t)quantize_step(p->nav.ay_max_x100, 10U) & 0x3FU) << 12) |
-          (((uint32_t)quantize_step(p->nav.k_y_x100, 10U) & 0xFFU) << 18) |
-          ((uint32_t)(p->nav.curve_slow_enable ? 0U : 1U) << 26) |
-          (((uint32_t)quantize_step((uint16_t)(p->nav.curve_min_v_x100 - 20U), 5U) & 0x0FU) << 27) |
-          ((uint32_t)(p->nav.pure_stanley_enable ? 1U : 0U) << 31);
-    r[13]=((uint32_t)quantize_step(p->curve.curve_limit_milli, 100U) & 0xFFU) |
-          (((uint32_t)quantize_step(p->curve.omega_limit_milli, 100U) & 0xFFU) << 8) |
-          (((uint32_t)quantize_step(p->nav.decel_x100, 10U) & 0x7FU) << 16) |
-          (((uint32_t)quantize_step(p->nav.accel_x100, 10U) & 0x7FU) << 23) |
-          ((uint32_t)(err_slow_encode(p->nav.err_slow_pct) & 3U) << 30);
+    {
+        r[12]=((uint32_t)p->nav.vision_lag_ms & 0x7FU) |
+              (((uint32_t)quantize_step(p->nav.v0_x100, 5U) & 0x1FU) << 7) |
+              ((((uint32_t)quantize_step(p->nav.ay_max_x100, 50U)) & 0x3FU) << 12) |
+              (((uint32_t)quantize_step(p->nav.k_y_x100, 10U) & 0xFFU) << 18) |
+              ((uint32_t)(p->nav.curve_slow_enable ? 0U : 1U) << 26) |
+              (((uint32_t)quantize_step((uint16_t)(p->nav.curve_min_outer_rpm - 100U), 50U) & 0x0FU) << 27) |
+              ((uint32_t)(p->nav.pure_stanley_enable ? 1U : 0U) << 31);
+        r[13]=((uint32_t)quantize_step(p->curve.curve_limit_milli, 100U) & 0xFFU) |
+              (((uint32_t)quantize_step(p->curve.omega_limit_milli, 100U) & 0xFFU) << 8) |
+              (((uint32_t)quantize_step(p->nav.gentle_speed_x100, 10U) & 0x1FU) << 16) |
+              (((uint32_t)quantize_step(p->nav.sharp_speed_x100, 10U) & 0x1FU) << 21) |
+              ((th_pair1 & 0x0FU) << 26) |
+              ((uint32_t)(err_slow_encode(p->nav.err_slow_pct) & 3U) << 30);
+        /* 一圈阈值组合码中 5 位暂存到环岛 k_y 高 5 个保留位（k_y≤1500 只占 11 位）。 */
+        r[25] = ((uint32_t)gain16_encode_x100(p->ring_lap[0].k_psi_x100) |
+                 ((uint32_t)p->ring_lap[0].k_y_x100 << 16) |
+                 (((th_pair1 >> 4) & 0x1FU) << 27));
+    }
 
     /* 槽 1..3 独立速度环 + 槽 1 转向限幅 */
     r[14]=(uint32_t)gain16_encode(p->speed_pid[1][0]) | ((uint32_t)u16_round100(p->speed_pid[1][1]) << 16);
@@ -888,32 +979,36 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
           (((uint32_t)kd11_encode_x100(p->nav_lap2.gyro_kd_x100) & 0x7FU) << 22) |
           ((uint32_t)(p->yaw_enable_lap2?1U:0U) << 30) |
           ((uint32_t)(p->nav_lap2.stanley_enable?1U:0U) << 31);
-    r[21]=((uint32_t)p->nav_lap2.vision_lag_ms & 0x7FU) |
-          (((uint32_t)quantize_step(p->nav_lap2.v0_x100, 5U) & 0x1FU) << 7) |
-          (((uint32_t)quantize_step(p->nav_lap2.ay_max_x100, 10U) & 0x3FU) << 12) |
-          (((uint32_t)quantize_step(p->nav_lap2.k_y_x100, 10U) & 0xFFU) << 18) |
-          ((uint32_t)(p->nav_lap2.curve_slow_enable ? 0U : 1U) << 26) |
-          (((uint32_t)quantize_step((uint16_t)(p->nav_lap2.curve_min_v_x100 - 20U), 5U) & 0x0FU) << 27) |
-          ((uint32_t)(p->nav_lap2.pure_stanley_enable ? 1U : 0U) << 31);
-    r[22]=((uint32_t)quantize_step(p->curve_slot[2].curve_limit_milli, 100U) & 0xFFU) |
-          (((uint32_t)quantize_step(p->curve_slot[2].omega_limit_milli, 100U) & 0xFFU) << 8) |
-          (((uint32_t)quantize_step(p->nav_lap2.decel_x100, 10U) & 0x7FU) << 16) |
-          (((uint32_t)quantize_step(p->nav_lap2.accel_x100, 10U) & 0x7FU) << 23) |
-          ((uint32_t)(err_slow_encode(p->nav_lap2.err_slow_pct) & 3U) << 30);
-    r[23]=((uint32_t)quantize_step(p->nav_lap2.vis_alpha_x100, 5U) & 0x1FU) |
-          (((uint32_t)quantize_step(p->nav_lap2.ff_gain_x100, 5U) & 0x3FU) << 5) |
-          (((uint32_t)quantize_step(p->curve_slot[3].curve_limit_milli, 100U) & 0xFFU) << 16) |
-          (((uint32_t)quantize_step(p->curve_slot[3].omega_limit_milli, 100U) & 0xFFU) << 24);
+    {
+        r[21]=((uint32_t)p->nav_lap2.vision_lag_ms & 0x7FU) |
+              (((uint32_t)quantize_step(p->nav_lap2.v0_x100, 5U) & 0x1FU) << 7) |
+              ((((uint32_t)quantize_step(p->nav_lap2.ay_max_x100, 50U)) & 0x3FU) << 12) |
+              (((uint32_t)quantize_step(p->nav_lap2.k_y_x100, 10U) & 0xFFU) << 18) |
+              ((uint32_t)(p->nav_lap2.curve_slow_enable ? 0U : 1U) << 26) |
+              (((uint32_t)quantize_step((uint16_t)(p->nav_lap2.curve_min_outer_rpm - 100U), 50U) & 0x0FU) << 27) |
+              ((uint32_t)(p->nav_lap2.pure_stanley_enable ? 1U : 0U) << 31);
+        r[22]=((uint32_t)quantize_step(p->curve_slot[2].curve_limit_milli, 100U) & 0xFFU) |
+              (((uint32_t)quantize_step(p->curve_slot[2].omega_limit_milli, 100U) & 0xFFU) << 8) |
+              (((uint32_t)quantize_step(p->nav_lap2.gentle_speed_x100, 10U) & 0x1FU) << 16) |
+              (((uint32_t)quantize_step(p->nav_lap2.sharp_speed_x100, 10U) & 0x1FU) << 21) |
+              ((th_pair2 & 0x0FU) << 26) |
+              ((uint32_t)(err_slow_encode(p->nav_lap2.err_slow_pct) & 3U) << 30);
+        r[23]=((uint32_t)quantize_step(p->nav_lap2.vis_alpha_x100, 5U) & 0x1FU) |
+              (((uint32_t)quantize_step(p->nav_lap2.ff_gain_x100, 5U) & 0x3FU) << 5) |
+              (((th_pair1 >> 9) & 3U) << 11) |
+              (((th_pair2 >> 9) & 3U) << 13) |
+              (((uint32_t)quantize_step(p->curve_slot[3].curve_limit_milli, 100U) & 0xFFU) << 16) |
+              (((uint32_t)quantize_step(p->curve_slot[3].omega_limit_milli, 100U) & 0xFFU) << 24);
+    }
 
     /* 一圈环岛 [0] 与二圈环岛 [1] 独立闭环 PID */
     r[24]=(uint32_t)gain16_encode_x100(p->ring_lap[0].yaw_kp_x100) |
           ((uint32_t)p->ring_lap[0].yaw_ki_x100 << 16);
-    r[25]=(uint32_t)gain16_encode_x100(p->ring_lap[0].k_psi_x100) |
-          ((uint32_t)p->ring_lap[0].k_y_x100 << 16);
     r[26]=(uint32_t)gain16_encode_x100(p->ring_lap[1].yaw_kp_x100) |
           ((uint32_t)p->ring_lap[1].yaw_ki_x100 << 16);
     r[27]=(uint32_t)gain16_encode_x100(p->ring_lap[1].k_psi_x100) |
           ((uint32_t)p->ring_lap[1].k_y_x100 << 16);
+    r[27] |= (((th_pair2 >> 4) & 0x1FU) << 27);
     r[28]=(uint32_t)gain16_encode_x100(p->ring_lap[0].gyro_kd_x100) |
           ((uint32_t)gain16_encode_x100(p->ring_lap[1].gyro_kd_x100) << 16);
     {
@@ -1023,3 +1118,398 @@ CarParamsStatus CarParams_FlashSave(const CarParams *params) {
 }
 
 #endif /* PID_STORAGE_WITH_FLASH */
+
+/* ========================================================================== */
+/*          蓝牙参数索引 (CMD 11/12): 逐项读写 CarParams 全部 84 个字段         */
+/* ========================================================================== */
+
+/* 辅助：float 读取为放大 100 倍的 int32（四舍五入）。 */
+static int32_t float_to_i100(float v)
+{
+    return (int32_t)(v * 100.0f + (v >= 0.0f ? 0.5f : -0.5f));
+}
+
+/* TrackLapProfile 字段按偏移量组织的读取/写入辅助。
+ * 字段全部是 uint16_t，索引 0-10 一一对应。 */
+static uint16_t *lap_field(TrackLapProfile *lp, unsigned idx)
+{
+    uint16_t *base = &lp->lap1_rpm;
+    return base + idx;
+}
+
+static const uint16_t *lap_field_c(const TrackLapProfile *lp, unsigned idx)
+{
+    const uint16_t *base = &lp->lap1_rpm;
+    return base + idx;
+}
+
+/* 导航参数按子索引 0-14 读写，映射到 TrackNavParams 各字段。 */
+static int32_t nav_read(const TrackNavParams *n, unsigned sub)
+{
+    switch (sub)
+    {
+        case 0:  return (int32_t)n->stanley_enable;
+        case 1:  return (int32_t)n->k_psi_x100;
+        case 2:  return (int32_t)n->k_y_x100;
+        case 3:  return (int32_t)n->ff_gain_x100;
+        case 4:  return (int32_t)n->vis_alpha_x100;
+        case 5:  return (int32_t)n->vision_lag_ms;
+        case 6:  return (int32_t)n->v0_x100;
+        case 7:  return (int32_t)n->ay_max_x100;
+        case 8:  return (int32_t)n->heading_kp_x100;
+        case 9:  return (int32_t)n->gentle_speed_x100;
+        case 10: return (int32_t)n->sharp_speed_x100;
+        case 11: return (int32_t)n->curve_slow_enable;
+        case 12: return (int32_t)n->curve_min_outer_rpm;
+        case 13: return (int32_t)n->err_slow_pct;
+        case 14: return (int32_t)n->pure_stanley_enable;
+        default: return 0;
+    }
+}
+
+static int nav_write(TrackNavParams *n, unsigned sub, int32_t v)
+{
+    switch (sub)
+    {
+        case 0:  if (v > 1 || v < 0) return 0; n->stanley_enable = (uint8_t)v; break;
+        case 1:  if (v < 0) return 0; n->k_psi_x100 = (uint32_t)v; break;
+        case 2:  if (v < 0 || v > 1500) return 0; n->k_y_x100 = (uint16_t)v; break;
+        case 3:  if (v < 0 || v > 200) return 0; n->ff_gain_x100 = (uint16_t)v; break;
+        case 4:  if (v < 5 || v > 100) return 0; n->vis_alpha_x100 = (uint16_t)v; break;
+        case 5:  if (v < 0 || v > 80) return 0; n->vision_lag_ms = (uint8_t)v; break;
+        case 6:  if (v < 5 || v > 100) return 0; n->v0_x100 = (uint16_t)v; break;
+        case 7:  if (v < 250 || v > 2500 || (v % 50) != 0) return 0; n->ay_max_x100 = (uint16_t)v; break;
+        case 8:  if (v < 0) return 0; n->heading_kp_x100 = (uint32_t)v; break;
+        case 9:  if (v < 20 || v > 300) return 0; n->gentle_speed_x100 = (uint16_t)v; break;
+        case 10: if (v < 20 || v > 300) return 0; n->sharp_speed_x100 = (uint16_t)v; break;
+        case 11: if (v > 1 || v < 0) return 0; n->curve_slow_enable = (uint8_t)v; break;
+        case 12: if (v < 100 || v > 800) return 0; n->curve_min_outer_rpm = (uint16_t)v; break;
+        case 13: if (v != 0 && v != 30 && v != 60 && v != 100) return 0; n->err_slow_pct = (uint8_t)v; break;
+        case 14: if (v > 1 || v < 0) return 0; n->pure_stanley_enable = (uint8_t)v; break;
+        default: return 0;
+    }
+    return 1;
+}
+
+/* 环岛 PID 按子索引 0-4 读写，映射到 TrackRingParams 各字段。 */
+static int32_t ring_read(const TrackRingParams *r, unsigned sub)
+{
+    switch (sub)
+    {
+        case 0:  return (int32_t)r->yaw_kp_x100;
+        case 1:  return (int32_t)r->yaw_ki_x100;
+        case 2:  return (int32_t)r->gyro_kd_x100;
+        case 3:  return (int32_t)r->k_psi_x100;
+        case 4:  return (int32_t)r->k_y_x100;
+        default: return 0;
+    }
+}
+
+static int ring_write(TrackRingParams *r, unsigned sub, int32_t v)
+{
+    switch (sub)
+    {
+        case 0:  if (v < 0) return 0; r->yaw_kp_x100 = (uint32_t)v; break;
+        case 1:  if (v < 0 || v > 50000) return 0; r->yaw_ki_x100 = (uint16_t)v; break;
+        case 2:  if (v < 0 || v > (int32_t)TRACK_GYRO_KD_MAX_X100) return 0;
+                 r->gyro_kd_x100 = (uint32_t)v; break;
+        case 3:  if (v < 0) return 0; r->k_psi_x100 = (uint32_t)v; break;
+        case 4:  if (v < 0 || v > 1500) return 0; r->k_y_x100 = (uint16_t)v; break;
+        default: return 0;
+    }
+    return 1;
+}
+
+/*
+ * 函数名称：CarParams_ReadIndex
+ * 函数功能：按蓝牙参数索引读取 CarParams 中的一项。
+ * 参数说明：p     —— 参数结构；
+ *           index —— 参数索引 (0..CAR_PARAM_COUNT-1)。
+ * 返回参数：参数值（int32_t）；float 类型以 ×100 整数返回；索引越界返回 0。
+ */
+int32_t CarParams_ReadIndex(const CarParams *p, uint8_t index)
+{
+    /* 0-10: TrackLapProfile 前 11 项（原始 uint16 整数）。 */
+    if (index <= 10U)
+    {
+        return (int32_t)*lap_field_c(&p->lap, index);
+    }
+
+    /* 79-81: TrackLapProfile 扩展项 gap_rpm / diff_out_pct / diff_in_pct。 */
+    if (index >= 79U && index <= 81U)
+    {
+        return (int32_t)*lap_field_c(&p->lap, (unsigned)(index - 79U + 11U));
+    }
+
+    /* 82/83: 一圈/二圈弯道最高速。 */
+    if (index == 82U) return (int32_t)p->nav.curve_max_outer_rpm;
+    if (index == 83U) return (int32_t)p->nav_lap2.curve_max_outer_rpm;
+
+    /* 84-87: 一圈/二圈缓弯、急弯曲率阈值（1/m ×100，步进 5）。 */
+    if (index == 84U) return (int32_t)p->nav.gentle_thresh_x100;
+    if (index == 85U) return (int32_t)p->nav.sharp_thresh_x100;
+    if (index == 86U) return (int32_t)p->nav_lap2.gentle_thresh_x100;
+    if (index == 87U) return (int32_t)p->nav_lap2.sharp_thresh_x100;
+
+    /* 11-22: 四槽速度 PID（float ×100）。 */
+    if (index <= 22U)
+    {
+        unsigned off = index - 11U;
+        unsigned slot = off / 3U;
+        unsigned gain = off % 3U;
+        return float_to_i100(p->speed_pid[slot][gain]);
+    }
+
+    /* 23-26: 一圈偏航率。 */
+    if (index <= 26U)
+    {
+        switch (index)
+        {
+            case 23: return (int32_t)p->yaw_enable;
+            case 24: return float_to_i100(p->yaw_kp);
+            case 25: return float_to_i100(p->yaw_ki);
+            case 26: return (int32_t)p->nav.gyro_kd_x100;
+        }
+    }
+
+    /* 27-30: 二圈偏航率。 */
+    if (index <= 30U)
+    {
+        switch (index)
+        {
+            case 27: return (int32_t)p->yaw_enable_lap2;
+            case 28: return float_to_i100(p->yaw_kp_lap2);
+            case 29: return float_to_i100(p->yaw_ki_lap2);
+            case 30: return (int32_t)p->nav_lap2.gyro_kd_x100;
+        }
+    }
+
+    /* 31-45: 一圈导航参数。 */
+    if (index <= 45U)
+    {
+        return nav_read(&p->nav, index - 31U);
+    }
+
+    /* 46-60: 二圈导航参数。 */
+    if (index <= 60U)
+    {
+        return nav_read(&p->nav_lap2, index - 46U);
+    }
+
+    /* 61-68: 四槽转向限幅。 */
+    if (index <= 68U)
+    {
+        unsigned off = index - 61U;
+        unsigned slot = off / 2U;
+        const TrackCurveParams *cp = (slot == 0U) ? &p->curve : &p->curve_slot[slot];
+        if (off & 1U)
+            return (int32_t)cp->omega_limit_milli;
+        else
+            return (int32_t)cp->curve_limit_milli;
+    }
+
+    /* 69-73: 一圈环岛 PID。 */
+    if (index <= 73U)
+    {
+        return ring_read(&p->ring_lap[0], index - 69U);
+    }
+
+    /* 74-78: 二圈环岛 PID。 */
+    if (index <= 78U)
+    {
+        return ring_read(&p->ring_lap[1], index - 74U);
+    }
+
+    return 0;
+}
+
+/*
+ * 函数名称：CarParams_WriteIndex
+ * 函数功能：按蓝牙参数索引写入 CarParams 中的一项（带范围校验）。
+ * 参数说明：p     —— 参数结构（读-改-写）；
+ *           index —— 参数索引 (0..CAR_PARAM_COUNT-1)；
+ *           value —— 新值（int32_t）；float 类型以 ×100 整数传入。
+ * 返回参数：1 写入成功；0 索引越界或值超出范围。
+ */
+int CarParams_WriteIndex(CarParams *p, uint8_t index, int32_t value)
+{
+    /* 0-10: TrackLapProfile（原始 uint16，rpm 20..900 或 px 1..500）。 */
+    if (index <= 10U)
+    {
+        int32_t lo, hi;
+        if (index == 1 || index == 3 || index == 5 || index == 7 || index == 9)
+        {
+            lo = 1; hi = 500;   /* 预瞄距离 */
+        }
+        else
+        {
+            lo = 20; hi = 900;  /* RPM */
+        }
+        if (value < lo || value > hi) return 0;
+        *lap_field(&p->lap, index) = (uint16_t)value;
+        return 1;
+    }
+
+    /* 79-81: TrackLapProfile 扩展项（原始 uint16 整数）。 */
+    if (index >= 79U && index <= 81U)
+    {
+        unsigned off = (unsigned)(index - 79U + 11U);
+        if (index == 79U)
+        {
+            /* gap_rpm：0=随圈速，否则 20..900 rpm。 */
+            if (value != 0 && (value < 20 || value > 900)) return 0;
+        }
+        else
+        {
+            /* 差速系数 0..200；两侧不能同时为 0（valid_lap 要求至少一侧 >0）。 */
+            if (value < 0 || value > (int32_t)TRACK_DIFF_MAX_PCT) return 0;
+            if (value == 0)
+            {
+                uint16_t other = (index == 80U) ? p->lap.diff_in_pct : p->lap.diff_out_pct;
+                if (other == 0U) return 0;
+            }
+        }
+        *lap_field(&p->lap, off) = (uint16_t)value;
+        return 1;
+    }
+
+    /* 82/83: 一圈/二圈弯道最高速。 */
+    if (index == 82U || index == 83U)
+    {
+        if (value < 100 || value > 900) return 0;
+        if (index == 82U) p->nav.curve_max_outer_rpm = (uint16_t)value;
+        else p->nav_lap2.curve_max_outer_rpm = (uint16_t)value;
+        return 1;
+    }
+
+    /* 84-87: 一圈/二圈缓弯、急弯曲率阈值（1/m ×100，步进 5，且缓弯 < 急弯）。 */
+    if (index >= 84U && index <= 87U)
+    {
+        TrackNavParams *nav = (index <= 85U) ? &p->nav : &p->nav_lap2;
+        uint16_t *dst = ((index == 84U || index == 86U) ? &nav->gentle_thresh_x100
+                                                        : &nav->sharp_thresh_x100);
+        if (value < (int32_t)TRACK_BAND_THRESH_MIN_X100 ||
+            value > (int32_t)TRACK_BAND_THRESH_MAX_X100 ||
+            ((value - (int32_t)TRACK_BAND_THRESH_MIN_X100) % (int32_t)TRACK_BAND_THRESH_STEP_X100) != 0)
+            return 0;
+        if (dst == &nav->gentle_thresh_x100 && value >= (int32_t)nav->sharp_thresh_x100) return 0;
+        if (dst == &nav->sharp_thresh_x100 && value <= (int32_t)nav->gentle_thresh_x100) return 0;
+        *dst = (uint16_t)value;
+        return 1;
+    }
+
+    /* 11-22: 四槽速度 PID（float ×100）。 */
+    if (index <= 22U)
+    {
+        unsigned off = index - 11U;
+        unsigned slot = off / 3U;
+        unsigned gain = off % 3U;
+        if (value < 0) return 0;
+        if (gain != 0 && value > 65535) return 0;  /* Ki/Kd 上限 655.35 */
+        float fval = (float)value / 100.0f;
+        p->speed_pid[slot][gain] = fval;
+        /* 槽 0 同步写入 legacy gain[][] 字段。 */
+        if (slot == 0U)
+        {
+            p->gain[0][gain] = fval;
+            p->gain[1][gain] = fval;
+        }
+        return 1;
+    }
+
+    /* 23-26: 一圈偏航率。 */
+    if (index <= 26U)
+    {
+        switch (index)
+        {
+            case 23:
+                if (value > 1 || value < 0) return 0;
+                p->yaw_enable = (uint8_t)value;
+                return 1;
+            case 24:
+                if (value < 0) return 0;
+                p->yaw_kp = (float)value / 100.0f;
+                return 1;
+            case 25:
+                if (value < 0 || value > 50000) return 0;
+                p->yaw_ki = (float)value / 100.0f;
+                return 1;
+            case 26:
+                if (value < 0 || value > (int32_t)TRACK_GYRO_KD_MAX_X100) return 0;
+                p->nav.gyro_kd_x100 = (uint32_t)value;
+                return 1;
+        }
+    }
+
+    /* 27-30: 二圈偏航率。 */
+    if (index <= 30U)
+    {
+        switch (index)
+        {
+            case 27:
+                if (value > 1 || value < 0) return 0;
+                p->yaw_enable_lap2 = (uint8_t)value;
+                return 1;
+            case 28:
+                if (value < 0) return 0;
+                p->yaw_kp_lap2 = (float)value / 100.0f;
+                return 1;
+            case 29:
+                if (value < 0 || value > 50000) return 0;
+                p->yaw_ki_lap2 = (float)value / 100.0f;
+                return 1;
+            case 30:
+                if (value < 0 || value > (int32_t)TRACK_GYRO_KD_MAX_X100) return 0;
+                p->nav_lap2.gyro_kd_x100 = (uint32_t)value;
+                return 1;
+        }
+    }
+
+    /* 31-45: 一圈导航参数。 */
+    if (index <= 45U)
+    {
+        return nav_write(&p->nav, index - 31U, value);
+    }
+
+    /* 46-60: 二圈导航参数。 */
+    if (index <= 60U)
+    {
+        return nav_write(&p->nav_lap2, index - 46U, value);
+    }
+
+    /* 61-68: 四槽转向限幅。 */
+    if (index <= 68U)
+    {
+        unsigned off = index - 61U;
+        unsigned slot = off / 2U;
+        if (value < 1000 || value > 25000) return 0;
+        TrackCurveParams *cp = (slot == 0U) ? &p->curve : &p->curve_slot[slot];
+        if (off & 1U)
+            cp->omega_limit_milli = (uint16_t)value;
+        else
+            cp->curve_limit_milli = (uint16_t)value;
+        /* 槽 0: 同步 legacy curve 和 curve_slot[0]。 */
+        if (slot == 0U)
+        {
+            if (off & 1U)
+                p->curve_slot[0].omega_limit_milli = (uint16_t)value;
+            else
+                p->curve_slot[0].curve_limit_milli = (uint16_t)value;
+        }
+        return 1;
+    }
+
+    /* 69-73: 一圈环岛 PID。 */
+    if (index <= 73U)
+    {
+        return ring_write(&p->ring_lap[0], index - 69U, value);
+    }
+
+    /* 74-78: 二圈环岛 PID。 */
+    if (index <= 78U)
+    {
+        return ring_write(&p->ring_lap[1], index - 74U, value);
+    }
+
+    return 0;
+}

@@ -224,6 +224,44 @@ int main(void)
         assert(lp.lap2_lookahead_px == TRACK_LAP2_LOOKAHEAD_DEFAULT_PX - TRACK_LOOKAHEAD_STEP_FINE);
     }
     press(&menu,&car,KEY_BACK,START_READY);
+    {
+        CarParams saved;
+        assert(LAUNCH_ITEM_COUNT == 14);
+        press(&menu,&car,KEY_DOWN,START_READY);
+        assert(menu.item[MENU_LAUNCH_CTRL] == LAUNCH_ITEM_LAP1_RING_RPM);
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_UP,START_READY);
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_BACK,START_READY);
+        press(&menu,&car,KEY_DOWN,START_READY);
+        assert(menu.item[MENU_LAUNCH_CTRL] == LAUNCH_ITEM_LAP2_RING_RPM);
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_DOWN,START_READY);
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_BACK,START_READY);
+        assert(menu.ring.rpm == 450U + TRACK_RPM_STEP_FINE);
+        assert(menu.ring_lap2.rpm == 420U - TRACK_RPM_STEP_FINE);
+        press(&menu,&car,KEY_DOWN,START_READY);
+        assert(menu.item[MENU_LAUNCH_CTRL] == LAUNCH_ITEM_SUDOKU_RPM);
+        press(&menu,&car,KEY_OK,START_READY);
+        assert(menu.candidate == TRACK_SUDOKU_SPEED_RPM);
+        press(&menu,&car,KEY_UP,START_READY);
+        press(&menu,&car,KEY_OK,START_READY);
+        press(&menu,&car,KEY_BACK,START_READY);
+        assert(menu.lap.sudoku_rpm == TRACK_SUDOKU_SPEED_RPM + TRACK_RPM_STEP_FINE);
+        for (int item = LAUNCH_ITEM_YELLOW_RPM; item <= LAUNCH_ITEM_SAVE; ++item) {
+            press(&menu,&car,KEY_DOWN,START_READY);
+            assert(menu.item[MENU_LAUNCH_CTRL] == item);
+        }
+        press(&menu,&car,KEY_OK,START_READY);
+        assert(press(&menu,&car,KEY_OK,START_READY) == MENU_SAVE_PARAMS);
+        Menu_FillParams(&menu, &car, &saved);
+        assert(saved.lap.lap1_ring_rpm == menu.ring.rpm && saved.ring_lap[0].rpm == menu.ring.rpm);
+        assert(saved.lap.lap2_ring_rpm == menu.ring_lap2.rpm && saved.ring_lap[1].rpm == menu.ring_lap2.rpm);
+        assert(saved.lap.sudoku_rpm == TRACK_SUDOKU_SPEED_RPM + TRACK_RPM_STEP_FINE);
+        menu.params_status = PARAMS_SAVED;
+        press(&menu,&car,KEY_BACK,START_READY);
+    }
     press(&menu,&car,KEY_BACK,START_READY);        /* 返回发车页 */
     assert(menu.depth == 1 && menu.group == MENU_RACE && menu.nav_sp == 0);
 
@@ -530,7 +568,7 @@ int main(void)
         assert(menu.nav.k_psi_x100 == k_psi_def + 10U);
     }
     press(&menu,&car,KEY_BACK,START_READY);
-    /* 验证 15 项滚动与急弯降速控制（降速倍率、弯道最低速、急弯降速开关、保存页）。 */
+    /* 验证导航参数项滚动与急弯降速控制（降速倍率、急弯降速开关、保存页）。 */
     press(&menu,&car,KEY_UP,START_READY);
     press(&menu,&car,KEY_UP,START_READY);
     assert(menu.item[MENU_NAV] == NAV_ITEM_SAVE);
@@ -561,16 +599,6 @@ int main(void)
     assert(menu.nav.err_slow_pct == 30U);
     press(&menu,&car,KEY_BACK,START_READY);
 
-    /* 弯道最低速: 默认 20 (0.20 m/s) -> UP 一次 25 (0.25 m/s)。 */
-    press(&menu,&car,KEY_UP,START_READY);
-    assert(menu.item[MENU_NAV] == NAV_ITEM_MIN_V);
-    press(&menu,&car,KEY_OK,START_READY);
-    assert(menu.candidate == 20U);
-    press(&menu,&car,KEY_UP,START_READY);
-    press(&menu,&car,KEY_OK,START_READY);
-    assert(menu.nav.curve_min_v_x100 == 25U);
-    press(&menu,&car,KEY_BACK,START_READY);
-
     /* 急弯降速开关: 默认 1 -> 切到 0 (恒速过弯)。 */
     press(&menu,&car,KEY_UP,START_READY);
     assert(menu.item[MENU_NAV] == NAV_ITEM_CURVE_SLOW);
@@ -581,10 +609,15 @@ int main(void)
     assert(menu.nav.curve_slow_enable == 0U);
     press(&menu,&car,KEY_BACK,START_READY);
 
+    /* 侧向加速度上限: 默认 4.50 m/s2 -> UP 一次 +0.50 -> 5.00。 */
     press(&menu,&car,KEY_UP,START_READY);
-    assert(menu.item[MENU_NAV] == NAV_ITEM_ACCEL);
+    assert(menu.item[MENU_NAV] == NAV_ITEM_LAT_ACCEL);
     press(&menu,&car,KEY_OK,START_READY);
-    assert(menu.candidate == 200U);
+    assert(menu.candidate == 450U);
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.candidate == 500U);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.nav.ay_max_x100 == 500U);
     press(&menu,&car,KEY_BACK,START_READY);
     press(&menu,&car,KEY_BACK,START_READY);
     assert(menu.depth == 1 && menu.group == MENU_LAP1_NORMAL && menu.item[MENU_LAP1_NORMAL] == NORMAL_ITEM_NAV);
@@ -944,8 +977,42 @@ int main(void)
     view.vision_phase = VISION_HS_BOUND;
     view.params_saved = 1;
     view.params_dirty = 1;
+    view.battery_valid = 0;
     Menu_DrawRow(&view,4,board,0);
     assert(strstr(rows[4],"有未保存修改"));
+    /* 首页第 4 行电池电压显示（满电 12.6V、正常、偏低、<=11.3V 请充电!、未接分压、与未存 Flash 共存）。 */
+    view.battery_valid = 1;
+    view.battery_low = 0;
+    view.battery_v = 12.40f;
+    view.battery_pct = 90U;
+    Menu_DrawRow(&view,4,board,0);
+    assert(strstr(rows[4],"12.4V") && strstr(rows[4],"有未保存修改"));
+    view.params_dirty = 0;
+    view.battery_v = 12.60f;
+    view.battery_pct = 100U;
+    Menu_DrawRow(&view,4,board,0);
+    assert(strstr(rows[4],"12.60V") && strstr(rows[4],"100%") && strstr(rows[4],"满电"));
+    view.battery_v = 12.10f;
+    view.battery_pct = 68U;
+    Menu_DrawRow(&view,4,board,0);
+    assert(strstr(rows[4],"12.10V") && strstr(rows[4],"68%") && strstr(rows[4],"正常"));
+    view.battery_v = 11.48f;
+    view.battery_pct = 12U;
+    Menu_DrawRow(&view,4,board,0);
+    assert(strstr(rows[4],"11.48V") && strstr(rows[4],"12%") && strstr(rows[4],"偏低"));
+    view.params_dirty = 1;
+    view.battery_v = 11.25f;
+    view.battery_pct = 0U;
+    view.battery_low = 1U;
+    Menu_DrawRow(&view,4,board,0);
+    assert(strstr(rows[4],"11.25V") && strstr(rows[4],"请充电!"));
+    view.params_dirty = 0;
+    view.battery_valid = 0;
+    view.battery_low = 0;
+    view.battery_raw = 123U;
+    view.battery_v = 1.1f;
+    Menu_DrawRow(&view,4,board,0);
+    assert(strstr(rows[4],"PA3=123") && strstr(rows[4],"1.1V"));
     view.imu_present = 0;
     Menu_DrawRow(&view,5,board,0);
     assert(strstr(rows[5],"MPU6050不可用"));

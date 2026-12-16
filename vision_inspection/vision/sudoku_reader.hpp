@@ -103,12 +103,17 @@ public:
 
     // 处理一帧，返回本帧刚达成确认的块（同帧可能有多块，也可能为空）。
     // 每块独立计数；缺 Tag、矫正失败或有未知格都会清零该块计数。
-    std::vector<ConfirmedTile> readAll(const cv::Mat& bgr, const Config& c = {}) {
+    // forceZeroRescue=true（第二圈数独寻板/倒车热区）每 2 帧即做一次零 Tag 探针，提速 2x 抓到首张 Tag。
+    // strictExpectedTile in [0..3] 时严格执行 1->2->3->4 顺序确认：仍全图检测全部 0..7 Tag（供 F407 见后块立即倒车），
+    // 但仅允许当前目标块 strictExpectedTile 累计投票与锁存上报，彻底杜绝远距模糊帧提前误锁后续块！
+    std::vector<ConfirmedTile> readAll(const cv::Mat& bgr, const Config& c = {},
+                                       bool forceZeroRescue = false, int strictExpectedTile = -1) {
         std::vector<ConfirmedTile> confirmed;
         if (bgr.empty() || bgr.type() != CV_8UC3) { reset(); return confirmed; }
         // 热区自适应去模糊调度：看到任意 Tag 后保持 25 帧全火力运动模糊救援（覆盖整段 4 块数独直道），
         // 远离数独区的空赛道仅每 4 次扫描做 1 次锐化探针，ARM64 空赛道单帧耗时直降 4x！
-        const bool runZeroRescue = (motionRescueHotFrames_ > 0) || ((zeroTagProbeCounter_++ % 4) == 0);
+        const int probeMod = forceZeroRescue ? 2 : 4;
+        const bool runZeroRescue = (motionRescueHotFrames_ > 0) || ((zeroTagProbeCounter_++ % probeMod) == 0);
         const auto markers = detectTags(bgr, runZeroRescue); // 一帧只做一次 ArUco 检测
         if (!markers.ids.empty()) motionRescueHotFrames_ = 25;
         else if (motionRescueHotFrames_ > 0) --motionRescueHotFrames_;
@@ -136,6 +141,27 @@ public:
                 tagZone_ = TagZone{true, id, avg, bottom};
         }
         for (int index = 0; index < 4; ++index) {
+            const auto slotIdx = static_cast<std::size_t>(index);
+            if (strictExpectedTile >= 0) {
+                if (index > strictExpectedTile) {
+                    // 严格顺序 0->1->2->3：当前目标块尚未确认前，绝不提前累计或锁存更靠后的块，
+                    // 防止远距模糊帧把错误数字锁进后续块，同时保持 Tag 检测完整上报给 F407 触发倒车。
+                    auto& st = states_[slotIdx];
+                    st.localized = false;
+                    st.recognizedAll = false;
+                    st.streak = 0;
+                    st.haveLast = false;
+                    st.reason = "waiting for tile " + std::to_string(strictExpectedTile);
+                    voteFrames_[slotIdx] = 0;
+                    for (auto& arr : cellVotes_[slotIdx]) arr.fill(0.0);
+                    for (auto& arr : cellHits_[slotIdx]) arr.fill(0);
+                    continue;
+                }
+                if (index < strictExpectedTile && latchedConfirmed_[slotIdx]) {
+                    // 已经按顺序确认并获 F407 ACK 的前序块跳过重复识别，把全部算力留给当前目标块！
+                    continue;
+                }
+            }
             TileObservation tile;
             const int tagA = index * 2, tagB = tagA + 1;
             const bool hasA = std::find(markers.ids.begin(), markers.ids.end(), tagA) != markers.ids.end();
@@ -174,7 +200,6 @@ public:
             // 高速运动模糊逐格加权概率融合：按 Tag 清晰度加权（近距大 Tag 权重 3× 高于远距小 Tag），
             // 即使单帧某 1~2 格未达标，其余清晰格仍跨帧收敛；且严格校对行列及 2×3 宫不重复！
             std::optional<ConfirmedTile> fusedDone;
-            const auto slotIdx = static_cast<std::size_t>(index);
             if (located) {
                 tileMissedFrames_[slotIdx] = 0;
                 ++voteFrames_[slotIdx];

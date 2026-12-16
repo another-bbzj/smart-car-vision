@@ -68,6 +68,18 @@ int main() {
         const auto left = straightEdge(150.f);
         const auto right = straightEdge(450.f);
         for (bool isLeft : {false, true}) {
+            for (float yaw : {279.f, 280.f}) {
+                bird::RingStateMachine measured;
+                const auto outState = isLeft ? bird::RingState::LeftOut : bird::RingState::RightOut;
+                const auto endState = isLeft ? bird::RingState::LeftEnd : bird::RingState::RightEnd;
+                measured.state = outState;
+                measured.accumYawDeg = yaw;
+                for (int i = 0; i < 2; ++i)
+                    measured.update(false, false, false, false, isLeft ? empty : left, isLeft ? right : empty,
+                                    false, false, false, true, false, false, false, 0.055f, 0.f, true);
+                check(measured.state == (yaw < 280.f ? outState : endState),
+                      "measured exit with only an outer wall waits for 280 degrees");
+            }
             bird::RingStateMachine out;
             out.state = isLeft ? bird::RingState::LeftOut : bird::RingState::RightOut;
             out.accumYawDeg = 320.f;

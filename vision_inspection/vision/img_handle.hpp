@@ -1,4 +1,5 @@
 #pragma once
+#include <iostream>
 #include <opencv2/opencv.hpp>
 #include "track_frontend.hpp"
 #include "img_show.hpp"
@@ -8,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -474,7 +476,7 @@ struct RingExitBridge {
 };
 
 // 第 4 节统一出口朝向与曲率验证（实测出口与虚拟出口严格共用同一套门禁）：
-//   1) 预瞄点须在车前方 >= 38 px 且 |k| <= 3.8 1/m；
+//   1) 预瞄点须在车前方 >= 38 px 且 |k| <= 5.0 1/m；
 //   2) 朝向原入口反弯的候选（即使近端曲率同号！）一律以 exit_reverse_branch 拒绝；
 //   3) 出口已锁且切向与下游走廊对齐时，放行 0、±0.03 1/m 近零微调（下限 -0.06 1/m），
 //      杜绝车头对正时把好出口误拒回环内二次绕圈！
@@ -495,7 +497,7 @@ inline bool validateRingExitCandidate(const std::vector<cv::Point2f>& center,
         rejectReason = "exit_preview_close";
         return false;
     }
-    if (std::abs(pp.curvature) > 3.8f) {
+    if (std::abs(pp.curvature) > 5.0f) {
         rejectReason = "exit_k_excessive";
         return false;
     }
@@ -698,12 +700,12 @@ inline RingExitBridge buildForcedRingExitBridge(const cv::Mat& road, const cv::M
         }
     }
 
-    // 层3：修复 Smoking Gun #2（不再把车卷回第二圈、不再在 >=295° 阻断 OUT->END！）：
-    //   1) 已转满 >= 295° 时不再生成强制弯曲出环弧，交由出环直道/封口接管；
+    // 层3：修复 Smoking Gun #2（不再把车卷回第二圈、不再在 >=320° 阻断 OUT->END！）：
+    //   1) 已转满 >= 320° 时不再生成强制弯曲出环弧，交由出环直道/封口接管；
     //   2) 必须有真实出环角点或前向内弧；
     //   3) 有限转角平滑汇出：弧线在转向出环方向后自动拉直，绝不无限死卷回环内！
     if (!allowForced || !seedFound) return {};
-    if (yawTracked && accumYawDeg >= 295.f) return {};
+    if (yawTracked && accumYawDeg >= 320.f) return {};
 
     std::vector<cv::Point2f> prefixOuter;
     cv::Point2f startOuter;
@@ -729,7 +731,7 @@ inline RingExitBridge buildForcedRingExitBridge(const cv::Mat& road, const cv::M
             }
         }
     }
-    const bool innerValidForward = inner.size() >= 8 && (inner.front().y - inner.back().y) >= 40.f;
+    const bool innerValidForward = inner.size() >= 5 && (inner.front().y - inner.back().y) >= 22.f;
     if (!anchoredAtCorner) {
         // 无真实出环角点且无真实前向内环弧（如视频 #42 仅剩底边水平红蓝横线），直接拒绝硬补线！
         if (!innerValidForward) return {};
@@ -795,7 +797,7 @@ inline RingExitBridge buildForcedRingExitBridge(const cv::Mat& road, const cv::M
         cv::Point2f pt = startOuter;
         cv::Point2f h = heading;
         tailArc.push_back(pt);
-        // 限制最大累计偏转角（接近 270..295° 出口段时最多微调 ~20° 后平滑拉直出环，绝不卷回第二圈！）
+        // 限制最大累计偏转角（接近 270..320° 出口段时最多微调 ~20° 后平滑拉直出环，绝不卷回第二圈！）
         const float maxTurnRad = (yawTracked && accumYawDeg >= 260.f) ? 0.35f : 0.72f;
         float turnedRad = 0.f;
         const int maxSteps = anchoredAtCorner ? 28 : 34;
@@ -1278,6 +1280,7 @@ static int pendingExitBend = 0;
 static virtual_edge::VirtualTrack virtualRingInTrack;
 static virtual_edge::VirtualTrack virtualRingOutTrack;
 static virtual_edge::VirtualTrack virtualYellowTrack;
+static virtual_edge::ClothoidRoadPredictor roadPredictor;
 static obstacle_nav::FrenetYellowBypass frenetYellowBypass;
 static int ringRetryCooldown = 0;
 static int departedRingSide = 0;
@@ -1298,6 +1301,7 @@ static float lastRingTurnKappa = 0.f;
 static float ringMeasuredIslandRadiusPx = 0.f;
 static int offTrackRingLostFrames = 0;
 static float offTrackRingLostSec = 0.f;
+static float stationaryDoubleEdgeSec = 0.f;
 static std::vector<cv::Point2f> ringExitHandoffCenter;
 static float ringExitHandoffRemainM = 0.f;
 static float ringExitHandoffTotalM = 0.20f;
@@ -1319,6 +1323,8 @@ struct ProcessOptions {
     float ringLookaheadPx = 95.f; // 环岛专用近预瞄距离（鸟瞰像素，默认 95 px，防止 135 px 弦割内切/进不去出不来）；--ring-lookahead 覆盖。
     float ringSpeedMps = 0.f; // 真实车速（来自 F407 STATUS v2/v3）；用于入环提前量及虚拟边线 SE(2) 推进。
     bool ringSpeedKnown = false; // true 表示 ringSpeedMps 来自 F407 实测（含停车 0.0 m/s），禁止虚拟边线用假车速盲推抽风。
+    float speedCmdMps = 0.f; // F407 规划车速（STATUS v5）；远端预瞄按它而非瞬时车速计算刹车距离。
+    bool speedCmdKnown = false;
     float frameDtSec = 0.f;   // 可选固定帧间隔（秒）；0 表示使用 steady_clock 实测墙钟间隔。
     std::int64_t imageTimestampUs = -1; // 可注入单调图像时间戳（微秒）；<0 时使用 steady_clock::now()。
     float gyroRateRadSec = 0.f; // 可选实测偏航角速度（rad/s，左正右负）；有效时直接供环岛积分角门禁使用。
@@ -1327,15 +1333,16 @@ struct ProcessOptions {
     float ringEntryLeadMs = 65.f;        // 入环提前量补偿（ms），首轮可调参数 0..120 ms。
     float ringBezierHandleRatio = 0.34f; // 入/出环双边三次贝塞尔控制柄比例，首轮可调参数 0.20..0.45。
     float ringExitHandoffM = 0.20f;      // 出环交接衰减距离（m），首轮可调参数 0.10..0.35 m。
-    float ringEntryTargetSpeedMps = 0.75f; // 可达入环目标速度 u（用于 BEGIN 阶段 d_brake 制动距离计算）。
+    float ringEntryTargetSpeedMps = 1.45f; // 可达入环目标速度 u（用于 BEGIN 阶段 d_brake 制动距离计算）。
     float ringConservativeDecelMps2 = 3.2f; // 保守减速度 a > 0（m/s²），供 d_brake = max(0,(v^2-u^2)/(2a)) + v*T + m。
-    float ringLatencyP95Sec = 0.065f;      // 感知到执行 P95 延迟 T（s）。
-    float ringBrakeMarginM = 0.12f;        // 制动距离安全余量 m（m）。
+    float ringLatencyP95Sec = 0.085f;      // 感知到执行 P95 延迟 T（s）。
+    float ringBrakeMarginM = 0.10f;        // 制动距离安全余量 m（m）。
     bool ringAllowAlignedZeroExit = true;  // 第 4 节：已锁定且切向对齐的出口允许近零曲率（0、±0.03 1/m）。
     // 路障检测默认**关闭**：当前只调巡线/元素，不做路障绕行，省下每帧约 2 ms。
     // 需要路障时用 --obstacle（或 --obstacle-every N）打开。
     bool enableObstacle = false;
     bool enableZebra = true; // 斑马线起终点/计圈检测（耗时 <0.25ms），仅在 HSV 普通直道上报 FinishCandidate(7)
+    bool sudokuZoneActive = false; // F407 处于第二圈数独寻板/识别/倒车状态：开启双边位姿 bit0|bit1 发布保证车身位置居中。
     // 打开后每隔 N 帧做一次（N>=1）。跳帧时沿用上一帧候选，稳定器不被推进，
     // 因此确认延迟按 N 放大：N=2 时 3 次命中约需 5-6 帧而不是 3 帧。
     int obstacleEvery = 1;
@@ -1376,7 +1383,7 @@ struct FrameResult {
     bool mpcActive = false;          // true=本帧输出曲率由 Step 2 10 步约束 LTV-MPC 直接给出
     bool mpcCorridorClamped = false; // true=本帧触发了环岛内侧安全走廊硬约束
     bird::RoadPoseError roadPose;    // 道路 Frenet 位姿误差（供 TYPE=1 v2 bit0/bit1 Stanley 前馈）
-    float trackCurvatureInvM = 0.f;  // 赛道本体局部曲率（右转为正，供 TYPE=1 v2 bit5）
+    float trackCurvatureInvM = 0.f;  // 近端预瞄点处道路几何曲率（右正，TYPE=1 v2 bit5；不含横偏纠偏）
     bool trackCurvatureValid = false;
     float farCurvature = 0.f;        // 远端 0.65~0.95m 预瞄曲率峰值（1/m），供高速入弯前提前减速
     float recommendedSpeedMps = 0.f; // 基于侧向附着与远端元素（斑马线/环岛/黄障/急弯）的建议车速（m/s）
@@ -1421,6 +1428,7 @@ inline void resetVisionState() {
     virtualRingInTrack.reset();
     virtualRingOutTrack.reset();
     virtualYellowTrack.reset();
+    roadPredictor.reset();
     frenetYellowBypass.reset();
     ringRetryCooldown = 0;
     approachMemory = {};
@@ -1443,6 +1451,7 @@ inline void resetVisionState() {
     ringMeasuredIslandRadiusPx = 0.f;
     offTrackRingLostFrames = 0;
     offTrackRingLostSec = 0.f;
+    stationaryDoubleEdgeSec = 0.f;
     ringExitHandoffCenter.clear();
     ringExitHandoffRemainM = 0.f;
     ringExitHandoffTotalM = 0.20f;
@@ -1665,9 +1674,24 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     cv::Point2f leftCorner(0.f, 0.f);
     cv::Point2f rightCorner(0.f, 0.f);
 
+    // 物理帧间隔（秒）：实车由 main.cpp 传入真实帧间隔（60fps=0.0167s / 30fps=0.0333s）；
+    // 未指定时（离线单测/静图）保持确定性 1/30 s 语义。
+    const float stateDt = (options.frameDtSec > 0.004f && options.frameDtSec < 0.2f)
+        ? options.frameDtSec : (1.f / 30.f);
+    // 斑马线检测前置到十字/环岛入口之前：
+    // 赛道两侧若贴有黑色固定胶带与斑马线相连，即使边线产生局部外张毛刺，
+    // 先检出斑马线即可直接抑制伪 Cross/Ring 误触发，杜绝 Cross:BEGIN 反过来饿死斑马线检测！
+    const bool gapFreeEarly = (result.gap.phase == task::GapPhase::Disabled);
+    if (options.enableZebra && options.mode == TrackMode::Hsv &&
+        ringMachine.state == bird::RingState::None && gapFreeEarly) {
+        result.zebra = zebraStabilizer.update(
+            zebra::detectFrame(img, sharedHsv, result.blueMask, vehiclePoint), stateDt);
+    }
+    const bool zebraVisibleNow = result.zebra.rawDetected || result.zebra.confirmed;
+
     // 阶段 3：检测十字/环岛并推进对应状态机；特殊场景下据状态选择
     // 可用的单侧推算中线，普通赛道则沿常规中线继续。
-    const bool crossSignal = bird::detectCross(
+    const bool crossSignal = !zebraVisibleNow && bird::detectCross(
         sampleL, sampleR, leftCorner, rightCorner);
 
     const auto now = (options.imageTimestampUs >= 0)
@@ -1680,10 +1704,6 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         lastRingMotionImageUs = options.imageTimestampUs;
     }
     result.ringBefore = ringMachine.state;
-    // 物理帧间隔（秒）：实车由 main.cpp 传入真实帧间隔（60fps=0.0167s / 30fps=0.0333s）；
-    // 未指定时（离线单测/静图）保持确定性 1/30 s 语义。
-    const float stateDt = (options.frameDtSec > 0.004f && options.frameDtSec < 0.2f)
-        ? options.frameDtSec : (1.f / 30.f);
     // BEGIN 只是入口确认。真正入环前，两侧成对角点可以接管为十字。
     if (crossSignal && (ringMachine.state == bird::RingState::LeftBegin ||
                        ringMachine.state == bird::RingState::RightBegin)) {
@@ -1730,7 +1750,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         ((ringMachine.state == bird::RingState::LeftOut || ringMachine.state == bird::RingState::RightOut) &&
          (ringMachine.accumYawDeg >= 275.f ||
           (!options.gyroRateValid && options.ringSpeedMps <= 0.12f && ringExitMemory.pursuit.valid)));
-    const bool allowCorner = options.crossFill && !yellowRingLockout && !crossSignal &&
+    const bool allowCorner = options.crossFill && !yellowRingLockout && !crossSignal && !zebraVisibleNow &&
         result.gap.phase == task::GapPhase::Disabled &&
         (ringMachine.state == bird::RingState::None || exitCanTransfer);
     auto corner = allowCorner && !result.singleEdge
@@ -1791,7 +1811,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     }
     const bool followingCorner = cornerTrack.active();
     const bool cornerCoast = followingCorner && corner.side == 0;
-    const bool checkRingEntry = !followingCorner && !ringAntiReentryActive && !crossSignal && !yellowRingLockout &&
+    const bool checkRingEntry = !followingCorner && !ringAntiReentryActive && !crossSignal && !zebraVisibleNow && !yellowRingLockout &&
         ringMachine.state == bird::RingState::None &&
         crossMachine.state == bird::CrossState::None;
     cv::Point2f leftRingCorner(0.f, 0.f), rightRingCorner(0.f, 0.f);
@@ -2282,7 +2302,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         const float runningElapsedSec = (ringMachine.stateTimeSec > 0.f)
             ? ringMachine.stateTimeSec : (static_cast<float>(ringMachine.stateFrames) * stateDt);
         // 用真实时间 minRunningBeforeForcedExitSec (0.30 s) 替代帧数 stateFrames >= 10，15/18/30/60 FPS 一致！
-        const bool allowForcedExit = (inOut && !outerAlreadyStraight && (!ringYawTracked || ringMachine.accumYawDeg < 295.f)) ||
+        const bool allowForcedExit = (inOut && !outerAlreadyStraight && (!ringYawTracked || ringMachine.accumYawDeg < 320.f)) ||
             (!inOut && yawReadyForOut && exitOpensOut && runningElapsedSec >= ringMachine.cfg.minRunningBeforeForcedExitSec);
         if (exitCornerNear || allowForcedExit) {
             ringExit = buildForcedRingExitBridge(result.mask, result.blueMask, seedY,
@@ -2304,7 +2324,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         const bool outerAlreadyStraight = inOut && yawReadyForStraightEnd && bird::isShortStraight(sampleL);
         const float runningElapsedSec = (ringMachine.stateTimeSec > 0.f)
             ? ringMachine.stateTimeSec : (static_cast<float>(ringMachine.stateFrames) * stateDt);
-        const bool allowForcedExit = (inOut && !outerAlreadyStraight && (!ringYawTracked || ringMachine.accumYawDeg < 295.f)) ||
+        const bool allowForcedExit = (inOut && !outerAlreadyStraight && (!ringYawTracked || ringMachine.accumYawDeg < 320.f)) ||
             (!inOut && yawReadyForOut && exitOpensOut && runningElapsedSec >= ringMachine.cfg.minRunningBeforeForcedExitSec);
         if (exitCornerNear || allowForcedExit) {
             ringExit = buildForcedRingExitBridge(result.mask, result.blueMask, seedY,
@@ -2412,6 +2432,36 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
             ringMachine.entryFrames = ringMachine.entrySide = 0;
         }
     }
+    if (ringState != bird::RingState::None && options.ringSpeedKnown && options.ringSpeedMps < 0.08f &&
+        result.seedFound && !result.singleEdge && !leftRingBegin && !rightRingBegin && !activeIsland.valid &&
+        sampleL.size() >= 24 && sampleR.size() >= 24) {
+        const float nearW = sampleR.front().x - sampleL.front().x;
+        const float midW = sampleR[12].x - sampleL[12].x;
+        const float nominalW = 2.f * roadHalfWidth;
+        const bool cleanBilateral = nearW >= 0.72f * nominalW && nearW <= 1.28f * nominalW &&
+                                    midW >= 0.70f * nominalW && midW <= 1.32f * nominalW;
+        if (cleanBilateral) {
+            stationaryDoubleEdgeSec += stateDt;
+            if (stationaryDoubleEdgeSec >= 0.12f) {
+                // 失效刹停或人工摆正车头看到清晰双边线后，立即释放滞留的环岛状态机，
+                // 让 NORMAL_MID 输出干净实测曲率（不带 bit4 估计位、不走 RING_SEAL 锁直）。
+                ringMachine = {};
+                ringMouth = {};
+                ringInContinuity = {};
+                ringExitMemory = {};
+                ringCornerMemory = {};
+                virtualRingInTrack.reset();
+                virtualRingOutTrack.reset();
+                ringMeasuredIslandRadiusPx = 0.f;
+                ringState = bird::RingState::None;
+                stationaryDoubleEdgeSec = 0.f;
+            }
+        } else {
+            stationaryDoubleEdgeSec = 0.f;
+        }
+    } else {
+        stationaryDoubleEdgeSec = 0.f;
+    }
     if (ringActive && ringState == bird::RingState::None) {
         approachMemory = {};
         const bool finishedExit = previousRing == bird::RingState::LeftOut ||
@@ -2442,7 +2492,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     bool obliqueIsLeft = false;
     if (!followingCorner && options.crossFill && options.mode == TrackMode::Hsv && !ringActive &&
         ringState == bird::RingState::None && !leftRingBegin && !rightRingBegin &&
-        !ringMouth.active(now) && !crossSignal && !result.mask.empty() && gapFree) {
+        !ringMouth.active(now) && !crossSignal && !zebraVisibleNow && !result.mask.empty() && gapFree) {
         obliqueCrossSignal = ring_geo::detectObliqueCross(
             result.mask, sampleL, sampleR, obliqueCorner, obliqueIsLeft, roadHalfWidth);
     }
@@ -2452,12 +2502,12 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     const cv::Point2f crossInputRight = crossSignal ? rightCorner
         : (obliqueCrossSignal && !obliqueIsLeft ? obliqueCorner : cv::Point2f(0.f, -1000.f));
 
-    // 更新十字状态；已激活的环岛与记住的黄障绕行期间均屏蔽新的十字检测，防止误触发 Cross 把绕障紫线打回中线！
-    if (frenetYellowBypass.active() && crossMachine.state != bird::CrossState::None) {
+    // 更新十字状态；已激活的环岛、黄障绕行及斑马线期间均屏蔽新的十字检测，防止误触发 Cross 破坏斑马线/绕障！
+    if ((frenetYellowBypass.active() || zebraVisibleNow) && crossMachine.state != bird::CrossState::None) {
         crossMachine = bird::CrossStateMachine{};
     }
     const bird::CrossState state = crossMachine.update(
-        !ringActive && !frenetYellowBypass.active() && anyCrossSignal, crossInputLeft,
+        !ringActive && !frenetYellowBypass.active() && !zebraVisibleNow && anyCrossSignal, crossInputLeft,
         crossInputRight, vehiclePoint, sampleL.size(), sampleR.size(), stateDt);
 
     // 十字全阶段补线（借鉴 icar-pd）：支持直入十字、斜入十字与 CROSS_IN（下拐点出画后继续跨路口桥接远端出口）。
@@ -2540,10 +2590,58 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         virtualCrossTrack.releaseWithBlend(frames);
     }
     const bool crossFilled = filled.left || filled.right;
-    const auto centerL = bird::offsetToCenter(filled.left ? fillL : sampleL, roadHalfWidth, +1);
-    const auto centerR = bird::offsetToCenter(filled.right ? fillR : sampleR, roadHalfWidth, -1);
+    // 普通控制中线用 6 点切向跨度，避免黑胶带/接缝在掩膜边上留下的 1~3 px
+    // 小缺口被 ±96 px 内推放大成沿车道跳变；十字补线/环岛几何仍用各自的密集采样。
+    const auto centerL = bird::offsetToCenter(filled.left ? fillL : sampleL, roadHalfWidth, +1,
+                                              config::kCenterTangentSpan);
+    const auto centerR = bird::offsetToCenter(filled.right ? fillR : sampleR, roadHalfWidth, -1,
+                                              config::kCenterTangentSpan);
 
     std::vector<cv::Point2f> crossMidCenter;
+    // 正常双边赛道：直接取左右边线的逐行几何中点作为控制中线。
+    // 单侧 offsetToCenter 会把该侧边线的宽度/胶带偏差原样带进中线；大圆弧上
+    // 这种固定外偏靠姿态环纠不回来，表现为车一直贴外侧跑。这里只在普通双边、
+    // 无环岛/十字/断路/单边/黄障时启用，其余场景仍走原来的专用几何。
+    std::vector<cv::Point2f> normalMidCenter;
+    if (!crossFilled && !result.singleEdge && !ringActive &&
+        ringState == bird::RingState::None && gapFree &&
+        !crossSignal && !obliqueCrossSignal && !followingCorner &&
+        !ringAntiReentryActive && !leftMouthSeen && !rightMouthSeen &&
+        !ringMouth.active(now) && !frenetYellowBypass.active() &&
+        sampleL.size() >= 4 && sampleR.size() >= 4) {
+        const float yNear = std::min(sampleL.front().y, sampleR.front().y);
+        const float yFar = std::max(sampleL.back().y, sampleR.back().y);
+        const float widthNominal = 2.f * roadHalfWidth;
+        for (float y = yNear; y >= yFar; y -= config::kSampleSpacing) {
+            float xL = 0.f, xR = 0.f;
+            if (!virtual_edge::sampleXAtY(sampleL, y, xL) ||
+                !virtual_edge::sampleXAtY(sampleR, y, xR)) {
+                continue;
+            }
+            const float width = xR - xL;
+            if (width < 0.75f * widthNominal || width > 1.25f * widthNominal) continue;
+            normalMidCenter.emplace_back(0.5f * (xL + xR), y);
+        }
+        if (normalMidCenter.size() >= 6) {
+            normalMidCenter = bird::smoothPoints(normalMidCenter, config::kSmoothRadius);
+            normalMidCenter = bird::resamplePoints(normalMidCenter, config::kSampleSpacing);
+        } else {
+            normalMidCenter.clear();
+        }
+    }
+    // 用几何中点线判断普通弯道方向：右转为正。弯道内边线比外侧边线更可靠，
+    // 小曲率大圆弧也按此选择，避免外侧边线/胶带偏差把车带向外侧。
+    float normalMidCurveK = 0.f;
+    if (normalMidCenter.size() >= 13) {
+        normalMidCurveK = bird::estimateSignedPathCurvaturePx(
+            normalMidCenter, 0, 6, 20) / config::kMetersPerPixel;
+    } else if (centerL.size() >= 13) {
+        normalMidCurveK = bird::estimateSignedPathCurvaturePx(
+            centerL, 0, 6, 20) / config::kMetersPerPixel;
+    } else if (centerR.size() >= 13) {
+        normalMidCurveK = bird::estimateSignedPathCurvaturePx(
+            centerR, 0, 6, 20) / config::kMetersPerPixel;
+    }
     if (crossFarBridged && filled.left && filled.right && fillL.size() >= 4 && fillR.size() >= 4) {
         // 双侧远端十字桥接同时存在时，直接取 fillL(y) 与 fillR(y) 的逐行几何中点，
         // 彻底根除单侧法向 offsetToCenter 在远端圆角衔接处的尖峰偏摆！
@@ -2595,6 +2693,10 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
             ringMouth.sealAt = now;
         }
     }
+    const float speedExtraLookahead = (options.ringSpeedMps > 1.10f)
+        ? std::clamp((options.ringSpeedMps - 1.10f) * 85.f, 0.f, 115.f)
+        : 0.f;
+    const float tightLookahead = ringLookaheadBase + std::min(speedExtraLookahead * 0.15f, 15.f);
     const bool exitBridged = (leftOut || rightOut) && exitPursuit.valid;
     const bool exitStraight = (leftOut || rightOut) && yawReadyForStraightEnd &&
                               bird::isShortStraight(leftOut ? sampleR : sampleL);
@@ -2669,13 +2771,23 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     control::PurePursuitResult exitFallbackPursuit;
     cv::Point2f exitFallbackPreview(0.f, 0.f);
     bool exitFallbackActive = false;
+    std::vector<cv::Point2f> exitInnerExtCenter, forcedExitCenter;
+    const auto* exitInner = leftOut ? &centerL : &centerR;
+    bool exitForcedActive = false;
+    control::PurePursuitResult exitForcedPursuit;
+    cv::Point2f exitForcedPreview(0.f, 0.f);
     if ((leftOut || rightOut) && gapFree && !finishOnArc && !exitBridged && !exitVirtualTracked &&
         !exitHeld && !exitStraight && (!ringYawTracked || ringMachine.accumYawDeg < ringMachine.cfg.finishArcEndDeg)) {
         const int exitDir = leftOut ? -1 : +1;
-        const auto& exitInner = leftOut ? centerL : centerR;
-        if (exitInner.size() >= 6) {
+        const auto& rawInner = leftOut ? sampleL : sampleR;
+        if (exitInner->size() < 6 && rawInner.size() >= 4) {
+            const auto extended = bird::extendEdgeAlongArc(rawInner, rawInner.front().y - (ringLookaheadBase + 10.f));
+            exitInnerExtCenter = bird::offsetToCenter(extended, roadHalfWidth, leftOut ? +1 : -1);
+            exitInner = &exitInnerExtCenter;
+        }
+        if (exitInner->size() >= 6) {
             cv::Point2f fbTarget;
-            const auto fbCand = calculateRingInPursuit(exitInner, vehiclePoint, ringLookaheadBase,
+            const auto fbCand = calculateRingInPursuit(*exitInner, vehiclePoint, ringLookaheadBase,
                                                        exitDir, false, fbTarget, false);
             if (fbCand.valid && static_cast<float>(exitDir) * fbCand.curvature >= 0.35f) {
                 exitFallbackPursuit = fbCand;
@@ -2715,7 +2827,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
             selected = {!forcedExitSeal.center.empty() ? &forcedExitSeal.center : (leftOut ? &centerR : &centerL),
                         leftOut ? "LEFT_RING_EXIT_STRAIGHT" : "RIGHT_RING_EXIT_STRAIGHT"};
         } else if (exitFallbackActive) {
-            selected = {leftOut ? &centerL : &centerR,
+            selected = {exitInner,
                         leftOut ? "LEFT_RING_EXIT_GUIDE" : "RIGHT_RING_EXIT_GUIDE"};
         } else {
             // 出环车身未回正时，若外侧出环直墙仍可见（哪怕被近端裁切偏短），用外侧弧延长线拉正回主路，避免直接掉进 EXIT_LOST 停死。
@@ -2728,9 +2840,40 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
                     if (extEdgeBuffer.size() >= outEdge0.size()) useEdge = &extEdgeBuffer;
                 }
                 extCenterBuffer = bird::offsetToCenter(*useEdge, roadHalfWidth, leftOut ? -1 : +1);
-                if (extCenterBuffer.size() >= 6) {
-                    selected = {&extCenterBuffer, leftOut ? "LEFT_RING_EXIT_OUTER" : "RIGHT_RING_EXIT_OUTER"};
+                cv::Point2f outerTarget;
+                if (extCenterBuffer.size() >= 6 &&
+                    bird::findPreviewPoint(extCenterBuffer, vehiclePoint, outerTarget, tightLookahead)) {
+                    const auto outerPp = control::calculatePurePursuit(vehiclePoint, outerTarget,
+                        config::kMetersPerPixel, config::kWheelBaseMeters);
+                    const int exitDir = leftOut ? -1 : +1;
+                    if ((outerPp.valid && exitDir * outerPp.curvature >= 0.45f) ||
+                        (ringYawTracked && ringMachine.accumYawDeg >= 320.f))
+                        selected = {&extCenterBuffer, leftOut ? "LEFT_RING_EXIT_OUTER" : "RIGHT_RING_EXIT_OUTER"};
                 }
+            }
+            // All measured, tracked and held OUT paths have failed. Bound blind turning by yaw and time.
+            if (!selected.line && gapFree && !bird::straightApproach(sampleL, sampleR) &&
+                (!ringYawTracked || ringMachine.accumYawDeg < 330.f) && ringMachine.stateTimeSec < 1.8f) {
+                const int exitDir = leftOut ? -1 : +1;
+                const float kMag = std::clamp(std::abs(lastRingTurnKappa), 2.6f, 3.8f);
+                const float kForced = exitDir * kMag;
+                const float kPx = kMag * config::kMetersPerPixel;
+                const auto arcPoint = [&](float s) {
+                    const float theta = kPx * s;
+                    return cv::Point2f(vehiclePoint.x + exitDir * (1.f - std::cos(theta)) / kPx,
+                                       vehiclePoint.y - std::sin(theta) / kPx);
+                };
+                for (float s = 35.f; s <= ringLookaheadBase + 90.f && kPx * s < CV_PI; s += 5.f)
+                    forcedExitCenter.push_back(arcPoint(s));
+                exitForcedPreview = arcPoint(ringLookaheadBase);
+                exitForcedPursuit.valid = true;
+                exitForcedPursuit.curvature = kForced;
+                exitForcedPursuit.steeringDegrees = std::atan(config::kWheelBaseMeters * kForced) *
+                                                    180.f / static_cast<float>(CV_PI);
+                exitForcedPursuit.targetDistance = ringLookaheadBase * config::kMetersPerPixel;
+                exitForcedPursuit.lateralError = (exitForcedPreview.x - vehiclePoint.x) * config::kMetersPerPixel;
+                exitForcedActive = true;
+                selected = {&forcedExitCenter, leftOut ? "LEFT_RING_EXIT_FORCED" : "RIGHT_RING_EXIT_FORCED"};
             }
             if (!selected.line) {
                 selected = {nullptr, leftOut ? "LEFT_RING_EXIT_LOST" : "RIGHT_RING_EXIT_LOST"};
@@ -2768,8 +2911,16 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
                     leftApproach ? "LEFT_RING_WAIT" : "RIGHT_RING_WAIT"};
     } else if (runningRing) {
         const auto& inner = leftRunning ? centerL : centerR;
-        if (inner.size() >= 12)
+        if (inner.size() >= 6) {
             selected = {&inner, leftRunning ? "LEFT_RING" : "RIGHT_RING"};
+            const auto& rawInner = leftRunning ? sampleL : sampleR;
+            if (inner.size() < 12 && options.singleEdgeArcExtend && !rawInner.empty()) {
+                extEdgeBuffer = bird::extendEdgeAlongArc(rawInner, rawInner.front().y - (ringLookaheadBase + 10.f));
+                extCenterBuffer = bird::offsetToCenter(extEdgeBuffer, roadHalfWidth, leftRunning ? +1 : -1);
+                if (extCenterBuffer.size() > inner.size())
+                    selected = {&extCenterBuffer, leftRunning ? "LEFT_RING_INNER_EXT" : "RIGHT_RING_INNER_EXT"};
+            }
+        }
     } else if (crossFarBridged) {
         if (crossMidCenter.size() >= 4) {
             selected = {&crossMidCenter, "CROSS_FAR_BRIDGE"};
@@ -2792,7 +2943,8 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
             extEdgeBuffer = bird::extendEdgeAlongArc(edge0, targetY);
             edgeUse = &extEdgeBuffer;
         }
-        extCenterBuffer = bird::offsetToCenter(*edgeUse, roadHalfWidth, visibleLeft ? +1 : -1);
+        extCenterBuffer = bird::offsetToCenter(*edgeUse, roadHalfWidth, visibleLeft ? +1 : -1,
+                                               config::kCenterTangentSpan);
         if (edgeUse->size() >= 12 && edgeUse->front().y - edgeUse->back().y >= 40.f &&
             extCenterBuffer.size() >= 2)
             selected = {&extCenterBuffer, visibleLeft ? "SINGLE_LEFT_EST" : "SINGLE_RIGHT_EST"};
@@ -2810,6 +2962,22 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         selected = departedRingSide < 0
             ? bird::CenterLineSelection{&centerR, "LEFT_RING_REJOIN"}
             : bird::CenterLineSelection{&centerL, "RIGHT_RING_REJOIN"};
+    } else if (std::abs(normalMidCurveK) >= config::kCurveInnerMinInvM) {
+        // 普通弯道优先内边线：左弯用左边线推算的中线，右弯用右边线。
+        // 内边线通常比外侧边线更贴近真实中线，也避免外侧胶带/阴影的固定外偏。
+        const bool rightTurn = normalMidCurveK > 0.f;
+        const auto& innerCenter = rightTurn ? centerR : centerL;
+        if (innerCenter.size() >= 6) {
+            selected = {&innerCenter, rightTurn ? "INNER_RIGHT" : "INNER_LEFT"};
+        } else if (normalMidCenter.size() >= 6) {
+            selected = {&normalMidCenter, "NORMAL_MID"};
+        } else {
+            selected = centerSelector.update(state, centerL, centerR,
+                vehiclePoint, sampleL.size(), sampleR.size());
+        }
+    } else if (normalMidCenter.size() >= 6) {
+        // 直道/极缓弯双边都可信：用真实几何中点，不再固定偏向左侧边线推出的中线。
+        selected = {&normalMidCenter, "NORMAL_MID"};
     } else {
         selected = centerSelector.update(state, centerL, centerR,
             vehiclePoint, sampleL.size(), sampleR.size());
@@ -2906,7 +3074,8 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
             bird::smoothPoints(debugFiltered, config::kSmoothRadius), sampleSpacing);
         if (debugSample.size() >= 2) {
             debugCenter = bird::offsetToCenter(debugSample, roadHalfWidth,
-                                               debugVisibleLeft ? +1 : -1);
+                                               debugVisibleLeft ? +1 : -1,
+                                               config::kCenterTangentSpan);
             if (debugCenter.size() >= 2)
                 hasDebugPreview = bird::findPreviewPoint(
                     debugCenter, vehiclePoint, debugPreview, options.lookaheadPx);
@@ -2922,11 +3091,8 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     // 高速 (1.4~2.6 m/s) 自动将预瞄由 108px(0.29m) 平滑拉长至 135~223px(0.36~0.60m)，
     // 抵消 55~90 ms 图像+串口+舵机相位滞后并消除高速直道画龙；环内/绕障保持紧凑上限防切岛/擦障。
     const bool inTightRing = enteringRing || runningRing || leftOut || rightOut;
-    const float speedExtraLookahead = (options.ringSpeedMps > 1.10f)
-        ? std::clamp((options.ringSpeedMps - 1.10f) * 85.f, 0.f, 115.f)
-        : 0.f;
     const float lookahead = (inTightRing || followingCorner)
-        ? (ringLookaheadBase + std::min(speedExtraLookahead * 0.15f, 15.f))
+        ? tightLookahead
         : (options.lookaheadPx + speedExtraLookahead);
     bool hasPreview = false;
 
@@ -2975,12 +3141,39 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         pp = exitFallbackPursuit;
         previewPoint = exitFallbackPreview;
         hasPreview = true;
+    } else if (exitForcedActive) {
+        pp = exitForcedPursuit;
+        previewPoint = exitForcedPreview;
+        hasPreview = true;
     } else if (hasPreview && !enteringRing) {
         pp = control::calculatePurePursuit(vehiclePoint, previewPoint,
             config::kMetersPerPixel, config::kWheelBaseMeters);
     }
+    /* 急弯收紧预瞄：上游简化库固定 80 px≈0.19 m，本车一圈默认 200 px≈0.47 m。
+     * 圆弧上 PP 曲率 2e/d² 与预瞄长度无关，但长预瞄在入弯/出弯过渡段会把预瞄
+     * 点拖过弯心，表现为入弯偏晚、切弯、到弯心才猛打。这里只在普通赛道、当前
+     * PP 已看到明显曲率时，用 0.55×预瞄（下限 80 px、上限 140 px）复算一次；
+     * 只有复算曲率更急才替换。followingCorner/环岛/单边/绕障已有各自近预瞄，
+     * 不参与，避免干扰环岛内岛走廊与单边估计。 */
+    if (!inTightRing && !followingCorner && !result.singleEdge &&
+        ringState == bird::RingState::None &&
+        selectedCenter != nullptr && pp.valid &&
+        std::abs(pp.curvature) >= 2.2f) {
+        const float tightPx = std::clamp(lookahead * 0.55f, 80.f, 140.f);
+        cv::Point2f tightTarget;
+        if (tightPx + 1.f < lookahead &&
+            bird::findPreviewPoint(*selectedCenter, vehiclePoint, tightTarget, tightPx)) {
+            const auto tightPp = control::calculatePurePursuit(vehiclePoint, tightTarget,
+                config::kMetersPerPixel, config::kWheelBaseMeters);
+            if (tightPp.valid && std::abs(tightPp.curvature) > std::abs(pp.curvature)) {
+                pp = tightPp;
+                previewPoint = tightTarget;
+                hasPreview = true;
+            }
+        }
+    }
     bool ringEstimated = cornerCoast || (exitBend && result.singleEdge) || exitHeld ||
-                         exitVirtualTracked;
+                         exitVirtualTracked || exitForcedActive;
     const float frameTravel = ringStepMotionValid ? std::abs(ringStepDsM)
         : (options.ringSpeedKnown ? std::max(0.f, options.ringSpeedMps) * stateDt : 0.f);
     // 只有上次真正被选中的路径可用于推算。第 3 节预算：
@@ -3408,11 +3601,11 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
             ringExitHandoffCenter.clear();
         }
     }
-    // 执行器物理饱和（实车录屏 #0~#60：LEFT_RING_OUTER_ARC 长时间钉死在 k=+5.000 / -39.1°）：
-    // 车辆前轮实际转角上限约 31°（k≈3.6 1/m），环岛中线真实曲率仅 ~2.0 1/m；
-    // 环岛各阶段统一把下发曲率限幅到 3.6 1/m（保持符号与预瞄点不变），避免舵机满舵画龙。
-    if (pp.valid && (ringState != bird::RingState::None) && std::abs(pp.curvature) > 3.6f) {
-        pp.curvature = std::copysign(3.6f, pp.curvature);
+    // 差速万向轮底盘无阿克曼舵机 31° 死锁限制，环岛入环需要瞬态 4.5~5.0 /m 拉入弯口；
+    // 与 options.mpcConfig.ringMaxCurvature（默认 5.0 /m）保持单源同步，避免入环曲率被 3.6 /m 提前压扁撞外墙。
+    const float ringCurvatureCap = std::clamp(options.mpcConfig.ringMaxCurvature, 3.6f, 19.5f);
+    if (pp.valid && (ringState != bird::RingState::None) && std::abs(pp.curvature) > ringCurvatureCap) {
+        pp.curvature = std::copysign(ringCurvatureCap, pp.curvature);
         pp.steeringDegrees = std::atan(config::kWheelBaseMeters * pp.curvature) * 180.f /
                              static_cast<float>(CV_PI);
     } else if (pp.valid && std::abs(pp.curvature) > 19.5f) {
@@ -3491,11 +3684,69 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
                             pp.steeringDegrees = std::atan(config::kWheelBaseMeters * pp.curvature) * 180.f /
                                                  static_cast<float>(CV_PI);
                             hasPreview = driftRecoveryActive = true;
-                            ringEstimated = !usable || (ringState != bird::RingState::None && !exitDriftAllowed);
+                            /* 找不到道路种子时仅靠白块连通域估算方向，一律标为估计帧 (bit4)，
+                             * 让 F407 主动限速至 0.44 m/s 并纳入丢线安全预算，防止把邻道当全速实测路冲出去！ */
+                            ringEstimated = !result.seedFound || !usable ||
+                                            (ringState != bird::RingState::None && !exitDriftAllowed);
                             selected = {nullptr, offset < 0.f ? "DRIFT_RECOVER_L" : "DRIFT_RECOVER_R"};
                             selectedCenter = nullptr;
                             if (state != bird::CrossState::None) crossMachine = {};
                         }
+                    }
+                }
+            }
+        }
+    }
+    // 阶段 4a-bis：全赛道 SE(2) 陀螺仪+里程计 + 回旋线（Clothoid）前瞻中线预测：
+    // 仅在 F407 实测 STATUS v5 刚体增量 (dsM, dYawRightRad) 新鲜有效且普通/环岛/DRIFT_RECOVER 均未产出有效预瞄时激活；
+    // 避让真实直道 160 cm 断路（直入纯蓝断路时让位给 GAP_BLIND），专门桥接环岛出环口、急弯与 S 弯短时丢线！
+    bool gyroPredictedActive = false;
+    const bool hasRealImuDelta = ringStepMotionValid && options.ringMotion.valid &&
+        options.ringMotion.hasYawDelta &&
+        options.ringMotion.source != ring_motion::MotionSource::Stale;
+    if (!pp.valid && hasRealImuDelta && roadPredictor.hasMemory() &&
+        options.mode == TrackMode::Hsv && gapFree && !frenetYellowBypass.active() &&
+        !pointedRoadEnd && !(enteringRing && ringMachine.fastEntryCommitted) &&
+        !result.mask.empty() && !result.blueMask.empty()) {
+        const double totalArea = static_cast<double>(result.mask.total());
+        const double whiteRatio = cv::countNonZero(result.mask) / std::max(1.0, totalArea);
+        const cv::Rect nearRoad(result.mask.cols * 15 / 100, result.mask.rows / 2,
+                                result.mask.cols * 70 / 100, result.mask.rows * 45 / 100);
+        const double nearArea = std::max(1.0, static_cast<double>(nearRoad.area()));
+        const bool looksLikeStraightGap = ringState == bird::RingState::None &&
+            std::abs(roadPredictor.avgKappaInvM()) < 0.65f && recentTurnSeconds <= 0.f &&
+            (cv::countNonZero(result.blueMask(nearRoad)) / nearArea) >= 0.70 &&
+            (cv::countNonZero(result.mask(nearRoad)) / nearArea) <= 0.05 &&
+            whiteRatio <= 0.14;
+        const bool allowBlindCurvePredict = (whiteRatio >= 0.03) ||
+            (std::abs(roadPredictor.avgKappaInvM()) >= 0.55f) ||
+            (ringState != bird::RingState::None);
+        if (!looksLikeStraightGap && allowBlindCurvePredict) {
+            const float predMaxMs = (whiteRatio >= 0.03) ? 750.f : 550.f;
+            const float predMaxM = (whiteRatio >= 0.03) ? 0.85f : 0.65f;
+            const float predLa = (ringState != bird::RingState::None ||
+                                  std::abs(roadPredictor.avgKappaInvM()) >= 1.5f)
+                               ? tightLookahead : lookahead;
+            const std::vector<cv::Point2f>* partL = (sampleL.size() >= 8) ? &sampleL : nullptr;
+            const std::vector<cv::Point2f>* partR = (sampleR.size() >= 8) ? &sampleR : nullptr;
+            if (roadPredictor.stepPredict(vehiclePoint, ringStepDsM, ringStepDYawRightRad,
+                                          predLa, roadHalfWidth, partL, partR,
+                                          now, predMaxMs, predMaxM)) {
+                cv::Point2f predTarget;
+                if (bird::findPreviewPoint(roadPredictor.center(), vehiclePoint, predTarget, predLa)) {
+                    auto predPp = control::calculatePurePursuit(vehiclePoint, predTarget,
+                        config::kMetersPerPixel, config::kWheelBaseMeters);
+                    if (predPp.valid) {
+                        predPp.curvature = std::clamp(predPp.curvature, -3.8f, 3.8f);
+                        predPp.steeringDegrees = std::atan(config::kWheelBaseMeters * predPp.curvature) *
+                                                 180.f / static_cast<float>(CV_PI);
+                        pp = predPp;
+                        previewPoint = predTarget;
+                        hasPreview = true;
+                        ringEstimated = true;
+                        gyroPredictedActive = true;
+                        selected = {&roadPredictor.center(), "GYRO_PREDICT"};
+                        selectedCenter = selected.line;
                     }
                 }
             }
@@ -3694,24 +3945,21 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         if (frenetYellowBypass.active()) frenetYellowBypass.reset();
     }
     if (options.enableZebra && options.mode == TrackMode::Hsv &&
-        ringState == bird::RingState::None && state == bird::CrossState::None && gapFree) {
-        result.zebra = zebraStabilizer.update(
-            zebra::detectFrame(img, sharedHsv, result.blueMask, vehiclePoint), stateDt);
-        if (result.zebra.confirmed && result.wireObservation.element == vision_link::Element::None) {
-            result.wireObservation.element = vision_link::Element::FinishCandidate;
-            result.wireObservation.confidence = vision_link::confidencePermille(result.zebra.confidence);
-            /* tag_id 与圈数无关：斑马线事件不使用 tag_id，保持 255。 */
-            result.wireObservation.tagId = 255;
-            /* 控制端用“远边距离 + 车尾 + 余量”判定车体完全越过。
-             * 远边不可测时回退到“近边 + 标定斑马线带宽”。 */
-            if (result.zebra.farDistanceValid || result.zebra.distanceValid) {
-                const float farMm = result.zebra.farDistanceValid
-                    ? result.zebra.farDistanceMm
-                    : result.zebra.forwardDistanceMm + zebra::Config{}.bandDepthMm;
-                result.wireObservation.distanceMm = static_cast<std::uint16_t>(
-                    std::clamp(std::lround(farMm), 0l, 65535l));
-                result.wireObservation.validMask |= vision_link::DistanceValid;
-            }
+        ringState == bird::RingState::None && gapFree &&
+        result.zebra.confirmed && result.wireObservation.element == vision_link::Element::None) {
+        result.wireObservation.element = vision_link::Element::FinishCandidate;
+        result.wireObservation.confidence = vision_link::confidencePermille(result.zebra.confidence);
+        /* tag_id 与圈数无关：斑马线事件不使用 tag_id，保持 255。 */
+        result.wireObservation.tagId = 255;
+        /* 控制端用“远边距离 + 车尾 + 余量”判定车体完全越过。
+         * 远边不可测时回退到“近边 + 标定斑马线带宽”。 */
+        if (result.zebra.farDistanceValid || result.zebra.distanceValid) {
+            const float farMm = result.zebra.farDistanceValid
+                ? result.zebra.farDistanceMm
+                : result.zebra.forwardDistanceMm + zebra::Config{}.bandDepthMm;
+            result.wireObservation.distanceMm = static_cast<std::uint16_t>(
+                std::clamp(std::lround(farMm), 0l, 65535l));
+            result.wireObservation.validMask |= vision_link::DistanceValid;
         }
     }
     if (options.obstacleTaskInputProvided && options.lap >= 1) {
@@ -3817,7 +4065,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
             drawRepairedEdge(spurroadBridge.innerEdge);
         }
     }
-    else if (ringEstimated && !exitHeld && !exitVirtualTracked &&
+    else if (ringEstimated && !exitHeld && !exitVirtualTracked && !exitForcedActive &&
              result.virtualEdge.kind != virtual_edge::Kind::RingIn)
         drawRepairedEdge(ringInContinuity.lastBridge());
     if (approachingRing && (renderBird || renderMaze)) {
@@ -3921,7 +4169,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     const bool elementRoute = state != bird::CrossState::None || anyCrossSignal || crossFilled ||
         ringState != bird::RingState::None || leftRingBegin || rightRingBegin;
     const bool publishRoute = result.gap.phase == task::GapPhase::Disabled &&
-        (ordinaryTrack || driftRecoveryActive || (options.curvature.publishElements && elementRoute));
+        (ordinaryTrack || driftRecoveryActive || gyroPredictedActive || (options.curvature.publishElements && elementRoute));
     // 单边帧默认按估计值(bit4)发送；--single-edge-trusted 时改按实测语义发送。
     // 重要：当 yellowBypassActive==true 时，即便车体深入赛道外蓝区导致双白边短暂出画（seedFound=false），
     // 仍以鸟瞰系摄像头外虚拟轨道的实测曲率继续发车，并屏蔽断路 Gap 误报！
@@ -3931,13 +4179,50 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         (result.singleEdge && !options.singleEdgeTrusted && !yellowBypassActive) ||
         (driftRecoveryActive && framesSinceMeasuredTrack > 300);
     axle_frenet::Pose axlePose;
+    /* 近端预瞄点处的道路几何曲率（bit5）：
+     *   沿选中中线从车辆最近点向前走 lookahead 距离，取该处中线的 Menger
+     *   曲率（右正）。它与 bit2 转向曲率不同：不含车辆横向偏差的 2·e_y/L²
+     *   纠偏项，车贴边直道不会误报弯道；又保留了近端预瞄的前瞻量，能在
+     *   车轴进弯前触发 F407 的预瞄/入弯前减速，不会等车轴压进弯里才刹车。 */
+    float previewRoadK = 0.f;
+    bool previewRoadKOk = false;
+    if (selectedCenter != nullptr && selectedCenter->size() >= 13) {
+        std::size_t nearIdx = 0;
+        float bestSq = std::numeric_limits<float>::max();
+        for (std::size_t i = 0; i < selectedCenter->size(); ++i) {
+            const cv::Point2f d = (*selectedCenter)[i] - vehiclePoint;
+            const float d2 = d.dot(d);
+            if (d2 < bestSq) { bestSq = d2; nearIdx = i; }
+        }
+        float acc = 0.f;
+        std::size_t idx = nearIdx;
+        while (idx + 1 < selectedCenter->size() && acc < lookahead) {
+            acc += static_cast<float>(cv::norm((*selectedCenter)[idx + 1] - (*selectedCenter)[idx]));
+            ++idx;
+        }
+        constexpr std::size_t kPreviewStride = 6;
+        const std::size_t maxStart = selectedCenter->size() - 1 - 2 * kPreviewStride;
+        std::size_t startIdx = (idx > kPreviewStride) ? idx - kPreviewStride : 0;
+        if (startIdx > maxStart) startIdx = maxStart;
+        bool ok = false;
+        const float kPx = bird::estimateSignedPathCurvaturePx(
+            *selectedCenter, startIdx, kPreviewStride, 10, &ok);
+        if (ok && std::isfinite(kPx) && config::kMetersPerPixel > 0.f) {
+            previewRoadK = kPx / config::kMetersPerPixel;
+            previewRoadKOk = true;
+        }
+    }
     if (selectedCenter != nullptr && selectedCenter->size() >= 4) {
         axlePose = bird::calculateAxleProjectedPose(*selectedCenter, vehiclePoint, config::kMetersPerPixel);
         if (axlePose.valid) {
             result.roadPose.valid = true;
             result.roadPose.lateralMeters = axlePose.lateralMeters;
             result.roadPose.headingRad = axlePose.headingRad;
-            result.trackCurvatureInvM = axlePose.curvatureInvM;
+            result.trackCurvatureInvM = previewRoadKOk ? previewRoadK : axlePose.curvatureInvM;
+            result.trackCurvatureValid = true;
+        } else if (previewRoadKOk) {
+            result.roadPose = bird::calculateRoadPoseError(*selectedCenter, vehiclePoint, config::kMetersPerPixel);
+            result.trackCurvatureInvM = previewRoadK;
             result.trackCurvatureValid = true;
         } else {
             result.roadPose = bird::calculateRoadPoseError(*selectedCenter, vehiclePoint, config::kMetersPerPixel);
@@ -3964,16 +4249,35 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         const float mpcSpeedMps = options.ringSpeedKnown
             ? std::clamp(options.ringSpeedMps, 0.35f, 3.0f)
             : 1.0f;
-        const bool inRingMpc = ringState != bird::RingState::None || followingCorner;
+        /* 环岛专用的 3.6 /m 曲率上限与 6 cm 内岛走廊只用于真正的环岛状态。
+         * followingCorner 是普通急弯（直角/发卡）的虚拟边线跟踪，把它也当环岛
+         * 会把 MPC 输出压到 ≤3.6 /m：真实曲率 4~6 /m 的弯道只能转出 60~90%，
+         * 车头逐渐外抛、丢线后才进入 DRIFT_RECOVER。普通弯改用 19.5 /m 上限
+         * 和 ±0.14 m 正常走廊，急弯曲率由 PP/虚拟边线前馈给出。 */
+        const bool inRingMpc = ringState != bird::RingState::None;
         const float turnSign = followingCorner ? static_cast<float>(cornerTrack.side()) :
             (ringState == bird::RingState::LeftIn ? -1.f : 1.f);
         const bool measuredEntry = (followingCorner || (inRingMpc && enteringRing &&
             (usingRingTurn || measuredEntryArc))) && pp.valid &&
             turnSign * pp.curvature >= 0.65f && !result.singleEdge &&
             (!result.virtualEdge.active() || followingCorner) && ringCornerMemory.missedFrames == 0;
+        mpc::Config mpcCfg = options.mpcConfig;
+        {
+            /* 缓弯（0.50≤|κ|<1.20）采用上游库较柔和的 MPC 权重：横向/航向权重更低、
+             * 角速度增量更平滑，车头更稳地平行中线、车身保持在车道中心；
+             * 直道与急弯/环岛仍用当前更硬的权重。 */
+            const float curveK = std::abs(normalMidCurveK);
+            if (!inRingMpc && curveK >= config::kCurveBandGentleMinInvM &&
+                curveK < config::kCurveBandSharpMinInvM) {
+                mpcCfg.qLateral = 140.0f;
+                mpcCfg.qHeading = 16.0f;
+                mpcCfg.rYawRate = 0.60f;
+                mpcCfg.rDeltaU = 0.35f;
+            }
+        }
         const auto mpcRes = ltvMpc.solveFromCenterline(
             *selectedCenter, vehiclePoint.x, vehiclePoint.y, config::kMetersPerPixel,
-            axlePose, mpcSpeedMps, inRingMpc, options.mpcConfig, stateDt,
+            axlePose, mpcSpeedMps, inRingMpc, mpcCfg, stateDt,
             measuredEntry ? -pp.curvature : 0.f);
         if (mpcRes.valid) {
             const float kCap = inRingMpc ? options.mpcConfig.ringMaxCurvature : 19.5f;
@@ -4010,6 +4314,13 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         debug_draw::drawPurePursuit(birdView, pp, hasPreview, ppCalibrated);
     }
     lastRingTurnKappa = pp.valid ? pp.curvature : 0.f;
+    if (!gapFree || yellowBypassActive || options.mode != TrackMode::Hsv) {
+        roadPredictor.reset();
+    } else if (!gyroPredictedActive && !ringEstimated && !driftRecoveryActive &&
+               pp.valid && selectedCenter != nullptr && selectedCenter->size() >= 8 &&
+               (!result.singleEdge || options.singleEdgeTrusted)) {
+        roadPredictor.observeMeasured(*selectedCenter, pp.curvature, now);
+    }
     if (followingCorner && pp.valid && !yellowBypassActive && !driftRecoveryActive)
         cornerTrack.setCurvature(pp.curvature);
     const bool leftArc = ringState == bird::RingState::LeftIn || ringState == bird::RingState::LeftRunning;
@@ -4046,15 +4357,42 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     } else {
         virtualRingInTrack.reset();
     }
+    /* 黑胶带/接缝会让近端边线跳变，PP 曲率出现远大于真实弯道的尖峰（如直角弯 12.8 /m）。
+     * 但轴投影 k_track 是“驱动轴处”的局部曲率，PP 是“预瞄点处”的曲率，入弯瞬间两者本来
+     * 就不同：车轴还在直道（k_track≈0）而预瞄点已进入弯道（PP 可以到 3~6 /m）。
+     * 旧逻辑只要 PP 比 k_track 大 3 /m 就直接改用 k_track，会把合法的入弯指令清零/压扁，
+     * 表现为入弯迟钝、转弯角度不足、环岛入口转向响应窗口内转不够而锁故障骤停；
+     * 单边受信帧 (--single-edge-trusted) 同样会被压扁而更容易丢线。
+     * 现在只在“车轴本身已确认在弯里、方向一致、且 PP 离谱地大”时做限幅而非替换：
+     * 保留转向方向与一定入弯前馈，只削掉不可能实现的尖峰。直道上的胶带毛刺交给
+     * 中线中值滤波与 6 点切向跨度处理。 */
+    control::PurePursuitResult wirePp = pp;
+    if (publishRoute && !estimated && result.trackCurvatureValid &&
+        std::isfinite(result.trackCurvatureInvM) &&
+        std::fabs(result.trackCurvatureInvM) >= 1.0f &&
+        pp.curvature * result.trackCurvatureInvM > 0.f &&
+        std::fabs(pp.curvature) > std::fabs(result.trackCurvatureInvM) + 6.0f) {
+        const float cap = 2.0f * std::fabs(result.trackCurvatureInvM);
+        wirePp.curvature = std::copysign(cap, pp.curvature);
+        wirePp.steeringDegrees = std::atan(config::kWheelBaseMeters * wirePp.curvature) * 180.f /
+                                 static_cast<float>(CV_PI);
+    }
+    auto wireOptions = options.curvature;
+    if ((wireOptions.publishElements && (exitHeld || exitVirtualTracked || exitForcedActive)) ||
+        gyroPredictedActive)
+        wireOptions.publishSingleEdge = true;
     const bool publishedCurvature = vision_link::mapCurvature(
-        pp, result.seedFound || ringEstimated || crossFarBridged || yellowBypassActive || driftRecoveryActive,
+        wirePp, result.seedFound || ringEstimated || crossFarBridged || yellowBypassActive || driftRecoveryActive,
         hasPreview || ringEstimated || yellowBypassActive || driftRecoveryActive, publishRoute,
-        options.curvature, result.wireObservation, estimated);
-    // Step 2 启用 MPC 时，所有已发布曲率的帧统一关闭 bit0|bit1|bit5，防止单帧 MPC 回退时 F407 在 Step 2 与 Step 1 LQR/v_grip 之间来回切态抽搐；
-    // 断路对正（publishedCurvature=false）或 --no-mpc 仍照常发 bit0|bit1|bit5。
+        wireOptions, result.wireObservation, estimated);
+    // Step 2 启用 MPC 时，普通高速赛段关闭 bit0|bit1 防止模式切换抽搐；
+    // 但在第二圈数独寻板/识别/倒车状态（options.sudokuZoneActive）下，低速需要双边线精确横向+航向居中，
+    // 当双边实测位姿有效且在普通直道上时主动放开 bit0|bit1 供 F407 前进居中与倒车双边纠偏。
     vision_link::CurvatureOptions poseMapOpts = options.curvature;
-    if (result.mpcActive ||
-        (options.enableMpc && (publishedCurvature || enteringRing || runningRing || leftOut || rightOut))) {
+    const bool wantSudokuDoubleEdgePose = options.sudokuZoneActive && ordinaryTrack &&
+        result.roadPose.valid && !estimated && !driftRecoveryActive && !yellowBypassActive;
+    if (!wantSudokuDoubleEdgePose && (result.mpcActive ||
+        (options.enableMpc && (publishedCurvature || enteringRing || runningRing || leftOut || rightOut)))) {
         poseMapOpts.publishPose = false;
     }
     vision_link::mapRoadPose(
@@ -4090,7 +4428,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     result.ringBrakeDistM = dBrake;
     const bool brakeNowInBegin = approachingRing && farTurnDistM >= 0.f && farTurnDistM <= dBrake;
     const bool ringApproachReady = approachingRing && pp.valid &&
-        (!mouthSeal.center.empty() || islandGuide.valid || !forcedApproachSeal.center.empty() || brakeNowInBegin);
+        (brakeNowInBegin || (farTurnDistM < 0.f && (!mouthSeal.center.empty() || islandGuide.valid)));
     if (ringState != bird::RingState::None && (ringApproachReady || enteringRing || runningRing || leftOut || rightOut) &&
         result.wireObservation.element == vision_link::Element::None) {
         result.wireObservation.element = vision_link::Element::Ring;
@@ -4235,22 +4573,119 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     if (renderBird && remote.wants("bird")) remote.imshow("bird", birdView);
     if (remote.wants("mask") && !result.mask.empty()) remote.imshow("mask", result.mask);
     if (remote.wants("blue") && !result.blueMask.empty()) remote.imshow("blue", result.blueMask);
-    if (saveBirdImage && renderBird) cv::imwrite("out_bird.png", birdView);
-    // 远端 0.65~0.95m 曲率前瞻与物理侧向附着速度建议（供实车 F407 与高速闭环仿真提前制动入弯/过斑马线/绕障）。
-    float peakK = (pp.valid && std::isfinite(pp.curvature)) ? std::abs(pp.curvature) : 0.f;
+    if (saveBirdImage && renderBird) {
+        static thread_local bool birdSaveDisabled = false;
+        if (!birdSaveDisabled) {
+            try {
+                birdSaveDisabled = !cv::imwrite("out_bird.png", birdView);
+            } catch (const std::exception&) {
+                birdSaveDisabled = true;
+            }
+            if (birdSaveDisabled)
+                std::cerr << "[warn] Cannot save out_bird.png; disabling bird snapshots, tracking continues\n";
+        }
+    }
+    // 远端预瞄与物理侧向附着速度建议（供实车 F407 提前制动入弯/过斑马线/绕障）。
+    // 采样距离按当前车速自适应覆盖刹车距离 d=(v²-v_c²)/(2a)：
+    //   0.6 m/s 目标弯速、4.0 m/s² 保守制动、0.10 m 余量，夹在 0.45~1.35 m；
+    //   低速时约 0.45 m（与旧固定前瞻接近），2.8~3.0 m/s 时约 1.0~1.2 m。
+    // 两个采样点：近端(0.75d)为主，远端(1.15d)只在同向且更急时采用，避免地平线噪声。
+    /* 车轴处真实道路曲率（右正）。pp.curvature 是转向指令，车偏中线时含
+     * 2·e_y/L² 纠偏分量；远端曲率必须和真实道路曲率比较，否则直道贴边时
+     * 纠偏曲率会被当成“弯道”上报给 F407 触发降速。 */
+    const float roadNearK = (result.trackCurvatureValid && std::isfinite(result.trackCurvatureInvM))
+        ? result.trackCurvatureInvM
+        : ((pp.valid && std::isfinite(pp.curvature)) ? pp.curvature : 0.f);
+    float peakK = std::abs(roadNearK);
+    float farSignedK = 0.f;
     if (selectedCenter != nullptr && selectedCenter->size() >= 6) {
-        for (float extraFar : {90.f, 165.f}) {
+        const float vNow = options.ringSpeedKnown
+            ? std::clamp(options.ringSpeedMps, 0.f, 3.2f) : 0.f;
+        const float vPlan = options.speedCmdKnown
+            ? std::clamp(options.speedCmdMps, 0.f, 3.2f) : 0.f;
+        // 用“实测/规划车速的较大者”估算刹车距离：加速接近弯道时，规划车速
+        // 已经很高，远端预瞄必须提前覆盖从规划车速刹到弯速的距离。
+        const float vRef = std::max(vNow, vPlan);
+        constexpr float vCorner = 0.60f, brakeAssumed = 4.0f, marginM = 0.10f;
+        float needM = (vRef > vCorner)
+            ? (vRef * vRef - vCorner * vCorner) / (2.f * brakeAssumed) + marginM
+            : 0.45f;
+        needM = std::clamp(needM, 0.45f, 1.35f);
+        /* 远端采样必须真的在普通预瞄之前，否则“远端曲率”比当前预瞄还近，
+         * 不可能让 F407 更早刹车（1.77 m/s 时普通预瞄已是 0.60 m，而旧
+         * needM=0.45 m 的两点只有 0.34/0.51 m）。以普通预瞄距离为下限，
+         * 再向前留 8 cm 余量。 */
+        const float normalLookM = std::max(0.20f, lookahead * config::kMetersPerPixel);
+        const float farStartM = std::max(needM * 0.75f, normalLookM + 0.08f);
+        const float sampleM[2] = {farStartM, std::max(needM * 1.15f, farStartM + 0.12f)};
+        float kSample[2] = {0.f, 0.f};
+        bool okSample[2] = {false, false};
+        for (int i = 0; i < 2; ++i) {
             cv::Point2f farPt;
-            if (bird::findPreviewPoint(*selectedCenter, vehiclePoint, farPt, options.lookaheadPx + extraFar)) {
-                const auto farPp = control::calculatePurePursuit(vehiclePoint, farPt,
-                    config::kMetersPerPixel, config::kWheelBaseMeters);
-                if (farPp.valid && std::isfinite(farPp.curvature)) {
-                    peakK = std::max(peakK, std::abs(farPp.curvature));
+            const float px = std::clamp(sampleM[i] / config::kMetersPerPixel, 160.f, 620.f);
+            if (bird::findPreviewPoint(*selectedCenter, vehiclePoint, farPt, px)) {
+                /* 取远端采样点附近的中线几何曲率（右正），不用车辆点→远端点的
+                 * Pure Pursuit 曲率：后者混入车辆横向偏差的纠偏项，贴边直道
+                 * 也会出现 0.5~1.0 /m 的假曲率。 */
+                std::size_t farIdx = 0;
+                float bestSq = std::numeric_limits<float>::max();
+                for (std::size_t j = 0; j < selectedCenter->size(); ++j) {
+                    const cv::Point2f d = (*selectedCenter)[j] - farPt;
+                    const float d2 = d.dot(d);
+                    if (d2 < bestSq) { bestSq = d2; farIdx = j; }
+                }
+                constexpr std::size_t kFarStride = 6;
+                bool okK = false;
+                float farK = 0.f;
+                if (selectedCenter->size() >= 2 * kFarStride + 1) {
+                    std::size_t startIdx = (farIdx > kFarStride) ? farIdx - kFarStride : 0;
+                    const std::size_t maxStart = selectedCenter->size() - 1 - 2 * kFarStride;
+                    if (startIdx > maxStart) startIdx = maxStart;
+                    const float kPx = bird::estimateSignedPathCurvaturePx(
+                        *selectedCenter, startIdx, kFarStride, 16, &okK);
+                    if (okK && std::isfinite(kPx) && config::kMetersPerPixel > 0.f)
+                        farK = kPx / config::kMetersPerPixel;
+                }
+                if (okK && std::isfinite(farK)) {
+                    kSample[i] = farK;
+                    okSample[i] = true;
+                    peakK = std::max(peakK, std::abs(farK));
                 }
             }
         }
+        // 远端噪声/回摆防护：两点同向才采用更大者，异向时只信近端。
+        if (okSample[0] && okSample[1] && kSample[0] * kSample[1] > 0.f) {
+            farSignedK = (std::abs(kSample[1]) > std::abs(kSample[0])) ? kSample[1] : kSample[0];
+        } else if (okSample[0]) {
+            farSignedK = kSample[0];
+        } else if (okSample[1]) {
+            farSignedK = kSample[1];
+        }
     }
     result.farCurvature = peakK;
+    // 远端预瞄曲率上报（TYPE=1 v3，bit6）：只在普通赛道、且远端明显比近端更急时发送。
+    // F407 只用它做入弯前提前降速，不参与转向几何，避免提前打角导致切弯。
+    {
+        /* 远端预瞄也允许在普通急弯 followingCorner 中发送：转弯几何仍用
+         * followingCorner 的近预瞄，远端曲率只给 F407 做入弯前降速。
+         * 旧逻辑把 followingCorner 排除，急弯里 F407 只能看到 0.25 m 近端，
+         * 刹车自然偏晚。环岛 IN/RUNNING 仍不发送（内岛走廊优先）。 */
+        const bool farAllowed = !inTightRing &&
+            ringState == bird::RingState::None && !leftRingBegin && !rightRingBegin &&
+            !yellowBypassActive && !driftRecoveryActive && !result.singleEdge;
+        const float nearK = roadNearK;
+        if (farAllowed && std::fabs(farSignedK) > std::fabs(nearK) + 0.25f &&
+            std::fabs(farSignedK) > 0.50f) {
+            const long milli = std::lround(farSignedK * 1000.f);
+            result.wireObservation.farCurvatureMilli =
+                static_cast<std::int16_t>(std::clamp(milli, -20000L, 20000L));
+            result.wireObservation.validMask |= vision_link::FarCurvatureValid;
+        } else {
+            result.wireObservation.farCurvatureMilli = 0;
+            result.wireObservation.validMask &=
+                static_cast<std::uint16_t>(~vision_link::FarCurvatureValid);
+        }
+    }
     // 基于轮胎侧向附着极限 a_y_safe = 4.2 m/s^2 的弯道目标车速：直道 2.50 m/s，R=0.5m 急弯/环岛自动降至 ~1.45 m/s。
     float recV = std::min(2.50f, std::sqrt(4.20f / std::max(0.25f, peakK)));
     if (ringState != bird::RingState::None || leftRingBegin || rightRingBegin) recV = std::min(recV, 1.48f);

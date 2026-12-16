@@ -67,19 +67,22 @@ class ConsoleServerTests(unittest.TestCase):
             finally:
                 server.server_close()
 
-    def test_console_stable_recording_ui_is_complete(self):
+    def test_console_debug_ui_is_complete(self):
         html = (ROOT / 'Tools' / 'car_console.html').read_text(encoding='utf-8')
         ids = re.findall(r'\bid="([^"]+)"', html)
         self.assertEqual(len(ids), len(set(ids)), 'duplicate HTML ids')
-        for required in ('btnRecordStable', 'btnExportStable', 'btnClearStable',
-                         'btnExportL', 'btnExportR',
-                         'smoothCv', 'smoothPp', 'smoothPwm', 'autoRecord',
-                         'lStablePill', 'rStablePill', 'lStableMetrics', 'rStableMetrics',
-                         'stableBodyL', 'stableBodyR', 'lStableCount', 'rStableCount'):
+        for required in ('baud', 'btn-connect', 'conn-pill', 'car-pill', 'link-pill',
+                         'bench-speed-range', 'bench-speed', 'bench-curv-range', 'bench-curv',
+                         'btn-bench-on', 'btn-bench-off',
+                         'btn-auto-arm', 'btn-auto-cancel',
+                         'btn-read-all', 'param-editor', 'param-status', 'btn-save-flash',
+                         'v-left-rpm', 'v-right-rpm', 'v-base', 'v-turn', 'v-out0', 'v-out1',
+                         'v-k-target', 'v-k-cmd', 'v-k-track', 'v-w-gyro',
+                         'chart-rpm', 'chart-pwm', 'chart-kappa', 'log'):
             self.assertIn(f'id="{required}"', html)
-        for symbol in ('function computeSmooth', 'function recordStablePoint',
-                       'function exportStableCsv', 'SMOOTH_WINDOW_MS',
-                       "exportStableCsv('L')", "exportStableCsv('R')"):
+        for symbol in ('function crc8', 'function buildFrame', 'function parseFrames',
+                       'function flushParamWrites', 'class Chart', 'PARAM_GROUPS',
+                       'PARAM_WRITE: 11', 'PARAM_READ: 12', 'PARAM_SAVE: 13'):
             self.assertIn(symbol, html)
 
     def test_console_inline_script_passes_node_check(self):

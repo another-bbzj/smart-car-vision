@@ -128,6 +128,9 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"一圈预瞄距离",     MENU_LAUNCH_CTRL, LAUNCH_ITEM_LAP1_LA,    0, 0, 0, 0},
     {"二圈轮速",         MENU_LAUNCH_CTRL, LAUNCH_ITEM_LAP2_RPM,   0, 0, 0, 0},
     {"二圈预瞄距离",     MENU_LAUNCH_CTRL, LAUNCH_ITEM_LAP2_LA,    0, 0, 0, 0},
+    {"一圈环岛轮速",     MENU_LAUNCH_CTRL, LAUNCH_ITEM_LAP1_RING_RPM, 0, 0, 0, 0},
+    {"二圈环岛轮速",     MENU_LAUNCH_CTRL, LAUNCH_ITEM_LAP2_RING_RPM, 0, 0, 0, 0},
+    {"数独轮速",         MENU_LAUNCH_CTRL, LAUNCH_ITEM_SUDOKU_RPM, 0, 0, 0, 0},
     {"黄障轮速",         MENU_LAUNCH_CTRL, LAUNCH_ITEM_YELLOW_RPM, 0, 0, 0, 0},
     {"断路轮速",         MENU_LAUNCH_CTRL, LAUNCH_ITEM_GAP_RPM,    0, 0, 0, 0},
     {"外轮增速系数",     MENU_LAUNCH_CTRL, LAUNCH_ITEM_DIFF_OUT,   0, 0, 0, 0},
@@ -217,12 +220,9 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"视觉融合权重",      MENU_NAV, NAV_ITEM_VIS_ALPHA,    0, 0, 0, 0},
     {"视觉延迟补偿",      MENU_NAV, NAV_ITEM_LAG_MS,       0, 0, 0, 0},
     {"低速软化 V0",       MENU_NAV, NAV_ITEM_V0,           0, 0, 0, 0},
-    {"向心加速度 ay",     MENU_NAV, NAV_ITEM_AY_MAX,       0, 0, 0, 0},
     {"回退航向锁 Kp",     MENU_NAV, NAV_ITEM_HEADING_KP,   0, 0, 0, 0},
-    {"入弯减速率",        MENU_NAV, NAV_ITEM_DECEL,        0, 0, 0, 0},
-    {"出弯加速率",        MENU_NAV, NAV_ITEM_ACCEL,        0, 0, 0, 0},
+    {"侧向加速度上限",    MENU_NAV, NAV_ITEM_LAT_ACCEL,    0, 0, 0, 0},
     {"急弯降速开关",      MENU_NAV, NAV_ITEM_CURVE_SLOW,   0, 0, 0, 0},
-    {"弯道最低速",        MENU_NAV, NAV_ITEM_MIN_V,        0, 0, 0, 0},
     {"降速惩罚倍率",      MENU_NAV, NAV_ITEM_ERR_SLOW,     0, 0, 0, 0},
     {"纯斯坦利开关",      MENU_NAV, NAV_ITEM_PURE_STANLEY, 0, 0, 0, 0},
     {"保存参数到Flash",   MENU_NAV, NAV_ITEM_SAVE,         0, 0, 0, 0},
@@ -1088,6 +1088,9 @@ static LapParamField lap_param_for(unsigned group, unsigned item)
         if (item == LAUNCH_ITEM_LAP1_LA)    return LAP_PARAM_LAP1_LA;
         if (item == LAUNCH_ITEM_LAP2_RPM)   return LAP_PARAM_LAP2_RPM;
         if (item == LAUNCH_ITEM_LAP2_LA)    return LAP_PARAM_LAP2_LA;
+        if (item == LAUNCH_ITEM_LAP1_RING_RPM) return LAP_PARAM_LAP1_RING_RPM;
+        if (item == LAUNCH_ITEM_LAP2_RING_RPM) return LAP_PARAM_LAP2_RING_RPM;
+        if (item == LAUNCH_ITEM_SUDOKU_RPM) return LAP_PARAM_SUDOKU_RPM;
         if (item == LAUNCH_ITEM_YELLOW_RPM) return LAP_PARAM_YELLOW_RPM;
         if (item == LAUNCH_ITEM_GAP_RPM)    return LAP_PARAM_GAP_RPM;
         if (item == LAUNCH_ITEM_DIFF_OUT)   return LAP_PARAM_DIFF_OUT;
@@ -1374,13 +1377,10 @@ static const NavItemSpec s_nav_specs[NAV_ITEM_SAVE] = {
     {  5U,        100U,  5U, 10U, "范围 0.05..1.00",        "视觉融合权重 | 抖动调小" }, /* NAV_ITEM_VIS_ALPHA */
     {  0U,         80U,  1U,  5U, "范围 0..80 ms",          "延迟补偿 | 过转向内切降5" }, /* NAV_ITEM_LAG_MS */
     {  5U,        100U,  5U, 10U, "范围 0.05..1.00",        "低速软化偏置 | 防低速猛摆" }, /* NAV_ITEM_V0 */
-    { 50U,        600U, 10U, 50U, "范围 0.50..6.00",        "弯道抓地极限 | 冲外线调小" }, /* NAV_ITEM_AY_MAX */
     {  0U, 0xFFFFFFFFU, 10U, 50U, "范围 不限上限 (>=0)",    "角度环航向锁 | 抖则调小" }, /* NAV_ITEM_HEADING_KP */
-    { 50U,       1000U, 10U, 50U, "范围 0.50..10.00",       "入弯刹车率 | 冲外线增大" }, /* NAV_ITEM_DECEL */
-    { 50U,       1000U, 10U, 50U, "范围 0.50..10.00",       "出弯加速率 | 出弯猛窜调小" }, /* NAV_ITEM_ACCEL */
-    {  0U,          1U,  1U,  1U, "关则单环/四环均不弯道减速", "关=恒速过弯,防U弯降速卡死" }, /* NAV_ITEM_CURVE_SLOW */
-    { 20U,         95U,  5U, 10U, "范围 0.20..0.95 m/s",    "急弯保底速,卡弯调至0.45+" }, /* NAV_ITEM_MIN_V */
-    {  0U,          3U,  1U,  1U, "档位 0% / 30% / 60% / 100%", "误差/急弯降速力度,0%关闭" }, /* NAV_ITEM_ERR_SLOW */
+    { 250U, 2500U, 50U, 100U, "范围 2.50..25.00 m/s2",   "连续曲率限速 | 默认4.50" }, /* NAV_ITEM_LAT_ACCEL */
+    {  0U,          1U,  1U,  1U, "关则关闭曲率阈值档位降速", "关=恒速过弯,防U弯降速卡死" }, /* NAV_ITEM_CURVE_SLOW */
+    {  0U,          3U,  1U,  1U, "档位 0% / 30% / 60% / 100%", "跟踪误差降速力度,0%关闭" }, /* NAV_ITEM_ERR_SLOW */
     {  0U,          1U,  1U,  1U, "开=屏蔽曲率,仅横偏+航向角", "纯Stanley(关曲率) | 关=默认" }, /* NAV_ITEM_PURE_STANLEY */
 };
 
@@ -1409,9 +1409,9 @@ static const GuideCard s_guide_cards[GUIDE_ITEM_COUNT] = {
     {"环2 | 角速度内环",       "降角速度 Kp (-1.0)",         "电机啸叫降 Kd (-4.0)",         "特征: >5Hz细颤/电机滋滋响", "OK直达 -> 角速度环 Kp",   MENU_YAW, YAW_ITEM_KP},
     {"环3(航向) 或 环4(横向)", "先把横向 Ky 减半测试",       "还晃则降 Kpsi 或视觉权重",    "特征: 直道1~3Hz明显摆头",   "OK直达 -> 横向增益 Ky",   MENU_NAV, NAV_ITEM_K_Y},
     {"环4(横向角) 或 中心标定","增大横向增益 Ky (+0.5)",     "恒偏固定几cm查 kVehicleX",    "特征: 平行偏移回不到中线",  "OK直达 -> 横向增益 Ky",   MENU_NAV, NAV_ITEM_K_Y},
-    {"环3 / 速度规划 / 环2",   "看0xA8: 陀螺慢增角速度Kp",   "饱和/打滑降 ay、增入弯减速",  "特征: 入弯发肉直冲外线",    "OK直达 -> 向心加速度 ay", MENU_NAV, NAV_ITEM_AY_MAX},
+    {"弯道限速 / 环2",          "降侧向加速度上限",           "并查入弯发肉: 增 Kpsi",       "特征: 入弯发肉直冲外线",    "OK直达 -> 侧向加速度",    MENU_NAV, NAV_ITEM_LAT_ACCEL},
     {"环3 | 前馈与延迟补偿",   "降曲率前馈 (1.0 -> 0.90)",   "或降视觉延迟补偿 (-5 ms)",    "特征: 一进弯过转向内切",    "OK直达 -> 曲率前馈系数",  MENU_NAV, NAV_ITEM_FF_GAIN},
-    {"环1(速度环) + 出弯加速率","降出弯加速率 (2.0 -> 1.5)",  "并降速度环 Ki (0.8 -> 0.5)",  "特征: 急弯出弯往前猛窜",    "OK直达 -> 出弯加速率",    MENU_NAV, NAV_ITEM_ACCEL},
+    {"环1(速度环) + 弯道限速",  "降侧向加速度上限",           "并降速度环 Ki (0.8 -> 0.5)",  "特征: 急弯出弯往前猛窜",    "OK直达 -> 侧向加速度",    MENU_NAV, NAV_ITEM_LAT_ACCEL},
     {"单边回退 | 航向锁 Kp",   "降回退航向锁Kp (5.5->4.0)",  "或微调上位机 --lookahead",    "特征: 切到单边瞬间突抖",    "OK直达 -> 回退航向锁 Kp", MENU_NAV, NAV_ITEM_HEADING_KP},
 };
 
@@ -1437,12 +1437,10 @@ static unsigned nav_value(const TrackNavParams *n, unsigned item)
     case NAV_ITEM_VIS_ALPHA:  return n->vis_alpha_x100;
     case NAV_ITEM_LAG_MS:     return n->vision_lag_ms;
     case NAV_ITEM_V0:         return n->v0_x100;
-    case NAV_ITEM_AY_MAX:     return n->ay_max_x100;
     case NAV_ITEM_HEADING_KP: return n->heading_kp_x100;
-    case NAV_ITEM_DECEL:      return n->decel_x100;
-    case NAV_ITEM_ACCEL:      return n->accel_x100;
+    case NAV_ITEM_LAT_ACCEL: return n->ay_max_x100 ? n->ay_max_x100
+                                                     : (unsigned)(TRACK_LAT_ACCEL_DEFAULT_MPS2 * 100.0f + 0.5f);
     case NAV_ITEM_CURVE_SLOW:   return n->curve_slow_enable ? 1U : 0U;
-    case NAV_ITEM_MIN_V:        return n->curve_min_v_x100 ? n->curve_min_v_x100 : 20U;
     case NAV_ITEM_ERR_SLOW:     return err_slow_to_idx(n->err_slow_pct);
     case NAV_ITEM_PURE_STANLEY: return n->pure_stanley_enable ? 1U : 0U;
     default:                    return 0U;
@@ -1494,6 +1492,8 @@ static uint8_t nav_apply(MenuState *m, Car_Core *car, unsigned item, unsigned ca
     if (dst->ay_max_x100 == 0U) {
         Track_NavDefaults(dst);
     }
+    if (dst->gentle_thresh_x100 == 0U) dst->gentle_thresh_x100 = TRACK_BAND_GENTLE_DEFAULT_X100;
+    if (dst->sharp_thresh_x100 == 0U) dst->sharp_thresh_x100 = TRACK_BAND_SHARP_DEFAULT_X100;
     switch (item) {
     case NAV_ITEM_ENABLE:     dst->stanley_enable  = candidate ? 1U : 0U; break;
     case NAV_ITEM_K_PSI:      dst->k_psi_x100      = (uint32_t)candidate; break;
@@ -1502,12 +1502,12 @@ static uint8_t nav_apply(MenuState *m, Car_Core *car, unsigned item, unsigned ca
     case NAV_ITEM_VIS_ALPHA:  dst->vis_alpha_x100  = (uint16_t)candidate; break;
     case NAV_ITEM_LAG_MS:     dst->vision_lag_ms   = (uint8_t)candidate;  break;
     case NAV_ITEM_V0:         dst->v0_x100         = (uint16_t)candidate; break;
-    case NAV_ITEM_AY_MAX:     dst->ay_max_x100     = (uint16_t)candidate; break;
     case NAV_ITEM_HEADING_KP: dst->heading_kp_x100 = (uint32_t)candidate; break;
-    case NAV_ITEM_DECEL:      dst->decel_x100      = (uint16_t)candidate; break;
-    case NAV_ITEM_ACCEL:      dst->accel_x100      = (uint16_t)candidate; break;
+    case NAV_ITEM_LAT_ACCEL:
+        if (candidate < 250U || candidate > 2500U || (candidate % 50U) != 0U) return FB_INVALID;
+        dst->ay_max_x100 = (uint16_t)candidate;
+        break;
     case NAV_ITEM_CURVE_SLOW:   dst->curve_slow_enable = candidate ? 1U : 0U; break;
-    case NAV_ITEM_MIN_V:        dst->curve_min_v_x100  = (uint16_t)candidate; break;
     case NAV_ITEM_ERR_SLOW:     dst->err_slow_pct      = s_err_slow_levels[candidate]; break;
     case NAV_ITEM_PURE_STANLEY: dst->pure_stanley_enable = candidate ? 1U : 0U; break;
     default:                    return FB_INVALID;
@@ -2165,7 +2165,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             style = UI_STYLE_WARN;
             snprintf(s,sizeof s,"故障 5  dt=%luus%s",(unsigned long)v->timing_fault_us,lim);
         } else if (v->fault == CAR_RACE_FAULT) {
-            static const char *const reasons[] = {"", "PIT dt", "视觉丢失", "断路超限", "绕障超限", "红障超时"};
+            static const char *const reasons[] = {"", "PIT dt", "视觉丢失", "断路超限", "绕障超限", "红障超时", "入环未响应"};
             unsigned why = (unsigned)v->race_fault_reason;
             style = UI_STYLE_WARN;
             snprintf(s,sizeof s,"故障 7  %s%s",
@@ -2206,9 +2206,35 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             snprintf(s,sizeof s,"%s", (v->params_saved && v->params_dirty)
                                       ? "*有未保存修改,请写Flash"
                                       : "全部参数支持Flash掉电保存");
-        } else if (depth == 0U && row == 4U && v->params_saved && v->params_dirty) {
-            style = UI_STYLE_WARN;
-            snprintf(s,sizeof s,"*有未保存修改,请写Flash");
+        } else if (depth == 0U && row == 4U) {
+            /* 首页第 4 行：常驻 3S 锂电池电压与电量（满电 12.6V，<=11.3V 红字高亮“请充电!”）；
+             * 若有未保存 Flash 修改且未欠压，同屏合并显示电压与未存提醒，绝不互相遮挡。 */
+            float bv = clamp_display(v->battery_v, 99.99f);
+            unsigned pct = (v->battery_pct <= 100U) ? (unsigned)v->battery_pct : 100U;
+            if (v->battery_valid && v->battery_low) {
+                style = UI_STYLE_WARN;
+                snprintf(s,sizeof s,"电池:%.2fV %u%% 请充电!",(double)bv,pct);
+            } else if (v->params_saved && v->params_dirty) {
+                style = UI_STYLE_WARN;
+                if (v->battery_valid) {
+                    snprintf(s,sizeof s,"%.1fV *有未保存修改",(double)bv);
+                } else {
+                    snprintf(s,sizeof s,"*有未保存修改,请写Flash");
+                }
+            } else if (!v->battery_valid) {
+                style = UI_STYLE_HINT;
+                snprintf(s,sizeof s,"电池:--.-V PA3=%u(%.1fV)",
+                         (unsigned)v->battery_raw,(double)bv);
+            } else if (pct >= 98U) {
+                style = UI_STYLE_GOOD;
+                snprintf(s,sizeof s,"电池:%.2fV %u%% 满电",(double)bv,pct);
+            } else if (pct >= 25U) {
+                style = UI_STYLE_GOOD;
+                snprintf(s,sizeof s,"电池:%.2fV %u%% 正常",(double)bv,pct);
+            } else {
+                style = UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"电池:%.2fV %u%% 偏低",(double)bv,pct);
+            }
         } else if (depth == 0U && row == 5U) {
             /* 首页第 5 行：开机/复位与发车重校期间显示 MPU6050 校零进度，完成后显示 Z 轴角度/角速度。 */
             unsigned target = v->samples_target ? v->samples_target : (unsigned)GYRO_BIAS_SAMPLES;
@@ -2425,9 +2451,20 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                 style = UI_STYLE_WARN;
                 snprintf(s,sizeof s,"黄障降速:%urpm",(unsigned)lp_st.yellow_rpm);
             } else if (v->sudoku_zone_active) {
+                unsigned tgt = (unsigned)(v->sudoku_target_tile < 4U ? (v->sudoku_target_tile + 1U) : 4U);
                 style = UI_STYLE_EDIT;
-                snprintf(s,sizeof s,"数独区限速%urpm %upx",
-                         (unsigned)lp_st.sudoku_rpm,(unsigned)lp_st.sudoku_lookahead_px);
+                if (v->sudoku_stage == TRACK_SUDOKU_SEARCH) {
+                    snprintf(s,sizeof s,"二圈低速5s:%urpm",(unsigned)lp_st.sudoku_rpm);
+                } else if (v->sudoku_stage == TRACK_SUDOKU_REVERSE) {
+                    snprintf(s,sizeof s,"数独T%u回退识别",tgt);
+                } else if (v->sudoku_stage == TRACK_SUDOKU_DWELL) {
+                    snprintf(s,sizeof s,"数独T%u停帧识别",tgt);
+                } else if (v->sudoku_stage == TRACK_SUDOKU_FWD) {
+                    snprintf(s,sizeof s,"数独T%u前进%urpm",tgt,(unsigned)lp_st.sudoku_rpm);
+                } else {
+                    snprintf(s,sizeof s,"数独区限速%urpm %upx",
+                             (unsigned)lp_st.sudoku_rpm,(unsigned)lp_st.sudoku_lookahead_px);
+                }
             } else if (v->ring_active) {
                 unsigned ring_lap = (v->lap >= 2U) ? 2U : 1U;
                 unsigned ring_rpm_cur = (ring_lap == 2U) ? lp_st.lap2_ring_rpm : lp_st.lap1_ring_rpm;
@@ -2439,7 +2476,13 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                 snprintf(s,sizeof s,"斑马线过线中");
             } else if (v->degraded) {
                 style = UI_STYLE_WARN;
-                snprintf(s,sizeof s,"视觉丢失: 保持上次曲率");
+                if (v->vis_pred_active) {
+                    snprintf(s,sizeof s,"视觉丢失: 陀螺预测续行");
+                } else if (v->ring_failsafe >= 2U) {
+                    snprintf(s,sizeof s,"视觉丢失: 陀螺恢复中");
+                } else {
+                    snprintf(s,sizeof s,"视觉丢失: 保持上次曲率");
+                }
             } else if (nav_effective(m).pure_stanley_enable) {
                 style = UI_STYLE_HINT;
                 snprintf(s,sizeof s,"纯斯坦利: 已屏蔽曲率");
@@ -2680,14 +2723,11 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                 style = UI_STYLE_EDIT;
                 snprintf(s,sizeof s,"编辑 %u ms", m->candidate);
             }
-        } else if (item == NAV_ITEM_MIN_V) {
-            unsigned cand_v = m->candidate < 20U ? 20U : (m->candidate > 95U ? 95U : m->candidate);
-            unsigned cur_rpm = (unsigned)(TRACK_MPS_TO_RPM((float)cur * 0.01f) + 0.5f);
-            unsigned cand_rpm = (unsigned)(TRACK_MPS_TO_RPM((float)cand_v * 0.01f) + 0.5f);
-            if (row == 2) snprintf(s,sizeof s,"当前 %.2f m/s (%urpm)", cur / 100.0, cur_rpm);
+        } else if (item == NAV_ITEM_LAT_ACCEL) {
+            if (row == 2) snprintf(s,sizeof s,"当前 %.2f m/s2", cur / 100.0);
             if (row == 3) {
                 style = UI_STYLE_EDIT;
-                snprintf(s,sizeof s,"编辑 %.2f m/s (%urpm)", cand_v / 100.0, cand_rpm);
+                snprintf(s,sizeof s,"编辑 %.2f m/s2", m->candidate / 100.0);
             }
         } else if (item == NAV_ITEM_ERR_SLOW) {
             unsigned cur_pct = s_err_slow_levels[cur < 4U ? cur : 3U];

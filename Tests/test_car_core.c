@@ -367,6 +367,29 @@ static void test_decoupled_avg_speed_and_turn_pwm(void)
     assert(fabsf(diff_out - 2000.0f) < 1.0f);
     assert(c.output[0] >= 0.0f && c.output[1] > c.output[0]);
 
+    /* 固定速度环输出，覆盖正、负制动基值和左右转。 */
+    {
+        const float bases[] = {200.0f, -2000.0f, 1300.0f, 2200.0f};
+        unsigned i, side;
+        for (i = 0; i < 4; ++i) for (side = 0; side < 2; ++side)
+        {
+            Car_Init(&c);
+            assert(Car_StartRace(&c));
+            Car_RaceDirect(&c, 350.0f, side ? -3000.0f : 3000.0f, ref_rpm);
+            c.pid_avg.kp = c.pid_avg.ki = c.pid_avg.kd = 0.0f;
+            c.pid_avg.kv = c.pid_avg.ks = 0.0f;
+            c.pid_avg.integral_limit = BOARD_PWM_LIMIT;
+            c.pid_avg.integral = bases[i];
+            Car_Tick(&c, 13, 13);
+            assert(fabsf(c.pwm_base - bases[i]) < 0.1f);
+            assert(c.output[side] >= -1800.0f);
+            assert(c.output[1-side] - c.output[side] >= 2300.0f);
+            if (i < 2) assert(0.5f * (c.output[0] + c.output[1]) <= 1500.0f);
+            if (i == 2) assert(c.output[side] == -900.0f && c.output[1-side] == 4300.0f);
+            if (i == 3) assert(c.output[side] == 0.0f && c.output[1-side] == 4400.0f);
+        }
+    }
+
     /* 高速外轮触顶：不削 pwm_base（去掉 9800-(k_out+k_in)*|turn| 削顶），
      * 外轮直顶 10000 硬件限幅，内轮仅扣 k_in*|turn|=3000 保持 7000，不压死直道基础油门。 */
     Car_Init(&c);
@@ -386,7 +409,7 @@ static void test_decoupled_avg_speed_and_turn_pwm(void)
 
     /* 死区边界连续性：越过 pwm_base + TASK_INNER_REV_DEADBAND_PWM 时内轮从 0 连续起步，无 300 PWM 阶跃。 */
     {
-        float base_est = 0.5f * (c.output[0] + c.output[1]);
+        float base_est = c.pwm_base;
         float below_out, above_out;
         Car_Init(&c);
         assert(Car_StartRace(&c));

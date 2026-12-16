@@ -632,6 +632,7 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
 
             if (c->pid_avg.fault)
             {
+                c->pwm_base = 0.0f;
                 c->output[0] = 0.0f;
                 c->output[1] = 0.0f;
                 Car_Fault(c, CAR_CONTROLLER_FAULT);
@@ -639,6 +640,7 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
             }
 
             turn = clamp(c->turn_pwm, TASK_TURN_PWM_LIMIT);
+            c->pwm_base = pwm_base;      /* 遥测：解耦混合前的纵向分量 */
             {
                 float k_out = c->diff_out_gain;
                 float k_in = c->diff_in_gain;
@@ -661,7 +663,7 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
                 if (turn_in > BOARD_PWM_LIMIT)  turn_in = BOARD_PWM_LIMIT;
                 turn_in_raw = turn_in;
 
-                if (avg_ref > 0.0f && pwm_base > 0.0f && turn_in > pwm_base)
+                if (avg_ref > 0.0f && pwm_base >= TASK_BRAKE_MIX_THRESH_PWM && turn_in > pwm_base)
                 {
                     float rev = turn_in - pwm_base;
                     if (avg_ref > TASK_INNER_REV_MAX_RPM || rev <= TASK_INNER_REV_DEADBAND_PWM)
@@ -704,23 +706,44 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
                                         ? (c->pid_avg.integral - bleed) : 0.0f;
                 }
 
-                if (turn >= 0.0f)
                 {
-                    /* 左转：左轮为内轮(-turn_in)，右轮为外轮(+turn_out) */
-                    c->output[0] = clamp(pwm_base - turn_in,  BOARD_PWM_LIMIT);
-                    c->output[1] = clamp(pwm_base + turn_out, BOARD_PWM_LIMIT);
-                }
-                else
-                {
-                    /* 右转：左轮为外轮(+turn_out)，右轮为内轮(-turn_in) */
-                    c->output[0] = clamp(pwm_base + turn_out, BOARD_PWM_LIMIT);
-                    c->output[1] = clamp(pwm_base - turn_in,  BOARD_PWM_LIMIT);
+                    float in_pwm = pwm_base - turn_in;
+                    float out_pwm = pwm_base + turn_out;
+                    if (avg_ref > 0.0f && pwm_base < TASK_BRAKE_MIX_THRESH_PWM)
+                    {
+                        float in_floor = -TASK_INNER_REV_MAX_PWM;
+                        float avg_cap = pwm_base + 1200.0f;
+                        if (avg_cap < 1500.0f) avg_cap = 1500.0f;
+                        if (avg_ref > TASK_INNER_REV_MAX_RPM)
+                        {
+                            float alpha = (TASK_BRAKE_MIX_THRESH_PWM - pwm_base)
+                                        / (TASK_BRAKE_MIX_THRESH_PWM - 400.0f);
+                            if (alpha < 0.0f) alpha = 0.0f;
+                            if (alpha > 1.0f) alpha = 1.0f;
+                            in_floor = alpha * TASK_BRAKE_INNER_FLOOR_PWM;
+                        }
+                        else if (pwm_base > 0.0f && in_pwm < 0.0f)
+                        {
+                            in_pwm += TASK_INNER_REV_DEADBAND_PWM;
+                            if (in_pwm > 0.0f) in_pwm = 0.0f;
+                        }
+                        /* 限制制动力和平均输出，避免内轮触底时同比削弱外轮。 */
+                        if (in_pwm < in_floor) in_pwm = in_floor;
+                        if (out_pwm < in_floor) out_pwm = in_floor;
+                        if (out_pwm > 2.0f * avg_cap - in_pwm)
+                            out_pwm = 2.0f * avg_cap - in_pwm;
+                    }
+                    in_pwm = clamp(in_pwm, BOARD_PWM_LIMIT);
+                    out_pwm = clamp(out_pwm, BOARD_PWM_LIMIT);
+                    c->output[0] = turn >= 0.0f ? in_pwm : out_pwm;
+                    c->output[1] = turn >= 0.0f ? out_pwm : in_pwm;
                 }
             }
         }
     }
     else
     {
+        c->pwm_base = 0.0f;
         /* 蓝牙手动调速 / 开环 PWM 测试：左右轮独立通路。 */
         for (i = 0U; i < 2U; i++)
         {

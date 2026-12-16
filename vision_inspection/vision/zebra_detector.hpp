@@ -81,13 +81,26 @@ inline Observation detectFrame(const cv::Mat& bgr,
         const uchar* blueRow = hasBlue ? blueMask.ptr<uchar>(y) : nullptr;
 
         // 1) 找到本行由蓝底夹出的主赛道横向走廊 [roadL, roadR]（若无蓝底则退回整行安全区）。
+        //    忽略宽 < 6 px 的孤立蓝反光噪点，防止顶灯照在黑条上产生的零星伪蓝斑把斑马线走廊拦腰截断。
         int roadL = 8, roadR = cols - 9;
         if (hasBlue) {
+            constexpr int kMinBlueWallPx = 6;
             int bestL = -1, bestR = -1, bestScore = -1000000;
-            for (int x = 0; x < cols;) {
-                if (blueRow[x]) { ++x; continue; }
+            int x = 0;
+            while (x < cols) {
+                if (blueRow[x]) {
+                    int bx = x;
+                    while (bx < cols && blueRow[bx]) ++bx;
+                    if (bx - x >= kMinBlueWallPx) { x = bx; continue; }
+                }
                 const int segL = x;
-                while (x < cols && !blueRow[x]) ++x;
+                while (x < cols) {
+                    if (!blueRow[x]) { ++x; continue; }
+                    int bx = x;
+                    while (bx < cols && blueRow[bx]) ++bx;
+                    if (bx - x >= kMinBlueWallPx) break;
+                    x = bx;
+                }
                 const int segR = x - 1;
                 const int segW = segR - segL + 1;
                 if (segW < cols / 6) continue;
@@ -122,10 +135,8 @@ inline Observation detectFrame(const cv::Mat& bgr,
         if (whiteRef < 110) continue;
         const int darkThresh = std::max(45, whiteRef - c.minContrast);
 
-        // 3) 扫描本行所有低彩度暗条（用彩度 chroma = S*V/255 替代裸 S，避免暗黑胶带在低 V 下 S 数值虚高！），
-        // 校验宽度、数量、覆盖跨度与黑占比。
-        const int minBarW = std::max(2, static_cast<int>(std::floor(roadW * c.minBarWidthRatio)));
-        const int maxBarW = std::max(minBarW + 2, static_cast<int>(std::ceil(roadW * c.maxBarWidthRatio)));
+        // 3) 先用白路亮像素收紧本行有效白路边界 [whiteL, whiteR]，彻底剔除粘在赛道左右两侧
+        //    蓝底上的黑色固定胶带对路宽的虚增（黑胶带不进 blueMask，会把 roadL..roadR 拉宽几十像素）。
         auto isDarkInk = [&](int x) -> bool {
             if (hasBlue && blueRow[x]) return false;
             int val = 0, chroma = 0, sat = 0;
@@ -141,6 +152,41 @@ inline Observation detectFrame(const cv::Mat& bgr,
             }
             return val < darkThresh && (chroma <= 52 || sat <= c.maxBlackSat);
         };
+        auto isWhiteRoad = [&](int x) -> bool {
+            if (hasBlue && blueRow[x]) return false;
+            int val = 0, sat = 0;
+            if (hsvRow) { sat = hsvRow[x][1]; val = hsvRow[x][2]; }
+            else {
+                const int b = bgrRow[x][0], g = bgrRow[x][1], r = bgrRow[x][2];
+                val = std::max({b, g, r});
+                const int mn = std::min({b, g, r});
+                sat = (val > 0) ? ((val - mn) * 255 / val) : 0;
+            }
+            return sat <= c.maxBlackSat && val >= darkThresh;
+        };
+
+        // 仅用连续 >=4 px 的真实白路条锚定 [whiteL, whiteR]，屏蔽外部黑胶带折痕上的 1..3 px 反光亮点。
+        int whiteL = -1, whiteR = -1;
+        for (int x = roadL; x <= roadR;) {
+            if (!isWhiteRoad(x)) { ++x; continue; }
+            const int w0 = x;
+            while (x <= roadR && isWhiteRoad(x)) ++x;
+            const int w1 = x - 1;
+            if (w1 - w0 + 1 >= 4) {
+                if (whiteL < 0) whiteL = w0;
+                whiteR = w1;
+            }
+        }
+        const int effRoadW = (whiteL >= 0 && whiteR - whiteL + 1 >= 45)
+            ? (whiteR - whiteL + 1) : roadW;
+        // 扫描本行所有低彩度暗条，校验宽度、数量、覆盖跨度与黑占比；
+        // 对贴边黑条与外部黑胶带融合的超宽暗段，仅裁取紧邻白路边缘的一条标准黑条宽度参与统计。
+        const int minBarW = std::max(2, static_cast<int>(std::floor(effRoadW * c.minBarWidthRatio)));
+        const int maxBarW = std::max(minBarW + 2, static_cast<int>(std::ceil(effRoadW * c.maxBarWidthRatio)));
+        const int edgeMaxBarW = std::min(maxBarW, std::max(minBarW + 2, effRoadW / 10));
+        const int clipEdgeBarW = std::clamp(effRoadW / 15, minBarW, edgeMaxBarW);
+        const int scanL = (whiteL >= 0) ? std::max(roadL, whiteL - clipEdgeBarW) : roadL;
+        const int scanR = (whiteR >= 0) ? std::min(roadR, whiteR + clipEdgeBarW) : roadR;
 
         int validBars = 0;
         int firstBarX = cols, lastBarX = -1;
@@ -149,10 +195,26 @@ inline Observation detectFrame(const cv::Mat& bgr,
         int prevEnd = -1;
         for (int x = roadL; x <= roadR;) {
             if (!isDarkInk(x)) { ++x; continue; }
-            const int b0 = x;
+            int b0 = x;
             while (x <= roadR && isDarkInk(x)) ++x;
-            const int b1 = x - 1;
-            const int bw = b1 - b0 + 1;
+            int b1 = x - 1;
+            int bw = b1 - b0 + 1;
+            // 位于白路外侧且与外侧蓝底黑胶带相连的暗段：
+            // 1) 若与最外侧白路间已无接触或仅属外部固定胶带，跳过；
+            // 2) 若直接与最外侧斑马线黑条融合导致 bw > edgeMaxBarW，裁取紧贴白路边界的 clipEdgeBarW。
+            if (whiteL >= 0 && b1 < whiteL) {
+                if (b1 < whiteL - 2) continue;
+                if (bw > edgeMaxBarW) {
+                    b0 = std::max(scanL, b1 - clipEdgeBarW + 1);
+                    bw = b1 - b0 + 1;
+                }
+            } else if (whiteR >= 0 && b0 > whiteR) {
+                if (b0 > whiteR + 2) continue;
+                if (bw > edgeMaxBarW) {
+                    b1 = std::min(scanR, b0 + clipEdgeBarW - 1);
+                    bw = b1 - b0 + 1;
+                }
+            }
             if (bw >= minBarW && bw <= maxBarW) {
                 if (prevEnd >= 0) {
                     const int gapW = b0 - prevEnd - 1;
@@ -168,7 +230,7 @@ inline Observation detectFrame(const cv::Mat& bgr,
         if (validBars < c.minDarkBars || validBars > c.maxDarkBars) continue;
         if (whiteGaps < c.minDarkBars - 2) continue;
         const int spanW = lastBarX - firstBarX + 1;
-        if (spanW < static_cast<int>(roadW * c.minSpanCoverage)) continue;
+        if (spanW < static_cast<int>(effRoadW * c.minSpanCoverage)) continue;
         const double fill = static_cast<double>(darkPxInSpan) / static_cast<double>(spanW);
         if (fill < c.minDarkFill || fill > c.maxDarkFill) continue;
         hits.push_back({y, firstBarX, lastBarX, validBars, fill});

@@ -14,15 +14,15 @@ constexpr int kHorizon = 10;
 struct Config {
     float dtSec = 0.035f;             // 预测步长 (s)：10 步 = 0.35 s，1.0~1.8 m/s 覆盖 0.35~0.63 m 前方赛道
     float yawTauSec = 0.040f;         // F407 陀螺角速度内环 + 电机惯性等效一阶时间常数 (s)
-    float qLateral = 140.0f;          // 横向误差权重（越大越死贴中线）
-    float qHeading = 16.0f;           // 航向误差权重（提供强阻尼，抑制震荡画龙）
-    float rYawRate = 0.60f;           // 相对精确曲率前馈 v*κ 的偏离代价（稳态恒零偏）
-    float rDeltaU = 0.35f;            // 控制增量平滑权重（抑制高频抖舵）
+    float qLateral = 190.0f;          // 横向误差权重（越大越死贴中线）
+    float qHeading = 22.0f;           // 航向误差权重（提供强阻尼，抑制震荡画龙）
+    float rYawRate = 0.50f;           // 相对精确曲率前馈 v*κ 的偏离代价（稳态恒零偏）
+    float rDeltaU = 0.30f;            // 控制增量平滑权重（抑制高频抖舵）
     float terminalScale = 2.0f;       // 终端步代价加权倍率，增强闭环稳定性
     float maxYawRateRadS = 12.0f;     // 角速度执行器硬上限 (rad/s)，适配高速 U 型弯不再把等效曲率压扁
-    float ringMaxCurvature = 3.6f;    // 环岛内最大等效曲率上限 (1/m)
+    float ringMaxCurvature = 5.0f;    // 环岛内最大等效曲率上限 (1/m)
     float normalCorridorM = 0.14f;    // 普通赛道允许横向半走廊 (m，赛道半宽 0.225 m 扣半车宽)
-    float ringInnerCorridorM = 0.06f; // 环岛内侧（靠内岛侧）硬走廊上限 (m)，数学禁止内切撞岛
+    float ringInnerCorridorM = 0.045f; // 环岛内侧（靠内岛侧）硬走廊上限 (m)，数学禁止内切撞岛
     float ringOuterCorridorM = 0.14f; // 环岛外侧允许横向半走廊 (m)
     float rhoU = 2.5f;                // ADMM 控制量惩罚系数
     float rhoE = 180.0f;              // ADMM 走廊约束惩罚系数

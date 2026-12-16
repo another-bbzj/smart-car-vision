@@ -117,4 +117,29 @@ int CarParams_Load(const CarParamsIO *io, CarParams *out);
  */
 CarParamsStatus CarParams_Save(const CarParamsIO *io, const CarParams *params);
 
+/* ---------------------------------------------------------------------------
+ * 蓝牙参数索引 (CMD 11/12)
+ * 功能：覆盖 Track_Fsm 全部 88 项参数/兼容字段，支持逐项读取/写入。
+ * 索引布局：
+ *   0-10  圈速/预瞄（TrackLapProfile 前 11 项）
+ *   11-22 四槽速度 PID（Kp/Ki/Kd × 4 槽）
+ *   23-26 一圈偏航率（enable/Kp/Ki/Kd）
+ *   27-30 二圈偏航率（enable/Kp/Ki/Kd）
+ *   31-45 一圈导航参数（15 项；38 = 侧向加速度上限 a_lat_limit，5.00..25.00 m/s² ×100，步进50）
+ *   46-60 二圈导航参数（15 项；53 = 侧向加速度上限 a_lat_limit，同上）
+ *   61-68 四槽转向限幅（kappa/omega × 4 槽）
+ *   69-73 一圈环岛 PID（5 项）
+ *   74-78 二圈环岛 PID（5 项）
+ *   79    断路目标转速 gap_rpm（0=随圈速）
+ *   80    外轮差速系数 diff_out_pct（0..200）
+ *   81    内轮差速系数 diff_in_pct（0..200）
+ *   82    兼容保留：一圈弯道最高外轮转速（外轮限制已删除，不参与控制）
+ *   83    兼容保留：二圈弯道最高外轮转速（外轮限制已删除，不参与控制）
+ *   84-87 兼容保留：旧缓弯/急弯曲率阈值（不再参与限速；连续曲率限速改用侧向加速度上限）
+ * ------------------------------------------------------------------------- */
+#define CAR_PARAM_COUNT 88U
+
+int32_t CarParams_ReadIndex(const CarParams *p, uint8_t index);
+int CarParams_WriteIndex(CarParams *p, uint8_t index, int32_t value);
+
 #endif

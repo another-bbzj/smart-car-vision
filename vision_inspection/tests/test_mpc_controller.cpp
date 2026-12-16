@@ -190,6 +190,22 @@ int main() {
                   "predicted trajectory respects inner-island safety corridor");
         }
 
+        // 1b. 普通急弯（非环岛）不得套用环岛 5.0 /m 上限：真实曲率 6 /m 的
+        //     直角/发卡弯必须允许 MPC 输出 v*κ；环岛状态仍保持 5.0 /m 保护。
+        {
+            mpc::LinearTimeVaryingMpc solver;
+            std::array<float, mpc::kHorizon> kSharp{};
+            kSharp.fill(6.0f);
+            const float v = 0.8f;
+            const auto normal = solver.solveProfile(0.f, 0.f, v * 6.0f, v, kSharp, false);
+            check(normal.valid && std::abs(normal.omegaCmdRadS - v * 6.0f) < 0.05f,
+                  "ordinary 6 /m corner is not limited by the ring 5.0 /m cap");
+            solver.reset();
+            const auto ring = solver.solveProfile(0.f, 0.f, v * 6.0f, v, kSharp, true);
+            check(ring.valid && std::abs(ring.omegaCmdRadS) <= v * 5.0f + 1e-3f,
+                  "ring geometry still keeps the 5.0 /m cap");
+        }
+
         // 3. 直道入小环岛 (R=0.48 m, v=1.0 m/s, 含 40 ms 滞后 + 20 cm 车底盲区) 闭环对比仿真：
         //    Pure Pursuit 存在显著入环切弦，Step 2 LTV-MPC 将最大内切与环内稳态误差双双压至极低！
         {

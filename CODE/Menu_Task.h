@@ -107,6 +107,9 @@ enum {
     LAUNCH_ITEM_LAP1_LA,       /* 一圈预瞄距离 */
     LAUNCH_ITEM_LAP2_RPM,      /* 二圈轮速 */
     LAUNCH_ITEM_LAP2_LA,       /* 二圈预瞄距离 */
+    LAUNCH_ITEM_LAP1_RING_RPM, /* 一圈环岛轮速 */
+    LAUNCH_ITEM_LAP2_RING_RPM, /* 二圈环岛轮速 */
+    LAUNCH_ITEM_SUDOKU_RPM,    /* 数独轮速 (二圈过斑马线 5 s 低速与数独区识别速度) */
     LAUNCH_ITEM_YELLOW_RPM,    /* 黄障轮速 (识别/绕障/回正缓冲) */
     LAUNCH_ITEM_GAP_RPM,       /* 断路轮速 (0=随圈速, 20..900 rpm) */
     LAUNCH_ITEM_DIFF_OUT,      /* 外轮增速系数 (0.00..2.00) */
@@ -183,12 +186,9 @@ enum {
     NAV_ITEM_VIS_ALPHA,       /* 视觉融合权重 (0.05..1.00) */
     NAV_ITEM_LAG_MS,          /* 视觉延迟补偿 (0..80 ms) */
     NAV_ITEM_V0,              /* 低速软化 V0 (0.05..1.00 m/s) */
-    NAV_ITEM_AY_MAX,          /* 向心加速度 ay (0.50..6.00 m/s2) */
     NAV_ITEM_HEADING_KP,      /* 角度环/回退航向锁 Kp (不限上限，>=0) */
-    NAV_ITEM_DECEL,           /* 入弯减速率 (0.50..10.00 m/s2) */
-    NAV_ITEM_ACCEL,           /* 出弯加速率 (0.50..10.00 m/s2) */
-    NAV_ITEM_CURVE_SLOW,      /* 急弯降速开关 (0=恒速, 1=降速) */
-    NAV_ITEM_MIN_V,           /* 弯道最低速 (0.20..0.95 m/s) */
+    NAV_ITEM_LAT_ACCEL,       /* 侧向加速度上限 a_lat_limit (2.50..25.00 m/s², 步进0.50) */
+    NAV_ITEM_CURVE_SLOW,      /* 曲率阈值降速开关 (0=恒速, 1=降速) */
     NAV_ITEM_ERR_SLOW,        /* 降速惩罚倍率 (0%/30%/60%/100%) */
     NAV_ITEM_PURE_STANLEY,    /* 纯斯坦利开关 (1=屏蔽曲率,仅用横偏+航向角) */
     NAV_ITEM_SAVE,            /* 保存参数到Flash */
@@ -221,7 +221,7 @@ enum {
     GUIDE_ITEM_OFFSET,        /* 3. 沿中线一侧偏跑   -> 横向增益 Ky / kVehicleX */
     GUIDE_ITEM_UNDERSTEER,    /* 4. 入弯迟钝往外冲   -> ay_max / 角速度 Kp */
     GUIDE_ITEM_OVERSTEER,     /* 5. 进弯猛扎弯心     -> 曲率前馈 / 延迟补偿 */
-    GUIDE_ITEM_EXIT_SURGE,    /* 6. 出弯瞬间往前窜   -> 出弯加速率 / 速度 Ki */
+    GUIDE_ITEM_EXIT_SURGE,    /* 6. 出弯瞬间往前窜   -> 弯道限速 / 速度 Ki */
     GUIDE_ITEM_SINGLE_EDGE,   /* 7. 切单边瞬间抖动   -> 回退航向锁 Kp */
     GUIDE_ITEM_COUNT
 };
@@ -308,10 +308,15 @@ typedef struct {
     MenuState menu;
     StartCondition start;
     uint8_t state, fault, motion, lap, phase, fresh, degraded; /* 整车/赛段/视觉状态 */
+    uint8_t vis_pred_active, ring_failsafe;                    /* 陀螺前瞻预测续行 / 环岛保护状态 */
     uint8_t zebra_cross_count;                                 /* 斑马线完全过线计数 */
     uint8_t zebra_active, sudoku_zone_active, ring_active, obs_approach, bypass_stage; /* 斑马线/数独区限速/环岛中/路障预减速/绕障子阶段 */
+    uint8_t sudoku_stage, sudoku_target_tile;                  /* 数独子状态(TrackSudokuStage)与当前目标块(0..3) */
     uint8_t fault_derate;                                      /* 1=当前处于故障降额（参考轮速 90%） */
     uint8_t imu_present, gyro_ok;                              /* 陀螺在位/数据新鲜 */
+    uint8_t battery_valid, battery_low, battery_pct;           /* 电池电压有效 / 低电<=11.3V / 剩余电量% */
+    uint16_t battery_raw;                                      /* 电池 ADC 原始 12-bit 采样值（诊断用） */
+    float battery_v;                                           /* 滤波后的 3S 电池电压，V */
     uint8_t launch_calibrating;                                /* 1=发车前正在重置并校零 MPU6050 */
     uint16_t samples;                                          /* 零偏标定已采样本数 */
     uint16_t samples_target;                                   /* 本轮标定目标样本数（0=默认 2000） */

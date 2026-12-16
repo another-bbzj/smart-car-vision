@@ -11,6 +11,7 @@ namespace vision_link {
 
 constexpr std::uint8_t kVersion = 1;
 constexpr std::uint8_t kVersionV2 = 2;
+constexpr std::uint8_t kVersionV3 = 3;
 constexpr std::uint8_t kTypeHello = 0;
 constexpr std::uint8_t kTypeTrack = 1;
 constexpr std::uint8_t kTypeSudokuTile = 2;
@@ -89,8 +90,10 @@ struct F407Status {
     bool hasV5 = false;
 };
 constexpr std::size_t kTrackPayloadSize = 16;
+constexpr std::size_t kTrackV3PayloadSize = 18; // v3 追加远端预瞄曲率
 constexpr std::size_t kTilePayloadSize = 10;
 constexpr std::size_t kTrackFrameSize = 32; // 2 sync + 12 header + 16 payload + 2 CRC
+constexpr std::size_t kTrackV3FrameSize = 34; // 2 sync + 12 header + 18 payload + 2 CRC
 
 enum class Element : std::uint8_t {
     None = 0, Ring = 1, Cross = 2, Gap = 3,
@@ -107,7 +110,10 @@ enum ValidMask : std::uint16_t {
     // 控制端只把它当降级曲率使用：不刷新丢线计时、不用于发车或确认断路接回。
     EstimatedCurvature = 1u << 4,
     // 赛道本体局部曲率（TYPE=1 v2，bit5），用于前馈与惯导切向转角扣除。
-    TrackCurvatureValid = 1u << 5
+    TrackCurvatureValid = 1u << 5,
+    // 远端预瞄曲率（TYPE=1 v3，bit6）：+90/+165 px 的同向曲率峰值，
+    // 只用于入弯前提前降速，不参与转向几何。
+    FarCurvatureValid = 1u << 6
 };
 
 // Fields use the units/ranges defined by the control repository's TYPE=1 contract.
@@ -121,6 +127,7 @@ struct TrackObservation {
     std::uint8_t tagId = 255;
     std::uint16_t distanceMm = 0;       // 0..65535; only meaningful with DistanceValid
     std::int16_t trackCurvatureMilli = 0; // v2 offset 14; -20000..20000, 0.001 / m (left positive)
+    std::int16_t farCurvatureMilli = 0;   // v3 offset 16; -20000..20000, 0.001 / m (right positive)
     std::uint16_t reserved = 0;         // Protocol requires zero for v1.
 };
 
@@ -237,9 +244,11 @@ inline std::vector<std::uint8_t> encodeCameraStatus(std::uint32_t session, bool 
 }
 
 inline void validate(const TrackObservation& o) {
-    // bit0..5 已定义；bit4 是单边估计，必须与曲率有效位同时置位；bit5 触发 v2 编码。
+    // bit0..6 已定义；bit4 是单边估计，必须与曲率有效位同时置位；
+    // bit5 触发 v2 编码，bit6 触发 v3 编码。
     const bool hasTrackCurvature = (o.validMask & TrackCurvatureValid) != 0;
-    if (o.validMask > 63 ||
+    const bool hasFarCurvature = (o.validMask & FarCurvatureValid) != 0;
+    if (o.validMask > 127 ||
         ((o.validMask & EstimatedCurvature) && !(o.validMask & CurvatureValid)) ||
         o.confidence > 1000 ||
         o.lateralMm < -1000 || o.lateralMm > 1000 ||
@@ -249,7 +258,9 @@ inline void validate(const TrackObservation& o) {
         (o.tagId > 7 && o.tagId != 255) ||
         o.reserved != 0 ||
         (!hasTrackCurvature && o.trackCurvatureMilli != 0) ||
-        (hasTrackCurvature && (o.trackCurvatureMilli < -20000 || o.trackCurvatureMilli > 20000)))
+        (hasTrackCurvature && (o.trackCurvatureMilli < -20000 || o.trackCurvatureMilli > 20000)) ||
+        (!hasFarCurvature && o.farCurvatureMilli != 0) ||
+        (hasFarCurvature && (o.farCurvatureMilli < -20000 || o.farCurvatureMilli > 20000)))
         throw std::invalid_argument("TYPE=1 observation outside protocol range");
 }
 
@@ -261,11 +272,12 @@ inline std::vector<std::uint8_t> encodeTrack(std::uint16_t sequence, std::uint32
     if (session == 0 || processingAgeMs > 200)
         throw std::invalid_argument("Invalid vision session or processing age");
     const bool v2 = (o.validMask & TrackCurvatureValid) != 0;
+    const bool v3 = (o.validMask & FarCurvatureValid) != 0;
     std::vector<std::uint8_t> out;
-    out.reserve(kTrackFrameSize);
+    out.reserve(v3 ? kTrackV3FrameSize : kTrackFrameSize);
     out.push_back(0xa5); out.push_back(0x5a);
-    out.push_back(v2 ? kVersionV2 : kVersion); out.push_back(kTypeTrack);
-    appendU16(out, static_cast<std::uint16_t>(kTrackPayloadSize));
+    out.push_back(v3 ? kVersionV3 : (v2 ? kVersionV2 : kVersion)); out.push_back(kTypeTrack);
+    appendU16(out, static_cast<std::uint16_t>(v3 ? kTrackV3PayloadSize : kTrackPayloadSize));
     appendU16(out, sequence);
     appendU32(out, session);
     appendU16(out, processingAgeMs);
@@ -277,8 +289,9 @@ inline std::vector<std::uint8_t> encodeTrack(std::uint16_t sequence, std::uint32
     out.push_back(static_cast<std::uint8_t>(o.element));
     out.push_back(o.tagId);
     appendU16(out, o.distanceMm);
-    if (v2) appendI16(out, o.trackCurvatureMilli);
+    if (v2 || v3) appendI16(out, o.trackCurvatureMilli);
     else appendU16(out, o.reserved);
+    if (v3) appendI16(out, o.farCurvatureMilli);
     appendU16(out, crc16(out.data() + 2, out.size() - 2));
     return out;
 }

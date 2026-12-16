@@ -8,7 +8,8 @@
  *   1. Gyro_Init()  ：初始化器件，清零标定状态与 Z 轴角度，记录在位标志；
  *   2. Gyro_Poll()  ：标定阶段主循环以 1 kHz（1 ms）丢弃 25 个唤醒预热样本后
  *                     采满 2000 个静止样本（约 2.0 s），用 double 累加求精确零偏；
- *                     完成后切回 200 Hz（5 ms）去零偏输出并做梯形积分得 Z 轴角度；
+ *                     完成后由 1 µs 硬件时基门控约 555 Hz 过采样去零偏输出，
+ *                     并用精确 dt 做梯形积分得 Z 轴角度（时基不可用时回退 5 ms）；
  *   3. Gyro_*()     ：给控制中断/菜单提供原子快照。
  *
  * 为什么标定要求“车静止”：
@@ -31,11 +32,12 @@
 #include "NEUQ_lib_include.h"
 #include "Board_Config.h"
 #include "Drv_Gyro.h"
+#include "Drv_Clock.h"
 #include <math.h>
 
 #define GYRO_DEG_TO_RAD_D   0.017453292519943295
 #define GYRO_RAD_TO_DEG_F   57.2957795f
-#define GYRO_DLPF_20HZ_CFG  0x04U   /* MPU6050 CONFIG=4：20 Hz 硬件低通（8.3 ms 延迟），在片内先滤掉 30~120 Hz 电机/底盘共振 */
+#define GYRO_DLPF_20HZ_CFG  0x04U   /* MPU6050 CONFIG=4：20 Hz 硬件低通（8.3 ms 延迟），片内滤除 30~120 Hz 电机/底盘共振 */
 
 static void gyro_apply_dlpf(uint8_t present)
 {
@@ -76,6 +78,10 @@ static unsigned s_i2c_fail_streak;
 static uint32_t s_last_ms;
 static uint32_t s_angle_stamp_ms;
 
+/* 上一次采样与角度积分时间的 1 µs 硬件时间戳（仅主循环访问）。 */
+static uint32_t s_last_poll_us;
+static uint32_t s_angle_stamp_us;
+
 /*
  * 函数名称：Gyro_Init
  * 函数功能：初始化 MPU6050 并复位标定状态与 Z 轴角度。
@@ -105,6 +111,8 @@ void Gyro_Init(void)
     s_i2c_fail_streak = 0U;
     s_last_ms = now;
     s_angle_stamp_ms = now;
+    s_last_poll_us = Clock_CounterUs();
+    s_angle_stamp_us = s_last_poll_us;
 }
 
 void Gyro_Recalibrate(unsigned target_samples)
@@ -155,6 +163,8 @@ void Gyro_Recalibrate(unsigned target_samples)
     s_i2c_fail_streak = 0U;
     s_last_ms = now;
     s_angle_stamp_ms = now;
+    s_last_poll_us = Clock_CounterUs();
+    s_angle_stamp_us = s_last_poll_us;
     __set_PRIMASK(mask);
 }
 
@@ -175,13 +185,35 @@ void Gyro_Poll(uint8_t chassis_still)
     float rate_f;            /* 本次单精度读数，供静止门限判断 */
     uint32_t now = HAL_GetTick();
     unsigned target = s_target_samples ? s_target_samples : GYRO_BIAS_SAMPLES;
-    uint32_t poll_ms = (s_samples < target) ? GYRO_CALIB_POLL_MS : GYRO_POLL_MS;
+    int normal_poll = (s_samples >= target) ? 1 : 0;
+    uint8_t clock_ready = Clock_Ready();
+    uint32_t now_us = clock_ready ? Clock_CounterUs() : 0U;
+    uint32_t poll_ms = normal_poll ? GYRO_POLL_MS : GYRO_CALIB_POLL_MS;
 
-    if (!s_present || (uint32_t)(now - s_last_ms) < poll_ms)
+    if (!s_present)
+    {
+        return;
+    }
+    /* 常规运行：由 1 µs 硬件时基做 1800 µs 过采样门控，直接绕过 2 ms
+     * HAL_GetTick 量化门限，彻底消除 1 ms SysTick 拍频抖动；
+     * 仅在毫秒节拍未溢出 50 ms 时启用（兼容 16 位 TIM7 回绕）。
+     * 标定阶段或时基不可用时回退原有毫秒节拍门控。 */
+    if (normal_poll && clock_ready && (uint32_t)(now - s_last_ms) < 50U)
+    {
+        if (Clock_DiffUs(now_us, s_last_poll_us) < 1800U)
+        {
+            return;
+        }
+    }
+    else if ((uint32_t)(now - s_last_ms) < poll_ms)
     {
         return;
     }
     s_last_ms = now;
+    if (clock_ready)
+    {
+        s_last_poll_us = now_us;
+    }
 
     if (!NEUQ_Hard_IIC_read_8bit_reg(MPU6050_HARD_IIC_USE, MPU6050_ADDR,
                                      MPU6050_GYRO_ZOUT_H, raw, 2))
@@ -189,6 +221,7 @@ void Gyro_Poll(uint8_t chassis_still)
         s_valid = 0U;
         s_prev_angle_rate = 0.0;
         s_angle_stamp_ms = now;
+        s_angle_stamp_us = Clock_CounterUs();
         if (s_i2c_fail_streak < 0xFFFFU)
         {
             s_i2c_fail_streak++;
@@ -237,6 +270,8 @@ void Gyro_Poll(uint8_t chassis_still)
             s_angle_rad = 0.0;
             s_prev_angle_rate = 0.0;
             s_angle_stamp_ms = now;
+            s_angle_stamp_us = Clock_CounterUs();
+            s_last_poll_us = s_angle_stamp_us;
             __disable_irq();
             s_rate = 0.0f;
             s_angle_out = 0.0f;
@@ -252,12 +287,39 @@ void Gyro_Poll(uint8_t chassis_still)
         double corrected = rate - s_bias;
         double rate_for_angle = (fabs(corrected) < (double)GYRO_ANGLE_DEADBAND_RAD_S)
                                 ? 0.0 : corrected;
-        uint32_t dt_ms = (uint32_t)(now - s_angle_stamp_ms);
+        double dt_s = 0.0;
+        int angle_dt_ok = 0;
         uint32_t mask;
 
-        if (dt_ms > 0U && dt_ms <= 100U)
+        /* 角度积分优先使用 1 µs 硬件时间戳精确 dt；时基不可用或毫秒节拍过期时
+         * 回退到原有 HAL_GetTick() 毫秒逻辑。 */
+        if (Clock_Ready() && (uint32_t)(now - s_angle_stamp_ms) < 50U)
         {
-            s_angle_rad += 0.5 * (s_prev_angle_rate + rate_for_angle) * ((double)dt_ms * 0.001);
+            uint32_t now_us = Clock_CounterUs();
+            uint32_t dt_us = Clock_DiffUs(now_us, s_angle_stamp_us);
+            if (dt_us > 0U && dt_us <= 50000U)
+            {
+                dt_s = (double)dt_us * 1e-6;
+                angle_dt_ok = 1;
+            }
+            s_angle_stamp_us = now_us;
+        }
+        if (!angle_dt_ok)
+        {
+            uint32_t dt_ms = (uint32_t)(now - s_angle_stamp_ms);
+            if (dt_ms > 0U && dt_ms <= 100U)
+            {
+                dt_s = (double)dt_ms * 0.001;
+                angle_dt_ok = 1;
+            }
+            if (Clock_Ready())
+            {
+                s_angle_stamp_us = Clock_CounterUs();
+            }
+        }
+        if (angle_dt_ok)
+        {
+            s_angle_rad += 0.5 * (s_prev_angle_rate + rate_for_angle) * dt_s;
         }
         s_prev_angle_rate = rate_for_angle;
         s_angle_stamp_ms = now;
@@ -341,6 +403,8 @@ void Gyro_ResetAngle(void)
     s_prev_angle_rate = 0.0;
     s_angle_out = 0.0f;
     s_angle_stamp_ms = HAL_GetTick();
+    s_angle_stamp_us = Clock_CounterUs();
+    s_last_poll_us = s_angle_stamp_us;
     __set_PRIMASK(mask);
 }
 

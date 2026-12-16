@@ -46,4 +46,31 @@ uint8_t Clock_Init(void);
  */
 uint32_t Clock_PeriodUs(void);
 
+/*
+ * 函数名称：Clock_Ready
+ * 函数功能：查询 1 MHz 时基是否已成功启动。
+ * 参数说明：无。
+ * 返回参数：1 可用；0 未初始化或初始化失败。
+ * 备注信息：只读查询，不影响 Clock_PeriodUs() 的 s_last_us 节拍状态。
+ */
+uint8_t Clock_Ready(void);
+
+/*
+ * 函数名称：Clock_CounterUs
+ * 函数功能：读取 1 MHz 自由运行计数器的当前值。
+ * 参数说明：无。
+ * 返回参数：当前计数值（微秒）；时基未就绪时返回 0。
+ * 备注信息：只读，不修改任何节拍状态；TIM7 方案下为 16 位回绕计数。
+ */
+uint32_t Clock_CounterUs(void);
+
+/*
+ * 函数名称：Clock_DiffUs
+ * 函数功能：计算两个计数器快照之间经过的微秒数。
+ * 参数说明：now_us —— 新计数；prev_us —— 旧计数。
+ * 返回参数：无符号差值，微秒；TIM7 方案下按 uint16_t 截断处理回绕。
+ * 备注信息：只读，不修改任何节拍状态。
+ */
+uint32_t Clock_DiffUs(uint32_t now_us, uint32_t prev_us);
+
 #endif

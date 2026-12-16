@@ -61,7 +61,9 @@
 #define TASK_TURN_PWM_LIMIT         BOARD_PWM_LIMIT         /* 差速半幅放开至满量程 10000（不限 PWM） */
 #define TASK_INNER_REV_DEADBAND_PWM 300.0f  /* 内轮越零反刹死区，防方向引脚高频翻转 */
 #define TASK_INNER_REV_MAX_PWM      4500.0f /* 急弯内轮最大主动反刹 PWM（45% 占空比） */
-#define TASK_INNER_REV_MAX_RPM      260.0f  /* 仅低速急弯（<=260 rpm）允许内轮反刹，高速禁止换向抽搐 */
+#define TASK_INNER_REV_MAX_RPM      260.0f  /* 低速急弯允许较强反刹 */
+#define TASK_BRAKE_INNER_FLOOR_PWM  (-1800.0f) /* 高速入弯时限制内轮电制动 */
+#define TASK_BRAKE_MIX_THRESH_PWM   2200.0f    /* 主动制动区保留外轮转向力矩 */
 
 /* 整车状态，枚举值同时用于遥测，顺序不可改。 */
 enum
@@ -120,6 +122,7 @@ typedef struct
     uint8_t direct_mix;             /* 1=本拍采用平均速度 PI + 陀螺差速 PWM 解耦输出 */
     float target_avg_rpm;           /* 平均速度环目标转速，rpm */
     float turn_pwm;                 /* 陀螺角速度环直出差速 PWM（左减右加） */
+    float pwm_base;                 /* 平均速度 PI 输出（解耦混合前的纵向分量，遥测用） */
     float diff_out_gain;            /* 转弯外轮增速差速系数（默认 1.00，范围 0.00..2.00） */
     float diff_in_gain;             /* 转弯内轮减速差速系数（默认 1.00，范围 0.00..2.00） */
 
@@ -190,6 +193,14 @@ typedef struct
     uint8_t text_len;
     uint32_t text_us;
     char text_buf[16];
+
+    /* 蓝牙参数写入/读取/保存队列（CMD 11/12/13，Platform_Main 处理）。 */
+    uint8_t param_write_pending;    /* 1=有待处理的参数写入 */
+    uint8_t param_write_index;      /* 待写入参数索引 */
+    int32_t param_write_value;      /* 待写入参数值（大端解码后的 int32） */
+    uint8_t param_read_next;        /* 下一个要回送的参数索引，>=param_read_end 表示空闲 */
+    uint8_t param_read_end;         /* 回送终止索引（不含），next==end 时队列为空 */
+    uint8_t param_save_pending;     /* 1=有待处理的 Flash 保存请求 */
 } Car_Core;
 
 void Car_Init(Car_Core *c);

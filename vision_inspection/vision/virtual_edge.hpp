@@ -731,4 +731,153 @@ private:
     std::chrono::steady_clock::time_point lastStepAt_{};
 };
 
+// 全赛道通用 SE(2) 陀螺仪+里程计 + 回旋线（Clothoid）前瞻中线预测器：
+//   - 实测巡线期间持续记录最近可靠鸟瞰中线及其末端曲率 κ_end 与曲率变化率 dκ/ds；
+//   - 在环岛出环口、急弯/S 弯裁切丢线瞬间，严格仅在 F407 实测刚体运动增量 (dsM, dYawRightRad)
+//     新鲜有效时，将历史中线精确刚体推演至新车体系、沿衰减回旋线前瞻延展，并用局部可见单边做
+//     2-DoF 横向重锚，避免画面短时失明就立刻发 valid_mask=0 掉入停车/摆烂。
+class ClothoidRoadPredictor {
+public:
+    void reset() {
+        hasMemory_ = false;
+        predicting_ = false;
+        center_.clear();
+        endKappaPx_ = 0.f;
+        endSlopePx_ = 0.f;
+        avgKappaInvM_ = 0.f;
+        traveledM_ = 0.f;
+        measuredAt_ = {};
+    }
+
+    void observeMeasured(const std::vector<cv::Point2f>& center,
+                         float curvatureInvM,
+                         std::chrono::steady_clock::time_point now) {
+        if (center.size() < 8 || !std::isfinite(curvatureInvM)) return;
+        center_ = center;
+        const float mpp = config::kMetersPerPixel;
+        const float maxKPx = 3.8f * mpp;
+        bool okNear = false, okFar = false;
+        const float kNearPx = bird::estimateSignedPathCurvaturePx(center_, 0, 5, 16, &okNear);
+        const std::size_t farStart = (center_.size() > 16) ? (center_.size() - 16) : 0;
+        const float kFarPx = bird::estimateSignedPathCurvaturePx(center_, farStart, 5, 16, &okFar);
+        const float fallbackKPx = std::clamp(curvatureInvM, -3.8f, 3.8f) * mpp;
+        endKappaPx_ = std::clamp(okFar ? kFarPx : (okNear ? kNearPx : fallbackKPx), -maxKPx, maxKPx);
+        if (okNear && okFar && farStart >= 6) {
+            const float spanPx = static_cast<float>(farStart) * config::kSampleSpacing;
+            const float maxSlopePx = 5.5f * mpp * mpp;
+            endSlopePx_ = std::clamp((kFarPx - kNearPx) / std::max(30.f, spanPx), -maxSlopePx, maxSlopePx);
+        } else {
+            endSlopePx_ = 0.f;
+        }
+        const float clampedK = std::clamp(curvatureInvM, -4.5f, 4.5f);
+        avgKappaInvM_ = hasMemory_ ? (0.60f * avgKappaInvM_ + 0.40f * clampedK) : clampedK;
+        measuredAt_ = now;
+        traveledM_ = 0.f;
+        hasMemory_ = true;
+        predicting_ = false;
+    }
+
+    bool stepPredict(const cv::Point2f& vehiclePoint,
+                     float dsM,
+                     float dYawRightRad,
+                     float lookaheadPx,
+                     float roadHalfWidth,
+                     const std::vector<cv::Point2f>* partialLeft,
+                     const std::vector<cv::Point2f>* partialRight,
+                     std::chrono::steady_clock::time_point now,
+                     float maxMs,
+                     float maxM) {
+        if (!hasMemory_ || center_.size() < 4 ||
+            !std::isfinite(dsM) || !std::isfinite(dYawRightRad) ||
+            std::abs(dsM) > 0.25f || std::abs(dYawRightRad) > 0.60f) {
+            reset();
+            return false;
+        }
+        const double ageMs = std::chrono::duration<double, std::milli>(now - measuredAt_).count();
+        if (ageMs < 0.0 || ageMs > static_cast<double>(maxMs) ||
+            (traveledM_ + std::abs(dsM)) > maxM) {
+            reset();
+            return false;
+        }
+        traveledM_ += std::abs(dsM);
+
+        // 1) 精确米制 SE(2) 刚体逆变换：用 F407 陀螺+编码器实测增量把历史中线推入新车体系。
+        center_ = propagatePolylineKinematicMetric(center_, vehiclePoint, dsM, dYawRightRad);
+        std::vector<cv::Point2f> ahead;
+        ahead.reserve(center_.size());
+        for (const auto& pt : center_) {
+            if (pt.y <= vehiclePoint.y + 25.f) ahead.push_back(pt);
+        }
+        center_.swap(ahead);
+
+        // 2) 若车体已接近旧中线末端，按拟合的衰减回旋线 (κ_end, dκ/ds) 向前平滑延展。
+        if (center_.size() < 4) {
+            center_.clear();
+            center_.emplace_back(vehiclePoint.x, vehiclePoint.y - 18.f);
+            center_.emplace_back(vehiclePoint.x, vehiclePoint.y - 28.f);
+        }
+        const float mpp = config::kMetersPerPixel;
+        const float maxKPx = 3.8f * mpp;
+        const float needReach = std::max(lookaheadPx + 55.f, 160.f);
+        float extS = 0.f;
+        while (center_.size() < 90 &&
+               static_cast<float>(cv::norm(center_.back() - vehiclePoint)) < needReach) {
+            const std::size_t n = center_.size();
+            const cv::Point2f& p0 = center_[n >= 4 ? (n - 4) : (n - 2)];
+            const cv::Point2f& p1 = center_.back();
+            const cv::Point2f d = p1 - p0;
+            const float dLen = static_cast<float>(cv::norm(d));
+            if (dLen < 1e-3f) break;
+            float theta = std::atan2(d.x, -d.y); // 0=正前方(-y)，右转为正
+            const float stepPx = config::kSampleSpacing;
+            /* 前 130 px (~0.30 m) 保持等半径圆弧不提前拉直，且禁止负向拉直斜率抵消真实急弯。 */
+            const float effSlope = (endSlopePx_ * endKappaPx_ > 0.f) ? endSlopePx_ : 0.f;
+            const float arcDecay = (extS <= 130.f) ? 1.0f : std::exp(-(extS - 130.f) / 240.f);
+            const float kStep = std::clamp(
+                endKappaPx_ * arcDecay +
+                effSlope * extS * std::exp(-extS / 100.f),
+                -maxKPx, maxKPx);
+            theta += kStep * stepPx;
+            const cv::Point2f nextPt(p1.x + std::sin(theta) * stepPx,
+                                     p1.y - std::cos(theta) * stepPx);
+            if (nextPt.y > p1.y + 4.f) break;
+            center_.push_back(nextPt);
+            extS += stepPx;
+        }
+
+        // 3) 若画面一侧重新露出短段实测边线，立即做 2-DoF 横向重锚把预测中线吸附回实测道路。
+        float dx = 0.f, dth = 0.f;
+        if (partialLeft != nullptr && partialLeft->size() >= 8) {
+            const auto shifted = bird::offsetToCenter(*partialLeft, roadHalfWidth, +1);
+            if (shifted.size() >= 6) {
+                (void)reanchorLateral2DoF(center_, shifted, vehiclePoint, dx, dth, 0.25f, 6.0f, 0.04f);
+            }
+        } else if (partialRight != nullptr && partialRight->size() >= 8) {
+            const auto shifted = bird::offsetToCenter(*partialRight, roadHalfWidth, -1);
+            if (shifted.size() >= 6) {
+                (void)reanchorLateral2DoF(center_, shifted, vehiclePoint, dx, dth, 0.25f, 6.0f, 0.04f);
+            }
+        }
+
+        predicting_ = center_.size() >= 6;
+        return predicting_;
+    }
+
+    bool hasMemory() const { return hasMemory_; }
+    bool predicting() const { return predicting_; }
+    float avgKappaInvM() const { return avgKappaInvM_; }
+    float traveledM() const { return traveledM_; }
+    const std::vector<cv::Point2f>& center() const { return center_; }
+
+private:
+    bool hasMemory_ = false;
+    bool predicting_ = false;
+    std::vector<cv::Point2f> center_;
+    float endKappaPx_ = 0.f;
+    float endSlopePx_ = 0.f;
+    float avgKappaInvM_ = 0.f;
+    float traveledM_ = 0.f;
+    std::chrono::steady_clock::time_point measuredAt_{};
+};
+
 } // namespace virtual_edge

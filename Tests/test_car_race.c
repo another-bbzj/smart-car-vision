@@ -8,6 +8,14 @@
 #include <string.h>
 
 /* 曲率滤波已删除：曲率零延迟硬限幅直通，仅保留 200 ms 长期失线安全衰减。 */
+static void set_floor_low(TrackState *r)
+{
+    TrackNavParams n;
+    Track_NavDefaults(&n);
+    n.curve_min_outer_rpm = 100U;
+    Track_SetNavParams(r, &n);
+}
+
 static void curve_direct_and_lost_decay(void)
 {
     TrackState r;
@@ -21,6 +29,7 @@ static void curve_direct_and_lost_decay(void)
 
     /* 首帧与跳变均零延迟直通，不再有 80 ms 低通拖滞。 */
     Track_Start(&r);
+    set_floor_low(&r);
     o.curvature_inv_m = 0.0f; o.sequence = 1;
     (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 1, 0);
     assert(fabsf(r.curve_cmd) < 1e-6f);
@@ -38,8 +47,10 @@ static void curve_direct_and_lost_decay(void)
     (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 1, 15);
     assert(fabsf(r.curve_cmd - TRACK_CURVE_LIMIT_INV_M) < 1e-5f);
 
-    /* 丢失曲率回传（o=NULL）：一直保持原有曲率与巡航速度；超 200 ms 释放旧航向锚点，来新有效帧立即恢复。 */
+    /* 丢失曲率回传（o=NULL）：保持原有曲率；超过 120 ms 降到保底爬行速度；
+     * 超 200 ms 释放旧航向锚点，来新有效帧立即恢复。 */
     Track_Start(&r);
+    set_floor_low(&r);
     o.valid_mask = VISION_CURVATURE_VALID;
     o.confidence = 1.0f;
     o.curvature_inv_m = 3.0f; ++o.sequence;
@@ -50,7 +61,8 @@ static void curve_direct_and_lost_decay(void)
     for (; i < 400U; i++) cmd = Track_Step(&r, NULL, 0, 0, 0.005f, 0, 0, 1, 5U + i * 5U);
     assert(fabsf(r.curve_cmd - 3.0f) < 1e-4f && r.degraded == 1U && r.anchor_valid == 0U);
     {
-        float expected_v = 0.55f / (1.0f + TRACK_CURVE_SLOW_GAIN * (3.0f - TRACK_CURVE_SLOW_START_INV_M));
+        float curved_v = 0.55f / (1.0f + TRACK_CURVE_SLOW_GAIN * (3.0f - TRACK_CURVE_SLOW_START_INV_M));
+        float expected_v = fminf(curved_v, TRACK_HOLD_SPEED_MPS);
         assert(fabsf(r.speed_cmd - expected_v) < 0.01f);
         assert(fabsf(cmd.target_rpm - TRACK_MPS_TO_RPM(expected_v)) < 0.5f);
     }
@@ -69,6 +81,7 @@ static void curve_direct_and_lost_decay(void)
 
     /* 持续仅收到单边估计（bit4）：7000 ms 内持续跟踪且不回零，不刷新 last_road_ms，随后丢帧仍保持。 */
     Track_Start(&r);
+    set_floor_low(&r);
     o.valid_mask = VISION_CURVATURE_VALID;
     o.curvature_inv_m = 0.0f; ++o.sequence;
     (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 1, 1000);
@@ -96,6 +109,7 @@ static void curve_direct_and_lost_decay(void)
 
     /* 上电延迟后首帧仅单边估计：正常接收，不误清零。 */
     Track_Start(&r);
+    set_floor_low(&r);
     o.valid_mask = VISION_CURVATURE_VALID | VISION_CURVATURE_ESTIMATED;
     o.curvature_inv_m = 2.0f; ++o.sequence;
     (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 1, 5000);
@@ -246,11 +260,17 @@ static void heading_lock_delay_compensation(void)
     /* 2. 高速稳态圆弯（450 RPM, κ=2.0 /m）：沿理想圆弧行驶时 Δyaw == κ·Δs，航向锁零稳态滞后。 */
     Track_StartWithRpm(&r, 450.0f);
     {
+        TrackNavParams np;
         float v = TRACK_RPM_TO_MPS(450.0f);
         float k = 2.0f;
         float omega = v * k;
         float dl = (v - 0.5f * TRACK_WIDTH_M * omega) * 0.005f;
         float dr = (v + 0.5f * TRACK_WIDTH_M * omega) * 0.005f;
+
+        /* 本节只验证航向锁；关闭曲率降速，避免抓地上限改变 450 rpm 稳态工况。 */
+        Track_NavDefaults(&np);
+        np.curve_slow_enable = 0U;
+        Track_SetNavParams(&r, &np);
 
         o.curvature_inv_m = k;
         o.processing_age_ms = 15U; /* 15 ms 处理 + 15 ms 固定 = 30 ms（6 拍） */
@@ -287,15 +307,16 @@ static void heading_lock_delay_compensation(void)
     assert(r.yaw - r.anchor_yaw > 0.04f && r.yaw - r.anchor_yaw < 0.07f);
 }
 
-/* 急弯自适应降速 + 角速度保持：|κ| <= 2.2 全速巡航，急弯平滑降速并收紧等效转弯半径。 */
+/* 连续曲率限速，弯内角速度与速度之比仍等于几何曲率。 */
 static void sharp_curve_adaptive_braking(void)
 {
     TrackState r;
     CarVisionObservation o = {0};
     unsigned i;
-    float straight_v, mild_v, med_v, sharp_v;
+    float straight_v, k4_v;
 
-    Track_StartWithRpm(&r, 300.0f);
+    Track_StartWithRpm(&r, 600.0f);
+    set_floor_low(&r);
     o.valid_mask = VISION_CURVATURE_VALID | VISION_TRACK_CURVATURE_VALID;
     o.confidence = 1.0f;
     o.element = VISION_ELEMENT_NONE;
@@ -304,34 +325,407 @@ static void sharp_curve_adaptive_braking(void)
     o.sequence = 1;
     (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 0, 0);
     straight_v = r.speed_cmd;
-    assert(straight_v > 1.0f);
+    assert(straight_v > 2.0f && straight_v < 2.05f);
 
-    /* 缓弯 (|κ| <= 2.2 /m) 保持 100% 巡航线速度。 */
-    o.curvature_inv_m = 2.0f; ++o.sequence;
-    (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 0, 5);
-    mild_v = r.speed_cmd;
-    assert(fabsf(mild_v - straight_v) < 1e-4f);
-
-    /* 中弯 (|κ| = 3.0 /m) 平滑降速。 */
-    o.curvature_inv_m = 3.0f;
-    for (i = 0; i < 10U; ++i)
+    /* 默认侧向加速度 4.50 m/s²，κ=1.0 时允许 2.12 m/s，保持 600 rpm。 */
+    o.curvature_inv_m = o.track_curvature_inv_m = 1.0f;
+    r.vision_frame_dt = 0.02f; r.have_vision_frame = 1U; r.last_vision_frame_ms = 195U;
+    for (i = 0U; i < 30U; ++i)
     {
         ++o.sequence;
-        (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 0, 10U + i * 5U);
+        (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 0, 200U + i * 5U);
     }
-    med_v = r.speed_cmd;
-    assert(med_v < straight_v * 0.90f && med_v >= TRACK_CURVE_MIN_SPEED_MPS - 1e-4f);
+    assert(fabsf(r.speed_cmd - straight_v) < 0.01f);
 
-    /* 急弯 (|κ| = 6.0 /m) 进一步降速，且保持几何曲率 ω/v == κ 不额外放大，防止过弯内切。 */
-    o.curvature_inv_m = 6.0f;
-    for (i = 0; i < 10U; ++i)
+    /* κ=4.0 时限速 sqrt(4.5/4)=1.061 m/s。 */
+    r.vision_frame_dt = 0.02f; r.have_vision_frame = 1U; r.last_vision_frame_ms = 395U;
+    o.curvature_inv_m = o.track_curvature_inv_m = 4.0f;
+    for (i = 0U; i < 80U; ++i)
     {
         ++o.sequence;
-        (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 0, 60U + i * 5U);
+        (void)Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 0, 400U + i * 5U);
     }
-    sharp_v = r.speed_cmd;
-    assert(sharp_v < med_v && sharp_v >= TRACK_CURVE_MIN_SPEED_MPS - 1e-4f);
-    assert(fabsf((r.omega_ref / sharp_v) - 6.0f) < 0.05f);
+    k4_v = r.speed_cmd;
+    assert(k4_v > 1.05f && k4_v < 1.07f && k4_v < straight_v);
+    assert(fabsf((r.omega_ref / k4_v) - 4.0f) < 0.10f);
+}
+
+
+/* MPC 直通模式（只有 bit2 曲率，没有 bit0/bit1/bit5）按三档限速提前降速：
+ * 直道 |κ|<0.50 用圈速；缓弯 0.50≤|κ|<1.20 用 gentle_speed；急弯 ≥1.20 用 sharp_speed。
+ * 近端进入 0.80 m 窗口直接压到所在档速度；远端只提前降速，不提前打角。 */
+static void mpc_curvature_only_corner_slowdown(void)
+{
+    TrackState r;
+    TrackNavParams np;
+    CarVisionObservation o = {0};
+    unsigned i;
+
+    Track_StartWithRpm(&r, 520.0f);
+    Track_NavDefaults(&np);
+    np.curve_min_outer_rpm = 500U;
+    np.curve_max_outer_rpm = 650U;
+    np.ay_max_x100 = 1000U; /* a_lat_limit=10.0 m/s² */
+    Track_SetNavParams(&r, &np);
+    r.vision_frame_dt = 0.02f; r.have_vision_frame = 1U; r.last_vision_frame_ms = 95U;
+
+    o.valid_mask = VISION_CURVATURE_VALID;   /* MPC：有意不发位姿/赛道曲率 */
+    o.confidence = 1.0f;
+    o.element = VISION_ELEMENT_NONE;
+    o.curvature_inv_m = 0.0f;
+    o.sequence = 1U;
+    for (i = 0U; i < 8U; ++i)
+    {
+        o.received_ms = 5U + i * 5U;
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, 5U + i * 5U);
+    }
+
+    /* 前方 κ=4.0：连续限速 sqrt(10/4)=1.581 m/s，近端窗口直接压到限速。 */
+    o.curvature_inv_m = 4.0f;
+    for (i = 0U; i < 60U; ++i)
+    {
+        o.received_ms = 100U + i * 5U;
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, 100U + i * 5U);
+    }
+    assert(r.speed_cmd > 1.57f && r.speed_cmd < 1.59f);
+
+    /* 车实际走过前瞻距离后，延迟曲率回查到车轴：仍保持该限速。 */
+    for (i = 0U; i < 180U; ++i)
+    {
+        const float ds = r.speed_cmd * 0.005f;
+        o.received_ms = 500U + i * 5U;
+        ++o.sequence;
+        (void)Track_Step(&r, &o, ds, ds, 0.005f, 0.0f, 1U, 0U, 500U + i * 5U);
+    }
+    assert(r.speed_cmd > 1.57f && r.speed_cmd < 1.59f);
+
+    /* κ=8.0：目标压到 sqrt(10/8)=1.118 m/s。 */
+    o.curvature_inv_m = 8.0f;
+    for (i = 0U; i < 60U; ++i)
+    {
+        o.received_ms = 1500U + i * 5U;
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, 1500U + i * 5U);
+    }
+    for (i = 0U; i < 200U; ++i)
+    {
+        const float ds = r.speed_cmd * 0.005f;
+        o.received_ms = 1800U + i * 5U;
+        ++o.sequence;
+        (void)Track_Step(&r, &o, ds, ds, 0.005f, 0.0f, 1U, 0U, 1800U + i * 5U);
+    }
+    assert(r.speed_cmd > 1.10f && r.speed_cmd < 1.13f);
+
+    /* 近端直道 + 远端 κ=10.0：远端只参与速度包络，不参与转向（omega≈0）。
+     * d_far≈0.67 m，进入直接制动窗口，v_lim=sqrt(10/10)=1.0。 */
+    Track_StartWithRpm(&r, 520.0f);
+    Track_SetNavParams(&r, &np);
+    o.valid_mask = VISION_CURVATURE_VALID;
+    o.curvature_inv_m = 0.0f;
+    for (i = 0U; i < 20U; ++i)
+    {
+        o.received_ms = 3000U + i * 5U;
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, 3000U + i * 5U);
+    }
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_FAR_CURVATURE_VALID;
+    o.far_curvature_inv_m = 10.0f;
+    ++o.sequence;
+    for (i = 0U; i < 80U; ++i)
+    {
+        o.received_ms = 3100U + i * 5U;
+        (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, 3100U + i * 5U);
+    }
+    assert(r.speed_cmd > 0.99f && r.speed_cmd < 1.01f);
+    assert(fabsf(r.omega_ref) < 0.05f);
+}
+
+/* 斑马线第 2 次过线（切入第二圈）：必须保证车尾完全越过斑马线远边
+ * （far + rear + margin）才恰好计入第二圈，并立即进入 5 s 低速寻数独窗口。 */
+static void lap2_switches_at_zebra_rear_edge_and_starts_5s_search(void)
+{
+    TrackState r;
+    TrackLapProfile lp;
+    CarVisionObservation o = {0};
+    TrackDrive cmd;
+    unsigned i;
+    uint32_t now_ms;
+    float seen_odom;
+
+    Track_StartWithRpm(&r, 300.0f);
+    Track_LapDefaults(&lp);
+    lp.lap1_rpm = 300U;
+    lp.lap2_rpm = 260U;
+    lp.sudoku_rpm = 130U; /* 验证低速可单独调 */
+    Track_SetLapProfile(&r, &lp);
+    r.v_meas_mps = 0.0f;
+    r.zebra_cross_count = 1U;       /* 起跑线第 1 次过线已发生 */
+    r.zebra_cross_odom = -100.0f;   /* 远离 3 m 冷却 */
+    o.confidence = 0.9f;
+    o.element = VISION_ELEMENT_ZEBRA;
+    o.valid_mask = VISION_DISTANCE_VALID | VISION_CURVATURE_VALID;
+    o.distance_m = 1.50f;
+    o.processing_age_ms = 0U;
+    o.received_ms = 0U;
+    for (i = 1U; i <= 2U; ++i)
+    {
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, i * 5U);
+    }
+    assert(r.zebra_seen_valid);
+    seen_odom = r.zebra_seen_odom;
+
+    o.element = VISION_ELEMENT_NONE;
+    o.valid_mask = VISION_CURVATURE_VALID;
+    o.distance_m = 0.0f;
+    /* 车尾过远边 = far(1.50) + rear(0.20) + margin(0.05) = 1.75 m；走 1.70 m 前绝不提前切圈！ */
+    now_ms = 10U;
+    while ((r.distance - seen_odom) < 1.70f)
+    {
+        ++o.sequence;
+        now_ms += 5U;
+        o.received_ms = now_ms;
+        (void)Track_Step(&r, &o, 0.01f, 0.01f, 0.005f, 0.0f, 1U, 0U, now_ms);
+        assert(r.lap == 1U && r.zebra_cross_count == 1U && r.sudoku_stage == TRACK_SUDOKU_OFF);
+    }
+    while ((r.distance - seen_odom) < 1.78f)
+    {
+        ++o.sequence;
+        now_ms += 5U;
+        o.received_ms = now_ms;
+        cmd = Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1U, 0U, now_ms);
+    }
+    assert(r.lap == 2U && r.zebra_cross_count == 2U);
+    assert(fabsf(r.lap2_start_m - (seen_odom + 1.75f)) < 0.02f);
+    assert(r.sudoku_stage == TRACK_SUDOKU_SEARCH && r.sudoku_zone_active == 1U);
+
+    /* 进入二圈后 5 s 内维持单独设定的低速 130 rpm；若 5 s 内没看到数独，到期后恢复 260 rpm。 */
+    for (i = 0U; i < 400U; ++i) /* 2.0 s */
+    {
+        ++o.sequence;
+        now_ms += 5U;
+        o.received_ms = now_ms;
+        cmd = Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1U, 0U, now_ms);
+    }
+    assert(r.sudoku_stage == TRACK_SUDOKU_SEARCH && r.sudoku_zone_active == 1U);
+    assert(fabsf(cmd.target_rpm - 130.0f) < 2.0f);
+
+    for (i = 0U; i < 700U; ++i) /* 再走 3.5 s（总计 5.5 s > 5 s） */
+    {
+        ++o.sequence;
+        now_ms += 5U;
+        o.received_ms = now_ms;
+        cmd = Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, 0.0f, 1U, 0U, now_ms);
+    }
+    assert(r.sudoku_stage == TRACK_SUDOKU_OFF && r.sudoku_zone_active == 0U);
+    assert(fabsf(cmd.target_rpm - 260.0f) < 2.0f);
+}
+
+/* 回退分支刹车进弯时必须用实测车速算 ω=v·κ：a_lat=5、κ=10 时指令速度先降到
+ * sqrt(5/10)=0.707 m/s，但车实际还在 1.0 m/s；旧逻辑用 speed_cmd 会少转。 */
+static void fallback_uses_measured_speed_while_braking(void)
+{
+    TrackState r;
+    TrackNavParams np;
+    CarVisionObservation o = {0};
+
+    Track_StartWithRpm(&r, 520.0f);
+    Track_NavDefaults(&np);
+    np.heading_kp_x100 = 0U; /* 隔离航向锁，只看 v_eff */
+    np.ay_max_x100 = 500U;
+    Track_SetNavParams(&r, &np);
+    o.valid_mask = VISION_CURVATURE_VALID;
+    o.confidence = 1.0f;
+    o.element = VISION_ELEMENT_NONE;
+    o.curvature_inv_m = 10.0f;
+    for (unsigned i = 0U; i < 60U; ++i)
+    {
+        o.received_ms = i * 5U;
+        o.sequence = (uint16_t)(i + 1U);
+        /* 实际 1.0 m/s（0.005 m/拍），高于预览包络目标约 0.84 m/s。 */
+        (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1U, 0U, i * 5U);
+    }
+    assert(r.speed_cmd < 0.72f && r.speed_cmd > 0.69f);
+    assert(r.v_meas_mps > 0.95f);
+    assert(fabsf(r.omega_ref - 10.0f) < 0.5f);
+}
+
+/* 连续曲率限速：v_lim = min(巡航, sqrt(a_lat_limit / |κ|))。 */
+static void curve_bands_thresholds_and_speeds(void)
+{
+    static const struct { float k; float lo; float hi; } cases[] = {
+        {0.00f, 2.70f, 2.74f},  /* 直道：保持 800 rpm ≈2.72 m/s */
+        {1.00f, 2.70f, 2.74f},  /* sqrt(10/1)=3.16 > 巡航，不限速 */
+        {2.00f, 2.21f, 2.26f},  /* sqrt(10/2)=2.236 */
+        {4.00f, 1.57f, 1.59f},  /* sqrt(10/4)=1.581 */
+        {10.00f, 0.99f, 1.01f}, /* sqrt(10/10)=1.000 */
+    };
+    unsigned c, i;
+    for (c = 0U; c < sizeof(cases) / sizeof(cases[0]); ++c)
+    {
+        TrackState r;
+        TrackNavParams np;
+        CarVisionObservation o = {0};
+        Track_StartWithRpm(&r, 800.0f);
+        Track_NavDefaults(&np);
+        np.ay_max_x100 = 1000U;
+        Track_SetNavParams(&r, &np);
+        o.valid_mask = VISION_CURVATURE_VALID;
+        o.confidence = 1.0f;
+        o.element = VISION_ELEMENT_NONE;
+        o.curvature_inv_m = cases[c].k;
+        for (i = 0U; i < 100U; ++i)
+        {
+            o.received_ms = i * 5U;
+            ++o.sequence;
+            (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, i * 5U);
+        }
+        assert(r.speed_cmd > cases[c].lo && r.speed_cmd < cases[c].hi);
+    }
+}
+
+/* 侧向加速度上限可逐圈调整（2.5..25 m/s²，步进 0.5）：κ=2 时三种 a_lat 得到不同限速。 */
+static void curve_thresholds_adjustable(void)
+{
+    static const struct { uint16_t a_x100; float k; float lo; float hi; } cases[] = {
+        { 500U, 2.0f, 1.57f, 1.59f},  /* sqrt(5/2)=1.581 */
+        {1000U, 2.0f, 2.21f, 2.26f},  /* sqrt(10/2)=2.236 */
+        {2000U, 2.0f, 2.70f, 2.74f},  /* sqrt(20/2)=3.16 被巡航 2.72 封顶 */
+        {2500U, 5.0f, 2.21f, 2.26f},  /* sqrt(25/5)=2.236 */
+    };
+    unsigned c, i;
+    for (c = 0U; c < sizeof(cases) / sizeof(cases[0]); ++c)
+    {
+        TrackState r;
+        TrackNavParams np;
+        CarVisionObservation o = {0};
+        Track_StartWithRpm(&r, 800.0f);
+        Track_NavDefaults(&np);
+        np.ay_max_x100 = cases[c].a_x100;
+        Track_SetNavParams(&r, &np);
+        o.valid_mask = VISION_CURVATURE_VALID;
+        o.confidence = 1.0f;
+        o.element = VISION_ELEMENT_NONE;
+        o.curvature_inv_m = cases[c].k;
+        for (i = 0U; i < 100U; ++i)
+        {
+            o.received_ms = i * 5U;
+            ++o.sequence;
+            (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, i * 5U);
+        }
+        assert(r.speed_cmd > cases[c].lo && r.speed_cmd < cases[c].hi);
+    }
+}
+
+/* 跟踪误差降速由“降速惩罚倍率”独立控制，不受急弯降速开关约束。 */
+static void error_slowdown_independent_of_curve_switch(void)
+{
+    TrackState r;
+    TrackNavParams np;
+    CarVisionObservation o = {0};
+    unsigned i;
+
+    Track_StartWithRpm(&r, 520.0f);
+    Track_NavDefaults(&np);
+    np.curve_slow_enable = 0U;
+    np.err_slow_pct = 100U;
+    Track_SetNavParams(&r, &np);
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
+                   VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID;
+    o.confidence = 1.0f;
+    o.element = VISION_ELEMENT_NONE;
+    o.curvature_inv_m = 0.0f;
+    o.track_curvature_inv_m = 0.0f;
+    o.lateral_m = 0.20f;
+    o.heading_rad = 0.25f;
+    for (i = 0U; i < 80U; ++i)
+    {
+        o.received_ms = i * 5U;
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, i * 5U);
+    }
+    assert(r.speed_cmd < 1.50f); /* 误差降速仍生效，不因急弯降速开关关闭而旁路 */
+}
+
+/* 贴边纠偏：视觉转向曲率（含横向纠偏）很大，但 bit5 道路几何曲率仍为直道时，
+ * 曲率降速不得被转向指令触发；真实道路曲率进入急弯时仍按连续限速降速。 */
+static void edge_correction_curvature_not_braking(void)
+{
+    TrackState r;
+    TrackNavParams np;
+    CarVisionObservation o = {0};
+    unsigned i;
+    const float cruise = TRACK_RPM_TO_MPS(520.0f);
+
+    Track_StartWithRpm(&r, 520.0f);
+    Track_NavDefaults(&np);
+    np.gentle_speed_x100 = 100U;
+    np.sharp_speed_x100 = 70U;
+    Track_SetNavParams(&r, &np);
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_TRACK_CURVATURE_VALID;
+    o.confidence = 1.0f;
+    o.element = VISION_ELEMENT_NONE;
+    o.curvature_inv_m = 2.0f;       /* MPC/纯跟踪纠偏转向指令 */
+    o.track_curvature_inv_m = 0.0f; /* 真实道路几何曲率=直道 */
+    for (i = 0U; i < 80U; ++i)
+    {
+        o.received_ms = i * 5U;
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1U, 0U, i * 5U);
+    }
+    assert(r.speed_cmd > cruise - 0.05f);
+    assert(fabsf(r.omega_ref) > 0.05f); /* 转向仍执行纠偏指令 */
+
+    o.curvature_inv_m = 0.1f;
+    o.track_curvature_inv_m = 10.0f; /* sqrt(4.5/10)=0.671 m/s */
+    for (i = 0U; i < 80U; ++i)
+    {
+        const uint32_t t = 1000U + i * 5U;
+        o.received_ms = t;
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1U, 0U, t);
+    }
+    assert(r.speed_cmd > 0.66f && r.speed_cmd < 0.68f);
+}
+
+/* 斜入断路：只收到一帧高置信端面姿态时，也要用它的轴向作为 GAP 参考航向，
+ * 不要锁死入弯瞬间的歪车头；GAP 段应立刻向道路轴向修正。 */
+static void gap_single_edge_axis_straightens_diagonal_entry(void)
+{
+    TrackState r;
+    CarVisionObservation o = {0};
+    Track_StartWithRpm(&r, 300.0f);
+    o.confidence = 0.9f;
+    o.valid_mask = VISION_CURVATURE_VALID;
+    o.curvature_inv_m = 0.0f;
+    for (unsigned i = 1U; i <= 6U; ++i)
+    {
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.05f, 0.05f, 0.005f, 0.0f, 1, 0, i * 20U);
+    }
+    assert(r.straight_m >= TRACK_GAP_MIN_STRAIGHT_M);
+    /* 前两帧只有 GAP 元素、没有端面姿态。 */
+    o.element = VISION_ELEMENT_GAP;
+    o.valid_mask = 0U;
+    for (unsigned i = 1U; i <= 2U; ++i)
+    {
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.01f, 0.01f, 0.005f, 0.0f, 1, 0, 150U + i * 20U);
+    }
+    assert(r.phase == TRACK_SEGMENT_TRACK && r.gap_frames == 2U);
+    /* 第 3 帧：单帧端面姿态，heading=-0.35（车头相对道路向左歪），
+     * 世界道路轴向 = 当前 yaw - (-0.35) = yaw + 0.35。 */
+    o.valid_mask = VISION_HEADING_VALID | VISION_LATERAL_VALID | VISION_DISTANCE_VALID;
+    o.heading_rad = -0.35f;
+    o.lateral_m = 0.04f;
+    o.distance_m = 0.30f;
+    ++o.sequence;
+    (void)Track_Step(&r, &o, 0.01f, 0.01f, 0.005f, 0.0f, 1, 0, 200U);
+    assert(r.phase == TRACK_SEGMENT_GAP);
+    assert(fabsf(r.entry_yaw - (r.yaw + 0.35f)) < 0.02f);
+    assert(r.omega_ref > 0.5f); /* 向左修正回道路轴向 */
 }
 
 /* A 200 Hz differential-drive plant with 25 Hz independent camera updates. */
@@ -425,7 +819,7 @@ static void gap_keeps_measured_approach_heading(void)
         Track_StartWithRpm(&r, 300.0f);
         o.confidence = 0.95f;
         o.valid_mask = VISION_CURVATURE_VALID | VISION_HEADING_VALID;
-        o.heading_rad = side * 0.10f;
+        o.heading_rad = side * 0.35f; /* 斜入：超过旧 0.22 阈值，新逻辑仍可建立道路轴向 */
         for (unsigned i = 1; i <= 6; ++i)
         {
             ++o.sequence;
@@ -441,7 +835,7 @@ static void gap_keeps_measured_approach_heading(void)
             if (i < 3U) assert(r.phase == TRACK_SEGMENT_TRACK);
         }
         assert(r.phase == TRACK_SEGMENT_GAP);
-        assert(fabsf(r.entry_yaw + side * 0.10f) < 0.001f);
+        assert(fabsf(r.entry_yaw + side * 0.35f) < 0.001f);
         assert(r.omega_ref * side < 0.f);
         Track_StartWithRpm(&r, 300.0f);
         o.element = VISION_ELEMENT_NONE;
@@ -456,8 +850,9 @@ static void gap_keeps_measured_approach_heading(void)
         for (unsigned i = 1; i <= 3; ++i)
         {
             ++o.sequence;
-            Track_Step(&r, &o, 0, 0, 0.005f, 0, 1, 0, 400U + i * 55U);
+            Track_Step(&r, &o, 0, 0, 0.005f, 0, 1, 0, 800U + i * 55U);
         }
+        /* 道路轴向已超过 600 ms 保持期：退回当前车头方向。 */
         assert(r.phase == TRACK_SEGMENT_GAP && fabsf(r.entry_yaw - r.yaw) < 0.001f);
     }
 }
@@ -768,11 +1163,14 @@ static void stanley_feedforward_and_speed_synergy(void)
         float omega = 0.0f;
 
         Track_StartWithRpm(&r, 300.0f);
+    set_floor_low(&r);
         o.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
                        VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID;
         o.confidence = 1.0f;
         o.track_curvature_inv_m = 0.0f;
-        o.curvature_inv_m = -0.8f;
+        /* 直道：前瞻曲率只含横偏/航向纠偏分量（L≈0.5 m 纯跟踪，κ≈-2(e+Lψ)/L²）；
+         * 横偏收敛后前瞻曲率同步归零，避免把“纠偏量”当成赛道前馈。 */
+        o.curvature_inv_m = -8.0f * lat;
 
         for (i = 0; i < 240U; ++i)
         {
@@ -784,6 +1182,7 @@ static void stanley_feedforward_and_speed_synergy(void)
                 ++o.sequence;
                 o.lateral_m = lat;
                 o.heading_rad = hdg;
+                o.curvature_inv_m = -8.0f * (lat + 0.5f * hdg);
                 frame = &o;
             }
             cmd = Track_Step(&r, frame, dl, dr, 0.005f, omega, 1, 0, i * 5U);
@@ -805,6 +1204,7 @@ static void stanley_feedforward_and_speed_synergy(void)
         float hdg_hist[12] = {0};
 
         Track_StartWithRpm(&r, 400.0f);
+    set_floor_low(&r);
         o.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
                        VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID;
         o.confidence = 1.0f;
@@ -831,14 +1231,15 @@ static void stanley_feedforward_and_speed_synergy(void)
         }
         assert(fabsf(r.est_heading_rad) < 0.05f && fabsf(r.est_lateral_m) < 0.03f);
         assert(fabsf(r.omega_ref - omega_sim) < 0.35f);
-        /* 四维速度规划：k_track=4.0 -> v_grip=sqrt(2.2/4)=0.742 m/s，显著低于 400 rpm (1.36 m/s) */
-        assert(r.speed_cmd < 0.85f && r.speed_cmd >= TRACK_CURVE_MIN_SPEED_MPS);
+        /* k_track=4.0，按 sqrt(4.5/4) 限速。 */
+        assert(r.speed_cmd > 1.05f && r.speed_cmd < 1.07f);
     }
 
-    /* 3. U 型急弯 (k_track = 8.0 /m) 四维主动降速至抓地极限，且出弯斜坡慢于入弯刹车斜坡。 */
+    /* 3. U 型急弯 k=8，限速 0.75 m/s，出弯加速慢于入弯制动。 */
     {
         float v_brake, v_after_down, v_after_up;
         Track_StartWithRpm(&r, 450.0f);
+    set_floor_low(&r);
         o.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
                        VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID;
         o.track_curvature_inv_m = 0.0f;
@@ -860,8 +1261,8 @@ static void stanley_feedforward_and_speed_synergy(void)
             ++o.sequence;
             (void)Track_Step(&r, &o, 0.0025f, 0.0025f, 0.005f, 0.0f, 1, 0, i * 5U);
         }
-        assert(v_brake - v_after_down > 0.015f); /* 4.5 m/s^2 * 0.005 s = 0.0225 m/s */
-        assert(r.speed_cmd <= sqrtf(TRACK_MAX_LAT_ACCEL_MPS2 / 8.0f) + 0.02f);
+        assert(v_brake - v_after_down > 0.015f); /* 6.5 m/s^2 * 0.005 s = 0.0325 m/s */
+        assert(r.speed_cmd > 0.74f && r.speed_cmd < 0.76f);
 
         v_after_up = r.speed_cmd;
         o.track_curvature_inv_m = 0.0f;
@@ -894,6 +1295,7 @@ static void runtime_nav_params_override(void)
     /* 1. 菜单 Kd 运行时生效：陀螺台阶瞬态时 Kd=50 比 Kd=0 对 turn_pwm 有明显负阻尼抑制。 */
     Track_Start(&r);
     Track_NavDefaults(&np);
+    np.curve_min_outer_rpm = 100U;
     np.gyro_kd_x100 = 0U;
     Track_SetNavParams(&r, &np);
     (void)Track_BenchStep(&r, 0.5f, 0.0f, 0.0f, 1, 0.005f);
@@ -925,6 +1327,7 @@ static void runtime_nav_params_override(void)
     /* 2. 关闭复合导航 + 清零回退航向锁 Kp -> 纯前馈 ω_ref = v·κ，方便独立标定角速度内环。 */
     Track_StartWithRpm(&r, 300.0f);
     Track_NavDefaults(&np);
+    np.curve_min_outer_rpm = 100U;
     np.stanley_enable = 0U;
     np.heading_kp_x100 = 0U;
     Track_SetNavParams(&r, &np);
@@ -939,26 +1342,52 @@ static void runtime_nav_params_override(void)
     (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 0);
     o.sequence = 2U;
     (void)Track_Step(&r, &o, 0.004f, 0.006f, 0.005f, 0.2f, 1, 0, 5);
-    assert(fabsf(r.omega_ref - TRACK_RPM_TO_MPS(300.0f) * 1.0f) < 0.02f);
+    assert(fabsf(r.omega_ref - r.speed_cmd * 1.0f) < 0.05f);
 
-    /* 3. 在线调低 ay_max_x100 时，弯道规划速度随之降低。 */
-    Track_StartWithRpm(&r, 400.0f);
+    /* 3. 在线调低侧向加速度上限：k=4、a_lat=5 时限速 sqrt(5/4)=1.118 m/s。 */
+    Track_StartWithRpm(&r, 800.0f);
     Track_NavDefaults(&np);
-    np.ay_max_x100 = 100U; /* 1.00 m/s^2, sqrt(1.0/4.0) = 0.50 m/s */
+    np.curve_min_outer_rpm = 100U;
+    np.ay_max_x100 = 500U; /* a_lat_limit=5.0 m/s² */
     Track_SetNavParams(&r, &np);
     o.curvature_inv_m = 4.0f;
     o.track_curvature_inv_m = 4.0f;
     o.lateral_m = 0.0f;
     o.heading_rad = 0.0f;
     o.sequence = 3U;
-    (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 0);
-    assert(r.speed_cmd <= 0.55f);
+    for (unsigned si = 0U; si < 80U; ++si)
+    {
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, si * 5U);
+    }
+    assert(r.speed_cmd > 1.10f && r.speed_cmd < 1.13f);
+
+    /* 3b. 外轮最低/最高轮速窗口已删除：关闭曲率降速时不再受旧外轮限制影响。 */
+    {
+        const float v800 = TRACK_RPM_TO_MPS(800.0f);
+        Track_StartWithRpm(&r, 800.0f);
+        Track_NavDefaults(&np);
+        np.curve_slow_enable = 0U;
+        np.curve_min_outer_rpm = 500U;
+        np.curve_max_outer_rpm = 650U;
+        Track_SetNavParams(&r, &np);
+        o.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
+                       VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID;
+        o.curvature_inv_m = 0.36f;
+        o.track_curvature_inv_m = 0.36f;
+        o.lateral_m = 0.0f;
+        o.heading_rad = 0.0f;
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 0);
+        assert(fabsf(r.speed_cmd - v800) < 0.01f);
+    }
 
     /* 4. 急弯降速开关=0 时，单环(stanley=0, yaw=0)过 k=10/m U形急弯严格保持 300 rpm 恒速，绝不掉速卡死。 */
     {
         TrackDrive cmd;
         Track_StartWithRpm(&r, 300.0f);
         Track_NavDefaults(&np);
+    np.curve_min_outer_rpm = 100U;
         np.stanley_enable = 0U;
         np.curve_slow_enable = 0U;
         Track_SetNavParams(&r, &np);
@@ -972,20 +1401,26 @@ static void runtime_nav_params_override(void)
         assert(fabsf(cmd.target_rpm - 300.0f) < 1.0f);
     }
 
-    /* 5. 开启急弯降速但把 curve_min_v_x100 调到 45 (0.45 m/s) 时，k=12/m 急弯不再跌破 0.45 m/s。 */
-    Track_StartWithRpm(&r, 300.0f);
+    /* 5. k=2.5 按 sqrt(4.5/2.5) 限速，不受旧外轮窗口影响。 */
+    Track_StartWithRpm(&r, 800.0f);
     Track_NavDefaults(&np);
-    np.stanley_enable = 0U;
     np.curve_slow_enable = 1U;
-    np.curve_min_v_x100 = 45U;
+    np.curve_min_outer_rpm = 500U;
+    np.curve_max_outer_rpm = 650U;
     Track_SetNavParams(&r, &np);
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
+                   VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID;
+    o.curvature_inv_m = 2.5f;
+    o.track_curvature_inv_m = 2.5f;
+    o.lateral_m = 0.0f;
+    o.heading_rad = 0.0f;
     o.sequence = 5U;
     for (unsigned step_i = 0; step_i < 80U; ++step_i)
     {
         ++o.sequence;
         (void)Track_Step(&r, &o, 0.003f, 0.003f, 0.005f, 0.0f, 1, 0, step_i * 5U);
     }
-    assert(r.speed_cmd >= 0.445f && r.speed_cmd <= 0.46f);
+    assert(r.speed_cmd > 1.33f && r.speed_cmd < 1.35f);
 }
 
 static void hairpin_transition_no_counter_steer(void)
@@ -1163,7 +1598,8 @@ static void zebra_signal_deceleration_and_lap_count(void)
     assert(r.zebra_cross_count == 1U && r.lap == 1U && fabsf(cmd.target_rpm - 340.0f) < 1.5f);
 
     /* 第 2 条斑马线（任意短跑道 10 m 处，不受 41.3 m 里程门槛限制）：
-     * 刚识别时锁存最前端距离 0.80 m；车尾未过最前端前必须保持第 1 圈 340 rpm 且绝不减速！ */
+     * 刚识别时锁存最前端（远边）距离 0.80 m；必须等车尾完全越过远边
+     * （0.80 + 车尾 0.20 + 余量 0.05 = 1.05 m）才恰好切入第 2 圈并进 5 s 低速寻数独！ */
     r.distance = 10.0f;
     o.element = VISION_ELEMENT_FINISH;
     o.distance_m = 0.80f;
@@ -1175,55 +1611,57 @@ static void zebra_signal_deceleration_and_lap_count(void)
     cmd = Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1, 0, 640U);
     assert(r.zebra_seen_valid == 1U && r.lap == 1U && fabsf(cmd.target_rpm - 340.0f) < 1.5f);
 
-    /* 走了 0.90 m（< 0.80 + 0.25 = 1.05 m，车尾还没完全越过最前端）：仍保持第 1 圈 340 rpm，绝不提前切速。 */
-    r.distance += 0.90f;
+    /* 走了 0.95 m（< 1.05 m，车尾尚未越过最前端）：仍保持第 1 圈 340 rpm。 */
+    r.distance += 0.95f;
     o.element = VISION_ELEMENT_NONE;
     o.received_ms = 700U;
     ++o.sequence;
     cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, 700U);
     assert(r.zebra_cross_count == 1U && r.lap == 1U && fabsf(cmd.target_rpm - 340.0f) < 1.5f);
 
-    /* 再走 0.20 m（累计 1.10 m >= 1.05 m，车尾完全越过第 2 条斑马线最前端）：立即切第 2 圈并平滑切入 220 rpm！ */
-    r.distance += 0.20f;
+    /* 再走 0.15 m（累计 1.10 m >= 1.05 m，车尾完全越过第 2 条斑马线）：恰好计入第 2 圈并启动 5 s 低速寻数独。 */
+    r.distance += 0.15f;
     o.received_ms = 720U;
     ++o.sequence;
     cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, 720U);
     assert(r.zebra_cross_count == 2U && r.lap == 2U && r.phase == TRACK_SEGMENT_TRACK);
+    assert(r.sudoku_stage == TRACK_SUDOKU_SEARCH && r.sudoku_zone_active == 1U);
     assert(fabsf(r.lap2_start_m - r.distance) < 1e-3f);
-    for (i = 0U; i < 120U; ++i)
+    /* 5 s 低速搜索无结果后恢复第 2 圈设定转速 220 rpm。 */
+    for (i = 0U; i < 1150U; ++i)
     {
         o.received_ms = 725U + i * 5U;
         ++o.sequence;
         cmd = Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, 0.0f, 1, 0, 725U + i * 5U);
     }
-    assert(r.lap == 2U && fabsf(cmd.target_rpm - 220.0f) < 1.5f);
+    assert(r.lap == 2U && r.sudoku_stage == TRACK_SUDOKU_OFF && fabsf(cmd.target_rpm - 220.0f) < 1.5f);
 
     /* 第 3 条斑马线（任意短跑道 20 m 处）：刚识别到即锁存最前端距离 0.70 m；
      * 车尾未过前保持 220 rpm 不减速；车尾刚过最前端（>= 0.70 + 0.25 = 0.95 m）立刻完赛停车！ */
     r.distance = 20.0f;
     o.element = VISION_ELEMENT_ZEBRA;
     o.distance_m = 0.70f;
-    o.received_ms = 1800U;
+    o.received_ms = 7000U;
     ++o.sequence;
-    (void)Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, 0.0f, 1, 0, 1800U);
-    o.received_ms = 1840U;
+    (void)Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, 0.0f, 1, 0, 7000U);
+    o.received_ms = 7040U;
     ++o.sequence;
-    cmd = Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, 0.0f, 1, 0, 1840U);
+    cmd = Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, 0.0f, 1, 0, 7040U);
     assert(r.zebra_seen_valid == 1U && r.phase == TRACK_SEGMENT_TRACK && fabsf(cmd.target_rpm - 220.0f) < 1.5f);
 
     /* 走 0.85 m（车尾尚未越过最前端）：仍继续跑 220 rpm，不提前停在斑马线上。 */
     r.distance += 0.85f;
     o.element = VISION_ELEMENT_NONE;
-    o.received_ms = 1900U;
+    o.received_ms = 7100U;
     ++o.sequence;
-    cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, 1900U);
+    cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, 7100U);
     assert(r.phase == TRACK_SEGMENT_TRACK && r.zebra_cross_count == 2U && fabsf(cmd.target_rpm - 220.0f) < 1.5f);
 
     /* 再走 0.15 m（累计 1.00 m >= 0.95 m，车尾完全越过第 3 条斑马线最前端）：立即完赛停车！ */
     r.distance += 0.15f;
-    o.received_ms = 1920U;
+    o.received_ms = 7120U;
     ++o.sequence;
-    cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, 1920U);
+    cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, 7120U);
     assert(r.zebra_cross_count == 3U && r.phase == TRACK_SEGMENT_FINISHED);
     assert(cmd.target_rpm == 0.0f && cmd.turn_pwm == 0.0f && cmd.rpm[0] == 0.0f && cmd.rpm[1] == 0.0f);
 }
@@ -1316,7 +1754,10 @@ static void precise_yellow_and_red_obstacles(void)
         cmd = Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1, 0, 4000U);
         assert(r.yellow_post_active == 1U && cmd.target_rpm <= 156.0f);
         cmd = Track_Step(&r, &o, 0.40f, 0.40f, 0.005f, 0.0f, 1, 0, 4005U);
-        assert(r.yellow_post_active == 0U && cmd.target_rpm > 152.0f);
+        /* 退出缓冲的过渡拍仍沿用上一拍的黄障基速，下一拍才回到巡航并加速。 */
+        assert(r.yellow_post_active == 0U);
+        cmd = Track_Step(&r, &o, 0.05f, 0.05f, 0.005f, 0.0f, 1, 0, 4010U);
+        assert(cmd.target_rpm > 152.0f);
     }
 
     /* 3. 红障规则：第 1 圈严格忽略；第 2 圈拒单帧误检 -> 预减速 -> 停 5 s -> 冷却防二次重触发。 */
@@ -1507,14 +1948,15 @@ static void sudoku_zone_lap2_100rpm(void)
     assert(fabsf(cmd.target_rpm - (float)TRACK_SUDOKU_SPEED_RPM) < 1.5f);
     assert(fabsf(r.speed_cmd - TRACK_RPM_TO_MPS(100.0f)) < 0.01f);
 
-    /* 3. Tag 消失并走过保持距离 TRACK_SUDOKU_HOLD_DIST_M：退出数独区并平滑提速恢复。 */
+    /* 3. 四块数独全部确认（tile_mask = 0x0F）：立即退出数独状态并平滑提速恢复。 */
+    Track_SetSudokuTiles(&r, 0x0FU);
     o.element = VISION_ELEMENT_NONE;
     for (i = 0U; i < 200U; ++i)
     {
         ++o.sequence;
         cmd = Track_Step(&r, &o, 0.010f, 0.010f, 0.005f, 0.0f, 1, 0, 700U + i * 5U);
     }
-    assert(r.sudoku_zone_active == 0U && cmd.target_rpm > 200.0f);
+    assert(r.sudoku_zone_active == 0U && r.sudoku_stage == TRACK_SUDOKU_DONE && cmd.target_rpm > 200.0f);
 
     /* 4. 第二圈远端 Tag（画面上沿无地面反投影距离位）：照样第一时间限速 100 rpm。 */
     Track_StartAtLap(&r, 300.0f, 2U);
@@ -1561,14 +2003,16 @@ static void lap1_and_lap2_independent_rpm(void)
     }
     assert(r.lap == 2U && fabsf(cmd.target_rpm - 200.0f) < 1.5f);
 
-    /* 第二圈进数独区降到 100 rpm，离区后恢复到第二圈设定转速 200 rpm（而非第一圈 320 rpm）。 */
+    /* 第二圈进数独区降到 100 rpm，四块收齐后恢复到第二圈设定转速 200 rpm（而非第一圈 320 rpm）。 */
     o.element = VISION_ELEMENT_TAG;
+    o.tag_id = 0U;
     for (i = 0U; i < 120U; ++i)
     {
         ++o.sequence;
         cmd = Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1, 0, 1200U + i * 5U);
     }
     assert(r.sudoku_zone_active == 1U && fabsf(cmd.target_rpm - 100.0f) < 1.5f);
+    Track_SetSudokuTiles(&r, 0x0FU);
     o.element = VISION_ELEMENT_NONE;
     for (i = 0U; i < 200U; ++i)
     {
@@ -1576,6 +2020,261 @@ static void lap1_and_lap2_independent_rpm(void)
         cmd = Track_Step(&r, &o, 0.010f, 0.010f, 0.005f, 0.0f, 1, 0, 2000U + i * 5U);
     }
     assert(r.sudoku_zone_active == 0U && fabsf(cmd.target_rpm - 200.0f) < 1.5f);
+}
+
+/* 有序数独状态机完整闭环验证：
+ *   1) 过第 2 条斑马线车尾进 5 s 低速搜索 -> 看到第 2 块 Tag(id=2) 而第 1 块未确认 -> 立即陀螺仪倒车；
+ *   2) 倒车期间陀螺仪闭环生效且双边线横向纠偏符号正确（偏左 -> CCW 正转把车尾拉回中线）；
+ *   3) 倒车重新看到第 1 块 Tag(id=0) -> 短停零模糊抓帧 -> 确认 tile0 后自动前进找 tile1；
+ *   4) 见过 tile1(id=2) 但未确认就驶过 -> 自动倒车 -> 倒回见到 tile0(id=0) 自动切慢速前进复扫；
+ *   5) 依次确认 tile1/tile2/tile3 (tile_mask=0x0F) -> 立刻退出数独状态恢复二圈巡航；
+ *   6) 损坏块达到最大重试次数且绝不倒车越过斑马线底界，自动跳过并完成后续块防止死锁。 */
+static void sudoku_ordered_reverse_and_double_edge_centering(void)
+{
+    TrackState r;
+    TrackLapProfile lp;
+    CarVisionObservation o = {0};
+    TrackDrive cmd;
+    unsigned i;
+    uint32_t t = 0U;
+
+    Track_StartWithRpm(&r, 400.0f);
+    Track_LapDefaults(&lp);
+    lp.lap1_rpm = 400U;
+    lp.lap2_rpm = 320U;
+    lp.sudoku_rpm = 110U;
+    Track_SetLapProfile(&r, &lp);
+    r.zebra_cross_count = 1U;
+    r.zebra_cross_odom = -100.0f;
+    r.distance = 12.0f;
+
+    /* 先以直道双边航向锚定陀螺仪基准角 yaw=0.10 rad */
+    r.yaw = 0.10f;
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_HEADING_VALID | VISION_LATERAL_VALID | VISION_TRACK_CURVATURE_VALID;
+    o.confidence = 0.95f;
+    o.heading_rad = 0.0f;
+    o.lateral_m = 0.0f;
+    o.element = VISION_ELEMENT_ZEBRA;
+    o.valid_mask |= VISION_DISTANCE_VALID;
+    o.distance_m = 0.50f;
+    for (i = 0U; i < 2U; ++i)
+    {
+        ++o.sequence;
+        t += 20U;
+        o.received_ms = t;
+        (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
+    }
+    /* 走 0.80 m (> 0.50+0.25) 车尾过第 2 条斑马线 -> 进二圈 5 s 低速搜索 */
+    o.element = VISION_ELEMENT_NONE;
+    o.valid_mask &= ~VISION_DISTANCE_VALID;
+    r.distance += 0.80f;
+    ++o.sequence;
+    t += 20U;
+    o.received_ms = t;
+    cmd = Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.lap == 2U && r.sudoku_stage == TRACK_SUDOKU_SEARCH && r.sudoku_zone_active == 1U);
+    assert(r.sudoku_road_yaw_valid && fabsf(r.sudoku_road_yaw - 0.10f) < 0.03f);
+
+    /* 1. 5 s 内跳过第 1 块直接看到第 2 块 Tag(id=2) 而 tile_mask=0 -> 必须立刻倒车找第 1 块！ */
+    o.element = VISION_ELEMENT_TAG;
+    o.tag_id = 2U;
+    o.lateral_m = 0.05f; /* 车偏左 5 cm：倒车需 CCW 正角速度将车尾拉向右回到中线 */
+    o.heading_rad = 0.0f;
+    ++o.sequence;
+    t += 20U;
+    o.received_ms = t;
+    for (i = 0U; i < 60U; ++i)
+    {
+        ++o.sequence;
+        t += 5U;
+        o.received_ms = t;
+        cmd = Track_Step(&r, &o, -0.0012f, -0.0012f, 0.005f, 0.0f, 1U, 0U, t);
+    }
+    assert(r.sudoku_stage == TRACK_SUDOKU_REVERSE && r.sudoku_target_tile == 0U);
+    assert(cmd.target_rpm < -45.0f);          /* 确实在倒车 */
+    assert(r.omega_ref > 0.05f);              /* 偏左 -> CCW(+) 纠偏把车尾拉向中线 */
+    assert(cmd.turn_pwm > TRACK_GYRO_FF_PWM * r.omega_ref * 1.1f); /* 倒车时陀螺角速度闭环(P项)仍在线 */
+
+    /* 2. 倒车见到第 1 块 Tag(id=0) 且在清晰距离 -> 进入短停零模糊抓帧 */
+    o.element = VISION_ELEMENT_TAG;
+    o.tag_id = 0U;
+    o.lateral_m = 0.0f;
+    o.valid_mask |= VISION_DISTANCE_VALID;
+    o.distance_m = 0.50f;
+    for (i = 0U; i < 40U; ++i)
+    {
+        ++o.sequence;
+        t += 5U;
+        o.received_ms = t;
+        cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
+    }
+    assert(r.sudoku_stage == TRACK_SUDOKU_DWELL);
+    assert(fabsf(cmd.target_rpm) < 1.0f);
+
+    /* 3. 第 1 块确认 (tile_mask=0x01) -> 立刻切回前进一直往前走（重置 retries=0 用满 sudoku_rpm） */
+    Track_SetSudokuTiles(&r, 0x01U);
+    o.element = VISION_ELEMENT_NONE;
+    o.valid_mask &= ~VISION_DISTANCE_VALID;
+    ++o.sequence;
+    t += 5U;
+    o.received_ms = t;
+    cmd = Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.sudoku_stage == TRACK_SUDOKU_FWD && r.sudoku_target_tile == 1U && r.sudoku_retries == 0U);
+
+    /* 4. 第 1 块确认后一直往前走：哪怕提前看到第 3 块 Tag(id=4) 或短暂丢 Tag，也绝不中途乱倒车！ */
+    o.element = VISION_ELEMENT_TAG;
+    o.tag_id = 4U;
+    ++o.sequence;
+    t += 20U;
+    o.received_ms = t;
+    (void)Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.sudoku_stage == TRACK_SUDOKU_FWD);
+    /* 短暂 500 ms / 0.30 m 未见 Tag 仍继续往前走（不把“还没走到下一块”错判成漏板！） */
+    o.element = VISION_ELEMENT_NONE;
+    r.distance += 0.30f;
+    ++o.sequence;
+    t += 500U;
+    o.received_ms = t;
+    cmd = Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.sudoku_stage == TRACK_SUDOKU_FWD);
+
+    /* 5. 前方连续前进 >=0.90 m 且 >=1.5 s 明显再无任何数独 Tag，且未齐 4 块 -> 这才触发倒车补齐！ */
+    r.distance += 0.70f; /* 累计无 Tag 前进 1.00 m >= 0.90 m */
+    ++o.sequence;
+    t += 1200U;          /* 累计无 Tag 1700 ms >= 1500 ms */
+    o.received_ms = t;
+    cmd = Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.sudoku_stage == TRACK_SUDOKU_REVERSE && r.sudoku_retries == 1U);
+    /* 倒车退到底界后自动切回慢速前进复扫（绝不跳过也不退出） */
+    r.distance = r.sudoku_floor_odom - 0.01f;
+    for (i = 0U; i < 60U; ++i)
+    {
+        ++o.sequence;
+        t += 5U;
+        o.received_ms = t;
+        cmd = Track_Step(&r, &o, 0.001f, 0.001f, 0.005f, 0.0f, 1U, 0U, t);
+    }
+    assert(r.sudoku_stage == TRACK_SUDOKU_FWD && r.sudoku_retries == 1U);
+    assert(cmd.target_rpm > 0.0f && cmd.target_rpm <= (float)TRACK_SUDOKU_CREEP_SPEED_RPM + 2.0f);
+
+    /* 6. 收齐全部 4 块 (0x0F) -> 立刻退出数独状态恢复二圈 320 rpm */
+    Track_SetSudokuTiles(&r, 0x03U);
+    ++o.sequence; t += 20U; o.received_ms = t;
+    (void)Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.sudoku_target_tile == 2U && r.sudoku_stage == TRACK_SUDOKU_FWD);
+    Track_SetSudokuTiles(&r, 0x07U);
+    ++o.sequence; t += 20U; o.received_ms = t;
+    (void)Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.sudoku_target_tile == 3U && r.sudoku_stage == TRACK_SUDOKU_FWD);
+    Track_SetSudokuTiles(&r, 0x0FU);
+    for (i = 0U; i < 160U; ++i)
+    {
+        ++o.sequence;
+        t += 5U;
+        o.received_ms = t;
+        cmd = Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1U, 0U, t);
+    }
+    assert(r.sudoku_stage == TRACK_SUDOKU_DONE && r.sudoku_zone_active == 0U);
+    assert(fabsf(cmd.target_rpm - 320.0f) < 2.0f);
+
+    /* 7. 严格 4/4 必识 + 退到底界切前进不死循环震荡（即使已有 tile_mask=0x04 也允许前进重新扫描第 1 块） */
+    Track_StartAtLap(&r, 300.0f, 2U);
+    r.lap2_start_m = 10.0f;
+    r.distance = 10.20f;
+    Track_SetSudokuTiles(&r, 0x04U); /* 提前只确认了第 3 块 */
+    o.element = VISION_ELEMENT_NONE;
+    o.valid_mask &= ~VISION_DISTANCE_VALID;
+    t = 100U;
+    ++o.sequence; o.received_ms = t;
+    (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.sudoku_stage == TRACK_SUDOKU_REVERSE && r.sudoku_target_tile == 0U && r.sudoku_retries == 1U);
+    /* 退到底界后应平稳切回 FWD 向前找第 1 块，绝不能下一拍被 tile_mask=0x04 弹回 REVERSE 死锁！ */
+    r.distance = r.sudoku_floor_odom - 0.01f;
+    ++o.sequence; t += 20U; o.received_ms = t;
+    (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.sudoku_stage == TRACK_SUDOKU_FWD && r.sudoku_target_tile == 0U);
+    ++o.sequence; t += 20U; o.received_ms = t;
+    (void)Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.sudoku_stage == TRACK_SUDOKU_FWD && r.sudoku_zone_active == 1U && r.sudoku_skip_mask == 0U);
+
+    /* 8. 顶角偶数 Tag 过近（如现场 TAG#0 0.07m，底角已出画）：立即倒车退回 >=0.42m 最佳区再停拍！ */
+    Track_StartAtLap(&r, 300.0f, 2U);
+    r.lap2_start_m = 10.0f;
+    r.distance = 10.20f;
+    o.element = VISION_ELEMENT_TAG;
+    o.tag_id = 0U;
+    o.valid_mask |= VISION_DISTANCE_VALID;
+    o.distance_m = 0.07f;
+    t = 100U;
+    ++o.sequence; o.received_ms = t;
+    (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.sudoku_stage == TRACK_SUDOKU_REVERSE && r.sudoku_target_tile == 0U);
+    o.distance_m = 0.25f;
+    ++o.sequence; t += 20U; o.received_ms = t;
+    (void)Track_Step(&r, &o, -0.002f, -0.002f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.sudoku_stage == TRACK_SUDOKU_REVERSE);
+    o.distance_m = 0.55f;
+    ++o.sequence; t += 20U; o.received_ms = t;
+    (void)Track_Step(&r, &o, -0.002f, -0.002f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.sudoku_stage == TRACK_SUDOKU_DWELL);
+
+    /* 9. 倒车/捕获数独期间看到斑马线绝不误计圈或误触发第 3 圈完赛；未收齐 4 块绝不退出！ */
+    Track_StartAtLap(&r, 300.0f, 2U);
+    r.zebra_cross_count = 2U;
+    r.zebra_cross_odom = 0.0f;
+    r.distance = 10.0f;
+    Track_SetSudokuTiles(&r, 0x04U);
+    o.element = VISION_ELEMENT_NONE;
+    o.valid_mask &= ~VISION_DISTANCE_VALID;
+    t = 100U;
+    ++o.sequence; o.received_ms = t;
+    (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.sudoku_stage == TRACK_SUDOKU_REVERSE && r.sudoku_zone_active == 1U);
+    o.element = VISION_ELEMENT_ZEBRA;
+    o.valid_mask |= VISION_DISTANCE_VALID;
+    o.distance_m = 0.40f;
+    for (i = 0U; i < 4U; ++i)
+    {
+        ++o.sequence; t += 20U; o.received_ms = t;
+        (void)Track_Step(&r, &o, -0.002f, -0.002f, 0.005f, 0.0f, 1U, 0U, t);
+    }
+    assert(r.zebra_frames == 0U && r.zebra_cross_count == 2U && r.phase == TRACK_SEGMENT_TRACK);
+    Track_SetSudokuTiles(&r, 0x07U); /* 仍缺第 4 块 */
+    o.element = VISION_ELEMENT_NONE;
+    o.valid_mask &= ~VISION_DISTANCE_VALID;
+    ++o.sequence; t += 20U; o.received_ms = t;
+    (void)Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.sudoku_stage == TRACK_SUDOKU_FWD && r.sudoku_target_tile == 3U && r.sudoku_zone_active == 1U);
+    Track_SetSudokuTiles(&r, 0x0FU);
+    ++o.sequence; t += 20U; o.received_ms = t;
+    (void)Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.sudoku_stage == TRACK_SUDOKU_DONE && r.sudoku_zone_active == 0U);
+
+    /* 10. 二圈数独完成后过第 3 条斑马线完赛停车：绝不再重新进入数独状态（即使后续看到 Tag 或清位图）。 */
+    r.distance += 5.0f; /* 远离上一次过线冷却 */
+    o.element = VISION_ELEMENT_FINISH;
+    o.valid_mask |= VISION_DISTANCE_VALID;
+    o.distance_m = 0.50f;
+    for (i = 0U; i < 3U; ++i)
+    {
+        ++o.sequence; t += 20U; o.received_ms = t;
+        (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1U, 0U, t);
+    }
+    o.element = VISION_ELEMENT_TAG;
+    o.tag_id = 0U;
+    o.distance_m = 0.45f;
+    for (i = 0U; i < 200U && r.phase != TRACK_SEGMENT_FINISHED; ++i)
+    {
+        ++o.sequence; t += 5U; o.received_ms = t;
+        (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1U, 0U, t);
+    }
+    assert(r.phase == TRACK_SEGMENT_FINISHED && r.zebra_cross_count == 3U);
+    assert(r.sudoku_stage == TRACK_SUDOKU_DONE && r.sudoku_zone_active == 0U);
+    Track_SetSudokuTiles(&r, 0x00U);
+    ++o.sequence; t += 20U; o.received_ms = t;
+    cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 1U, t);
+    assert(r.phase == TRACK_SEGMENT_FINISHED && r.sudoku_stage == TRACK_SUDOKU_DONE &&
+           r.sudoku_zone_active == 0U && cmd.target_rpm == 0.0f);
 }
 
 static void lap_separated_ring_and_sudoku_speeds(void)
@@ -1816,7 +2515,8 @@ static void ring_entry_response_suite(void)
         o.element = VISION_ELEMENT_NONE;
         o.valid_mask = VISION_CURVATURE_VALID;
         o.curvature_inv_m = 0;
-        for (int i = 1; i <= 24; ++i) {
+        /* 故障判定窗口为 0.40 m：0.009 m/拍需 45 拍以上才触发。 */
+        for (int i = 1; i <= 50; ++i) {
             ++o.sequence;
             drive = Track_Step(&r, &o, .009f, .009f, .005f, -sign*.5f, 1, 0, 80 + 5*i);
         }
@@ -1854,7 +2554,7 @@ static void ring_failsafe_and_stale_packet_suite(void)
     assert(cmd.target_rpm <= 160.5f);
 
     /* 2. 同包（相同 sequence）被 5 ms 循环反复读取：不得刷新 last_road_ms / last_curve_ms，
-     *    到 160 ms（先预降速 ring_failsafe=1）必须锁存 ring_failsafe=2、清旧转向并制动。 */
+     *    到 260 ms（先预降速 ring_failsafe=1）必须锁存 ring_failsafe=2、清旧转向并制动。 */
     Track_StartAtLap(&r, 260.0f, 1U);
     memset(&o, 0, sizeof(o));
     o.valid_mask = VISION_CURVATURE_VALID;
@@ -1868,13 +2568,14 @@ static void ring_failsafe_and_stale_packet_suite(void)
     assert(r.last_road_ms == 70U && r.last_curve_ms == 70U && r.ring_fs_armed == 1U);
     {
         int saw_warn = 0;
-        for (i = 1U; i <= 40U; ++i)
+        for (i = 1U; i * 5U <= TRACK_RING_FS_BLIND_MAX_MS; ++i)
         {
             uint32_t t = 100U + i * 5U;
             /* 故意反复传同一个 sequence=10 的旧包！ */
             cmd = Track_Step(&r, &o, 0.003f, 0.003f, 0.005f, 1.0f, 1U, 0U, t);
             assert(r.last_road_ms == 70U && r.last_curve_ms == 70U);
             if (r.ring_failsafe == 1U) saw_warn = 1;
+            if (t - 100U < TRACK_RING_FS_BLIND_MAX_MS) assert(r.ring_failsafe != 2U);
         }
         assert(saw_warn == 1);
         assert(r.ring_failsafe == 2U);
@@ -1882,54 +2583,96 @@ static void ring_failsafe_and_stale_packet_suite(void)
         assert(cmd.target_rpm < 180.0f);
     }
 
-    /* 3. 串口断流（o == NULL）超过 220 ms 导致 ring_active 清除后，ring_failsafe=2 仍保持锁存，
-     *    且绝不串入 TRACK_SEGMENT_GAP 断路盲走；连续 3 帧新实测道路包才解除保护。 */
-    for (i = 0U; i < 40U; ++i)
+    /* 2b. 环岛 BEGIN/等待阶段：视觉在线但按策略暂不发曲率，新鲜 Ring+DISTANCE
+     *     帧不得消耗盲行预算（否则车还没开始转向就骤停）；真正断流 260 ms 才失效。 */
     {
-        uint32_t t = 305U + i * 5U;
-        cmd = Track_Step(&r, NULL, 0.001f, 0.001f, 0.005f, 0.0f, 1U, 0U, t);
-    }
-    assert(r.ring_active == 0U);
-    assert(r.ring_fs_armed == 1U && r.ring_failsafe == 2U);
-    assert(cmd.target_rpm == 0.0f && fabsf(cmd.turn_pwm) < 1e-4f);
-    /* 即使此时塞入 GAP 帧，因为 ring_fs_armed=1 绝不能串入普通断路盲走！ */
-    r.straight_m = 0.50f;
-    r.distance = 5.0f;
-    for (i = 0U; i < 5U; ++i)
-    {
-        ++o.sequence;
-        o.valid_mask = 0U;
-        o.element = VISION_ELEMENT_GAP;
-        o.received_ms = 510U + i * 20U;
+        TrackState rb;
+        Track_StartAtLap(&rb, 260.0f, 1U);
+        memset(&o, 0, sizeof(o));
+        o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
+        o.confidence = 1.0f;
+        o.curvature_inv_m = 1.5f;
+        o.distance_m = 0.5f;
+        o.element = VISION_ELEMENT_RING;
+        o.sequence = 1U;
+        o.received_ms = 100U;
         o.processing_age_ms = 20U;
-        cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 1U, 510U + i * 20U);
-        assert(r.phase == TRACK_SEGMENT_TRACK && r.ring_failsafe == 2U);
+        cmd = Track_Step(&rb, &o, 0.004f, 0.004f, 0.005f, 1.0f, 1U, 0U, 100U);
+        assert(rb.ring_active == 1U && rb.ring_fs_armed == 1U && rb.ring_failsafe == 0U);
+        o.valid_mask = VISION_DISTANCE_VALID; /* 只有元素距离，没有曲率 */
+        for (i = 1U; i <= 25U; ++i)
+        {
+            const uint32_t t = 100U + i * 20U;
+            ++o.sequence;
+            o.received_ms = t;
+            o.processing_age_ms = 20U;
+            cmd = Track_Step(&rb, &o, 0.004f, 0.004f, 0.005f, 1.0f, 1U, 0U, t);
+            assert(rb.ring_failsafe == 0U && cmd.target_rpm > 0.0f);
+        }
+        /* 估计/实测曲率预算 700 ms：此刻约 520 ms，仍在允许范围内。 */
+        assert(rb.ring_failsafe == 0U);
+        /* 完全断流超过 TRACK_RING_FS_BLIND_MAX_MS 才触发失效制动。 */
+        for (i = 1U; i <= (TRACK_RING_FS_BLIND_MAX_MS / 5U) + 10U; ++i)
+        {
+            const uint32_t t = 600U + i * 5U;
+            (void)Track_Step(&rb, NULL, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
+        }
+        assert(rb.ring_failsafe == 2U);
     }
-    /* 停车后重放高龄旧包（processing_age_ms=180 >= 160）不得解除保护！ */
-    ++o.sequence;
-    o.valid_mask = VISION_CURVATURE_VALID;
-    o.element = VISION_ELEMENT_NONE;
-    o.curvature_inv_m = 0.0f;
-    o.received_ms = 620U;
-    o.processing_age_ms = 180U;
-    (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 1U, 620U);
-    assert(r.ring_failsafe == 2U && r.ring_fs_recovery_frames == 0U);
-    /* 1~2 帧新鲜实测包不足以解锁；第 3 帧连续实测包解除保护并解除武装。 */
-    for (i = 0U; i < 2U; ++i)
-    {
-        ++o.sequence;
-        o.received_ms = 640U + i * 20U;
-        o.processing_age_ms = 25U;
-        (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 1U, 640U + i * 20U);
-        assert(r.ring_failsafe == 2U);
-    }
-    ++o.sequence;
-    o.received_ms = 680U;
-    o.processing_age_ms = 25U;
-    cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 1U, 680U);
-    assert(r.ring_failsafe == 0U && r.ring_fs_armed == 0U && cmd.target_rpm > 0.0f);
 
-    /* 4. 连续估计包（bit2|bit4，不同 sequence）不得刷新实测时钟/里程；超过 400 ms / 0.45 m 必触发 failsafe=2。 */
+    /* 3. 串口断流（o == NULL）超过 220 ms 导致 ring_active 清除后，ring_failsafe=2 仍保持锁存，
+     *    且绝不串入 TRACK_SEGMENT_GAP 断路盲走；连续 TRACK_RING_FS_RECOVERY_FRAMES 帧新实测道路包才解除保护。 */
+    {
+        uint32_t t0 = 100U + TRACK_RING_FS_BLIND_MAX_MS + 5U;
+        for (i = 0U; i < 60U; ++i)
+        {
+            uint32_t t = t0 + i * 5U;
+            cmd = Track_Step(&r, NULL, 0.001f, 0.001f, 0.005f, 0.0f, 1U, 0U, t);
+        }
+        assert(r.ring_active == 0U);
+        assert(r.ring_fs_armed == 1U && r.ring_failsafe == 2U);
+        assert(cmd.target_rpm == 0.0f && fabsf(cmd.turn_pwm) < 1e-4f);
+        /* 即使此时塞入 GAP 帧，因为 ring_fs_armed=1 绝不能串入普通断路盲走！ */
+        r.straight_m = 0.50f;
+        r.distance = 5.0f;
+        t0 += 320U;
+        for (i = 0U; i < 5U; ++i)
+        {
+            ++o.sequence;
+            o.valid_mask = 0U;
+            o.element = VISION_ELEMENT_GAP;
+            o.received_ms = t0 + i * 20U;
+            o.processing_age_ms = 20U;
+            cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 1U, t0 + i * 20U);
+            assert(r.phase == TRACK_SEGMENT_TRACK && r.ring_failsafe == 2U);
+        }
+        /* 停车后重放高龄旧包（processing_age_ms=TRACK_OBS_FRESH_MAX_MS）不得解除保护！ */
+        t0 += 120U;
+        ++o.sequence;
+        o.valid_mask = VISION_CURVATURE_VALID;
+        o.element = VISION_ELEMENT_NONE;
+        o.curvature_inv_m = 0.0f;
+        o.received_ms = t0;
+        o.processing_age_ms = TRACK_OBS_FRESH_MAX_MS;
+        (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 1U, t0);
+        assert(r.ring_failsafe == 2U && r.ring_fs_recovery_frames == 0U);
+        /* 不足 TRACK_RING_FS_RECOVERY_FRAMES 帧不解锁；收满立即解锁并以 >=0.24 m/s 起步跨过死区。 */
+        for (i = 0U; i + 1U < TRACK_RING_FS_RECOVERY_FRAMES; ++i)
+        {
+            ++o.sequence;
+            o.received_ms = t0 + 20U + i * 20U;
+            o.processing_age_ms = 25U;
+            (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 1U, t0 + 20U + i * 20U);
+            assert(r.ring_failsafe == 2U);
+        }
+        ++o.sequence;
+        o.received_ms = t0 + 20U + i * 20U;
+        o.processing_age_ms = 25U;
+        cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 1U, o.received_ms);
+        assert(r.ring_failsafe == 0U && r.ring_fs_armed == 0U && cmd.target_rpm > 60.0f);
+    }
+
+    /* 4. 连续估计包（bit2|bit4，不同 sequence）不得刷新实测时钟/里程；超过 TRACK_RING_FS_EST_MAX_MS / M 必触发 failsafe=2。 */
     Track_StartAtLap(&r, 260.0f, 1U);
     memset(&o, 0, sizeof(o));
     o.valid_mask = VISION_CURVATURE_VALID;
@@ -1941,7 +2684,7 @@ static void ring_failsafe_and_stale_packet_suite(void)
     o.processing_age_ms = 20U;
     (void)Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, 1.0f, 1U, 0U, 100U);
     assert(r.ring_last_measured_ms == 80U);
-    for (i = 1U; i <= 25U; ++i)
+    for (i = 1U; i <= (TRACK_RING_FS_EST_MAX_MS / 20U) + 10U; ++i)
     {
         uint32_t t = 100U + i * 20U;
         ++o.sequence;
@@ -2009,8 +2752,9 @@ static void ring_failsafe_and_stale_packet_suite(void)
     }
     assert(r.phase == TRACK_SEGMENT_TRACK && r.ring_failsafe == 0U && cmd.turn_pwm < -400.0f);
 
-    /* 7. 出环未回正刹停后视觉引导低速回正自救：停稳 350 ms 后收到新鲜估计引导（DRIFT_RECOVER）
-     *    自动以 0.18 m/s 朝白路偏转爬行，连收 3 帧实测立刻恢复正常巡航；超距未找回则进入 stage=4 锁停。 */
+    /* 7. 出环未回正预测预算耗尽刹停后：停稳 350 ms 收到新鲜估计引导（DRIFT_RECOVER/GYRO_PREDICT）
+     *    自动以 0.24 m/s 强转向（0.85×）朝白路偏转爬行，连收 2 帧实测立刻恢复正常巡航；
+     *    即便曾进入 stage=4，只要收到新鲜引导或双边实测立刻唤醒绝不永久摆烂！ */
     Track_StartAtLap(&r, 220.0f, 1U);
     memset(&o, 0, sizeof(o));
     o.valid_mask = VISION_CURVATURE_VALID;
@@ -2022,8 +2766,8 @@ static void ring_failsafe_and_stale_packet_suite(void)
     o.processing_age_ms = 20U;
     (void)Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, -1.0f, 1U, 0U, 100U);
     assert(r.ring_last_turn_sign == -1);
-    /* 连续丢线触发 failsafe=2 并刹停（160 ms 触发 + 约 200 ms 刹停） */
-    for (i = 1U; i <= 90U; ++i)
+    /* 连续丢线超过环岛预测续行上限（900 ms）触发 failsafe=2 并刹停 */
+    for (i = 1U; i <= (TRACK_RING_FS_BLIND_MAX_MS / 5U) + 60U; ++i)
     {
         uint32_t t = 100U + i * 5U;
         ++o.sequence;
@@ -2034,7 +2778,7 @@ static void ring_failsafe_and_stale_packet_suite(void)
         cmd = Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1U, 0U, t);
     }
     assert(r.ring_failsafe == 2U && r.ring_fs_stop_ms != 0U && cmd.target_rpm == 0.0f);
-    /* 停稳满 350 ms 后收到新鲜估计曲率（+2.5 /m，指引向左回正）-> 进入 stage=1 低速回正爬行 */
+    /* 停稳满 350 ms 后收到新鲜估计曲率（+2.5 /m，指引向左回正）-> 进入 stage=1 强转向低速回正 */
     {
         uint32_t t_base = r.ring_fs_stop_ms + TRACK_RING_FS_SETTLE_MS + 20U;
         ++o.sequence;
@@ -2044,21 +2788,24 @@ static void ring_failsafe_and_stale_packet_suite(void)
         o.processing_age_ms = 20U;
         cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 1U, t_base);
         assert(r.ring_failsafe == 2U && r.ring_fs_recover_stage == 1U);
-        assert(cmd.target_rpm > 40.0f && cmd.target_rpm < 70.0f && cmd.turn_pwm > 200.0f);
-        /* 连续 3 帧新鲜实测恢复正常巡航 */
-        for (i = 1U; i <= 3U; ++i)
+        assert(cmd.target_rpm > 60.0f && cmd.target_rpm < 85.0f && cmd.turn_pwm > 500.0f);
+        /* 连续 TRACK_RING_FS_RECOVERY_FRAMES (2) 帧新鲜实测恢复正常巡航，且立即强转向起步！ */
+        for (i = 1U; i <= TRACK_RING_FS_RECOVERY_FRAMES; ++i)
         {
             ++o.sequence;
             o.valid_mask = VISION_CURVATURE_VALID;
-            o.curvature_inv_m = 0.0f;
+            o.curvature_inv_m = 2.2f;
             o.received_ms = t_base + i * 20U;
-            cmd = Track_Step(&r, &o, 0.001f, 0.001f, 0.005f, 0.0f, 1U, 0U, t_base + i * 20U);
+            cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t_base + i * 20U);
         }
         assert(r.ring_failsafe == 0U && r.ring_fs_recover_stage == 0U && r.ring_fs_armed == 0U);
+        assert(r.speed_cmd >= TRACK_RECOVER_LAUNCH_V_MPS - 0.01f);
+        assert(cmd.turn_pwm > 500.0f);
+        assert(r.straight_m == 0.0f);
     }
 
-    /* 8. 纯蓝盲区原地陀螺找线：链路新鲜但 valid_mask=0 停稳 350 ms 后，零前速先沿末次环岛同向扫 +30°，
-     *    再反向扫 -35°，均未找到白路则进入 stage=4 彻底停稳绝不无限旋转。 */
+    /* 8. 纯蓝盲区原地高力矩陀螺找线：先同向扫 +45°、再反向扫 -55°，未见线则暂停待命(stage=4)；
+     *    一旦人工转动或画面见到新视觉引导，stage=4 立即唤醒绝不永久摆烂！ */
     Track_StartAtLap(&r, 220.0f, 1U);
     memset(&o, 0, sizeof(o));
     o.valid_mask = VISION_CURVATURE_VALID;
@@ -2069,7 +2816,7 @@ static void ring_failsafe_and_stale_packet_suite(void)
     o.received_ms = 100U;
     o.processing_age_ms = 20U;
     (void)Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, -1.0f, 1U, 0U, 100U);
-    for (i = 1U; i <= 90U; ++i)
+    for (i = 1U; i <= (TRACK_RING_FS_BLIND_MAX_MS / 5U) + 60U; ++i)
     {
         uint32_t t = 100U + i * 5U;
         ++o.sequence;
@@ -2084,12 +2831,12 @@ static void ring_failsafe_and_stale_packet_suite(void)
         uint32_t t = r.ring_fs_stop_ms + TRACK_RING_FS_SETTLE_MS + 10U;
         int saw_stage2 = 0, saw_stage3 = 0;
         float sim_gyro = 0.0f;
-        for (i = 0U; i < 450U; ++i)
+        for (i = 0U; i < 600U; ++i)
         {
             float target_gyro = 0.0f;
-            if (r.ring_fs_recover_stage == 2U) target_gyro = -1.2f;
-            else if (r.ring_fs_recover_stage == 3U) target_gyro = 1.2f;
-            sim_gyro += 0.12f * (target_gyro - sim_gyro);
+            if (r.ring_fs_recover_stage == 2U) target_gyro = -2.0f;
+            else if (r.ring_fs_recover_stage == 3U) target_gyro = 2.0f;
+            sim_gyro += 0.14f * (target_gyro - sim_gyro);
             ++o.sequence;
             o.valid_mask = 0U;
             o.received_ms = t;
@@ -2111,11 +2858,302 @@ static void ring_failsafe_and_stale_packet_suite(void)
         }
         assert(saw_stage2 == 1 && saw_stage3 == 1 && r.ring_fs_recover_stage == 4U);
         assert(cmd.target_rpm == 0.0f && fabsf(cmd.turn_pwm) < 1e-4f);
+        /* 关键回归：即使已经进入 stage=4，只要见到新鲜估计引导立即唤醒恢复转向，绝不摆烂！ */
+        t += 20U;
+        ++o.sequence;
+        o.valid_mask = VISION_CURVATURE_VALID | VISION_CURVATURE_ESTIMATED;
+        o.curvature_inv_m = -2.4f;
+        o.received_ms = t;
+        o.processing_age_ms = 20U;
+        cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 1U, t);
+        assert(r.ring_fs_recover_stage == 1U && cmd.target_rpm > 60.0f && cmd.turn_pwm < -500.0f);
     }
+}
+
+/* 陀螺仪 + 里程计前瞻视觉丢失预测专项回归（覆盖 H 图 3 个易丢线点与香橙派卡顿）：
+ *   1. 环岛中段丢线：200 Hz 陀螺圆弧续行不停车；累计转角过 275°->350° 自动按缓和曲线回正至出环切线；
+ *   2. 急弯/S 弯丢线（即便末帧曲率抖低）：融合陀螺物理曲率与斜率 dκ/ds，200 ms 后依然保持陀螺航向闭环；
+ *   3. 香橙派卡顿 500 ms (o==NULL)：平滑前瞻续行不骤停，来新实测帧零延迟恢复且不误触断路。 */
+static void gyro_predictive_visual_loss_suite(void)
+{
+    TrackState r;
+    CarVisionObservation o = {0};
+    TrackDrive cmd;
+    unsigned i;
+
+    /* 1. 热点 #1（左上环岛 + 出环口）：绕行至 180° 处丢线不停车、沿圆弧续转；至 315°/355° 平滑回正切线。 */
+    Track_StartAtLap(&r, 260.0f, 1U);
+    memset(&o, 0, sizeof(o));
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_TRACK_CURVATURE_VALID;
+    o.confidence = 1.0f;
+    o.curvature_inv_m = -1.8f;
+    o.track_curvature_inv_m = -1.8f;
+    o.element = VISION_ELEMENT_RING;
+    for (i = 0U; i < 60U; ++i)
+    {
+        uint32_t t = 100U + i * 5U;
+        ++o.sequence;
+        o.received_ms = t;
+        o.processing_age_ms = 15U;
+        /* 车速 ~0.8 m/s、右转陀螺角速度 -1.44 rad/s (κ=-1.8/m) */
+        cmd = Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, -1.44f, 1U, 0U, t);
+    }
+    assert(r.ring_fs_armed == 1U && r.ring_yaw_valid == 1U && r.pred_k_ring < -1.2f);
+    /* 模拟绕至 180° 处视觉完全失明 450 ms（旧版 260 ms 直接刹停摆烂） */
+    r.yaw = r.ring_entry_yaw - 3.14f;
+    r.anchor_yaw = r.yaw;
+    r.anchor_dist = r.distance;
+    r.ring_accum_yaw = 3.14f;
+    for (i = 0U; i < 90U; ++i)
+    {
+        uint32_t t = 400U + i * 5U;
+        cmd = Track_Step(&r, NULL, 0.002f, 0.002f, 0.005f, -0.60f, 1U, 0U, t);
+        assert(r.ring_failsafe < 2U);
+    }
+    assert(r.vis_pred_active == 1U && r.vis_pred_mode == 3U);
+    assert(cmd.target_rpm > 80.0f && r.curve_cmd < -1.2f && cmd.turn_pwm < -200.0f);
+    /* 模拟继续转到 315°（出环黄箭头口）：预测曲率必须比环内明显回正衰减；到 355° 完全归零锁直！ */
+    {
+        float k_mid = r.curve_cmd;
+        r.yaw = r.ring_entry_yaw - 5.50f; /* ~315° */
+        r.ring_accum_yaw = 5.50f;
+        cmd = Track_Step(&r, NULL, 0.002f, 0.002f, 0.005f, -0.35f, 1U, 0U, 855U);
+        assert(r.curve_cmd < 0.0f && fabsf(r.curve_cmd) < fabsf(k_mid) * 0.70f);
+        r.yaw = r.ring_entry_yaw - 6.20f; /* ~355° */
+        r.ring_accum_yaw = 6.20f;
+        cmd = Track_Step(&r, NULL, 0.002f, 0.002f, 0.005f, 0.0f, 1U, 0U, 860U);
+        assert(fabsf(r.curve_cmd) < 1e-4f);
+    }
+
+    /* 2. 热点 #2/#3（中上 S 弯 / 中右急弯）：丢线前最后 1 帧视觉曲率抖低，但物理陀螺仍在猛转 ->
+     *    预测器融合陀螺曲率并在 450 ms 内全程保持 200 Hz 陀螺航向闭环（不再 200 ms 就抛弃锚点）。 */
+    Track_StartAtLap(&r, 280.0f, 1U);
+    memset(&o, 0, sizeof(o));
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_TRACK_CURVATURE_VALID;
+    o.confidence = 1.0f;
+    o.element = VISION_ELEMENT_NONE;
+    for (i = 0U; i < 40U; ++i)
+    {
+        uint32_t t = 100U + i * 5U;
+        ++o.sequence;
+        o.curvature_inv_m = -2.2f;
+        o.track_curvature_inv_m = -2.2f;
+        o.received_ms = t;
+        o.processing_age_ms = 15U;
+        (void)Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, -1.76f, 1U, 0U, t);
+    }
+    /* 丢线前 1 帧抖低到 -0.3 /m，随后边线出画发 valid_mask=0 持续 450 ms */
+    ++o.sequence;
+    o.curvature_inv_m = -0.3f;
+    o.track_curvature_inv_m = -0.3f;
+    o.received_ms = 305U;
+    (void)Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, -1.70f, 1U, 0U, 305U);
+    for (i = 0U; i < 90U; ++i)
+    {
+        uint32_t t = 310U + i * 5U;
+        ++o.sequence;
+        o.valid_mask = 0U;
+        o.received_ms = t;
+        /* 故意给略偏直的陀螺实测，检验 200 Hz 航向闭环是否在 >200 ms 后持续产生纠偏 heading_err！ */
+        cmd = Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, -0.30f, 1U, 0U, t);
+    }
+    assert(r.vis_pred_active == 1U && r.vis_pred_mode == 2U);
+    assert(r.curve_cmd < -1.0f && r.heading_err < -0.05f && cmd.turn_pwm < -400.0f);
+    assert(r.straight_m == 0.0f);
+    /* 边线恢复实测双边：立刻退出预测模式并无缝接管。 */
+    ++o.sequence;
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_TRACK_CURVATURE_VALID;
+    o.curvature_inv_m = 1.6f;
+    o.track_curvature_inv_m = 1.6f;
+    o.received_ms = 765U;
+    cmd = Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1U, 0U, 765U);
+    assert(r.vis_pred_active == 0U && r.degraded == 0U && r.curve_cmd > 1.5f && cmd.turn_pwm > 300.0f);
+
+    /* 3. 香橙派卡顿 450 ms (o == NULL)：120 ms 内走延迟航向锁，120 ms 后 C1 无缝切入回旋线预测续行不停车。 */
+    Track_StartAtLap(&r, 280.0f, 1U);
+    memset(&o, 0, sizeof(o));
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_TRACK_CURVATURE_VALID;
+    o.confidence = 1.0f;
+    o.curvature_inv_m = 1.8f;
+    o.track_curvature_inv_m = 1.8f;
+    for (i = 0U; i < 30U; ++i)
+    {
+        uint32_t t = 100U + i * 5U;
+        ++o.sequence;
+        o.received_ms = t;
+        o.processing_age_ms = 15U;
+        (void)Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, 1.44f, 1U, 0U, t);
+    }
+    for (i = 0U; i < 90U; ++i)
+    {
+        uint32_t t = 250U + i * 5U;
+        cmd = Track_Step(&r, NULL, 0.002f, 0.002f, 0.005f, 0.40f, 1U, 0U, t);
+    }
+    assert(r.vis_pred_active == 1U && r.vis_pred_mode == 2U);
+    assert(cmd.target_rpm > 80.0f && r.curve_cmd > 0.9f && cmd.turn_pwm > 300.0f);
+}
+
+/* 入弯预瞄前馈：前瞻曲率提前给转向；摩擦椭圆已删除，弯内加速固定按 TRACK_ACCEL_UP_MPS2。 */
+static void preview_feedforward_and_friction_ellipse(void)
+{
+    TrackState a, b;
+    CarVisionObservation oa = {0}, ob = {0};
+    float v = TRACK_RPM_TO_MPS(300.0f);
+    unsigned i;
+
+    /* 1. 入弯过渡段近端 |k|=0.6、前瞻 k=2.0：前瞻更大时应显著加大转向前馈。 */
+    Track_StartWithRpm(&a, 300.0f);
+        set_floor_low(&a);
+    Track_StartWithRpm(&b, 300.0f);
+        set_floor_low(&b);
+    oa.valid_mask = ob.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
+                   VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID;
+    oa.confidence = ob.confidence = 1.0f;
+    oa.track_curvature_inv_m = ob.track_curvature_inv_m = 0.6f;
+    oa.curvature_inv_m = 2.0f;
+    ob.curvature_inv_m = 0.6f;
+    for (i = 0; i < 40U; ++i)
+    {
+        ++oa.sequence;
+        ++ob.sequence;
+        (void)Track_Step(&a, &oa, v * 0.005f, v * 0.005f, 0.005f, 0.0f, 1, 0, i * 5U);
+        (void)Track_Step(&b, &ob, v * 0.005f, v * 0.005f, 0.005f, 0.0f, 1, 0, i * 5U);
+    }
+    assert(fabsf(a.omega_ref) > 1.5f * fabsf(b.omega_ref));
+
+    /* 2. 纠偏方向的前瞻曲率不当前馈：横偏 +0.10 m、前瞻 -2.0 与前瞻 0 基本一致。 */
+    Track_StartWithRpm(&a, 300.0f);
+        set_floor_low(&a);
+    Track_StartWithRpm(&b, 300.0f);
+        set_floor_low(&b);
+    oa.track_curvature_inv_m = ob.track_curvature_inv_m = 0.0f;
+    oa.curvature_inv_m = -2.0f;
+    ob.curvature_inv_m = 0.0f;
+    oa.lateral_m = ob.lateral_m = 0.10f;
+    oa.heading_rad = ob.heading_rad = 0.0f;
+    oa.sequence = ob.sequence = 0U;
+    for (i = 0; i < 40U; ++i)
+    {
+        ++oa.sequence;
+        ++ob.sequence;
+        (void)Track_Step(&a, &oa, v * 0.005f, v * 0.005f, 0.005f, 0.0f, 1, 0, i * 5U);
+        (void)Track_Step(&b, &ob, v * 0.005f, v * 0.005f, 0.005f, 0.0f, 1, 0, i * 5U);
+    }
+    assert(fabsf(a.omega_ref - b.omega_ref) < 0.15f);
+
+    /* 3. 摩擦椭圆已删除：连续限速下 k=4→1.061，切到 k=2→1.50 后按固定 TRACK_ACCEL_UP_MPS2 加速。 */
+    {
+        float v_corner = sqrtf(TRACK_LAT_ACCEL_DEFAULT_MPS2 / 4.0f);
+        float ds = 0.002f; /* 小于近预瞄距离，历史回查取初始 0 不锁旧曲率 */
+        float before;
+        Track_StartWithRpm(&a, 800.0f);
+        set_floor_low(&a);
+        oa.curvature_inv_m = 4.0f;
+        oa.track_curvature_inv_m = 4.0f;
+        oa.lateral_m = oa.heading_rad = 0.0f;
+        oa.sequence = 0U;
+        for (i = 0; i < 80U; ++i)
+        {
+            ++oa.sequence;
+            (void)Track_Step(&a, &oa, ds, ds, 0.005f, 0.0f, 1, 0, i * 5U);
+        }
+        assert(a.speed_cmd <= v_corner + 0.02f && a.speed_cmd > v_corner - 0.02f);
+        before = a.speed_cmd;
+        oa.curvature_inv_m = oa.track_curvature_inv_m = 2.0f; /* sqrt(4.5/2)=1.50 m/s */
+        ++oa.sequence;
+        (void)Track_Step(&a, &oa, ds, ds, 0.005f, 0.0f, 1, 0, 400);
+        assert(a.speed_cmd - before > 0.0f);
+        assert(a.speed_cmd - before <= TRACK_ACCEL_UP_MPS2 * 0.005f + 1e-4f);
+    }
+
+    /* 4. 远端预瞄曲率（TYPE=1 v3）：近端仍直时，远端 κ=10 提前降速。 */
+    {
+        float v_straight = TRACK_RPM_TO_MPS(500.0f);
+        Track_StartWithRpm(&a, 500.0f);
+        set_floor_low(&a);
+        oa.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID |
+                        VISION_HEADING_VALID | VISION_TRACK_CURVATURE_VALID |
+                        VISION_FAR_CURVATURE_VALID;
+        oa.curvature_inv_m = 0.0f;
+        oa.track_curvature_inv_m = 0.0f;
+        oa.far_curvature_inv_m = 10.0f;
+        oa.lateral_m = oa.heading_rad = 0.0f;
+        oa.sequence = 0U;
+        for (i = 0; i < 60U; ++i)
+        {
+            ++oa.sequence;
+            (void)Track_Step(&a, &oa, 0.006f, 0.006f, 0.005f, 0.0f, 1, 0, i * 5U);
+        }
+        assert(a.speed_cmd < v_straight - 0.03f);
+        /* 远端 d≈0.69 m 进入直接制动窗口，v_lim=sqrt(4.5/10)。 */
+        assert(a.speed_cmd > 0.66f && a.speed_cmd < 0.68f);
+        assert(fabsf(a.omega_ref) < 0.05f);
+    }
+}
+
+static void ring_entry_speed(unsigned rpm)
+{
+    TrackState r;
+    TrackLapProfile lp;
+    CarVisionObservation o = {0};
+    const float ds = TRACK_RPM_TO_MPS(600.0f) * .005f;
+    Track_StartWithRpm(&r, 600.0f);
+    Track_LapDefaults(&lp);
+    lp.lap1_rpm = 600U;
+    lp.lap1_ring_rpm = rpm;
+    Track_SetLapProfile(&r, &lp);
+    o.confidence = 1.0f;
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_TRACK_CURVATURE_VALID;
+    for (unsigned i = 0; i < 120; ++i) {
+        float prev = r.speed_cmd;
+        if (i == 75) {
+            assert(prev > 2.0f);
+            o.element = VISION_ELEMENT_RING;
+            o.valid_mask |= VISION_DISTANCE_VALID;
+            o.distance_m = .25f;
+            o.curvature_inv_m = o.track_curvature_inv_m = 3.5f;
+        }
+        ++o.sequence;
+        o.received_ms = i * 5U;
+        Track_Step(&r, &o, ds, ds, .005f, 0, 1, 0, i * 5U);
+        if (i >= 75) {
+            assert(r.entry_braking && r.ring_active && !r.entry_confirmed);
+            assert(r.speed_cmd <= prev && prev - r.speed_cmd <= TRACK_DECEL_DOWN_MPS2 * .005f + .0001f);
+        }
+    }
+    assert(fabsf(r.speed_cmd - TRACK_RPM_TO_MPS(rpm)) < .01f);
+}
+
+static void precorner_600rpm(void)
+{
+    TrackState r;
+    CarVisionObservation o = {0};
+    float ds = TRACK_RPM_TO_MPS(600.0f) * 0.005f;
+    unsigned i;
+    Track_StartWithRpm(&r, 600.0f);
+    assert(r.nav.ay_max_x100 == 450U);
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_TRACK_CURVATURE_VALID;
+    o.confidence = 1.0f;
+    for (i = 0; i < 100; ++i)
+    {
+        /* bit5 单独指示弯道，转向命令保持直行，避免切到环岛短预瞄。 */
+        if (i == 75) {
+            float d = (r.profile.lap1_lookahead_px + (r.v_meas_mps - 1.1f) * 85.0f) * TRACK_VISION_M_PER_PX;
+            assert(d > 0.64f && d < 0.67f && r.speed_cmd > 2.0f);
+            o.track_curvature_inv_m = 2.27f;
+        }
+        ++o.sequence;
+        o.received_ms = i * 5U;
+        (void)Track_Step(&r, &o, ds, ds, 0.005f, 0.0f, 1, 0, i * 5U);
+    }
+    assert(fabsf(r.speed_cmd - TRACK_RPM_TO_MPS(414.0f)) < .02f);
 }
 
 int main(void)
 {
+    ring_entry_speed(550U);
+    ring_entry_speed(350U);
+    precorner_600rpm();
     TrackState r;
     TrackDrive cmd;
     Car_Core car;
@@ -2136,6 +3174,7 @@ int main(void)
     step2_mpc_direct_tracking_and_heading_lock();
     ring_entry_response_suite();
     ring_failsafe_and_stale_packet_suite();
+    gyro_predictive_visual_loss_suite();
 
     lap_separated_ring_and_sudoku_speeds();
     estimated_curvature_hold();
@@ -2144,7 +3183,16 @@ int main(void)
     gyro_bench_step();
     heading_lock_delay_compensation();
     sharp_curve_adaptive_braking();
+    mpc_curvature_only_corner_slowdown();
+    lap2_switches_at_zebra_rear_edge_and_starts_5s_search();
+    sudoku_ordered_reverse_and_double_edge_centering();
+    curve_bands_thresholds_and_speeds();
+    curve_thresholds_adjustable();
+    error_slowdown_independent_of_curve_switch();
+    edge_correction_curvature_not_braking();
+    fallback_uses_measured_speed_while_braking();
     stanley_feedforward_and_speed_synergy();
+    preview_feedforward_and_friction_ellipse();
     runtime_nav_params_override();
     hairpin_transition_no_counter_steer();
     lap2_no_odometer_slowdown();
@@ -2155,19 +3203,21 @@ int main(void)
     gap_requires_full_distance_and_consecutive_road_frames();
     gap_keeps_measured_approach_heading();
     angled_gap_requires_two_consistent_edges();
+    gap_single_edge_axis_straightens_diagonal_entry();
     ring_pid_and_rpm_active_during_running_to_out();
     pure_stanley_without_curvature();
     yellow_confirmation();
     fault_reason_period();
     no_spurious_fault_traps();
 
-    /* 端到端串联：Track_Step -> Car_RaceDirect -> Car_Tick 解耦混控。 */
+    /* 端到端串联：Track_Step -> Car_RaceDirect -> Car_Tick 解耦混控。
+     * κ=0.8 属缓弯档，目标 1.00 m/s（约 294 rpm，低于 300 rpm 圈速），仍为正差速右转。 */
     Track_StartWithRpm(&r, 300.0f);
     o.valid_mask = VISION_CURVATURE_VALID;
-    o.curvature_inv_m = 1.5f;
+    o.curvature_inv_m = 0.8f;
     o.confidence = 1.0f;
     cmd = Track_Step(&r, &o, 0, 0, 0.005f, 0.0f, 1, 1, 0);
-    assert(cmd.target_rpm > 299.0f && cmd.turn_pwm > 500.0f);
+    assert(cmd.target_rpm > 285.0f && cmd.turn_pwm > 500.0f);
     assert(cmd.rpm[1] > cmd.rpm[0] && cmd.rpm[0] > 0.0f);
 
     Car_Init(&car);
@@ -2176,11 +3226,23 @@ int main(void)
     Car_Tick(&car, 11, 11);
     assert(car.output[1] > car.output[0] && car.output[0] >= 0.0f);
 
-    /* 端到端低速急弯：150 RPM 右急弯（κ=-12.0 /m）自动降速 + 强差速 + 内轮主动反刹。 */
-    Track_StartWithRpm(&r, 150.0f);
+    /* 端到端急弯：300 RPM 右急弯（κ=-12.0 /m），a_lat_limit=5 时限速 sqrt(5/12)=0.645 m/s（约190rpm）
+     * + 强差速 + 内轮主动反刹。 */
+    Track_StartWithRpm(&r, 300.0f);
+    {
+        TrackNavParams np;
+        Track_NavDefaults(&np);
+        np.ay_max_x100 = 500U; /* a_lat_limit=5.0 m/s² */
+        np.curve_min_outer_rpm = 100U;
+        Track_SetNavParams(&r, &np);
+    }
     o.curvature_inv_m = -12.0f; ++o.sequence;
-    cmd = Track_Step(&r, &o, 0, 0, 0.005f, 0.0f, 1, 0, 0);
-    assert(cmd.target_rpm < 100.0f && cmd.turn_pwm < -1500.0f);
+    for (unsigned si = 0U; si < 80U; ++si)
+    {
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, 0, 0, 0.005f, 0.0f, 1, 0, si * 5U);
+    }
+    assert(cmd.target_rpm < 220.0f && cmd.target_rpm > 170.0f && cmd.turn_pwm < -1500.0f);
     Car_Init(&car);
     assert(Car_StartRace(&car));
     Car_RaceDirect(&car, cmd.target_rpm, cmd.turn_pwm, cmd.rpm);

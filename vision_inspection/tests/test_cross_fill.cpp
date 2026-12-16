@@ -132,7 +132,8 @@ int main() {
                   "one corner does not confirm a cross");
             std::vector<cv::Point2f> filledL, filledR;
             const auto flags = bird::fillCrossCorners(left, right, leftHas, leftCorner, rightHas,
-                                                      rightCorner, targetY, filledL, filledR);
+                                                      rightCorner, 460.f - (config::kLookahead + 60.f),
+                                                      filledL, filledR);
             check(flags.left == useLeft && flags.right != useLeft,
                   "only the edge with a corner is filled, even if its opening tail reaches farther");
             const auto centerL = bird::offsetToCenter(flags.left ? filledL : left, config::kRoadHalfWidth, +1);
@@ -318,9 +319,15 @@ int main() {
                 const auto out = mirror ? bird::RingState::LeftOut : bird::RingState::RightOut;
                 ringMachine.state = out;
                 const auto missingExit = img_handle(briefLoss, false, options);
-                check(missingExit.ring == out && !missingExit.pursuit.valid &&
-                          missingExit.selectedSide == (mirror ? "LEFT_RING_EXIT_LOST" : "RIGHT_RING_EXIT_LOST"),
-                      "after confirming the exit, missing geometry does not relock on the inner circle");
+                check(missingExit.ring == out && missingExit.pursuit.valid &&
+                          (mirror ? -1.f : 1.f) * missingExit.pursuit.curvature >= 2.6f &&
+                          missingExit.selectedSide == (mirror ? "LEFT_RING_EXIT_FORCED" : "RIGHT_RING_EXIT_FORCED"),
+                      "missing geometry uses a bounded exit turn without relocking on the inner circle");
+                ringMachine.stateTimeSec = 1.8f;
+                const auto expiredExit = img_handle(briefLoss, false, options);
+                check(!expiredExit.pursuit.valid &&
+                          expiredExit.selectedSide == (mirror ? "LEFT_RING_EXIT_LOST" : "RIGHT_RING_EXIT_LOST"),
+                      "missing geometry cannot sustain a forced exit beyond 1.8 seconds");
 
                 // 斜着接近十字时也可能先看到单角。随后双角点到齐，必须丢弃之前的环岛候选。
                 resetVisionState();
@@ -388,12 +395,15 @@ int main() {
                 check(img_handle(missing, false, exitOptions).pursuit.valid,
                       "the second consecutive lost exit frame can still hold");
                 const auto expired = img_handle(missing, false, exitOptions);
-                check(expired.ring == out && !expired.pursuit.valid &&
-                          (expired.wireObservation.validMask & vision_link::CurvatureValid) == 0,
-                      "the third lost exit frame invalidates the old curve");
+                const auto forcedSide = leftRing ? "LEFT_RING_EXIT_FORCED" : "RIGHT_RING_EXIT_FORCED";
+                check(expired.ring == out && expired.selectedSide == forcedSide &&
+                          expired.pursuit.valid && !ringExitMemory.pursuit.valid &&
+                          (expired.wireObservation.validMask & vision_link::EstimatedCurvature) != 0,
+                      "the third lost exit frame replaces the expired hold with an estimated turn");
                 ringExitMemory = {out, repaired, pursuit,
                     std::chrono::steady_clock::now() - std::chrono::milliseconds(101), 0};
-                check(!img_handle(missing, false, exitOptions).pursuit.valid,
+                check(img_handle(missing, false, exitOptions).selectedSide == forcedSide &&
+                          !ringExitMemory.pursuit.valid,
                       "the exit hold also expires by elapsed time");
             }
             const auto sideBranch = bird::resamplePoints({{396, 460}, {396, 395}, {570, 395}}, 5.f);
@@ -454,12 +464,13 @@ int main() {
                    beforeTurn.wireObservation.distanceMm > 0),
                   "Only the measured entry turn arms the F407 response check");
             check(beforeTurn.ring == bird::RingState::RightBegin &&
-                      beforeTurn.wireObservation.element == vision_link::Element::Ring &&
+                      beforeTurn.ringFarTurnDistM > beforeTurn.ringBrakeDistM &&
+                      beforeTurn.wireObservation.element == vision_link::Element::None &&
                       turn.ring == bird::RingState::RightIn && turn.mpcActive &&
                       turn.wireObservation.element == vision_link::Element::Ring &&
                       turn.wireObservation.curvatureMilli < -1200 &&
                       turn.pursuit.curvature * fast.ringSpeedMps <= fast.mpcConfig.maxYawRateRadS + 0.001f,
-                  "fast approach signals ring speed before turn-in and preserves the measured right bend under MPC");
+                  "fast approach delays braking outside the braking distance and preserves the measured right bend under MPC");
             const cv::Mat lost(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
             const auto heldTurn = img_handle(lost, false, fast);
             check(heldTurn.pursuit.valid && std::abs(heldTurn.pursuit.curvature - turn.pursuit.curvature) < 0.01f,
@@ -471,7 +482,8 @@ int main() {
             (void)img_handle(leftApproach, false, fast);
             const auto leftBefore = img_handle(leftApproach, false, fast);
             const auto leftTurn = img_handle(leftOpening, false, fast);
-            check(leftBefore.wireObservation.element == vision_link::Element::Ring &&
+            check(leftBefore.ringFarTurnDistM > leftBefore.ringBrakeDistM &&
+                      leftBefore.wireObservation.element == vision_link::Element::None &&
                       leftTurn.ring == bird::RingState::LeftIn && leftTurn.mpcActive &&
                       leftTurn.wireObservation.curvatureMilli > 1200 &&
                       std::abs(leftTurn.pursuit.curvature * fast.ringSpeedMps) <= fast.mpcConfig.maxYawRateRadS + 0.001f,
@@ -786,8 +798,11 @@ int main() {
                 auto reverseBend = img_handle(exitBend, false, cornerOptions);
                 if (reverseBend.singleEdge) {
                     check(reverseBend.selectedSide != "RING_EXIT_BEND" &&
-                              (!reverseBend.pursuit.valid || reverseBend.pursuit.curvature * side >= 0.f),
-                          "one clipped exit frame cannot force a turn back into the old ring");
+                              (!reverseBend.pursuit.valid || reverseBend.pursuit.curvature * side >= 0.f ||
+                           (reverseBend.selectedSide == (side < 0 ? "RIGHT_RING_EXIT_FORCED" : "LEFT_RING_EXIT_FORCED") &&
+                            reverseBend.pursuit.curvature * side <= -2.6f &&
+                            reverseBend.pursuit.curvature * side >= -3.8f)),
+                          "one clipped frame at 305 degrees permits only bounded fallback toward the ring");
                     reverseBend = img_handle(exitBend, false, cornerOptions);
                 }
                 check(reverseBend.selectedSide == "RING_EXIT_BEND" && reverseBend.pursuit.valid &&
@@ -1008,6 +1023,7 @@ int main() {
             cv::rectangle(offTrackDark, {0, 355, 640, 125}, cv::Scalar(225, 225, 225), cv::FILLED);
             resetVisionState();
             ringMachine.state = bird::RingState::LeftOut;
+            ringMachine.stateTimeSec = 1.8f; // No forced turn may mask a phantom bridge after timeout.
             const auto darkOut = img_handle(offTrackDark, false, opt);
             check(darkOut.selectedSide != "LEFT_RING_EXIT_BRIDGE" && !darkOut.pursuit.valid,
                   "LEFT_OUT facing off-track dark background never fabricates phantom exit bridge");
@@ -1060,6 +1076,83 @@ int main() {
             const auto satRes = img_handle(photoBCam, false, opt);
             check(!satRes.pursuit.valid || std::abs(satRes.pursuit.curvature) <= 3.6f + 1e-4f,
                   "ring-phase curvature is clamped to the 3.6 1/m actuator limit");
+
+            // SE(2) 陀螺+里程计回旋线视觉丢失前瞻预测回归：
+            // 1) 急弯上实测中线建立记忆后瞬间全蓝丢线，在真实 STATUS v5 增量下输出 GYRO_PREDICT 同向曲率；
+            // 2) 直道接纯蓝断路绝不被 GYRO_PREDICT 劫持，仍正常报 GAP；
+            // 3) 停稳后人工转正看到清晰双边线，滞留的环岛状态在 0.15 s 内立刻清零输出实测双边曲率（bit4=0）。
+            {
+                ProcessOptions predOpt = opt;
+                predOpt.frameDtSec = 0.020f;
+                predOpt.curvature.enabled = true;
+                predOpt.curvature.publishElements = true;
+                predOpt.ringSpeedKnown = true;
+                predOpt.ringSpeedMps = 0.80f;
+                predOpt.ringMotion.valid = true;
+                predOpt.ringMotion.hasYawDelta = true;
+                predOpt.ringMotion.source = ring_motion::MotionSource::V5GyroFused;
+                predOpt.ringMotion.speedMps = 0.80f;
+                predOpt.ringMotion.dsM = 0.016f;
+                predOpt.ringMotion.dYawRightRad = 0.028f;
+
+                const cv::Mat sharpRight = renderFromBird([](float bx, float by) {
+                    const float d = std::hypot(bx - 520.f, by - 510.f);
+                    return std::abs(d - 235.f) < 96.f;
+                });
+                const cv::Mat allBlue(480, 640, CV_8UC3, cv::Scalar(180, 50, 20));
+                resetVisionState();
+                std::int64_t ts = 1000000;
+                FrameResult measCurve;
+                for (int f = 0; f < 4; ++f) {
+                    predOpt.imageTimestampUs = ts;
+                    measCurve = img_handle(sharpRight, false, predOpt);
+                    ts += 20000;
+                }
+                check(measCurve.pursuit.valid && measCurve.pursuit.curvature > 0.8f && roadPredictor.hasMemory(),
+                      "measured curve seeds ClothoidRoadPredictor memory");
+                predOpt.imageTimestampUs = ts;
+                const auto blindPred = img_handle(allBlue, false, predOpt);
+                check(blindPred.selectedSide == "GYRO_PREDICT" && blindPred.pursuit.valid &&
+                          blindPred.pursuit.curvature > 0.6f &&
+                          (blindPred.wireObservation.validMask & vision_link::CurvatureValid) &&
+                          (blindPred.wireObservation.validMask & vision_link::EstimatedCurvature),
+                      "blind curve dropout uses SE(2) gyro+clothoid predictor to publish continuous curvature");
+
+                // 直道接纯蓝断路必须继续报 Gap，绝不被 GYRO_PREDICT 抢占。
+                const cv::Mat straightLane = renderFromBird([](float bx, float) {
+                    return std::abs(bx - 285.f) < 96.f;
+                });
+                resetVisionState();
+                predOpt.ringMotion.dYawRightRad = 0.0f;
+                for (int f = 0; f < 4; ++f) {
+                    predOpt.imageTimestampUs = ts;
+                    (void)img_handle(straightLane, false, predOpt);
+                    ts += 20000;
+                }
+                predOpt.imageTimestampUs = ts;
+                const auto gapRes = img_handle(allBlue, false, predOpt);
+                check(gapRes.selectedSide != "GYRO_PREDICT" &&
+                          gapRes.wireObservation.element == vision_link::Element::Gap,
+                      "straight approach into blue gap still reports Gap without GYRO_PREDICT hijacking");
+
+                // 停稳人工摆正看到双边直道：0.15 s 内立刻释放滞留环岛状态并输出干净实测双边曲率(bit4=0)。
+                resetVisionState();
+                ringMachine.state = bird::RingState::RightOut;
+                ringMachine.accumYawDeg = 120.f;
+                predOpt.ringSpeedMps = 0.0f;
+                predOpt.ringMotion.dsM = 0.0f;
+                predOpt.ringMotion.dYawRightRad = 0.0f;
+                FrameResult unlocked;
+                for (int f = 0; f < 8; ++f) {
+                    predOpt.imageTimestampUs = ts;
+                    unlocked = img_handle(straightLane, false, predOpt);
+                    ts += 20000;
+                }
+                check(unlocked.ring == bird::RingState::None && unlocked.pursuit.valid &&
+                          (unlocked.wireObservation.validMask & vision_link::CurvatureValid) &&
+                          !(unlocked.wireObservation.validMask & vision_link::EstimatedCurvature),
+                      "stationary clean bilateral edges immediately unlock stuck ring state into measured tracking");
+            }
         }
 
         std::cout << "All cross-fill tests passed. Real crossroad geometry still needs field validation.\n";

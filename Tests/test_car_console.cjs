@@ -1,348 +1,291 @@
-// Run the actual inline script; replace only browser/serial/timer boundaries.
+// 直接运行 car_console.html 的内联脚本，只替换浏览器/串口边界。
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
 const path = require('node:path');
-const source = fs.readFileSync(path.join(__dirname, '../Tools/car_console.html'), 'utf8').match(/<script>([\s\S]*?)<\/script>/)[1];
+const source = fs.readFileSync(path.join(__dirname, '../Tools/car_console.html'), 'utf8')
+  .match(/<script>([\s\S]*?)<\/script>/)[1];
 
-function harness({savedTheme = null, storageBlocked = false} = {}) {
-  const nodes = new Map(), timers = new Map(), intervals = [];
-  const storage = new Map(savedTheme ? [['car-console-theme', savedTheme]] : []);
-  let time = 100, timerId = 0;
-  function element() {
-    return {value: '', checked: false, disabled: false, textContent: '', children: [], attributes: {}, listeners: {},
-      style: {}, dataset: {}, scrollTop: 0, scrollHeight: 0, width: 0, height: 0,
-      get firstChild() {return this.children[0] || null;},
-      setAttribute(name, value) {this.attributes[name] = value;},
-      classList: {add() {}, remove() {}, toggle() {}}, addEventListener(name, handler) {this.listeners[name] = handler;}, focus() {},
-      closest() {return element();}, querySelector() {return element();}, querySelectorAll() {return [];},
-      appendChild(node) {this.children.push(node);}, removeChild(node) {this.children.shift();},
-      replaceChildren() {this.children.length = 0;}};
+function makeCtx2d() {
+  return {
+    setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+    stroke() {}, fillText() {}, setLineDash() {},
+    lineWidth: 0, strokeStyle: '', fillStyle: '', font: '', textAlign: '', textBaseline: ''
+  };
+}
+
+function harness() {
+  const nodes = new Map();
+  const sent = [];
+  let now = 1000;
+  const timers = [];
+  const intervals = [];
+
+  function element(tag = 'div') {
+    return {
+      tagName: tag.toUpperCase(), value: '', disabled: false, checked: false,
+      textContent: '', innerHTML: '', className: '', children: [],
+      attributes: {}, listeners: {}, style: {}, scrollTop: 0, scrollHeight: 0,
+      classList: {add() {}, remove() {}, toggle() {}},
+      setAttribute(k, v) { this.attributes[k] = v; },
+      getAttribute(k) { return this.attributes[k] ?? null; },
+      addEventListener(name, handler) { (this.listeners[name] ||= []).push(handler); },
+      appendChild(node) { this.children.push(node); },
+      getContext() { return makeCtx2d(); },
+      dispatchEvent(ev) { for (const h of this.listeners[ev.type] || []) h({target: this}); }
+    };
   }
-  const document = {documentElement: {dataset: {}}, hidden: false, addEventListener() {},
-    querySelectorAll: () => [], createElement: element,
-    getElementById(id) {if (!nodes.has(id)) nodes.set(id, element()); return nodes.get(id);}};
-  const context = vm.createContext({document, navigator: {serial: {addEventListener() {}}, userAgent: ''},
-    window: {addEventListener() {}}, performance: {now: () => time},
-    setTimeout(fn, ms) {const id = ++timerId; timers.set(id, {fn, at: time + ms}); return id;},
-    clearTimeout(id) {timers.delete(id);}, setInterval(fn) {intervals.push(fn);},
-    clearInterval() {},
-    localStorage: {
-      getItem(key) {if (storageBlocked) throw new Error('storage denied'); return storage.get(key) ?? null;},
-      setItem(key, value) {if (storageBlocked) throw new Error('storage denied'); storage.set(key,value);}
+
+  const document = {
+    documentElement: {dataset: {}},
+    activeElement: null,
+    createElement: tag => element(tag),
+    getElementById(id) {
+      if (!nodes.has(id)) nodes.set(id, element(id.startsWith('chart') ? 'canvas' : 'div'));
+      return nodes.get(id);
     },
-    requestAnimationFrame() {}, getComputedStyle: () => ({getPropertyValue: key =>
-      key === '--chart-grid' ? (document.documentElement.dataset.theme === 'dark' ? '#29364a' : '#e8edf3') : ''}),
-    Uint8Array, DataView, console});
+    body: {appendChild() {}}
+  };
+
+  const context = vm.createContext({
+    document,
+    navigator: {serial: {addEventListener() {}, requestPort: async () => ({})}},
+    window: {addEventListener() {}, devicePixelRatio: 1},
+    performance: {now: () => now},
+    setTimeout(fn, ms) { timers.push({fn, at: now + ms}); return timers.length; },
+    clearTimeout() {},
+    setInterval(fn, ms) { intervals.push({fn, ms, next: now + ms}); return intervals.length; },
+    clearInterval() {},
+    requestAnimationFrame() { return 0; },
+    getComputedStyle() { return {getPropertyValue: () => '#e8edf3'}; },
+    Event: class {constructor(type) { this.type = type; }},
+    Uint8Array, DataView, TextEncoder, console, sent
+  });
+
   vm.runInContext(source, context);
   const run = code => vm.runInContext(code, context);
-  run(`app.connected = true; app.lastSample = [0,0,...Array(16).fill(0)];
-    app.lastRx = performance.now(); safeCheck.checked = true; baudSel.value = '9600';
-    app.port = {close: async () => {}, getInfo: () => ({})};
-    globalThis.sent = []; app.writer = {write: async bytes => sent.push([...bytes]), releaseLock() {}, abort: async () => {}};`);
-  return {run, nodes, intervals, storage, async advance(ms) {
-    time += ms;
-    for (const [id, timer] of [...timers]) if (timer.at <= time) {timers.delete(id); timer.fn();}
-    await flush();
-  }};
-}
-async function flush() {for (let i = 0; i < 30; i++) await Promise.resolve();}
-function telemetryFrame(left, right, state, type = 0xA5) {
-  const body = [type, (left >> 8) & 255, left & 255, (right >> 8) & 255, right & 255, state];
-  return body.concat(body.reduce((a, b) => a ^ b, 0));
-}
+  run('S.writer = {write: async bytes => sent.push([...bytes])};');
 
-function launchTelemetryFrame(cond, phase, flags, element, confirm, state) {
-  const body = [0xA9, cond, phase, flags, element, confirm, state];
-  return body.concat(body.reduce((a, b) => a ^ b, 0));
-}
-
-function yawTelemetryFrame(ref, gyro, cmd, status) {
-  const body = [0xA8, (ref >> 8) & 255, ref & 255, (gyro >> 8) & 255, gyro & 255,
-                (cmd >> 8) & 255, cmd & 255, status];
-  return body.concat(body.reduce((a, b) => a ^ b, 0));
-}
-
-test('wire commands match firmware golden vectors', () => {
-  const h = harness();
-  assert.equal(h.run('hex(frame(CMD_STOP))'), 'C3 3C 02 00 2A');
-  assert.equal(h.run('hex(wheelsFrame(80,-80)).slice(12,23)'), '00 50 FF B0');
-  assert.equal(h.run("crc8(new TextEncoder().encode('123456789'))".replace("new TextEncoder().encode('123456789')", '[49,50,51,52,53,54,55,56,57]')), 244);
-  assert.equal(h.run('clampRpm(1200)'), 900);
-  assert.equal(h.run('hex(wheelsFrame(900,-900)).slice(12,23)'), '03 84 FC 7C');
-});
-
-test('yaw command frames match firmware layout', () => {
-  const h = harness();
-  assert.equal(h.run('hex(yawGainFrame(1,0.7,22))'), 'C3 3C 09 07 00 01 00 46 08 98 00 1F');
-  assert.equal(h.run('hex(yawStreamFrame(true))'), 'C3 3C 09 07 01 01 00 00 00 00 00 37');
-  assert.equal(h.run('hex(yawBenchFrame(1,150,-250))'), 'C3 3C 09 07 02 01 00 96 FF 06 00 26');
-  assert.equal(h.run('hex(yawBenchFrame(0,0,0))'), 'C3 3C 09 07 02 00 00 00 00 00 00 78');
-});
-
-test('auto-launch command matches firmware layout', () => {
-  const h = harness();
-  assert.equal(h.run('hex(autoLaunchFrame(true))'), 'C3 3C 0A 01 01 95');
-  assert.equal(h.run('hex(autoLaunchFrame(false))'), 'C3 3C 0A 01 00 92');
-});
-
-test('A9 launch status updates the auto-launch panel', () => {
-  const h = harness();
-  const waiting = launchTelemetryFrame(5, 2, 1 | 2, 0xff, 1, 0);
-  h.run(`feed(new Uint8Array(${JSON.stringify(waiting)}));`);
-  assert.equal(h.run('app.auto.armed'), true);
-  assert.equal(h.nodes.get('autoCond').textContent, '等待视觉握手');
-  assert.equal(h.nodes.get('autoPhase').textContent, '等待握手');
-  assert.equal(h.nodes.get('autoElement').textContent, '无数据');
-  assert.equal(h.nodes.get('autoConfirm').textContent, '1/3');
-  assert.match(h.nodes.get('autoState').textContent, /等待视觉就绪/);
-
-  const racing = launchTelemetryFrame(0, 4, 2 | 8, 2, 3, 1);
-  h.run(`feed(new Uint8Array(${JSON.stringify(racing)}));`);
-  assert.equal(h.run('app.auto.armed'), false);
-  assert.equal(h.nodes.get('autoElement').textContent, '十字');
-  assert.equal(h.nodes.get('autoConfirm').textContent, '3/3');
-  assert.match(h.nodes.get('autoState').textContent, /已发车/);
-
-  const zebra = launchTelemetryFrame(0, 4, 2 | 8, 9, 3, 1);
-  h.run(`feed(new Uint8Array(${JSON.stringify(zebra)}));`);
-  assert.equal(h.nodes.get('autoElement').textContent, '斑马线');
-});
-
-test('auto launch arms through command 10', async () => {
-  const h = harness();
-  h.run("safeCheck.checked = true; app.auto.state = 0; app.lastSample[0] = 0;");
-  await h.run('toggleAutoLaunch(true)');
-  assert.equal(h.run('app.auto.pending > 0'), true);
-  assert.equal(h.run("sent.some(f => f[2] === 10 && f[3] === 1 && f[4] === 1)"), true);
-});
-
-test('A8 yaw telemetry drives the panel and CSV', () => {
-  const h = harness();
-  const frame = yawTelemetryFrame(1000, 900, 1100, 1 | 2 | 16 | 32);
-  h.run(`feed(new Uint8Array(${JSON.stringify(frame)}));`);
-  assert.equal(h.run('app.yawLast.ref'), 1);
-  assert.ok(Math.abs(h.run('app.yawLast.gyro') - 0.9) < 1e-9);
-  assert.equal(h.run('app.yawLast.cmd'), 1.1);
-  assert.ok(Math.abs(h.run('app.yawLast.err') - 0.1) < 1e-9);
-  assert.equal(h.run('app.yawRows.length'), 1);
-  assert.equal(h.nodes.get('yawRefVal').textContent, '1.000');
-  assert.equal(h.nodes.get('yawGyroVal').textContent, '0.900');
-  assert.equal(h.run('app.lastRx > 0'), true);
-  assert.match(h.nodes.get('yawStateVal').textContent, /环启用/);
-});
-
-test('A7 diagnostics are skipped without breaking following A5 telemetry', () => {
-  const h = harness();
-  const diag = Array(25).fill(0);
-  diag[0] = 0xA7;
-  diag[24] = diag.slice(0, 24).reduce((a, b) => a ^ b, 0);
-  const fast = telemetryFrame(11, 22, 0);
-  h.run(`feed(new Uint8Array(${JSON.stringify(diag)}));
-    feed(new Uint8Array(${JSON.stringify(fast)}));`);
-  assert.equal(h.run('app.lastSample[3]'), 11);
-  assert.equal(h.run('app.lastSample[5]'), 22);
-});
-
-test('bench start sends stream + curvature, stop sends the disable frame', async () => {
-  const h = harness();
-  h.run("app.armed = true; $('benchSpeed').value='150'; $('benchKappa').value='1.25'; safeCheck.checked=true;");
-  await h.run('startBench()');
-  assert.equal(h.run('app.bench.on'), true);
-  assert.equal(h.run('app.yawStream'), true);
-  assert.equal(h.run("sent.some(f => f[2] === 9 && f[4] === 2 && f[5] === 1)"), true);
-  assert.equal(h.run("sent.some(f => f[2] === 9 && f[4] === 2 && f[5] === 1 && f[6] === 0x00 && f[7] === 0x96)"), true);
-  assert.equal(h.run("sent.some(f => f[2] === 9 && f[4] === 2 && f[5] === 1 && f[8] === 0x04 && f[9] === 0xE2)"), true);
-  await h.run('stopBench(true)');
-  assert.equal(h.run('app.bench.on'), false);
-  assert.equal(h.run("sent.some(f => f[2] === 9 && f[4] === 2 && f[5] === 0)"), true);
-});
-
-test('out-of-range yaw gains are rejected before sending', async () => {
-  const h = harness();
-  h.run("$('yawKp').value = '700'; $('yawKi').value = '22';");
-  await h.run('writeYaw(false)');
-  assert.equal(h.run('sent.length'), 0);
-  assert.equal(h.nodes.get('log').children.some(n => /Kp 0~655\.35/.test(n.textContent)), true);
-});
-
-test('left Kd telemetry is never interpreted as a direction scan result', () => {
-  const h = harness();
-  for (const kd of [99, 200]) {
-    h.run(`onSample([0,0,0,0,0,0,0,0,0,1,2,0.12,${kd},2,0.12,0,0,0],0,true)`);
-    assert.ok(h.nodes.get('actualPid').textContent.includes(kd.toFixed(2)));
-    assert.equal(h.run("logEl.children.some(node => /方向引脚/.test(node.textContent))"), false);
-  }
-});
-
-test('STOP during outstanding ARM cannot restore pending or armed state', async () => {
-  const h = harness();
-  h.run('app.writer.write = () => new Promise(resolve => globalThis.finishWrite = resolve); globalThis.arming = arm();');
-  h.run('const finishArm = finishWrite; stop(); finishArm();');
-  await flush();
-  assert.equal(h.run('app.pendingArm'), false);
-  h.run('onSample([1,0,...Array(16).fill(0)],1,true)');
-  assert.equal(h.run('app.armed'), false);
-});
-
-test('RUN arriving before ARM write resolves is not lost', async () => {
-  const h = harness();
-  h.run('app.writer.write = () => new Promise(resolve => globalThis.finishWrite = resolve); arm();');
-  h.run('onSample([1,0,...Array(16).fill(0)],1,true); finishWrite();');
-  await flush();
-  assert.equal(h.run('app.armed'), true);
-  assert.equal(h.run('app.pendingArm'), false);
-});
-
-test('wheel traffic is bounded and STOP discards queued motion', async () => {
-  const h = harness();
-  h.run(`app.armed = true; app.keys.add('w');
-    app.writer.write = bytes => {sent.push([...bytes]); return new Promise(resolve => globalThis.finishWrite = resolve);};
-    for(let i=0;i<40;i++) drive(); stop();`);
-  assert.equal(h.run('sent.length'), 1, 'only one write may be in flight');
-  h.run('finishWrite()'); await flush();
-  assert.equal(h.run('sent[1][2]'), 2, 'STOP must be the next wire command');
-});
-
-test('stalled writes disarm and disconnect instead of buffering forever', async () => {
-  const h = harness();
-  h.run('app.armed = true; app.writer.write = () => new Promise(() => {}); drive();');
-  await h.advance(600);
-  assert.equal(h.run('app.connected'), false);
-  assert.equal(h.run('app.armed'), false);
-});
-
-test('normal readable EOF disconnects the UI', async () => {
-  const h = harness();
-  h.run(`app.port.readable = {getReader: () => ({read: async () => ({done:true}), releaseLock() {}, cancel: async () => {}})};
-    app.readLoopPromise = readLoop();`);
-  await flush(); await h.advance(1);
-  assert.equal(h.run('app.connected'), false);
-});
-
-test('reconnect is blocked until previous port cleanup finishes', async () => {
-  const h = harness();
-  h.run('app.reader = {cancel: () => new Promise(resolve => globalThis.finishCancel = resolve)}; disconnect(false); updateButtons();');
-  assert.equal(h.nodes.get('btnConnect').disabled, true);
-  h.run('finishCancel()'); await flush();
-});
-
-test('PID write failure never reports success', async () => {
-  const h = harness();
-  await h.run(`$('kp0').value = '2'; $('ki0').value = '0.12'; $('kd0').value = '0';
-    app.writer.write = async () => {throw new Error('link lost');}; writePid(0);`);
-  assert.equal(h.nodes.get('log').children.some(n => /已写入/.test(n.textContent)), false);
-});
-
-test('invalid state and checksum are not accepted as fresh telemetry', () => {
-  const h = harness();
-  const good = telemetryFrame(10, 20, 0);
-  h.run(`app.lastSample = null; feed(new Uint8Array(${JSON.stringify(good)}));`);
-  assert.notEqual(h.run('app.lastSample'), null);
-  assert.equal(h.run('app.lastSample[3]'), 10);
-  assert.equal(h.run('app.lastSample[5]'), 20);
-
-  h.run('app.lastSample = null;');
-  const badState = telemetryFrame(10, 20, 3);
-  h.run(`feed(new Uint8Array(${JSON.stringify(badState)}));`);
-  assert.equal(h.run('app.lastSample'), null);
-
-  h.run('app.lastSample = null;');
-  const badCrc = telemetryFrame(10, 20, 0);
-  badCrc[6] ^= 1;
-  h.run(`feed(new Uint8Array(${JSON.stringify(badCrc)}));`);
-  assert.equal(h.run('app.lastSample'), null);
-});
-
-test('fragmented and concatenated telemetry retains every complete sample', () => {
-  const h = harness();
-  const first = telemetryFrame(3, 0, 0), second = telemetryFrame(5, 6, 0);
-  h.run(`feed(new Uint8Array([1,2,3]));
-    feed(new Uint8Array(${JSON.stringify(first.slice(0, 3))}));
-    feed(new Uint8Array(${JSON.stringify(first.slice(3))}));
-    feed(new Uint8Array(${JSON.stringify(second)}));`);
-  assert.equal(h.run('app.rows.length'), 2);
-});
-
-test('int16 measured speed remains visible across the full range', () => {
-  const h = harness();
-  const frame = telemetryFrame(0, -974, 0);
-  h.run(`app.lastSample = null; feed(new Uint8Array(${JSON.stringify(frame)}));`);
-  assert.equal(h.run('app.lastSample[5]'), -974);
-  assert.equal(h.nodes.get('rRpm').textContent, '-974.0');
-});
-
-test('physical WASD works when input method changes event.key', () => {
-  const h = harness();
-  assert.equal(h.run("keyName({key:'Process', code:'KeyW'})"), 'w');
-});
-
-function chartHarness() {
-  const h = harness();
-  h.run(`globalThis.strokes = []; globalThis.labels = [];
-    const context = {setTransform(){}, clearRect(){}, save(){}, restore(){}, beginPath(){},
-      moveTo(){}, lineTo(){}, setLineDash(){}, stroke(){strokes.push({color:this.strokeStyle,width:this.lineWidth});},
-      fillText(text){labels.push(String(text));}};
-    for (const canvas of [speedChart,pwmChart]) {
-      canvas.getBoundingClientRect = () => ({width:800,height:240});
-      canvas.getContext = () => context;
+  async function advance(ms) {
+    now += ms;
+    for (const timer of [...timers]) {
+      if (timer.at <= now) { timers.splice(timers.indexOf(timer), 1); timer.fn(); }
     }
-    app.series = [{t:100,lRef:10000,lRpm:20,rRef:30,rRpm:25,lPwm:10,rPwm:12}];`);
-  return h;
+    for (const iv of intervals) {
+      while (iv.next <= now) { iv.fn(); iv.next += iv.ms; }
+    }
+    await flush();
+  }
+
+  return {run, S: run('S'), sent, nodes, advance};
 }
 
-test('hiding a speed channel removes its line and its influence on axis scaling', () => {
-  const h = chartHarness();
-  h.run("setCurveVisible('rRpm',false); drawSpeedChart();");
-  assert.equal(h.run('strokes.filter(s => s.width > 1).length'), 1);
-  assert.equal(h.run("labels.includes('60')"), true);
-  assert.equal(h.run("labels.includes('10000')"), false);
-});
+async function flush() {
+  for (let i = 0; i < 40; i++) await Promise.resolve();
+}
 
-test('PWM curves stay disabled because packed telemetry has no PWM channel', () => {
-  const h = chartHarness();
-  assert.equal(h.run('HAS_PWM'), false);
-  h.run("selectCurves('pwm'); drawPwmChart();");
-  assert.equal(h.run('strokes.filter(s => s.width > 1).length'), 0);
-  h.run("selectCurves('all'); strokes.length=0; drawSpeedChart();");
-  assert.equal(h.run('strokes.filter(s => s.width > 1).length'), 2);
-});
+function i16(v) {
+  const u = v < 0 ? v + 0x10000 : v;
+  return [(u >> 8) & 0xFF, u & 0xFF];
+}
+function frame(type, fields) {
+  const body = [type, ...fields];
+  return body.concat(body.reduce((a, b) => a ^ b, 0));
+}
+function a5(left, right, state) {
+  return frame(0xA5, [...i16(left), ...i16(right), state]);
+}
+function a7(kTarget, kCmd, kTrack, wRef, wGyro, wCmd, vCmd, chassis) {
+  const fields = [];
+  const push = v => fields.push(...i16(v));
+  push(kTarget); push(kCmd); push(kCmd); push(kTrack); push(0); fields.push(0);
+  push(wRef); push(wGyro); push(wCmd); push(vCmd); push(chassis); push(0);
+  return frame(0xA7, fields);
+}
+function aa(out0, out1, base, turn) {
+  return frame(0xAA, [...i16(out0), ...i16(out1), ...i16(base), ...i16(turn)]);
+}
+function ab(index, value) {
+  const u = value < 0 ? value + 0x100000000 : value;
+  return frame(0xAB, [index, (u >>> 24) & 0xFF, (u >>> 16) & 0xFF, (u >>> 8) & 0xFF, u & 0xFF]);
+}
 
-test('hiding all curves keeps telemetry and CSV rows, reselecting restores lines', () => {
-  const h = chartHarness();
-  h.run("selectCurves('none'); onSample([0,0,10,9,20,18,2,3,0,1,2,0.12,0,2,0.12,0,0,0],0,true); drawSpeedChart(); drawPwmChart();");
-  assert.equal(h.run('strokes.filter(s => s.width > 1).length'), 0);
-  assert.equal(h.run('app.rows.length'), 1);
-  assert.equal(h.run('app.rows[0].length'), 19);
-  h.run("selectCurves('all'); strokes.length=0; drawSpeedChart(); drawPwmChart();");
-  assert.equal(h.run('strokes.filter(s => s.width > 1).length'), 2);
-});
-
-test('theme toggle remembers preference and leaves serial and curve selection untouched', () => {
+test('下行帧与固件黄金向量一致', () => {
   const h = harness();
-  assert.equal(h.run('document.documentElement.dataset.theme'), 'light');
-  h.run("selectCurves('speed'); app.armed=true;");
-  h.nodes.get('btnTheme').listeners.click();
-  assert.equal(h.run('document.documentElement.dataset.theme'), 'dark');
-  assert.equal(h.storage.get('car-console-theme'), 'dark');
-  assert.equal(h.run('app.armed && app.connected && visibleCurves.size === 2 && sent.length === 0'), true);
-  h.nodes.get('btnTheme').listeners.click();
-  assert.equal(h.storage.get('car-console-theme'), 'light');
+  assert.deepEqual(JSON.parse(h.run('JSON.stringify([...buildFrame(1)])')), [0xC3, 0x3C, 1, 0, 21]);
+  assert.deepEqual(JSON.parse(h.run('JSON.stringify([...buildFrame(2)])')), [0xC3, 0x3C, 2, 0, 42]);
+  assert.equal(h.run('crc8([49,50,51,52,53,54,55,56,57])'), 0xF4);
+
+  // 台架：CMD9 子命令2 + 使能 + u16 速度 + i16 曲率（-1500 = 0xFA24）
+  const bench = JSON.parse(h.run('JSON.stringify([...buildFrame(9,[2,1,1,44,0xFA,0x24,0])])'));
+  assert.deepEqual(bench.slice(0, 11), [0xC3, 0x3C, 9, 7, 2, 1, 1, 44, 0xFA, 0x24, 0]);
+  assert.equal(bench[11], h.run('crc8([9,7,2,1,1,44,0xFA,0x24,0])'));
+
+  // 参数写入：index 12，值 1234
+  const pw = JSON.parse(h.run('JSON.stringify([...buildFrame(11,[12,0,0,4,210])])'));
+  assert.deepEqual(pw.slice(0, 9), [0xC3, 0x3C, 11, 5, 12, 0, 0, 4, 210]);
+  assert.equal(pw[9], h.run('crc8([11,5,12,0,0,4,210])'));
+
+  assert.deepEqual(JSON.parse(h.run('JSON.stringify([...buildFrame(12,[255])])')),
+    [0xC3, 0x3C, 12, 1, 255, h.run('crc8([12,1,255])')]);
+  assert.deepEqual(JSON.parse(h.run('JSON.stringify([...buildFrame(13)])')),
+    [0xC3, 0x3C, 13, 0, h.run('crc8([13,0])')]);
 });
 
-test('saved dark mode is restored; unavailable or invalid storage falls back safely', () => {
-  assert.equal(harness({savedTheme:'dark'}).run('document.documentElement.dataset.theme'), 'dark');
-  assert.equal(harness({savedTheme:'invalid'}).run('document.documentElement.dataset.theme'), 'light');
-  const h = harness({storageBlocked:true});
-  h.run("setTheme('dark')");
-  assert.equal(h.run('document.documentElement.dataset.theme'), 'dark');
+test('A5/A7/AA/AB 上行解析与 XOR 校验', () => {
+  const h = harness();
+  const {run, S} = h;
+
+  run(`parseFrames(new Uint8Array(${JSON.stringify([0x00, ...a5(100, -101, 1)])}))`);
+  assert.equal(S.rpm[0], 100);
+  assert.equal(S.rpm[1], -101);
+  assert.equal(S.carState, 1);
+
+  run(`parseFrames(new Uint8Array(${JSON.stringify(a7(1000, 500, 250, 800, -536, 400, 1200, 3000))}))`);
+  assert.equal(S.diag.kTarget, 1);
+  assert.equal(S.diag.kCmd, 0.5);
+  assert.equal(S.diag.kTrack, 0.25);
+  assert.equal(S.diag.wRef, 0.8);
+  assert.equal(S.diag.wGyro, -0.536);
+  assert.equal(S.diag.wCmd, 0.4);
+  assert.equal(S.diag.vCmd, 1.2);
+  assert.equal(S.diag.chassis, 3);
+
+  run(`parseFrames(new Uint8Array(${JSON.stringify(aa(-10, 100, 1000, -500))}))`);
+  assert.deepEqual([S.pwm.out0, S.pwm.out1, S.pwm.base, S.pwm.turn], [-10, 100, 1000, -500]);
+
+  S.params[78] = null;
+  S.paramsGot = 0;
+  run(`parseFrames(new Uint8Array(${JSON.stringify(ab(78, 1234))}))`);
+  assert.equal(S.params[78], 1234);
+  assert.equal(S.paramsGot, 1);
 });
 
-test('canvas palette updates when the theme changes', () => {
-  const h = chartHarness();
-  h.run("setTheme('light'); drawSpeedChart();");
-  assert.equal(h.run('strokes[0].color'), '#e8edf3');
-  h.run("setTheme('dark'); strokes.length=0; drawSpeedChart();");
-  assert.equal(h.run('strokes[0].color'), '#29364a');
+test('坏校验被丢弃，后续帧仍能同步', () => {
+  const h = harness();
+  const bad = a5(1, 2, 1);
+  bad[bad.length - 1] ^= 0xFF;
+  h.run(`parseFrames(new Uint8Array(${JSON.stringify([...bad, ...a5(50, 60, 0)])}))`);
+  assert.equal(h.S.rpm[0], 50);
+  assert.equal(h.S.rpm[1], 60);
+  assert.equal(h.S.carState, 0);
+});
+
+test('分片帧保留到下一个数据块', () => {
+  const h = harness();
+  const full = a5(7, 8, 0);
+  // 第一块只到 3 字节，残帧留在 globalThis.rx；第二块拼接后完整解析。
+  const left = h.run(`(globalThis.rx = parseFrames(new Uint8Array(${JSON.stringify(full.slice(0, 3))}))).length`);
+  assert.equal(left, 3);
+  h.run(`parseFrames(new Uint8Array([...globalThis.rx, ...${JSON.stringify(full.slice(3))}]))`);
+  assert.equal(h.S.rpm[0], 7);
+  assert.equal(h.S.rpm[1], 8);
+});
+
+test('参数编辑：76 项界面参数、缩放显示、越界钳制、节流下发', async () => {
+  const h = harness();
+  const {run, S, sent, advance} = h;
+  assert.equal(run('Object.keys(paramUI).length'), 76);
+  S.connected = true;
+
+  assert.equal(run('scaledText(PARAM_META[11], 125)'), '1.25');
+  assert.equal(run('rawFromInput(PARAM_META[11], "1.25")'), 125);
+
+  // 超范围 RPM 被钳到 900
+  run(`paramUI[0].control.value='99999'; paramUI[0].control.dispatchEvent(new Event('change'))`);
+  assert.equal(S.params[0], 900);
+
+  run('flushParamWrites()');
+  await advance(50);
+  const pw = sent.map(b => [...b]).find(b => b[2] === 11);
+  assert.ok(pw, 'CMD 11 应已发送');
+  assert.equal(pw[4], 0);
+  assert.equal((pw[5] << 24) | (pw[6] << 16) | (pw[7] << 8) | pw[8], 900);
+});
+
+test('台架启动自动 ARM 并下发速度/曲率，停止发送关闭帧', async () => {
+  const h = harness();
+  const {run, S, sent, advance} = h;
+  S.connected = true;
+  S.carState = 0;
+  S.bench.speed = 300;
+  S.bench.curvature = -1500;
+
+  run('enableBench()');
+  await advance(50);   // 先让 ARM 的写操作完成，sleep 定时器才会挂上
+  await advance(300);  // 再越过 200 ms 的 ARM 稳定等待
+  assert.ok(sent.some(b => b[2] === 1), '应先发送 CMD 1 ARM');
+  const bench = sent.map(b => [...b]).filter(b => b[2] === 9).pop();
+  assert.ok(bench, '应发送 CMD 9');
+  assert.deepEqual(bench.slice(4, 10), [2, 1, 1, 44, 0xFA, 0x24]);
+
+  sent.length = 0;
+  run('disableBench()');
+  await advance(60);
+  const off = sent.map(b => [...b]).filter(b => b[2] === 9).pop();
+  assert.ok(off);
+  assert.equal(off[5], 0);
+});
+
+test('自动发车 / 读取参数 / Flash 保存命令', async () => {
+  const h = harness();
+  const {run, S, sent, advance} = h;
+  S.connected = true;
+
+  run('setAutoLaunch(true)');
+  await advance(20);
+  assert.ok(sent.map(b => [...b]).some(b => b[2] === 10 && b[4] === 1));
+
+  sent.length = 0;
+  run('readAllParams()');
+  await advance(20);
+  assert.ok(sent.map(b => [...b]).some(b => b[2] === 12 && b[4] === 0xFF));
+
+  sent.length = 0;
+  S.carState = 1;
+  run('saveFlash()');
+  await advance(20);
+  assert.ok(!sent.some(b => b[2] === 13), 'RUN 状态禁止保存');
+
+  S.carState = 0;
+  run('saveFlash()');
+  await advance(20);
+  assert.ok(sent.some(b => b[2] === 13), 'STOP 状态允许保存');
+});
+
+test('A9 发车状态映射到面板', () => {
+  const h = harness();
+  const {run, S, nodes} = h;
+  // flags: bit0 预备 + bit1 视觉启用 + bit5 链路在线 = 0x23
+  run(`parseFrames(new Uint8Array(${JSON.stringify(frame(0xA9, [0, 4, 0x23, 1, 2, 1]))}))`);
+  assert.equal(S.launch.cond, 0);
+  assert.equal(S.launch.phase, 4);
+  assert.equal(S.launch.element, 1);
+  assert.equal(S.launch.confirm, 2);
+  run('renderPanel()');
+  assert.equal(nodes.get('l-armed').textContent, '已预备');
+  assert.equal(nodes.get('l-element').textContent, '环岛');
+  assert.equal(nodes.get('l-vision').textContent, '在线');
+  assert.equal(nodes.get('l-cond').textContent, '可以发车');
+});
+
+test('遥测超时后链路指示变为超时', async () => {
+  const h = harness();
+  const {run, S, nodes, advance} = h;
+  S.connected = true;
+  S.lastRxAt = 1000;
+  run('renderPanel()');
+  assert.equal(nodes.get('link-pill').textContent, '遥测: OK');
+  await advance(900);
+  run('renderPanel()');
+  assert.equal(nodes.get('link-pill').textContent, '遥测: 超时');
+});
+
+test('心跳与台架刷新按周期发送', async () => {
+  const h = harness();
+  const {S, sent, advance} = h;
+  S.connected = true;
+  await advance(100);
+  assert.ok(sent.some(b => b[2] === 5), '应发送 CMD 5 心跳');
 });
