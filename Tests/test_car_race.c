@@ -690,6 +690,110 @@ static void edge_correction_curvature_not_braking(void)
     assert(r.speed_cmd > 0.66f && r.speed_cmd < 0.68f);
 }
 
+/* 出断加速参数：仅 GAP→TRACK 后的短保持段限制加速，首拍不跳变；进入黄障绕行立即清除；
+ * 普通加速/减速/黄障绕障使用原斜率不受该参数影响。 */
+static void gap_out_accel_limit_scoped_to_gap_exit(void)
+{
+    TrackState r;
+    CarVisionObservation o = {0};
+    TrackDrive cmd;
+    uint32_t now = 0U;
+    const float gap_v = TRACK_RPM_TO_MPS(120.0f);
+    const float target_v = TRACK_RPM_TO_MPS(500.0f);
+
+    Track_StartWithRpm(&r, 500.0f);
+    r.profile.gap_rpm = 120U;
+    r.profile.gap_out_accel_x100 = 30U; /* 0.30 m/s² */
+    assert(r.profile.gap_out_accel_x100 == 30U);
+
+    /* 先走一段直道建立 straight_m，再连续 3 帧 GAP 进入断路。 */
+    o.confidence = 0.9f;
+    o.valid_mask = VISION_CURVATURE_VALID;
+    o.curvature_inv_m = 0.0f;
+    o.sequence = 1U;
+    (void)Track_Step(&r, &o, 0.30f, 0.30f, 0.005f, 0.0f, 1, 0, now += 5U);
+    assert(r.straight_m >= TRACK_GAP_MIN_STRAIGHT_M);
+    o.element = VISION_ELEMENT_GAP;
+    o.valid_mask = 0U;
+    for (unsigned i = 0U; i < TRACK_GAP_CONFIRM_FRAMES; ++i)
+    {
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, now += 20U);
+    }
+    assert(r.phase == TRACK_SEGMENT_GAP);
+    cmd = Track_Step(&r, &o, 0.40f, 0.40f, 0.005f, 0.0f, 1, 0, now += 5U);
+    assert(r.phase == TRACK_SEGMENT_GAP);
+    assert(fabsf(cmd.target_rpm - 120.0f) < 1.5f);
+    assert(fabsf(r.speed_cmd - gap_v) < 0.02f);
+
+    o.element = VISION_ELEMENT_NONE;
+    o.valid_mask = VISION_CURVATURE_VALID;
+    o.curvature_inv_m = 0.0f;
+    /* 走满后半段保护里程，连续 2 帧实测道路退出 GAP。 */
+    for (unsigned i = 0U; i < 2U; ++i)
+    {
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.10f, 0.10f, 0.005f, 0.0f, 1, 0, now += 5U);
+    }
+    assert(r.phase == TRACK_SEGMENT_GAP && r.clear_frames == 1U);
+    ++o.sequence;
+    cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, now += 5U);
+    assert(r.phase == TRACK_SEGMENT_TRACK && r.gap_out_hold_active == 1U);
+    /* 出断首拍保持断路速度，不允许 speed_ramp_init=0 直接跳到目标车速。 */
+    assert(fabsf(cmd.target_rpm - 120.0f) < 1.5f);
+    assert(fabsf(r.speed_cmd - gap_v) < 0.02f);
+
+    /* 普通 TRACK 下按 0.30 m/s² 斜坡加速（dt=5 ms -> 每拍最多 +0.0015 m/s）。 */
+    {
+        float before = r.speed_cmd;
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, now += 5U);
+        float dv = r.speed_cmd - before;
+        assert(dv > 0.0f && dv <= 0.30f * 0.005f + 1e-4f);
+        assert(r.speed_cmd < target_v - 0.05f);
+    }
+
+    /* 过程中出现黄障：确认进入 BYPASS 时立即清除出断加速保持，不把该参数带入绕障。 */
+    {
+        CarVisionObservation y = {0};
+        y.valid_mask = VISION_DISTANCE_VALID;
+        y.element = VISION_ELEMENT_YELLOW;
+        y.confidence = 0.95f;
+        y.distance_m = 0.50f;
+        y.sequence = o.sequence + 1U;
+        for (unsigned i = 0U; i < TRACK_YELLOW_CONFIRM_FRAMES + 1U; ++i)
+        {
+            ++y.sequence;
+            y.curvature_inv_m = 0.0f;
+            y.valid_mask = VISION_DISTANCE_VALID | VISION_CURVATURE_VALID;
+            cmd = Track_Step(&r, &y, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, now += 20U);
+            if (r.phase == TRACK_SEGMENT_BYPASS) break;
+        }
+        assert(r.phase == TRACK_SEGMENT_BYPASS);
+        assert(r.gap_out_hold_active == 0U);
+    }
+
+    /* 参数越界/未按步进回退默认 0.60 m/s²；有效值被原样保存到 profile。 */
+    {
+        TrackState q;
+        TrackLapProfile lp;
+        Track_Start(&q);
+        Track_LapDefaults(&lp);
+        lp.gap_out_accel_x100 = 0U;
+        Track_SetLapProfile(&q, &lp);
+        assert(q.profile.gap_out_accel_x100 == TRACK_GAP_OUT_ACCEL_DEFAULT_X100);
+        lp.gap_out_accel_x100 = 15U;
+        Track_SetLapProfile(&q, &lp);
+        assert(q.profile.gap_out_accel_x100 == TRACK_GAP_OUT_ACCEL_DEFAULT_X100);
+        lp.gap_out_accel_x100 = 35U;
+        Track_SetLapProfile(&q, &lp);
+        assert(q.profile.gap_out_accel_x100 == TRACK_GAP_OUT_ACCEL_DEFAULT_X100);
+        lp.gap_out_accel_x100 = 130U;
+        Track_SetLapProfile(&q, &lp);
+        assert(q.profile.gap_out_accel_x100 == 130U);
+    }
+}
+
 /* 斜入断路：只收到一帧高置信端面姿态时，也要用它的轴向作为 GAP 参考航向，
  * 不要锁死入弯瞬间的歪车头；GAP 段应立刻向道路轴向修正。 */
 static void gap_single_edge_axis_straightens_diagonal_entry(void)
@@ -3354,6 +3458,7 @@ int main(void)
     zebra_signal_deceleration_and_lap_count();
     precise_yellow_and_red_obstacles();
     gap_requires_full_distance_and_consecutive_road_frames();
+    gap_out_accel_limit_scoped_to_gap_exit();
     gap_keeps_measured_approach_heading();
     angled_gap_requires_two_consistent_edges();
     gap_single_edge_axis_straightens_diagonal_entry();

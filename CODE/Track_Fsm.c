@@ -255,6 +255,18 @@ static float active_gap_speed_mps(const TrackState *r)
     return active_lap_speed_mps(r);
 }
 
+/* 出断后短保持段内的加速上限（m/s²）：仅 gap_out_hold_active 时生效，其余赛段保持原值。 */
+static float active_accel_up_mps2(const TrackState *r)
+{
+    float a = TRACK_ACCEL_UP_MPS2;
+    if (r && r->gap_out_hold_active)
+    {
+        float lim = (float)Track_ClampGapOutAccelX100(r->profile.gap_out_accel_x100) * 0.01f;
+        if (lim < a) a = lim;
+    }
+    return a;
+}
+
 static float curve_limit_inv_m(const TrackState *r)
 {
     const uint16_t milli = active_curve_params(r)->curve_limit_milli;
@@ -600,6 +612,7 @@ void Track_SetLapProfile(TrackState *r, const TrackLapProfile *p)
         (p->yellow_rpm >= TRACK_MIN_RPM ? p->yellow_rpm : (uint16_t)TRACK_YELLOW_DEFAULT_RPM),
         (uint16_t)TRACK_MIN_RPM, rpm_hi);
     r->profile.yellow_offset_cm       = Track_ClampYellowOffsetCm(p->yellow_offset_cm);
+    r->profile.gap_out_accel_x100     = Track_ClampGapOutAccelX100(p->gap_out_accel_x100);
     r->profile.gap_rpm                = (p->gap_rpm >= TRACK_MIN_RPM)
                                       ? clamp_u16(p->gap_rpm, (uint16_t)TRACK_MIN_RPM, rpm_hi)
                                       : 0U;
@@ -709,6 +722,21 @@ static void enter(TrackState *r, TrackPhase phase, uint32_t now)
     r->heading_err = 0.0f;
     r->est_pose_valid = 0U;
     r->speed_ramp_init = 0U;
+    r->gap_out_hold_active = 0U;
+}
+
+/* GAP 正常/超时退出时启动“出断加速限制”保持段，并保留当前断路 command speed 作为斜坡初值。
+ * 不再清 speed_ramp_init，避免 GAP→TRACK 首拍直接把 speed_cmd 跳到目标车速。 */
+static void begin_gap_out_hold(TrackState *r, uint32_t now)
+{
+    r->gap_out_hold_active = 1U;
+    r->gap_out_hold_until_odom = r->distance + TRACK_GAP_OUT_HOLD_M;
+    r->gap_out_hold_entry_ms = now;
+    if (!isfinite(r->speed_cmd) || r->speed_cmd < 0.0f)
+    {
+        r->speed_cmd = fmaxf(0.0f, r->v_meas_mps);
+    }
+    r->speed_ramp_init = 1U;
 }
 
 /*
@@ -1187,6 +1215,12 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
          (uint32_t)(now - r->yellow_post_entry_ms) >= TRACK_BYPASS_POST_HOLD_MS))
     {
         r->yellow_post_active = 0U;
+    }
+    if (r->gap_out_hold_active &&
+        (r->distance >= r->gap_out_hold_until_odom ||
+         (uint32_t)(now - r->gap_out_hold_entry_ms) >= TRACK_GAP_OUT_HOLD_MS))
+    {
+        r->gap_out_hold_active = 0U;
     }
 
     history_push(r);
@@ -2541,7 +2575,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             r->straight_m = 0.0f;
             r->est_pose_valid = 0U;
             r->anchor_valid = 0U;
-            r->speed_ramp_init = 0U;
+            begin_gap_out_hold(r, now);
             r->last_road_ms = now;
             r->last_curve_ms = now;
         }
@@ -2583,7 +2617,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             r->straight_m = 0.0f;
             r->est_pose_valid = 0U;
             r->anchor_valid = 0U;
-            r->speed_ramp_init = 0U;
+            begin_gap_out_hold(r, now);
             r->last_road_ms = now;
             r->last_curve_ms = now;
         }
@@ -3290,7 +3324,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         const TrackNavParams *np = active_nav_params(r);
         const TrackRingParams *rp = active_ring_params(r);
         float v_des = speed;
-        float accel_up = TRACK_ACCEL_UP_MPS2;
+        float accel_up = active_accel_up_mps2(r);
         float decel_down = TRACK_DECEL_DOWN_MPS2;
         float err_scale = (float)np->err_slow_pct * 0.01f;
         float k_y = (float)(r->ring_active ? rp->k_y_x100 : np->k_y_x100) * 0.01f;
@@ -3410,7 +3444,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
          * k_ff/curve_cmd；bit6 远端继续按自己的更远距离做提前制动包络。 */
         float k_near = fabsf(speed_road_curvature(r));
         float v_des = speed;
-        float accel_up = TRACK_ACCEL_UP_MPS2;
+        float accel_up = active_accel_up_mps2(r);
         float decel_down = TRACK_DECEL_DOWN_MPS2;
         float err_scale = (float)np->err_slow_pct * 0.01f;
         float k_y = (float)(r->ring_active ? rp->k_y_x100 : np->k_y_x100) * 0.01f;
@@ -3513,7 +3547,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         float abs_k = fabsf(speed_road_curvature(r));
         /* 回退分支同样用远端预瞄提前降速，但不改变 steering 使用的 curve_cmd。 */
         float v_des = speed;
-        float accel_up = TRACK_ACCEL_UP_MPS2;
+        float accel_up = active_accel_up_mps2(r);
         float decel_down = TRACK_DECEL_DOWN_MPS2;
         float omega_v;
         float v_eff;
