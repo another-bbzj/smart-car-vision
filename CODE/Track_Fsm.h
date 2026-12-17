@@ -87,31 +87,45 @@
 /* ---------------------------------------------------------------------------
  * 黄/红路障识别、预减速、三段式惯导绕障与红障停 5 s 参数
  * 说明（对齐校赛规则：黄/红薄件半径 5 cm 摆路中，车外宽 20 cm）：
- *   - 绕障偏移 0.22 m = 路障半径 0.05 + 车半宽 0.10 + 安全余量 0.07；
+ *   - 绕障偏移默认 0.23 m = 路障半径 0.05 + 车半宽 0.10 + 安全余量 0.08，
+ *     现为独立菜单参数“黄障偏移”（15..35 cm，步进 1 cm，Flash 持久化）；
  *   - 黄障/红障均不强依赖双边实测曲率（单边补线/遮挡边线时照常识别）；
  *   - 支持有距离标定（VISION_DISTANCE_VALID）与无距离纯元素两种视觉输入；
- *   - 黄障采用三段式三阶贝塞尔（Cubic Bezier）S 型惯导绕障（全程保持设定巡航转速，不限速）：
- *       发现跟踪 -> 三阶贝塞尔外切 -> 平行越障清尾 -> 三阶贝塞尔回切 + 视觉接管；
+ *   - 黄障采用基于道路系 (s, l(s)) 的五次 C2 光滑 S 型偏移轨迹绕障：
+ *       从触发点立即开始外切（五次多项式 0 -> -offset），平行清尾后五次多项式
+ *       平滑回切到道路中线；轨迹每拍按陀螺航向 + 里程 + 视觉 bit5 道路曲率
+ *       投影到真实道路中线法向上，配合 LQR 横向/航向闭环，弯道上也跟随道路
+ *       曲率，不再因“屏蔽视觉锁死直行航向”冲出弯道；
  *   - 第二圈红障采用“多帧防抖 -> 接近预减速 -> 到点刹停 5 s -> 冷却重布防”。
  * ------------------------------------------------------------------------- */
 #define TRACK_BYPASS_SIDE               (-1.0f)  /* 绕障方向：-1 写死右绕（远离左侧 16cm 紧邻环岛）、+1 左绕 */
-#define TRACK_BYPASS_OFFSET_M           0.23f    /* 绕障安全横向右偏，米（20cm车宽+5cm盘=15cm，留 8cm 余量且紧凑回正） */
+/* 黄障右绕横向偏移：由菜单“黄障偏移”(与黄障轮速同页)在线可调并随 Flash v14 掉电保存。
+ * 几何意义：偏移 = 黄障半径 0.05 m + 车半宽 0.10 m + 安全余量；
+ * 默认 23 cm 对应约 8 cm 标称余量；范围 15..35 cm（15 cm 为刚好不碰的几何下限），步进 1 cm。 */
+#define TRACK_YELLOW_OFFSET_DEFAULT_CM  23U      /* 默认右绕横向偏移，cm */
+#define TRACK_YELLOW_HALF_CLEARANCE_CM  15U      /* 几何下限 = 5cm 黄障半径 + 10cm 车半宽，cm */
+#define TRACK_YELLOW_OFFSET_MIN_CM      15U      /* 可调下限，cm（= 5cm 黄障 + 10cm 车半宽） */
+#define TRACK_YELLOW_OFFSET_MAX_CM      35U      /* 可调上限，cm */
+#define TRACK_YELLOW_OFFSET_STEP_CM     1U       /* 单按步进，cm */
+#define TRACK_YELLOW_OFFSET_REPEAT_CM   5U       /* 长按连发步进，cm */
+#define TRACK_BYPASS_OFFSET_M           ((float)TRACK_YELLOW_OFFSET_DEFAULT_CM * 0.01f) /* 兼容旧引用的默认值，米 */
 #define TRACK_BYPASS_AFTER_M            0.68f    /* 越过路障中心后到回正目标的纵向总距离，米（留足回正距离再进后方急弯） */
-#define TRACK_BYPASS_CLEAR_M            0.15f    /* 平行段越过路障中心后的纯陀螺盲走清尾距离，米 */
+#define TRACK_BYPASS_CLEAR_FRONT_M      0.08f    /* 障碍中心前 8 cm 到达最大外偏（提前让开整车） */
+#define TRACK_BYPASS_CLEAR_M            0.15f    /* 平行段越过路障中心后的清尾距离，米 */
 #define TRACK_BYPASS_SPEED_MPS          0.0f     /* 兼容保留宏（实际绕障/接近/出障缓冲均使用屏幕可调 yellow_rpm） */
 #define TRACK_YELLOW_DEFAULT_RPM        160U     /* 黄障接近+绕障+回正缓冲默认目标转速，rpm（菜单“黄障轮速”可调，掉电保存） */
 #define TRACK_YELLOW_DECEL_MPS2         5.0f     /* 识别到黄障后的主动刹车减速度下限，m/s²（保证切出前稳稳降到目标转速） */
 #define TRACK_BYPASS_POST_HOLD_M        0.35f    /* 绕障回正后继续保持黄障转速的缓冲里程，米（防刚回正就猛加速冲出后方急弯） */
 #define TRACK_BYPASS_POST_HOLD_MS       1000U    /* 绕障回正后保持黄障转速的最长时间，毫秒 */
-#define TRACK_BYPASS_OUT_ANGLE_RAD      0.60f    /* 外切段固定右偏航角（约 34°，干脆切出），rad */
-#define TRACK_BYPASS_RET_ANGLE_RAD      0.60f    /* 回切段固定左偏航角（约 34°，更快回正），rad */
-#define TRACK_BYPASS_ALIGN_OFFSET_M     0.055f   /* 进入回正阻尼区的横向误差门限，米 */
+#define TRACK_BYPASS_OUT_ANGLE_RAD      0.60f    /* 兼容保留宏（旧固定角度外切，轨迹已改为 C2 五次 S 曲线） */
+#define TRACK_BYPASS_RET_ANGLE_RAD      0.60f    /* 兼容保留宏（旧固定角度回切，轨迹已改为 C2 五次 S 曲线） */
+#define TRACK_BYPASS_ALIGN_OFFSET_M     0.055f   /* 兼容保留宏（旧回正阻尼区横向门限） */
 #define TRACK_BYPASS_REJOIN_HEADING_RAD 0.085f   /* 允许交回视觉巡线的最大残余偏航角（<4.9°，确保车身彻底拉直进急弯），rad */
-#define TRACK_BYPASS_MAX_ENTRY_CURVE    1.25f    /* 仅在车已拉直入黄障直道时锁陀螺零位（防弯中锁歪），1/m */
-#define TRACK_BYPASS_MAX_ENTRY_GYRO     1.00f    /* 仅在角速度收敛后锁陀螺零位，rad/s */
+#define TRACK_BYPASS_MAX_ENTRY_CURVE    1.25f    /* 兼容保留宏（弯道黄障不再拒绝触发） */
+#define TRACK_BYPASS_MAX_ENTRY_GYRO     1.00f    /* 兼容保留宏（弯道黄障不再拒绝触发） */
 #define TRACK_BYPASS_TIMEOUT_MS         8000U    /* 绕障保护超时（超时平滑回巡线，绝不锁故障停车），毫秒 */
 /* 控制端黄障绕障总开关：
- *   1 = F407 200Hz 主动降速至 yellow_rpm + 纯陀螺仪固定角度三段右绕 + 严格拉直回正 + 急弯口缓冲；
+ *   1 = F407 200Hz 主动降速至 yellow_rpm + 道路系 C2 S 曲线偏移轨迹 + LQR 闭环回正 + 急弯口缓冲；
  *   0 = 关闭 F407 绕障，退回图像端绕障。
  * 可用编译期 -DTRACK_YELLOW_BYPASS_ENABLE=0 覆盖。 */
 #ifndef TRACK_YELLOW_BYPASS_ENABLE
@@ -119,7 +133,7 @@
 #endif
 #define TRACK_YELLOW_CONFIRM_FRAMES     2U       /* 黄障连续确认帧数（视觉端已 3 帧稳定，控制端 2 帧防漏检碾压） */
 #define TRACK_YELLOW_APPROACH_DIST_M    1.50f    /* 黄障提前跟踪并启动预减速距离上限，米 */
-#define TRACK_YELLOW_TRIGGER_DIST_M     0.85f    /* 黄障触发固定角度右绕距离上限，米（提前切出） */
+#define TRACK_YELLOW_TRIGGER_DIST_M     1.05f    /* 黄障触发绕障距离上限，米（提前切出，留足 S 曲线外切段） */
 #define TRACK_YELLOW_DEFAULT_DIST_M     0.55f    /* 无距离位时黄障默认触发距离，米 */
 #define TRACK_YELLOW_APPROACH_SPEED_MPS 0.0f     /* 兼容保留宏（实际使用 profile.yellow_rpm） */
 #define TRACK_RED_CONFIRM_FRAMES        3U       /* 红障多帧防抖确认数，防单帧误停 5 s */
@@ -537,6 +551,7 @@ typedef struct {
     uint16_t gap_rpm;                /* 断路处理目标转速，rpm（0=随当前圈巡航转速，20..900=屏幕设定固定转速，Flash v7 保存） */
     uint16_t diff_out_pct;           /* 转弯外轮增速差速系数 ×100（0..200 -> 0.00..2.00，默认 100） */
     uint16_t diff_in_pct;            /* 转弯内轮减速差速系数 ×100（0..200 -> 0.00..2.00，默认 100） */
+    uint16_t yellow_offset_cm;       /* 黄障右绕横向偏移，cm（15..35，默认 23，菜单“黄障偏移”，Flash v14 保存） */
 } TrackLapProfile;
 
 /* 四态独立参数槽：一圈常态 / 一圈环岛 / 二圈常态 / 二圈环岛（速度环/转向限幅按槽独立，掉电保存）。 */
@@ -664,6 +679,11 @@ typedef struct {
     uint8_t yellow_post_active; /* 1=刚出黄障，保持黄障转速稳进后方急弯 */
     float yellow_post_until_odom; /* 缓冲结束里程，m */
     uint32_t yellow_post_entry_ms; /* 进入缓冲时刻，ms */
+    /* 黄障道路系 C2 S 曲线绕障状态（相对真实道路中线，左正）。 */
+    float bypass_s_m;           /* 进入绕障后的行驶弧长，m */
+    float bypass_lat_m;         /* 相对道路中线的横向偏移估计，m（左正，右绕为负） */
+    float bypass_hdg_rad;       /* 相对道路切线方向的航向误差，rad（逆时针正） */
+    float bypass_road_yaw;      /* 积分得到的道路切线世界航向，rad */
 
     /* 转向限幅与陀螺角速度直出差速 PWM 状态 */
     TrackCurveParams curve;     /* 槽 0（一圈常态）转向限幅（兼容旧口径） */
@@ -866,9 +886,18 @@ static inline void Track_LapDefaults(TrackLapProfile *p)
     p->sudoku_rpm = TRACK_SUDOKU_SPEED_RPM;
     p->sudoku_lookahead_px = TRACK_SUDOKU_LOOKAHEAD_PX;
     p->yellow_rpm = TRACK_YELLOW_DEFAULT_RPM;
+    p->yellow_offset_cm = TRACK_YELLOW_OFFSET_DEFAULT_CM;
     p->gap_rpm = TRACK_GAP_DEFAULT_RPM;
     p->diff_out_pct = TRACK_DIFF_DEFAULT_PCT;
     p->diff_in_pct = TRACK_DIFF_DEFAULT_PCT;
+}
+
+/* 黄障偏移越界（含旧记录/未初始化 0）时回退默认 23 cm；菜单编辑请另行夹紧到上下限。 */
+static inline uint16_t Track_ClampYellowOffsetCm(uint16_t cm)
+{
+    if (cm < TRACK_YELLOW_OFFSET_MIN_CM || cm > TRACK_YELLOW_OFFSET_MAX_CM)
+        return (uint16_t)TRACK_YELLOW_OFFSET_DEFAULT_CM;
+    return cm;
 }
 
 void Track_SetRingParams(TrackState *r, const TrackRingParams *p);

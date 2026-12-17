@@ -58,7 +58,9 @@ int main(void) {
             assert(CarParams_WriteIndex(&b, 38U, first));
             assert(CarParams_WriteIndex(&b, 53U, second));
             assert(CarParams_Save(&io, &b) == PARAMS_SAVED);
-            assert(f.mem[0][1] == 13U);
+            assert(f.mem[0][1] == 14U);
+            assert(((f.mem[0][2] >> 16) & 0xFFU) == TRACK_YELLOW_OFFSET_DEFAULT_CM);
+            assert((f.mem[0][2] & 0xFFFFU) == 1U);
             assert(((f.mem[0][12] >> 12) & 63U) == (unsigned)first / 50U);
             assert(((f.mem[0][21] >> 12) & 63U) == (unsigned)second / 50U);
             assert(CarParams_Load(&io, &got) == 1);
@@ -234,10 +236,11 @@ int main(void) {
         wide.lap.lap2_ring_lookahead_px=500U;
         wide.lap.sudoku_lookahead_px=5U;
         wide.lap.yellow_rpm=145U;
+        wide.lap.yellow_offset_cm=31U;
         assert(CarParams_Save(&io,&wide)==PARAMS_SAVED);
         assert(CarParams_Save(&io,&wide)==PARAMS_UNCHANGED);
         assert(CarParams_Load(&io,&got)==1 && CarParams_Equal(&got,&wide));
-        assert(got.lap.yellow_rpm==145U);
+        assert(got.lap.yellow_rpm==145U && got.lap.yellow_offset_cm==31U);
         assert(fabsf(got.gain[0][0]-1200.5f)<0.15f && fabsf(got.gain[1][0]-1200.5f)<0.15f);
         assert(fabsf(got.speed_pid[1][0]-320.25f)<0.02f && fabsf(got.speed_pid[1][1]-1.40f)<0.01f && fabsf(got.speed_pid[1][2]-0.15f)<0.01f);
         assert(fabsf(got.speed_pid[2][0]-450.5f)<0.15f && fabsf(got.speed_pid[2][1]-1.10f)<0.01f && fabsf(got.speed_pid[2][2]-0.20f)<0.01f);
@@ -286,6 +289,7 @@ int main(void) {
         for (i = 0U; i < 16U; ++i) f.mem[0][i] = r[i];
         assert(CarParams_Load(&io, &got) == 1);
         assert(got.lap.yellow_rpm == 150U && got.lap.lap1_ring_rpm == 220U && got.lap.lap2_ring_rpm == 190U);
+        assert(got.lap.yellow_offset_cm == TRACK_YELLOW_OFFSET_DEFAULT_CM);
         assert(fabsf(got.gain[0][0] - 15.0f) < 0.01f && fabsf(got.speed_pid[2][0] - 15.0f) < 0.01f);
         assert(fabsf(got.yaw_kp - 14.0f) < 0.01f && fabsf(got.yaw_kp_lap2 - 14.0f) < 0.01f);
         assert(got.curve_slot[3].curve_limit_milli == 14000U && got.curve_slot[3].omega_limit_milli == 7500U);
@@ -443,6 +447,14 @@ int main(void) {
         assert(!CarParams_WriteIndex(&idx, 84U, 62));
         assert(!CarParams_WriteIndex(&idx, 85U, 55)); /* 不能 <= 缓弯 */
         assert(!CarParams_WriteIndex(&idx, 87U, 70)); /* 不能 <= 二圈缓弯 */
+        /* 黄障偏移索引 88：默认 23 cm，范围 15..35 cm。 */
+        assert(CarParams_ReadIndex(&idx, 88U) == (int32_t)TRACK_YELLOW_OFFSET_DEFAULT_CM);
+        assert(CarParams_WriteIndex(&idx, 88U, 15));
+        assert(idx.lap.yellow_offset_cm == 15U && CarParams_ReadIndex(&idx, 88U) == 15);
+        assert(CarParams_WriteIndex(&idx, 88U, 35));
+        assert(idx.lap.yellow_offset_cm == 35U);
+        assert(!CarParams_WriteIndex(&idx, 88U, 14));
+        assert(!CarParams_WriteIndex(&idx, 88U, 36));
         assert(!CarParams_WriteIndex(&idx, 88U, 0));
     }
 

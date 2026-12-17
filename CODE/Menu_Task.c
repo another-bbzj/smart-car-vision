@@ -132,6 +132,7 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"二圈环岛轮速",     MENU_LAUNCH_CTRL, LAUNCH_ITEM_LAP2_RING_RPM, 0, 0, 0, 0},
     {"数独轮速",         MENU_LAUNCH_CTRL, LAUNCH_ITEM_SUDOKU_RPM, 0, 0, 0, 0},
     {"黄障轮速",         MENU_LAUNCH_CTRL, LAUNCH_ITEM_YELLOW_RPM, 0, 0, 0, 0},
+    {"黄障偏移",         MENU_LAUNCH_CTRL, LAUNCH_ITEM_YELLOW_OFFSET, 0, 0, 0, 0},
     {"断路轮速",         MENU_LAUNCH_CTRL, LAUNCH_ITEM_GAP_RPM,    0, 0, 0, 0},
     {"外轮增速系数",     MENU_LAUNCH_CTRL, LAUNCH_ITEM_DIFF_OUT,   0, 0, 0, 0},
     {"内轮减速系数",     MENU_LAUNCH_CTRL, LAUNCH_ITEM_DIFF_IN,    0, 0, 0, 0},
@@ -155,6 +156,7 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"转向限幅",         MENU_LAP1_NORMAL, NORMAL_ITEM_CURVE,      0, 0, 0, 0},
     {"排错速查 (OK直达)",MENU_LAP1_NORMAL, NORMAL_ITEM_GUIDE,      0, 0, 0, 0},
     {"黄障轮速",         MENU_LAP1_NORMAL, NORMAL_ITEM_YELLOW_RPM, 0, 0, 0, 0},
+    {"黄障偏移",         MENU_LAP1_NORMAL, NORMAL_ITEM_YELLOW_OFFSET, 0, 0, 0, 0},
     {"断路轮速",         MENU_LAP1_NORMAL, NORMAL_ITEM_GAP_RPM,    0, 0, 0, 0},
     {"外轮增速系数",     MENU_LAP1_NORMAL, NORMAL_ITEM_DIFF_OUT,   0, 0, 0, 0},
     {"内轮减速系数",     MENU_LAP1_NORMAL, NORMAL_ITEM_DIFF_IN,    0, 0, 0, 0},
@@ -176,6 +178,7 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"转向限幅",         MENU_LAP2_NORMAL, NORMAL_ITEM_CURVE,      0, 0, 0, 0},
     {"排错速查 (OK直达)",MENU_LAP2_NORMAL, NORMAL_ITEM_GUIDE,      0, 0, 0, 0},
     {"黄障轮速",         MENU_LAP2_NORMAL, NORMAL_ITEM_YELLOW_RPM, 0, 0, 0, 0},
+    {"黄障偏移",         MENU_LAP2_NORMAL, NORMAL_ITEM_YELLOW_OFFSET, 0, 0, 0, 0},
     {"断路轮速",         MENU_LAP2_NORMAL, NORMAL_ITEM_GAP_RPM,    0, 0, 0, 0},
     {"外轮增速系数",     MENU_LAP2_NORMAL, NORMAL_ITEM_DIFF_OUT,   0, 0, 0, 0},
     {"内轮减速系数",     MENU_LAP2_NORMAL, NORMAL_ITEM_DIFF_IN,    0, 0, 0, 0},
@@ -669,6 +672,26 @@ static uint16_t step_diff_pct(unsigned current, uint8_t key_id, uint8_t key_type
     return (uint16_t)(current < step ? 0U : current - step);
 }
 
+static uint16_t clamp_yellow_offset_cm(unsigned cm)
+{
+    if (cm < TRACK_YELLOW_OFFSET_MIN_CM) return (uint16_t)TRACK_YELLOW_OFFSET_MIN_CM;
+    if (cm > TRACK_YELLOW_OFFSET_MAX_CM) return (uint16_t)TRACK_YELLOW_OFFSET_MAX_CM;
+    return (uint16_t)cm;
+}
+
+static uint16_t step_yellow_offset_cm(unsigned current, uint8_t key_id, uint8_t key_type)
+{
+    unsigned step = (key_type == KEY_EVENT_REPEAT)
+                  ? TRACK_YELLOW_OFFSET_REPEAT_CM : TRACK_YELLOW_OFFSET_STEP_CM;
+    current = clamp_yellow_offset_cm(current ? current : TRACK_YELLOW_OFFSET_DEFAULT_CM);
+    if (key_id == KEY_UP) {
+        return (uint16_t)(current + step > TRACK_YELLOW_OFFSET_MAX_CM
+                        ? TRACK_YELLOW_OFFSET_MAX_CM : current + step);
+    }
+    return (uint16_t)(current < TRACK_YELLOW_OFFSET_MIN_CM + step
+                    ? TRACK_YELLOW_OFFSET_MIN_CM : current - step);
+}
+
 static uint16_t clamp_lookahead(unsigned px, unsigned max_px)
 {
     unsigned hi = (max_px >= TRACK_LOOKAHEAD_MIN_PX && max_px <= TRACK_LOOKAHEAD_MAX_PX)
@@ -1052,6 +1075,7 @@ void Menu_GetLapProfile(const MenuState *m, TrackLapProfile *out)
     lp.sudoku_rpm             = clamp_rpm(lp.sudoku_rpm);
     lp.sudoku_lookahead_px    = clamp_lookahead(lp.sudoku_lookahead_px, TRACK_LOOKAHEAD_MAX_PX);
     lp.yellow_rpm             = clamp_rpm(lp.yellow_rpm >= TRACK_MIN_RPM ? lp.yellow_rpm : TRACK_YELLOW_DEFAULT_RPM);
+    lp.yellow_offset_cm       = clamp_yellow_offset_cm(lp.yellow_offset_cm ? lp.yellow_offset_cm : TRACK_YELLOW_OFFSET_DEFAULT_CM);
     lp.gap_rpm                = clamp_gap_rpm(lp.gap_rpm);
     lp.diff_out_pct           = clamp_diff_pct(lp.diff_out_pct);
     lp.diff_in_pct            = clamp_diff_pct(lp.diff_in_pct);
@@ -1062,7 +1086,7 @@ void Menu_GetLapProfile(const MenuState *m, TrackLapProfile *out)
     *out = lp;
 }
 
-/* 统一映射“发车控制 / 一二圈常态 / 一二圈环岛 / 数独”共用的 14 个轮速/预瞄/差速字段，保证单一数据源零偏差。 */
+/* 统一映射“发车控制 / 一二圈常态 / 一二圈环岛 / 数独”共用的 15 个轮速/预瞄/差速/黄障字段，保证单一数据源零偏差。 */
 typedef enum {
     LAP_PARAM_NONE = 0,
     LAP_PARAM_LAP1_RPM,
@@ -1076,6 +1100,7 @@ typedef enum {
     LAP_PARAM_SUDOKU_RPM,
     LAP_PARAM_SUDOKU_LA,
     LAP_PARAM_YELLOW_RPM,
+    LAP_PARAM_YELLOW_OFFSET,
     LAP_PARAM_GAP_RPM,
     LAP_PARAM_DIFF_OUT,
     LAP_PARAM_DIFF_IN
@@ -1092,6 +1117,7 @@ static LapParamField lap_param_for(unsigned group, unsigned item)
         if (item == LAUNCH_ITEM_LAP2_RING_RPM) return LAP_PARAM_LAP2_RING_RPM;
         if (item == LAUNCH_ITEM_SUDOKU_RPM) return LAP_PARAM_SUDOKU_RPM;
         if (item == LAUNCH_ITEM_YELLOW_RPM) return LAP_PARAM_YELLOW_RPM;
+        if (item == LAUNCH_ITEM_YELLOW_OFFSET) return LAP_PARAM_YELLOW_OFFSET;
         if (item == LAUNCH_ITEM_GAP_RPM)    return LAP_PARAM_GAP_RPM;
         if (item == LAUNCH_ITEM_DIFF_OUT)   return LAP_PARAM_DIFF_OUT;
         if (item == LAUNCH_ITEM_DIFF_IN)    return LAP_PARAM_DIFF_IN;
@@ -1099,6 +1125,7 @@ static LapParamField lap_param_for(unsigned group, unsigned item)
         if (item == NORMAL_ITEM_RPM)        return LAP_PARAM_LAP1_RPM;
         if (item == NORMAL_ITEM_LOOKAHEAD)  return LAP_PARAM_LAP1_LA;
         if (item == NORMAL_ITEM_YELLOW_RPM) return LAP_PARAM_YELLOW_RPM;
+        if (item == NORMAL_ITEM_YELLOW_OFFSET) return LAP_PARAM_YELLOW_OFFSET;
         if (item == NORMAL_ITEM_GAP_RPM)    return LAP_PARAM_GAP_RPM;
         if (item == NORMAL_ITEM_DIFF_OUT)   return LAP_PARAM_DIFF_OUT;
         if (item == NORMAL_ITEM_DIFF_IN)    return LAP_PARAM_DIFF_IN;
@@ -1109,6 +1136,7 @@ static LapParamField lap_param_for(unsigned group, unsigned item)
         if (item == NORMAL_ITEM_RPM)        return LAP_PARAM_LAP2_RPM;
         if (item == NORMAL_ITEM_LOOKAHEAD)  return LAP_PARAM_LAP2_LA;
         if (item == NORMAL_ITEM_YELLOW_RPM) return LAP_PARAM_YELLOW_RPM;
+        if (item == NORMAL_ITEM_YELLOW_OFFSET) return LAP_PARAM_YELLOW_OFFSET;
         if (item == NORMAL_ITEM_GAP_RPM)    return LAP_PARAM_GAP_RPM;
         if (item == NORMAL_ITEM_DIFF_OUT)   return LAP_PARAM_DIFF_OUT;
         if (item == NORMAL_ITEM_DIFF_IN)    return LAP_PARAM_DIFF_IN;
@@ -1138,6 +1166,7 @@ static unsigned lap_cfg_value(const MenuState *m, unsigned group, unsigned item)
     case LAP_PARAM_SUDOKU_RPM:    return lp.sudoku_rpm;
     case LAP_PARAM_SUDOKU_LA:     return lp.sudoku_lookahead_px;
     case LAP_PARAM_YELLOW_RPM:    return lp.yellow_rpm;
+    case LAP_PARAM_YELLOW_OFFSET: return lp.yellow_offset_cm;
     case LAP_PARAM_GAP_RPM:       return lp.gap_rpm;
     case LAP_PARAM_DIFF_OUT:      return lp.diff_out_pct;
     case LAP_PARAM_DIFF_IN:       return lp.diff_in_pct;
@@ -1180,6 +1209,9 @@ static unsigned lap_cfg_step(unsigned group, unsigned item, unsigned current, ui
     }
     if (f == LAP_PARAM_DIFF_OUT || f == LAP_PARAM_DIFF_IN) {
         return step_diff_pct(current, key_id, key_type);
+    }
+    if (f == LAP_PARAM_YELLOW_OFFSET) {
+        return step_yellow_offset_cm(current, key_id, key_type);
     }
     return step_rpm(current ? current : TRACK_DEFAULT_RPM, key_id, key_type);
 }
@@ -1242,6 +1274,10 @@ static uint8_t lap_cfg_apply(MenuState *m, Car_Core *car, unsigned group, unsign
     case LAP_PARAM_YELLOW_RPM:
         lp.yellow_rpm = clamp_rpm(candidate);
         m->candidate = lp.yellow_rpm;
+        break;
+    case LAP_PARAM_YELLOW_OFFSET:
+        lp.yellow_offset_cm = clamp_yellow_offset_cm(candidate);
+        m->candidate = lp.yellow_offset_cm;
         break;
     case LAP_PARAM_GAP_RPM:
         lp.gap_rpm = clamp_gap_rpm(candidate);
@@ -2516,6 +2552,25 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             if (row == 4) snprintf(s,sizeof s,"范围 %u..%u px  实时同步",
                                    (unsigned)TRACK_LOOKAHEAD_MIN_PX,max_px);
             if (row == 5) snprintf(s,sizeof s,"上下+-5(连发+-10)  OK确认");
+        } else if (lap_param_for(group, item) == LAP_PARAM_YELLOW_OFFSET) {
+            /* 黄障右绕偏移编辑页：直接给出数值 + 理论侧向净距 + 调整说明。 */
+            unsigned edit_cm = clamp_yellow_offset_cm(m->candidate ? m->candidate : cur_val);
+            unsigned cur_margin = cur_val > TRACK_YELLOW_HALF_CLEARANCE_CM
+                                ? cur_val - TRACK_YELLOW_HALF_CLEARANCE_CM : 0U;
+            unsigned edit_margin = edit_cm > TRACK_YELLOW_HALF_CLEARANCE_CM
+                                 ? edit_cm - TRACK_YELLOW_HALF_CLEARANCE_CM : 0U;
+            if (row == 2) snprintf(s,sizeof s,"当前右偏%2ucm 净距%2ucm",cur_val,cur_margin);
+            if (row == 3) {
+                style = UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"编辑右偏%2ucm 净距%2ucm",edit_cm,edit_margin);
+            }
+            if (row == 4) {
+                style = UI_STYLE_HINT;
+                snprintf(s,sizeof s,"偏移=车半宽10+盘5+余量");
+            }
+            if (row == 5) snprintf(s,sizeof s,"大更安全/小更贴障 %u..%ucm",
+                                   (unsigned)TRACK_YELLOW_OFFSET_MIN_CM,
+                                   (unsigned)TRACK_YELLOW_OFFSET_MAX_CM);
         } else if (lap_param_for(group, item) == LAP_PARAM_GAP_RPM) {
             unsigned edit_rpm = clamp_gap_rpm(m->candidate);
             if (row == 2) {

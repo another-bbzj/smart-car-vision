@@ -1294,6 +1294,10 @@ static obstacle::Stabilizer obstacleStabilizer;
 // 路障隔帧检测的跨帧缓存：只在检测帧推进稳定器，跳帧帧复用上一帧结果。
 static obstacle::Observation lastObstacleObservation;
 static int obstacleFrameCounter = 0;
+// 黄障绕障位姿保持：黄障滚出底部视野后，在设定时间内继续发布 bit0/bit1，
+// 让 F407 的回正/交回阶段仍有真实道路中线横向+航向闭环，避免纯推算漂移导致回正过冲。
+static std::chrono::steady_clock::time_point yellowPoseHoldUntil{};
+static constexpr auto kYellowPoseHold = std::chrono::milliseconds(2000);
 static int framesSinceMeasuredTrack = 1000;
 static float recentTurnSeconds = 0.f;
 static float recentTurnDirection = 0.f;
@@ -1444,6 +1448,7 @@ inline void resetVisionState() {
     ltvMpc.reset();
     lastObstacleObservation = obstacle::Observation{};
     obstacleFrameCounter = 0;
+    yellowPoseHoldUntil = {};
     framesSinceMeasuredTrack = 1000;
     recentTurnSeconds = 0.f;
     recentTurnDirection = 0.f;
@@ -4389,8 +4394,26 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     // 但在第二圈数独寻板/识别/倒车状态（options.sudokuZoneActive）下，低速需要双边线精确横向+航向居中，
     // 当双边实测位姿有效且在普通直道上时主动放开 bit0|bit1 供 F407 前进居中与倒车双边纠偏。
     vision_link::CurvatureOptions poseMapOpts = options.curvature;
-    const bool wantSudokuDoubleEdgePose = options.sudokuZoneActive && ordinaryTrack &&
-        result.roadPose.valid && !estimated && !driftRecoveryActive && !yellowBypassActive;
+    /* 黄障接近/绕障期间放行 bit0 横向 + bit1 航向：F407 端黄障绕障轨迹改为道路系
+     * C2 S 曲线 + LQR 闭环，必须拿到真实道路中线的横向/航向误差才能在弯道上
+     * 贴着本道中线绕行并平滑回正（默认 MPC 模式下平时不发 bit0/bit1）。 */
+    const bool yellowPoseSceneOk = ringState == bird::RingState::None &&
+        state == bird::CrossState::None && gapFree && !yellowBypassActive;
+    const bool yellowSeenForPose = options.curvature.publishPose && yellowPoseSceneOk &&
+        result.obstacles.hasPrimary && result.obstacles.primary.stable &&
+        result.obstacles.primary.onTrack && result.obstacles.primary.distanceValid &&
+        result.obstacles.primary.color == obstacle::Color::Yellow &&
+        result.obstacles.primary.forwardDistanceMm <= 1000.f;
+    if (yellowSeenForPose) {
+        yellowPoseHoldUntil = now + kYellowPoseHold;
+    }
+    const bool yellowPoseHoldActive = yellowPoseHoldUntil.time_since_epoch().count() != 0 &&
+        now < yellowPoseHoldUntil;
+    const bool yellowNearForPose = options.curvature.publishPose && yellowPoseSceneOk &&
+        (yellowSeenForPose || yellowPoseHoldActive);
+    const bool wantSudokuDoubleEdgePose = (options.sudokuZoneActive || yellowNearForPose) &&
+        ordinaryTrack && result.roadPose.valid && !estimated &&
+        !driftRecoveryActive && !yellowBypassActive;
     if (!wantSudokuDoubleEdgePose && (result.mpcActive ||
         (options.enableMpc && (publishedCurvature || enteringRing || runningRing || leftOut || rightOut)))) {
         poseMapOpts.publishPose = false;

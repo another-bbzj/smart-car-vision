@@ -1760,6 +1760,56 @@ static void precise_yellow_and_red_obstacles(void)
         assert(cmd.target_rpm > 152.0f);
     }
 
+    /* 2b. 黄障偏移参数生效：把 profile.yellow_offset_cm 改为 31 cm，右偏峰值应随之增大到约 0.31 m。 */
+    Track_StartWithRpm(&r, 300.0f);
+    {
+        TrackLapProfile lp;
+        Track_LapDefaults(&lp);
+        lp.lap1_rpm = 300U;
+        lp.yellow_rpm = 150U;
+        lp.yellow_offset_cm = 31U;
+        Track_SetLapProfile(&r, &lp);
+        assert(r.profile.yellow_offset_cm == 31U);
+    }
+    o = (CarVisionObservation){0};
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID | VISION_TRACK_CURVATURE_VALID;
+    o.confidence = 0.85f;
+    o.element = VISION_ELEMENT_YELLOW;
+    o.track_curvature_inv_m = 0.0f;
+    o.distance_m = 0.65f;
+    o.sequence = 1U;
+    for (i = 0U; i < 2U; ++i)
+    {
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1, 0, 40U + i * 40U);
+    }
+    assert(r.phase == TRACK_SEGMENT_BYPASS);
+    {
+        TrackLapProfile lp2;
+        float dl = 0.0f, dr = 0.0f, min_off = 0.0f;
+        o.valid_mask = VISION_CURVATURE_VALID | VISION_LATERAL_VALID;
+        o.element = VISION_ELEMENT_NONE;
+        o.lateral_m = 0.0f;
+        for (i = 0U; i < 1800U && r.phase == TRACK_SEGMENT_BYPASS; ++i)
+        {
+            const CarVisionObservation *frame = NULL;
+            if (i % 8U == 0U) { ++o.sequence; frame = &o; }
+            cmd = Track_Step(&r, frame, dl, dr, 0.005f, 0.0f, 0, 0, 1000U + i * 5U);
+            if (r.offset < min_off) min_off = r.offset;
+            dl = cmd.rpm[0] * 0.005f * 6.2831853f * TRACK_RADIUS_M / 60.0f;
+            dr = cmd.rpm[1] * 0.005f * 6.2831853f * TRACK_RADIUS_M / 60.0f;
+        }
+        assert(r.phase == TRACK_SEGMENT_TRACK && min_off <= -0.26f && min_off >= -0.34f);
+        /* 非法值 0/越界回退默认 23 cm */
+        Track_LapDefaults(&lp2);
+        lp2.yellow_offset_cm = 0U;
+        Track_SetLapProfile(&r, &lp2);
+        assert(r.profile.yellow_offset_cm == TRACK_YELLOW_OFFSET_DEFAULT_CM);
+        lp2.yellow_offset_cm = 99U;
+        Track_SetLapProfile(&r, &lp2);
+        assert(r.profile.yellow_offset_cm == TRACK_YELLOW_OFFSET_DEFAULT_CM);
+    }
+
     /* 3. 红障规则：第 1 圈严格忽略；第 2 圈拒单帧误检 -> 预减速 -> 停 5 s -> 冷却防二次重触发。 */
     Track_StartWithRpm(&r, 300.0f);
     o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
