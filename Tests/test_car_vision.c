@@ -302,6 +302,19 @@ static void test_status_golden(void)
         assert(memcmp(out5, golden_v5_2, sizeof golden_v5_2) == 0);
         assert(VisionStatus_EncodeV5(NULL, out5) == 0U);
         assert(VisionStatus_EncodeV5(&s, NULL) == 0U);
+
+        /* 数独无解重扫扩展位：tile_mask 高 4 位（sudoku_epoch）与 active_flags bit7（SUDOKU_PAUSE）互不干扰预瞄 bit8。 */
+        s.tile_mask = (uint8_t)(0x0AU | (5U << 4));
+        s.active_flags = (uint8_t)(VISION_STATUS_ACTIVE_SUDOKU | VISION_STATUS_ACTIVE_SUDOKU_PAUSE);
+        s.lap1_lookahead_px = 300U;
+        s.sudoku_lookahead_px = 280U;
+        assert(VisionStatus_EncodeV5(&s, out5) == VISION_STATUS_V5_FRAME_SIZE);
+        assert(out5[37] == 0x5AU);
+        assert((out5[47] & 0x83U) == (VISION_STATUS_ACTIVE_SUDOKU | VISION_STATUS_ACTIVE_SUDOKU_PAUSE));
+        assert(((out5[47] >> 2) & 1U) == 1U && ((out5[47] >> 6) & 1U) == 1U);
+        crc = 0xFFFFU;
+        for (k = 2U; k < 60U; ++k) crc = CarVision_Crc16(crc, out5[k]);
+        assert(crc == (uint16_t)(((uint16_t)out5[60] << 8) | out5[61]));
     }
 }
 

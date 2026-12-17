@@ -85,12 +85,12 @@ static void encode_common_v4_body(const VisionStatus *s, uint8_t *out)
     out[44] = (uint8_t)(s->lap2_lookahead_px & 0xFFU);      /* v4：二圈普通预瞄低 8 位，px */
     out[45] = (uint8_t)(s->lap2_ring_lookahead_px & 0xFFU); /* v4：二圈环岛预瞄低 8 位，px */
     out[46] = (uint8_t)(s->sudoku_lookahead_px & 0xFFU);    /* v4：数独区预瞄低 8 位，px */
-    out[47] = (uint8_t)((s->active_flags & 0x03U) |
+    out[47] = (uint8_t)((s->active_flags & 0x83U) |
                         (((s->lap1_lookahead_px >> 8) & 1U) << 2) |
                         (((s->lap1_ring_lookahead_px >> 8) & 1U) << 3) |
                         (((s->lap2_lookahead_px >> 8) & 1U) << 4) |
                         (((s->lap2_ring_lookahead_px >> 8) & 1U) << 5) |
-                        (((s->sudoku_lookahead_px >> 8) & 1U) << 6)); /* v4：bit0..1 活跃区，bit2..6 预瞄 bit8 (支持 0..511px) */
+                        (((s->sudoku_lookahead_px >> 8) & 1U) << 6)); /* v4：bit0..1/bit7 活跃区与数独暂停，bit2..6 预瞄 bit8 (支持 0..511px) */
 }
 
 /*

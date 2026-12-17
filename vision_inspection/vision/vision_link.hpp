@@ -45,7 +45,7 @@ enum StatusFlag : std::uint8_t {
     ObsFresh = 16, Autonomous = 32, VisionLinkAlive = 64
 };
 enum StatusActiveFlag : std::uint8_t {
-    ActiveSudokuZone = 1, ActiveRing = 2
+    ActiveSudokuZone = 1, ActiveRing = 2, ActiveSudokuPause = 1u << 7
 };
 enum StatusMotionFlag : std::uint8_t {
     MotionYawValid = 1u << 0,
@@ -67,9 +67,10 @@ struct F407Status {
     std::uint32_t uptimeMs = 0;
     std::int16_t speedMmps = 0; // v2 才有；前进为正，mm/s
     bool hasSpeed = false;      // 该帧是否带 speed_mmps（v2/v3）
-    // v3 才有：圈数、已收到数独块位图、编码器累计前进里程。
+    // v3 才有：圈数、已收到数独块位图（低 4 位）与无解重扫纪元（高 4 位）、编码器累计前进里程。
     std::uint8_t lap = 0;
     std::uint8_t tileMask = 0;
+    std::uint8_t sudokuEpoch = 0;
     std::int32_t odomMm = 0;
     bool hasV3 = false;
     // v4 才有：F407 屏幕可调的一/二圈普通预瞄、环岛预瞄、数独预瞄（px，9 位 0..511）及活跃区位图。
@@ -205,7 +206,8 @@ inline bool decodeStatus(const std::uint8_t* data, std::size_t size, F407Status&
     }
     if (v3) {
         parsed.lap = data[36];
-        parsed.tileMask = data[37];
+        parsed.tileMask = static_cast<std::uint8_t>(data[37] & 0x0Fu);
+        parsed.sudokuEpoch = static_cast<std::uint8_t>((data[37] >> 4) & 0x0Fu);
         parsed.odomMm = static_cast<std::int32_t>(readU32(data + 38));
     }
     if (v4) {
@@ -215,7 +217,7 @@ inline bool decodeStatus(const std::uint8_t* data, std::size_t size, F407Status&
         parsed.lap2LookaheadPx = static_cast<std::uint16_t>(data[44] | (((af >> 4) & 1u) << 8));
         parsed.lap2RingLookaheadPx = static_cast<std::uint16_t>(data[45] | (((af >> 5) & 1u) << 8));
         parsed.sudokuLookaheadPx = static_cast<std::uint16_t>(data[46] | (((af >> 6) & 1u) << 8));
-        parsed.activeFlags = static_cast<std::uint8_t>(af & 0x03u);
+        parsed.activeFlags = static_cast<std::uint8_t>(af & 0x83u);
     }
     if (v5) {
         parsed.yawMrad = static_cast<std::int32_t>(readU32(data + 48));

@@ -59,8 +59,9 @@
 #define VISION_STATUS_MOTION_PWM_SAT    (1U << 3) /* 转向差速 PWM 触发限幅饱和 */
 
 /* v4 active_flags 位定义（偏移 47），与图像端逐位一致。 */
-#define VISION_STATUS_ACTIVE_SUDOKU     (1U << 0) /* F407 处于第二圈数独区限速状态 */
-#define VISION_STATUS_ACTIVE_RING       (1U << 1) /* F407 处于环岛状态 */
+#define VISION_STATUS_ACTIVE_SUDOKU       (1U << 0) /* F407 处于第二圈数独区限速状态 */
+#define VISION_STATUS_ACTIVE_RING         (1U << 1) /* F407 处于环岛状态 */
+#define VISION_STATUS_ACTIVE_SUDOKU_PAUSE (1U << 7) /* F407 正在无解清空并倒回物理第 1 块起扫点，暂不收新块 */
 
 /* flags 位定义，与图像端逐位一致。 */
 #define VISION_STATUS_FLAG_ALLOW_HELLO      (1U << 0)

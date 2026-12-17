@@ -116,21 +116,52 @@ int main(int argc, char** argv) {
         check(missed.wireObservation.element != vision_link::Element::Gap &&
                   !missed.pursuit.valid, "an unfinished turn does not arm blind gap travel from a pointed edge");
         resetVisionState();
-        // 断路出口早抓线：车已完全在蓝底断口中，前方约 0.5~1.2 m 露出左弯出口白路。
-        // 必须输出不带 bit4 的实测左转曲率给 F407 提前追新中线，而不是 GAP_BLIND/BLOCKED。
+        // 断路前半段（约 0.3 m，出口白路仍在 1.15 m 以外的画面顶沿）：绝不误触发早抓线或 DRIFT_RECOVER，必须老实报 GAP_BLIND！
+        {
+            cv::Mat farExit = blue.clone();
+            cv::rectangle(farExit, cv::Rect(200, 10, 240, 42), cv::Scalar(220, 220, 220), cv::FILLED);
+            const auto farRes = img_handle(farExit, false, turnOptions);
+            check(farRes.selectedSide == "GAP_BLIND" && !farRes.pursuit.valid &&
+                      farRes.wireObservation.element == vision_link::Element::Gap,
+                  "far exit road (>0.90 m, e.g. 0.3 m into gap) stays GAP_BLIND and never exits early");
+            resetVisionState();
+        }
+        // 断路后半段双角点扫线（车离出口 ~0.50 m，左右两个出口角点均可见，下蓝上白横切端面）：
+        // 必须识别出口双角点并输出不带 bit4 的温和实测曲率，引导车身对正出口。
         cv::Mat exitRoad = blue.clone();
         cv::fillConvexPoly(exitRoad,
-                           std::vector<cv::Point>{{20,90},{110,45},{250,40},{390,70},
-                                                  {430,105},{360,145},{220,162},{90,150}},
+                           std::vector<cv::Point>{{140,85},{240,65},{410,85},
+                                                  {450,185},{220,185},{170,130}},
                            cv::Scalar(220,220,220));
         const auto gapExit = img_handle(exitRoad, false, turnOptions);
         check(gapExit.selectedSide == "GAP_EXIT_REACQUIRE" && gapExit.previewFound &&
-                  gapExit.pursuit.valid && gapExit.pursuit.curvature < -0.05f &&
+                  gapExit.leftPoints > 0 && gapExit.rightPoints > 0 &&
+                  gapExit.pursuit.valid && std::abs(gapExit.pursuit.curvature) <= 1.85f &&
                   (gapExit.wireObservation.validMask & vision_link::CurvatureValid) != 0 &&
                   (gapExit.wireObservation.validMask & vision_link::EstimatedCurvature) == 0 &&
                   gapExit.wireObservation.element != vision_link::Element::Gap,
-              "blue gap with visible exit road ahead acquires centerline and reports measured curvature early");
+              "blue gap rear half with two exit corners seeds both edges and acquires exit centerline");
         resetVisionState();
+        // 断路后半段单角点扫线（车偏右离出口 ~0.20 m，左端裁切、右角点可见且下方纯蓝，对应实车图 1）：
+        // 必须由单角点接管向上扫线并平滑左转（绝不再画出 SINGLE_RIGHT_EST 的 -19.5/m 尖刺！）。
+        {
+            cv::Mat oneCorner = blue.clone();
+            cv::fillConvexPoly(oneCorner,
+                               std::vector<cv::Point>{{0,180},{160,190},{255,260},{275,345},{0,360}},
+                               cv::Scalar(220,220,220));
+            auto singleOpt = turnOptions;
+            singleOpt.singleEdgeTrusted = true;
+            singleOpt.singleEdgeArcExtend = true;
+            const auto gap1c = img_handle(oneCorner, false, singleOpt);
+            check(gap1c.selectedSide == "GAP_EXIT_REACQUIRE" && gap1c.previewFound &&
+                      gap1c.rightPoints > 0 && gap1c.leftPoints == 0 &&
+                      gap1c.pursuit.valid && gap1c.pursuit.curvature < -0.5f &&
+                      gap1c.pursuit.curvature >= -3.55f &&
+                      (gap1c.wireObservation.validMask & vision_link::CurvatureValid) != 0 &&
+                      (gap1c.wireObservation.validMask & vision_link::EstimatedCurvature) == 0,
+                  "blue gap rear half with single right exit corner seeds right edge cleanly without V-kink");
+            resetVisionState();
+        }
         // 参考点移到画面外仍可预瞄；主链路计算不得偷偷使用旧的固定坐标。
         ProcessOptions customVehicle = options;
         customVehicle.vehiclePoint = {325.f, 513.f};

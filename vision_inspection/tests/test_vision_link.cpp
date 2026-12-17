@@ -177,6 +177,19 @@ int main() {
             check(!decodeStatus(badFlags.data(), badFlags.size(), s) && s.seq == 0xFFFF,
                   "STATUS v5 nonzero reserved motion_flags rejected");
             check(!decodeStatus(statusV5_1.data(), 61, s), "STATUS v5 truncated to 61 bytes rejected");
+            // 数独无解重扫扩展位：tile_mask 高 4 位 sudokuEpoch + active_flags bit7 ActiveSudokuPause
+            auto pauseV5 = statusV5_2;
+            pauseV5[37] = static_cast<std::uint8_t>(0x0Au | (5u << 4));
+            pauseV5[46] = 24; // 280 & 0xFF
+            pauseV5[47] = static_cast<std::uint8_t>(ActiveSudokuZone | ActiveSudokuPause | (1u << 2) | (1u << 6));
+            const auto pc = crc16(pauseV5.data() + 2, 58);
+            pauseV5[60] = static_cast<std::uint8_t>(pc >> 8);
+            pauseV5[61] = static_cast<std::uint8_t>(pc & 0xff);
+            check(decodeStatus(pauseV5.data(), pauseV5.size(), s) && s.hasV5 &&
+                  s.tileMask == 0x0Au && s.sudokuEpoch == 5u &&
+                  s.lap1LookaheadPx == 300 && s.sudokuLookaheadPx == 280 &&
+                  s.activeFlags == (ActiveSudokuZone | ActiveSudokuPause),
+                  "STATUS v5 decodes sudokuEpoch (tile_mask hi4) and ActiveSudokuPause (active_flags bit7) without disturbing 9-bit lookaheads");
         }
         for (bool streaming : {false, true}) {
             const auto camera = encodeCameraStatus(0x11223344, streaming);

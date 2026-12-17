@@ -29,16 +29,19 @@
 #define TRACK_WIDTH_M                   0.173f   /* 左右轮中心距（轮距），米 */
 #define TRACK_LAP_M                     55.061f  /* 单圈赛道长度，米 */
 #define TRACK_GAP_ENTRY_M               0.0f     /* 断路入口里程；0=完全由视觉判定 */
-#define TRACK_GAP_LENGTH_M              1.60f    /* 自断路入口起允许接回白路的最小里程 */
+#define TRACK_GAP_LENGTH_M              1.60f    /* 物理断路总长，米（V1.1/H21 右下角直道 160 cm） */
+#define TRACK_GAP_REJOIN_EDGE_MIN_M     0.75f    /* 端面入态(以物理断口起点计s)：前半段硬锁陀螺0.75m，后半段留~0.85m提前扫角点矫正车身过双锥桶 */
+#define TRACK_GAP_REJOIN_BLIND_MIN_M    0.55f    /* 纯蓝入态(已进蓝区~0.25m起计s)：前半段硬锁陀螺0.55m，后半段留~0.80m提前扫角点矫正车身过双锥桶 */
+#define TRACK_GAP_EXIT_CONFIRM_FRAMES   2U       /* 断路后半段过保护里程后退出陀螺交回视觉所需连续实测帧数 */
 #define TRACK_GAP_CONFIRM_FRAMES        3U       /* 断路连续确认帧数，防单帧/转弯丢线误触发 */
 #define TRACK_GAP_CONFIRM_TIMEOUT_MS    250U     /* 断路确认窗口超时，毫秒 */
-#define TRACK_GAP_MIN_STRAIGHT_M        0.25f    /* 视觉断路入口前必须先稳走直道长度，米 */
+#define TRACK_GAP_MIN_STRAIGHT_M        0.18f    /* 视觉断路入口前必须先稳走直道长度，米（适配出90°弯后短直道接断路） */
 #define TRACK_GAP_STRAIGHT_CURVE_MAX    0.85f    /* 判定为直道的最大实测曲率，1/m（弯道不累加直道里程） */
 #define TRACK_GAP_MAX_ENTRY_CURVE       0.90f    /* 触发断路时允许的最大当前曲率，1/m */
 #define TRACK_GAP_MAX_ENTRY_GYRO        0.85f    /* 触发断路时允许的最大陀螺角速度，rad/s */
 #define TRACK_GAP_ROAD_HEADING_MAX      0.45f    /* 直道帧可建立道路轴向的最大车-路夹角（斜入断路也能量到轴向），rad */
 #define TRACK_GAP_AXIS_HOLD_MS          600U     /* 入断路口后道路轴向保持时间，毫秒 */
-#define TRACK_GAP_EDGE_AXIS_AGE_MS      150U     /* 单帧断路端面轴向可用于摆正的最大年龄，毫秒 */
+#define TRACK_GAP_EDGE_AXIS_AGE_MS      350U     /* 单帧断路端面轴向可用于摆正进断路的最大年龄，毫秒 */
 #define TRACK_GAP_ALIGN_ENTER_RAD       0.10f    /* 认为已摆正的最大航向误差，rad（约 5.7°） */
 #define TRACK_GAP_ALIGN_SPEED_MPS       0.70f    /* 未摆正且未设专用 gap_rpm 时的断路目标速度上限，m/s */
 #define TRACK_GAP_SPEED_MPS             0.0f     /* 断路限速上限，m/s；0=不减速，按当前圈巡航转速直行 */
@@ -196,15 +199,23 @@
 #define TRACK_LAP2_FALLBACK_M           (TRACK_LAP_M + TRACK_START_LINE_OFFSET_M + 1.0f) /* 保留兼容宏，已停用里程兜底 */
 
 /* ---------------------------------------------------------------------------
- * 第二圈数独状态机（任意数独立即进态 + 第 1 块未识先回退 + 之后一直往前走 + 前方明显无板且未满 4 块再回退）：
+ * 第二圈数独状态机（乱序任意块入态 + 不先倒车低速顺扫 + 丢板走满 0.5 m 再倒退 +
+ * 短停 0.6 s 抓帧 + 4 块必须唯一解算通过，无解则双端清空并低速倒回物理第 1 块重扫）：
  *   1) 第 2 次斑马线车尾越过远边计入第 2 圈后，以屏幕可调低速（sudoku_rpm）前行 5 s 寻板；
- *   2) 运行过程中只要识别到任意数独 Tag (0..7) 或任意子块，立即进入数独状态；
- *   3) 若第 1 块数独尚未确认却已见到/确认后面的块（或第 1 块顶角过近底角出画），直接倒车补齐第 1 块；
- *   4) 第 1 块确认（或从第 1 块正常入区）后一直平稳往前走，顺路识别剩余全部数独，绝不中途乱倒车；
- *   5) 只有前方连续行进 >=0.90 m 且 >=1.5 s 明显再无任何数独 Tag 时，若总数仍不足 4 块，才触发陀螺仪+双边线倒车补齐；
- *   6) 必须全部 4 块数独（tile_mask == 0x0F）确认完毕才允许退出数独状态！
+ *   2) 运行过程中只要识别到任意数独 Tag (0..7) 或任意子块（无论 4 块摆放顺序），立即进入
+ *      数独低速前进状态（TRACK_SUDOKU_FWD），绝不因“没先看到 Tag 0/1”而乱倒车；
+ *   3) 全程用编码器绝对坐标 board_near = distance + tag_dist 持续记录物理最靠前一块数独的
+ *      真实位置（sudoku_first_board_odom，完全不依赖 Tag 0/1 编号）；
+ *   4) 前进期间一旦前方识别不到数独且未收齐 4 块，继续低速前进并用编码器计距：
+ *      - 若 0.50 m 内再次见到数独，清零计距继续前进；
+ *      - 若连续无板前进超过 0.50 m 仍未满 4 块，才切入低速倒退（TRACK_SUDOKU_REVERSE，
+ *        陀螺仪锁直 + 双边线温和纠偏），漏块进清晰区时短停 0.6 s 零模糊抓帧；
+ *   5) 4 块收齐后保持低速等待唯一解校验（Sudoku_SolveDetailed）：
+ *      - 唯一解算成功（TRACK_SUDOKU_SOLVE_OK）才切入 TRACK_SUDOKU_DONE 退出数独恢复二圈速度；
+ *      - 算不出来（TRACK_SUDOKU_SOLVE_FAILED）则双端清空，低速倒回物理第 1 块正前方起扫点
+ *        （TRACK_SUDOKU_REWIND），再从物理第 1 块正面重新顺扫，不设次数上限直至唯一解出！
  * ------------------------------------------------------------------------- */
-#define TRACK_SUDOKU_ZONE_ENABLE        1U       /* 1=启用二圈低速寻数独与必识 4 块状态机 */
+#define TRACK_SUDOKU_ZONE_ENABLE        1U       /* 1=启用二圈低速寻数独与必识 4 块求解闭环 */
 #define TRACK_SUDOKU_LAP_MIN            2U       /* 只在第二圈及以后生效 */
 #define TRACK_SUDOKU_TRIGGER_DIST_M     2.50f    /* Tag 距离小于该值时立即进入数独状态，米 */
 #define TRACK_SUDOKU_SPEED_RPM          100U     /* 第二圈过斑马线 5 s 低速与数独区默认转速，rpm（发车控制/数独菜单均可单独调） */
@@ -213,10 +224,10 @@
 #define TRACK_SUDOKU_HOLD_MS            6000U    /* 兼容保留宏 */
 #define TRACK_SUDOKU_DECEL_MPS2         4.0f     /* 数独区刹车减速度下限，m/s² */
 #define TRACK_SUDOKU_SEARCH_MS          5000U    /* 过第 2 条斑马线车尾入二圈后的低速寻数独窗口，毫秒 */
-#define TRACK_SUDOKU_REV_SPEED_MAX_RPM  80U      /* 数独漏块倒车最高转速上限，rpm */
-#define TRACK_SUDOKU_REV_SPEED_MIN_RPM  50U      /* 数独漏块倒车最低转速下限，rpm（克服静摩擦） */
+#define TRACK_SUDOKU_REV_SPEED_MAX_RPM  80U      /* 数独漏块/回首块倒车最高转速上限，rpm */
+#define TRACK_SUDOKU_REV_SPEED_MIN_RPM  50U      /* 数独漏块/回首块倒车最低转速下限，rpm（克服静摩擦） */
 #define TRACK_SUDOKU_CREEP_SPEED_RPM    65U      /* 数独复扫慢速前进上限，rpm */
-#define TRACK_SUDOKU_DWELL_MS           600U     /* 倒车回扫见到未确认块最佳区时短停零模糊抓帧时间，毫秒 */
+#define TRACK_SUDOKU_DWELL_MS           600U     /* 倒车回扫见到未确认块最佳区时短停 0.6 s 零模糊抓帧时间，毫秒 */
 #define TRACK_SUDOKU_DWELL_COOLDOWN_MS  600U     /* 两次短停最小冷却间隔，毫秒 */
 #define TRACK_SUDOKU_FAR_TAG_MIN_M      0.42f    /* 顶角偶数 Tag(0/2/4/6) 最佳停拍下限（保证底角奇数 Tag 在画内），米 */
 #define TRACK_SUDOKU_FAR_TAG_MAX_M      1.15f    /* 顶角偶数 Tag(0/2/4/6) 最佳停拍上限，米 */
@@ -224,8 +235,11 @@
 #define TRACK_SUDOKU_NEAR_TAG_MIN_M     0.16f    /* 底角奇数 Tag(1/3/5/7) 最佳停拍下限，米 */
 #define TRACK_SUDOKU_NEAR_TAG_MAX_M     0.85f    /* 底角奇数 Tag(1/3/5/7) 最佳停拍上限，米 */
 #define TRACK_SUDOKU_NEAR_TAG_TOO_CLOSE_M 0.12f  /* 底角奇数 Tag 过近倒退下限，米 */
-#define TRACK_SUDOKU_CLEAR_AHEAD_M      0.90f    /* 前进连续无任何数独 Tag 达该距离（且超时长）才判“前面明显无板”触发回退，米 */
-#define TRACK_SUDOKU_CLEAR_AHEAD_MS     1500U    /* 前进连续无任何数独 Tag 达该时长（且超距离）才判“前面明显无板”触发回退，毫秒 */
+#define TRACK_SUDOKU_CLEAR_AHEAD_M      0.50f    /* 前进连续无任何数独 Tag 达 0.50 m 且未满 4 块，才开始低速倒退，米 */
+#define TRACK_SUDOKU_CLEAR_AHEAD_MS     0U       /* 纯按 0.50 m 编码器里程判无板，不再额外拖延时间 */
+#define TRACK_SUDOKU_DEFAULT_TAG_DIST_M 0.65f    /* 无距离位时估算板子前缘的默认前向距离，米 */
+#define TRACK_SUDOKU_BOARD_SPAN_M       0.28f    /* 单块 30 cm 数独板远端偶数 Tag 到近缘的纵向偏移，米 */
+#define TRACK_SUDOKU_RESCAN_LEAD_M      0.65f    /* 无解重扫倒回物理第 1 块前缘之前的起扫预留距离，米 */
 #define TRACK_SUDOKU_TAG_PASS_MS        400U     /* 保留兼容宏 */
 #define TRACK_SUDOKU_TAG_PASS_M         0.25f    /* 保留兼容宏 */
 #define TRACK_SUDOKU_NO_SEE_REVERSE_M   TRACK_SUDOKU_CLEAR_AHEAD_M /* 兼容宏映射到前方无板判距 */
@@ -599,15 +613,22 @@ typedef enum {
     TRACK_APPROACH_RED          /* 2：第二圈红障预减速准备刹停 */
 } TrackApproachState;
 
-/* 第二圈数独寻板与有序必识子状态（过第 2 条斑马线车尾后激活）。 */
+/* 第二圈数独寻板与无序必识+求解重扫子状态（过第 2 条斑马线车尾后激活）。 */
 typedef enum {
     TRACK_SUDOKU_OFF = 0,       /* 0：非数独状态 */
     TRACK_SUDOKU_SEARCH,        /* 1：过第 2 条斑马线车尾后的 5 s 低速寻数独窗口 */
-    TRACK_SUDOKU_FWD,           /* 2：数独状态低速前进识别当前目标块 (0->1->2->3) */
-    TRACK_SUDOKU_DWELL,         /* 3：数独状态短停零模糊抓清当前目标块 */
+    TRACK_SUDOKU_FWD,           /* 2：数独状态低速前进识别（无序入态，丢板走满 0.5 m 再倒退） */
+    TRACK_SUDOKU_DWELL,         /* 3：倒车补漏块期间见清晰区短停 0.6 s 零模糊抓帧 */
     TRACK_SUDOKU_REVERSE,       /* 4：数独状态按陀螺仪角度+双边线纠偏倒车找回漏块 */
-    TRACK_SUDOKU_DONE           /* 5：4 块已收齐或保护退出，恢复二圈巡航 */
+    TRACK_SUDOKU_REWIND,        /* 5：4 块无解清空后，低速倒回物理第 1 块正前方起扫点 */
+    TRACK_SUDOKU_DONE           /* 6：4 块已收齐且唯一解算成功，恢复二圈巡航 */
 } TrackSudokuStage;
+
+typedef enum {
+    TRACK_SUDOKU_SOLVE_PENDING = 0, /* 未满 4 块或主循环正在求解校验中 */
+    TRACK_SUDOKU_SOLVE_OK,          /* 4 块唯一解算成功 -> 允许退出数独状态 */
+    TRACK_SUDOKU_SOLVE_FAILED       /* 4 块冲突/无解/多解/超限 -> 清空并倒回物理第 1 块重扫 */
+} TrackSudokuSolveState;
 
 /* 巡线状态：里程/航向积分、赛段快照与陀螺角速度环内部状态。 */
 typedef struct {
@@ -658,6 +679,7 @@ typedef struct {
     uint8_t sudoku_zone_active;      /* 1=处于 5 s 低速寻数独或数独状态中（同步 STATUS active_flags） */
     uint8_t sudoku_stage;            /* TrackSudokuStage */
     uint8_t sudoku_tile_mask;        /* 平台层同步的已确认数独块位图 bit0..3 */
+    uint8_t sudoku_prev_tile_mask;   /* 上一拍已确认数独块位图，用于识别任意乱序新块确认 */
     uint8_t sudoku_skip_mask;        /* 达到重试上限保护跳过的块位图 bit0..3 */
     uint8_t sudoku_target_tile;      /* 当前目标识别块索引 0..3 */
     uint8_t sudoku_retries;          /* 当前目标块已执行的倒车复扫次数 */
@@ -672,9 +694,15 @@ typedef struct {
     uint32_t sudoku_dwell_end_ms;    /* 上次短停结束时刻，ms */
     float sudoku_road_yaw;           /* 陀螺仪锁存的数独赛道世界航向，rad */
     float sudoku_floor_odom;         /* 允许倒车退回的最小里程下界（不退过第 2 条斑马线），m */
-    float sudoku_progress_odom;      /* 当前目标块开始向前搜寻的参考里程，m */
+    float sudoku_progress_odom;      /* 最近一次见到任意数独 Tag 或新确认块的里程，m（丢板走满 0.5 m 基准） */
     float sudoku_target_seen_odom;   /* 最近一次见到当前目标块 Tag 的里程，m */
     float sudoku_rev_start_odom;     /* 本次倒车开始时的里程，m */
+    uint8_t sudoku_solve_state;      /* TrackSudokuSolveState：唯一解算校验状态 */
+    uint8_t sudoku_clear_req;        /* 1=请求平台层清空视觉 4 块缓存并递增 sudoku_epoch 通知香橙派重扫 */
+    uint8_t sudoku_first_board_valid;/* 1=已锁定物理排最前的第 1 块数独地面坐标（与 Tag 0/1 编号无关） */
+    uint8_t sudoku_first_tile_id;    /* 物理第 1 块实际对应的 tile 索引 0..3（0xFF=未知） */
+    float sudoku_first_board_odom;   /* 物理第 1 块数独近缘在赛道上的绝对里程坐标，m */
+    float sudoku_rewind_target_odom; /* 无解重扫需要倒回的起扫目标里程（物理第 1 块前 0.65 m），m */
     /* 黄障回正后的急弯入口缓冲限速状态。 */
     uint8_t yellow_post_active; /* 1=刚出黄障，保持黄障转速稳进后方急弯 */
     float yellow_post_until_odom; /* 缓冲结束里程，m */
@@ -906,6 +934,7 @@ void Track_SetRingParams(TrackState *r, const TrackRingParams *p);
 void Track_SetRingParamsLap2(TrackState *r, const TrackRingParams *p);
 void Track_SetLapProfile(TrackState *r, const TrackLapProfile *p);
 void Track_SetSudokuTiles(TrackState *r, uint8_t tile_mask);
+void Track_SetSudokuSolveState(TrackState *r, uint8_t solve_state);
 uint8_t Track_ActiveSlot(const TrackState *r);
 uint8_t Track_ActiveYawEnable(const TrackState *r);
 uint16_t Track_ClampLookaheadPx(uint16_t px, uint16_t max_px);

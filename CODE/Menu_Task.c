@@ -2491,6 +2491,9 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                 style = UI_STYLE_EDIT;
                 if (v->sudoku_stage == TRACK_SUDOKU_SEARCH) {
                     snprintf(s,sizeof s,"二圈低速5s:%urpm",(unsigned)lp_st.sudoku_rpm);
+                } else if (v->sudoku_stage == TRACK_SUDOKU_REWIND) {
+                    style = UI_STYLE_WARN;
+                    snprintf(s,sizeof s,"数独无解:回退重扫");
                 } else if (v->sudoku_stage == TRACK_SUDOKU_REVERSE) {
                     snprintf(s,sizeof s,"数独T%u回退识别",tgt);
                 } else if (v->sudoku_stage == TRACK_SUDOKU_DWELL) {

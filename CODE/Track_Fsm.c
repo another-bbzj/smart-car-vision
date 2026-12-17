@@ -155,6 +155,20 @@ static uint8_t sudoku_next_pending(uint8_t tile_mask)
     return 4U;
 }
 
+static int sudoku_is_capturing(const TrackState *r)
+{
+    return (r->sudoku_stage == TRACK_SUDOKU_FWD ||
+            r->sudoku_stage == TRACK_SUDOKU_DWELL ||
+            r->sudoku_stage == TRACK_SUDOKU_REVERSE ||
+            r->sudoku_stage == TRACK_SUDOKU_REWIND);
+}
+
+static int sudoku_is_reversing(const TrackState *r)
+{
+    return (r->sudoku_stage == TRACK_SUDOKU_REVERSE ||
+            r->sudoku_stage == TRACK_SUDOKU_REWIND);
+}
+
 static void sudoku_start_reverse(TrackState *r, uint32_t now)
 {
     /* 严格 4/4 必识原则：绝不因重试次数跳过任何一块数独，也绝不提前退出数独状态！ */
@@ -166,10 +180,57 @@ static void sudoku_start_reverse(TrackState *r, uint32_t now)
     r->sudoku_zone_active = 1U;
 }
 
+static void sudoku_start_rewind(TrackState *r, uint32_t now)
+{
+    float target;
+    /* 4 块数独无解/冲突/多解：双端清空并低速倒回物理第 1 块正前方起扫点，
+     * 不设次数上限，从物理第 1 块正面重新顺扫，直至唯一解算成功。 */
+    if (r->sudoku_retries < 0xFFU) r->sudoku_retries++;
+    r->sudoku_clear_req = 1U;
+    r->sudoku_tile_mask = 0U;
+    r->sudoku_prev_tile_mask = 0U;
+    r->sudoku_solve_state = (uint8_t)TRACK_SUDOKU_SOLVE_PENDING;
+    r->sudoku_target_tile = 0U;
+    r->sudoku_dwell_end_ms = 0U;
+    r->sudoku_target_seen = 0U;
+    r->sudoku_zone_active = 1U;
+    if (!r->sudoku_road_yaw_valid)
+    {
+        r->sudoku_road_yaw = r->yaw;
+        r->sudoku_road_yaw_valid = 1U;
+    }
+    target = r->sudoku_first_board_valid
+           ? (r->sudoku_first_board_odom - TRACK_SUDOKU_RESCAN_LEAD_M)
+           : r->sudoku_zone_entry_odom;
+    if (target < r->sudoku_floor_odom) target = r->sudoku_floor_odom;
+    r->sudoku_rewind_target_odom = target;
+    if (r->distance > target + 0.08f)
+    {
+        r->sudoku_rev_start_odom = r->distance;
+        r->sudoku_stage = TRACK_SUDOKU_REWIND;
+        r->sudoku_stage_ms = now;
+    }
+    else
+    {
+        /* 车体当前已在物理第 1 块起扫点之前：无需倒车，立刻正面低速顺扫。 */
+        r->sudoku_stage = TRACK_SUDOKU_FWD;
+        r->sudoku_stage_ms = now;
+        r->sudoku_target_seen_ms = now;
+        r->sudoku_progress_odom = r->distance;
+    }
+}
+
 void Track_SetSudokuTiles(TrackState *r, uint8_t tile_mask)
 {
     if (!r) return;
     r->sudoku_tile_mask = (uint8_t)(tile_mask & 0x0FU);
+}
+
+void Track_SetSudokuSolveState(TrackState *r, uint8_t solve_state)
+{
+    if (!r) return;
+    if (solve_state > (uint8_t)TRACK_SUDOKU_SOLVE_FAILED) return;
+    r->sudoku_solve_state = solve_state;
 }
 
 static float active_yellow_speed_mps(const TrackState *r)
@@ -1091,7 +1152,8 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                 r->lap = 2U;
                 r->lap2_start_m = r->distance;
 #if TRACK_SUDOKU_ZONE_ENABLE
-                if ((r->sudoku_tile_mask & 0x0FU) != 0x0FU)
+                if (!((r->sudoku_tile_mask & 0x0FU) == 0x0FU &&
+                      r->sudoku_solve_state == (uint8_t)TRACK_SUDOKU_SOLVE_OK))
                 {
                     r->sudoku_stage = TRACK_SUDOKU_SEARCH;
                     r->sudoku_zone_active = 1U;
@@ -1102,6 +1164,9 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                     r->sudoku_skip_mask = 0U;
                     r->sudoku_retries = 0U;
                     r->sudoku_target_seen = 0U;
+                    r->sudoku_first_board_valid = 0U;
+                    r->sudoku_first_tile_id = 0xFFU;
+                    r->sudoku_clear_req = 0U;
                     r->sudoku_floor_odom = r->distance - TRACK_SUDOKU_FLOOR_MARGIN_M;
                     r->sudoku_progress_odom = r->distance;
                     if (!r->sudoku_road_yaw_valid)
@@ -1314,7 +1379,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                     float ds_lag, dyaw_lag, k_path, vis_hdg_now, vis_lat_now;
 
                     anchor_from_history(r, o->processing_age_ms);
-                    ds_lag = (r->sudoku_stage == TRACK_SUDOKU_REVERSE)
+                    ds_lag = sudoku_is_reversing(r)
                            ? (r->distance - r->anchor_dist)
                            : fmaxf(0.0f, r->distance - r->anchor_dist);
                     dyaw_lag = r->yaw - r->anchor_yaw;
@@ -1639,9 +1704,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     /* ---- 斑马线信号确认、视觉过线计圈与低速窗口保持 ---- */
     if (r->phase == TRACK_SEGMENT_TRACK && o && new_frame)
     {
-        const int sudoku_in_capture_z = (r->sudoku_stage == TRACK_SUDOKU_FWD ||
-                                         r->sudoku_stage == TRACK_SUDOKU_DWELL ||
-                                         r->sudoku_stage == TRACK_SUDOKU_REVERSE);
+        const int sudoku_in_capture_z = sudoku_is_capturing(r);
         int zebra_el = (o->element == VISION_ELEMENT_ZEBRA ||
                         o->element == VISION_ELEMENT_FINISH);
         int zebra_dist_ok = !(o->valid_mask & VISION_DISTANCE_VALID) ||
@@ -1718,12 +1781,12 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         }
     }
 
-    /* ---- 第二圈数独寻板 (5 s) 与有序必识状态机 (0 -> 1 -> 2 -> 3 + 陀螺仪倒车) ---- */
+    /* ---- 第二圈数独寻板 (5 s) 与乱序任意块必识 + 无解清空回物理第 1 块重扫状态机 ---- */
 #if TRACK_SUDOKU_ZONE_ENABLE
     if (r->phase == TRACK_SEGMENT_TRACK)
     {
         /* 持续锚定数独区赛道世界航向：优先使用双边线实测航向误差反推，缺失时用直道实测航向平滑跟踪。 */
-        if (r->sudoku_stage != TRACK_SUDOKU_REVERSE)
+        if (!sudoku_is_reversing(r))
         {
             if (o && new_frame && (o->valid_mask & VISION_HEADING_VALID) &&
                 !(o->valid_mask & VISION_CURVATURE_ESTIMATED) &&
@@ -1758,7 +1821,11 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         if (r->lap >= TRACK_SUDOKU_LAP_MIN)
         {
             uint8_t tile_mask = (uint8_t)(r->sudoku_tile_mask & 0x0FU);
+            uint8_t newly_confirmed = (uint8_t)(tile_mask & (uint8_t)(~r->sudoku_prev_tile_mask));
             uint8_t pending = sudoku_next_pending(tile_mask);
+            int all_tiles = (pending >= 4U);
+            int solve_ok = (r->sudoku_solve_state == (uint8_t)TRACK_SUDOKU_SOLVE_OK);
+            int solve_failed = (r->sudoku_solve_state == (uint8_t)TRACK_SUDOKU_SOLVE_FAILED);
             int tag_hit = (o && new_frame &&
                            o->element == VISION_ELEMENT_TAG &&
                            o->tag_id <= 7U &&
@@ -1776,55 +1843,68 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                                                     o->distance_m <= TRACK_SUDOKU_FAR_TAG_MAX_M)
                                                  : (o->distance_m >= TRACK_SUDOKU_NEAR_TAG_MIN_M &&
                                                     o->distance_m <= TRACK_SUDOKU_NEAR_TAG_MAX_M)));
-            int tile0_missing = ((tile_mask & 0x01U) == 0U);
-            int tile0_overshot_fwd = tile0_missing &&
-                                     ((tag_hit && tag_tile > 0U) ||
-                                      (tag_hit && tag_tile == 0U && tag_too_close));
-            int tile0_overshot_entry = tile0_overshot_fwd ||
-                                       (tile0_missing && ((tile_mask & 0x0EU) != 0U));
             int tag_is_unconfirmed = tag_hit && (tag_tile < 4U) &&
                                      ((tile_mask & (uint8_t)(1U << tag_tile)) == 0U);
 
-            /* 严格 4/4 完成门禁：只要未收齐全部 4 块 (pending < 4)，绝不允许停留在 DONE 状态！ */
-            if (r->sudoku_stage == TRACK_SUDOKU_DONE && pending < 4U)
+            /* 持续记录物理排最前的第 1 块数独真实地面坐标（完全不依赖 Tag 0/1 编号）：
+             * 只要看到任意数独 Tag，就折算该板前缘里程 near_edge_odom 取全局最小值。 */
+            if (tag_hit && tag_tile < 4U)
+            {
+                float tag_d = has_tag_dist ? o->distance_m : TRACK_SUDOKU_DEFAULT_TAG_DIST_M;
+                float near_d = fmaxf(0.0f, tag_d - (is_far_tag ? TRACK_SUDOKU_BOARD_SPAN_M : 0.0f));
+                float near_edge_odom = r->distance + near_d;
+                if (!r->sudoku_first_board_valid || near_edge_odom < r->sudoku_first_board_odom)
+                {
+                    r->sudoku_first_board_odom = near_edge_odom;
+                    r->sudoku_first_tile_id = tag_tile;
+                    r->sudoku_first_board_valid = 1U;
+                }
+            }
+
+            /* 严格完成门禁：必须 4 块全部收齐且唯一解算通过，才允许保持/进入 DONE！ */
+            if (r->sudoku_stage == TRACK_SUDOKU_DONE && !(all_tiles && solve_ok))
             {
                 r->sudoku_stage = TRACK_SUDOKU_OFF;
             }
 
-            /* 全局完成与进度刷新（必须收齐全部 4 块才退出数独状态！） */
-            if (r->sudoku_stage != TRACK_SUDOKU_OFF && r->sudoku_stage != TRACK_SUDOKU_DONE)
+            if (solve_failed)
             {
-                if (pending >= 4U)
+                /* 4 块已收齐但无解/冲突/多解：双端清空 + 低速倒回物理第 1 块正前方从头重扫！ */
+                if (r->sudoku_stage == TRACK_SUDOKU_OFF)
+                {
+                    r->sudoku_zone_entry_odom = r->distance;
+                    r->sudoku_zone_entry_ms = now;
+                    r->sudoku_floor_odom = fminf(r->lap2_start_m - TRACK_SUDOKU_FLOOR_MARGIN_M,
+                                                 r->distance - TRACK_SUDOKU_FLOOR_MARGIN_M);
+                }
+                sudoku_start_rewind(r, now);
+                tile_mask = 0U;
+                newly_confirmed = 0U;
+                pending = 0U;
+                all_tiles = 0;
+            }
+            else if (r->sudoku_stage != TRACK_SUDOKU_OFF && r->sudoku_stage != TRACK_SUDOKU_DONE)
+            {
+                if (all_tiles && solve_ok)
                 {
                     r->sudoku_stage = TRACK_SUDOKU_DONE;
                     r->sudoku_zone_active = 0U;
                     r->sudoku_target_tile = 4U;
                 }
-                else
+                else if (r->sudoku_stage != TRACK_SUDOKU_REWIND)
                 {
-                    uint8_t prev_target = r->sudoku_target_tile;
                     r->sudoku_target_tile = pending;
-                    if (r->sudoku_stage != TRACK_SUDOKU_SEARCH && pending != prev_target)
+                    if (r->sudoku_stage != TRACK_SUDOKU_SEARCH && newly_confirmed != 0U)
                     {
-                        /* 刚确认了一块缺失数独！刷新前方扫描基线；若正在回退找第 1 块且第 1 块刚确认，立刻切回前进一直往前走！ */
+                        /* 任意乱序新块刚确认：刷新前进无板 0.5 m 里程基准；
+                         * 若正在倒车短停 0.6 s 中把该漏块拍清，立刻提前结束短停继续推进。 */
                         r->sudoku_target_seen_ms = now;
                         r->sudoku_progress_odom = r->distance;
-                        if (r->sudoku_stage == TRACK_SUDOKU_REVERSE && prev_target == 0U && !tile0_missing)
+                        if (r->sudoku_stage == TRACK_SUDOKU_DWELL && !all_tiles)
                         {
-                            r->sudoku_stage = TRACK_SUDOKU_FWD;
-                            r->sudoku_stage_ms = now;
-                            r->sudoku_retries = 0U;
-                            r->sudoku_dwell_end_ms = 0U;
-                            r->sudoku_zone_active = 1U;
-                        }
-                        else if (r->sudoku_stage == TRACK_SUDOKU_DWELL)
-                        {
-                            /* 停拍中把目标块锁清了：若第 1 块刚锁清立刻前进，否则按原方向继续 */
                             r->sudoku_dwell_end_ms = (now != 0U) ? now : 1U;
-                            if (prev_target == 0U && !tile0_missing) r->sudoku_retries = 0U;
-                            r->sudoku_stage = (prev_target == 0U && !tile0_missing)
-                                            ? TRACK_SUDOKU_FWD
-                                            : (r->sudoku_dwell_from_rev ? TRACK_SUDOKU_REVERSE : TRACK_SUDOKU_FWD);
+                            r->sudoku_stage = r->sudoku_dwell_from_rev
+                                            ? TRACK_SUDOKU_REVERSE : TRACK_SUDOKU_FWD;
                             r->sudoku_stage_ms = now;
                         }
                     }
@@ -1833,8 +1913,8 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
 
             if (r->sudoku_stage == TRACK_SUDOKU_OFF)
             {
-                /* 运行过程中识别到任意一个数独 Tag 或子块 -> 立即进入数独状态！ */
-                if (pending < 4U && (tag_hit || tile_mask != 0U))
+                /* 乱序任意块触发：无论看到哪一块/第几块数独，立即进入低速前进识别（不先倒车）！ */
+                if (!(all_tiles && solve_ok) && (tag_hit || tile_mask != 0U))
                 {
                     r->sudoku_zone_active = 1U;
                     r->sudoku_zone_entry_odom = r->distance;
@@ -1853,17 +1933,8 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                         r->sudoku_road_yaw = r->yaw;
                         r->sudoku_road_yaw_valid = 1U;
                     }
-                    if (tile0_overshot_entry)
-                    {
-                        /* 第 1 个数独还没识别到就看到后面的数独（或第 1 块过近出画）-> 直接回退补第 1 块！ */
-                        sudoku_start_reverse(r, now);
-                    }
-                    else
-                    {
-                        /* 否则进入数独状态一直平稳往前走，顺路识别全部 4 块！ */
-                        r->sudoku_stage = TRACK_SUDOKU_FWD;
-                        r->sudoku_stage_ms = now;
-                    }
+                    r->sudoku_stage = TRACK_SUDOKU_FWD;
+                    r->sudoku_stage_ms = now;
                 }
             }
             else if (r->sudoku_stage == TRACK_SUDOKU_SEARCH)
@@ -1871,6 +1942,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                 r->sudoku_zone_active = 1U;
                 if (tag_hit || tile_mask != 0U)
                 {
+                    /* 5 s 低速寻板窗内见到任意数独（不限顺序）-> 立即切低速前进识别，不先倒车！ */
                     r->sudoku_zone_entry_ms = now;
                     r->sudoku_target_tile = pending;
                     r->sudoku_skip_mask = 0U;
@@ -1879,19 +1951,12 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                     r->sudoku_target_seen_ms = now;
                     r->sudoku_dwell_end_ms = 0U;
                     r->sudoku_progress_odom = r->distance;
-                    if (tile0_overshot_entry)
-                    {
-                        sudoku_start_reverse(r, now);
-                    }
-                    else
-                    {
-                        r->sudoku_stage = TRACK_SUDOKU_FWD;
-                        r->sudoku_stage_ms = now;
-                    }
+                    r->sudoku_stage = TRACK_SUDOKU_FWD;
+                    r->sudoku_stage_ms = now;
                 }
                 else if ((uint32_t)(now - r->sudoku_stage_ms) >= TRACK_SUDOKU_SEARCH_MS)
                 {
-                    /* 5 s 低速窗口内未识别到数独：退出低速搜索恢复二圈巡航，后续见到任意数独仍立即进入数独状态。 */
+                    /* 5 s 低速窗口内未识别到数独：退出低速搜索恢复二圈巡航，后续见到任意数独仍立即进态。 */
                     r->sudoku_stage = TRACK_SUDOKU_OFF;
                     r->sudoku_zone_active = 0U;
                 }
@@ -1899,30 +1964,24 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             else if (r->sudoku_stage == TRACK_SUDOKU_FWD)
             {
                 r->sudoku_zone_active = 1U;
-                if (tag_hit)
+                if (tag_hit || newly_confirmed != 0U)
                 {
-                    /* 只要前方还能看到任意数独 Tag，就说明仍在数独区内：刷新里程与时间基线，一直往前走！ */
+                    /* 只要前方还能看到任意数独 Tag 或刚确认新块：刷新里程基线，继续低速往前扫！ */
                     r->sudoku_target_seen = 1U;
                     r->sudoku_target_seen_ms = now;
                     r->sudoku_progress_odom = r->distance;
                 }
-                if (tile0_overshot_fwd)
+                else if (!all_tiles &&
+                         (r->distance - r->sudoku_progress_odom) >= TRACK_SUDOKU_CLEAR_AHEAD_M)
                 {
-                    /* 仅针对第 1 个数独：还没识别到第 1 块就冲到后面块或贴底出画 -> 立即回退找第 1 块！ */
+                    /* 识别不到数独且未满 4 块：不盲目后退，继续前进直到计里程超过 0.50 m 才开始倒退！ */
                     sudoku_start_reverse(r, now);
                 }
-                else if ((r->distance - r->sudoku_progress_odom) >= TRACK_SUDOKU_CLEAR_AHEAD_M &&
-                         (uint32_t)(now - r->sudoku_target_seen_ms) >= TRACK_SUDOKU_CLEAR_AHEAD_MS)
-                {
-                    /* 前方连续走完 >=0.90 m 且 >=1.5 s 明显再无任何数独 Tag，且总数仍未达到 4 个 -> 直接回退补齐！ */
-                    sudoku_start_reverse(r, now);
-                }
-                /* 否则保持 TRACK_SUDOKU_FWD 一直平稳往前走，绝不因为还没走到下一块就胡乱倒车！ */
             }
             else if (r->sudoku_stage == TRACK_SUDOKU_DWELL)
             {
                 r->sudoku_zone_active = 1U;
-                if ((uint32_t)(now - r->sudoku_stage_ms) >= TRACK_SUDOKU_DWELL_MS)
+                if (!all_tiles && (uint32_t)(now - r->sudoku_stage_ms) >= TRACK_SUDOKU_DWELL_MS)
                 {
                     r->sudoku_dwell_end_ms = (now != 0U) ? now : 1U;
                     r->sudoku_stage = r->sudoku_dwell_from_rev ? TRACK_SUDOKU_REVERSE : TRACK_SUDOKU_FWD;
@@ -1931,15 +1990,20 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             }
             else if (r->sudoku_stage == TRACK_SUDOKU_REVERSE)
             {
-                int dwell_match = tile0_missing
-                    ? (tag_hit && tag_tile == 0U)
-                    : tag_is_unconfirmed;
                 r->sudoku_zone_active = 1U;
-                if (dwell_match && !tag_too_close && tag_in_sweet_spot &&
-                    (r->sudoku_dwell_end_ms == 0U ||
-                     (uint32_t)(now - r->sudoku_dwell_end_ms) >= TRACK_SUDOKU_DWELL_COOLDOWN_MS))
+                if (all_tiles)
                 {
-                    /* 倒车过程中目标未确认块进入双 Tag 同框清晰区 -> 短停 600 ms 零模糊抓清！ */
+                    /* 倒车过程中已凑齐第 4 块：原地刹稳等主循环完成唯一解校验（< 5 ms），
+                     * 成功立刻退出，无解立刻转 REWIND 回物理第 1 块重扫。 */
+                    r->sudoku_stage = TRACK_SUDOKU_DWELL;
+                    r->sudoku_stage_ms = now;
+                    r->sudoku_dwell_from_rev = 1U;
+                }
+                else if (tag_is_unconfirmed && !tag_too_close && tag_in_sweet_spot &&
+                         (r->sudoku_dwell_end_ms == 0U ||
+                          (uint32_t)(now - r->sudoku_dwell_end_ms) >= TRACK_SUDOKU_DWELL_COOLDOWN_MS))
+                {
+                    /* 倒车过程中任意未确认块进入双 Tag 清晰区 -> 短停 0.6 s 零模糊抓帧！ */
                     r->sudoku_stage = TRACK_SUDOKU_DWELL;
                     r->sudoku_stage_ms = now;
                     r->sudoku_dwell_from_rev = 1U;
@@ -1948,7 +2012,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                          r->distance <= r->sudoku_floor_odom ||
                          (uint32_t)(now - r->sudoku_stage_ms) >= TRACK_SUDOKU_REV_MAX_MS)
                 {
-                    /* 已退回起点底界/覆盖完整数独段且仍缺块：绝不跳过也不退出，切回慢速前进再顺路往前扫一遍！ */
+                    /* 已退回起点底界/覆盖完整数独段且仍缺块：绝不跳过也不退出，切回低速前进再顺路扫一遍！ */
                     r->sudoku_stage = TRACK_SUDOKU_FWD;
                     r->sudoku_stage_ms = now;
                     r->sudoku_target_seen = 0U;
@@ -1956,6 +2020,28 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                     r->sudoku_progress_odom = r->distance;
                 }
             }
+            else if (r->sudoku_stage == TRACK_SUDOKU_REWIND)
+            {
+                r->sudoku_zone_active = 1U;
+                if (r->distance <= r->sudoku_rewind_target_odom ||
+                    (r->sudoku_rev_start_odom - r->distance) >= TRACK_SUDOKU_REV_MAX_M ||
+                    r->distance <= r->sudoku_floor_odom ||
+                    (uint32_t)(now - r->sudoku_stage_ms) >= TRACK_SUDOKU_REV_MAX_MS)
+                {
+                    /* 已低速倒回物理第 1 块正前方起扫点：再次确保双端清空，切换低速前进从第 1 块重新顺扫！ */
+                    r->sudoku_clear_req = 1U;
+                    r->sudoku_tile_mask = 0U;
+                    r->sudoku_prev_tile_mask = 0U;
+                    r->sudoku_stage = TRACK_SUDOKU_FWD;
+                    r->sudoku_stage_ms = now;
+                    r->sudoku_target_seen = 0U;
+                    r->sudoku_target_seen_ms = now;
+                    r->sudoku_dwell_end_ms = 0U;
+                    r->sudoku_progress_odom = r->distance;
+                }
+            }
+
+            r->sudoku_prev_tile_mask = (r->sudoku_stage == TRACK_SUDOKU_REWIND) ? 0U : tile_mask;
         }
     }
 #endif
@@ -2085,15 +2171,13 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         if (o && new_frame)
         {
             const unsigned pose_bits = VISION_HEADING_VALID | VISION_LATERAL_VALID | VISION_DISTANCE_VALID;
-            const int sudoku_in_capture = (r->sudoku_stage == TRACK_SUDOKU_FWD ||
-                                           r->sudoku_stage == TRACK_SUDOKU_DWELL ||
-                                           r->sudoku_stage == TRACK_SUDOKU_REVERSE);
+            const int sudoku_in_capture = sudoku_is_capturing(r);
             if (in_window && !road && !r->ring_active && !r->ring_fs_armed && !r->zebra_active &&
                 !sudoku_in_capture &&
                 r->distance - r->last_gap > TRACK_LAP_M * 0.75f &&
                 o->element == VISION_ELEMENT_GAP && o->valid_mask == pose_bits &&
                 o->confidence >= 0.8f && fabsf(o->heading_rad) <= 1.18f &&
-                fabsf(o->lateral_m) <= 0.34f && o->distance_m >= 0.09f && o->distance_m <= 0.60f)
+                fabsf(o->lateral_m) <= 0.34f && o->distance_m >= 0.09f && o->distance_m <= 0.65f)
             {
                 anchor_from_history(r, o->processing_age_ms);
                 const float axis = r->anchor_yaw - o->heading_rad;
@@ -2110,7 +2194,13 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                 r->gap_left_m = y;
                 r->anchor_valid = 0U;
             }
-            else r->gap_edge_samples = 0U;
+            else if (o->element != VISION_ELEMENT_GAP ||
+                     (uint32_t)(now - r->gap_edge_ms) > TRACK_GAP_EDGE_AXIS_AGE_MS)
+            {
+                /* 紧随端面测量之后立即进入纯蓝 GAP_BLIND 时保留单帧端面真实直道轴向（最多 350 ms），
+                 * 让后续进 GAP 能直接对齐断路真实法向而不是锁死斜入时的歪车头！ */
+                r->gap_edge_samples = 0U;
+            }
             int gap_straight_ok = (!r->have_curve || fabsf(r->last_curve) < TRACK_GAP_MAX_ENTRY_CURVE) &&
                                   (!gyro_ok || !isfinite(gyro) || fabsf(gyro) < TRACK_GAP_MAX_ENTRY_GYRO);
             int gap_seen = !road && !r->zebra_active && !r->ring_active && !r->ring_fs_armed &&
@@ -2165,9 +2255,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             r->last_gap = r->distance;
         }
 #if TRACK_YELLOW_BYPASS_ENABLE
-        else if (!(r->sudoku_stage == TRACK_SUDOKU_FWD ||
-                   r->sudoku_stage == TRACK_SUDOKU_DWELL ||
-                   r->sudoku_stage == TRACK_SUDOKU_REVERSE) &&
+        else if (!sudoku_is_capturing(r) &&
                  r->yellow_frames >= TRACK_YELLOW_CONFIRM_FRAMES)
         {
             float obs_d = fmaxf(0.25f, fminf(r->yellow_dist_m, 1.00f));
@@ -2195,9 +2283,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             r->last_action = r->distance;
         }
 #endif
-        else if (!(r->sudoku_stage == TRACK_SUDOKU_FWD ||
-                   r->sudoku_stage == TRACK_SUDOKU_DWELL ||
-                   r->sudoku_stage == TRACK_SUDOKU_REVERSE) &&
+        else if (!sudoku_is_capturing(r) &&
                  r->lap >= 2U && r->red_frames >= TRACK_RED_CONFIRM_FRAMES &&
                  r->red_dist_m <= TRACK_RED_STOP_DIST_M)
         {
@@ -2250,7 +2336,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
              r->ring_failsafe < 2U && r->vis_fs_state < 2U &&
              !gap_align && r->gap_edge_samples == 0U &&
              !(o && o->element == VISION_ELEMENT_GAP) &&
-             r->sudoku_stage != TRACK_SUDOKU_DWELL && r->sudoku_stage != TRACK_SUDOKU_REVERSE &&
+             r->sudoku_stage != TRACK_SUDOKU_DWELL && !sudoku_is_reversing(r) &&
              (r->vis_pred_active || o != NULL ||
               (uint32_t)(now - r->last_curve_ms) >= TRACK_PRED_ENGAGE_MS))
     {
@@ -2437,9 +2523,14 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
 
     heading = r->yaw - r->entry_yaw;
 
-    /* GAP：有端面坐标时跟踪虚拟直线，否则沿用直道航向保持。 */
+    /* GAP：前半段由编码器最小里程硬锁陀螺仪/端面直线（防 0.3 m 处误抓远端白块或邻道早退）；
+     * 进入后半段（离出口 ~0.70 m）后，连续收到 3 帧实测道路（出口单/双角点扫线或近端真双边线）
+     * 即平滑切回视觉矫正车身，避免出断路压外侧。 */
     if (r->phase == TRACK_SEGMENT_GAP)
     {
+        const float rejoin_min_m = (r->gap_edge_samples >= 2U)
+                                 ? TRACK_GAP_REJOIN_EDGE_MIN_M
+                                 : TRACK_GAP_REJOIN_BLIND_MIN_M;
         if (r->gap_edge_samples >= 2U) s = r->gap_along_m;
         if (s > 2.20f || now - r->entered_ms > 8000U)
         {
@@ -2462,12 +2553,10 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             }
             else if (new_frame)
             {
-                /* 断路出口的新路面一进入视野就立刻交回视觉巡线去追中线，
-                 * 不再等走满 1.6 m 才开始回正，避免出断路后压外侧/撞罚时路障。 */
-                if (measured_road) ++r->clear_frames;
+                if (s >= rejoin_min_m && measured_road) ++r->clear_frames;
                 else r->clear_frames = 0U;
             }
-            if (r->clear_frames < 2U)
+            if (r->clear_frames < TRACK_GAP_EXIT_CONFIRM_FRAMES)
             {
                 const uint8_t has_gap_rpm = (uint8_t)(r->profile.gap_rpm >= TRACK_MIN_RPM);
                 float gap_v = active_gap_speed_mps(r);
@@ -2485,7 +2574,8 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                 {
                     gap_v = TRACK_GAP_ALIGN_SPEED_MPS;
                 }
-                return make_drive(r, gap_v, limit(-3.5f * heading, 1.8f), gyro, gyro_ok, dt);
+                /* 进断路初期果断回正到真实断路直道轴向，减小因 90° 出弯残余偏角造成的横向漂移。 */
+                return make_drive(r, gap_v, limit(-4.8f * heading, 2.8f), gyro, gyro_ok, dt);
             }
             r->phase = TRACK_SEGMENT_TRACK;
             r->gap_edge_samples = 0U;
@@ -2808,7 +2898,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     if (r->phase == TRACK_SEGMENT_TRACK && !r->ring_fs_armed && !pure_stanley &&
         r->have_curve && !gap_align && r->gap_edge_samples == 0U &&
         !(o && o->element == VISION_ELEMENT_GAP) &&
-        r->sudoku_stage != TRACK_SUDOKU_DWELL && r->sudoku_stage != TRACK_SUDOKU_REVERSE &&
+        r->sudoku_stage != TRACK_SUDOKU_DWELL && !sudoku_is_reversing(r) &&
         (r->distance >= 0.05f || r->vis_fs_state == 2U))
     {
         uint32_t rx_gap_ms = (o == NULL && now >= r->last_rx_ms) ? (now - r->last_rx_ms) : 0U;
@@ -3006,7 +3096,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         r->heading_err = 0.0f;
         return make_drive(r, r->speed_cmd, 0.0f, gyro, gyro_ok, dt);
     }
-    if (r->phase == TRACK_SEGMENT_TRACK && r->sudoku_stage == TRACK_SUDOKU_REVERSE)
+    if (r->phase == TRACK_SEGMENT_TRACK && sudoku_is_reversing(r))
     {
         float v_rev = -active_sudoku_rev_speed_mps(r);
         float max_step = fmaxf(TRACK_DECEL_DOWN_MPS2, TRACK_SUDOKU_DECEL_MPS2) * dt;

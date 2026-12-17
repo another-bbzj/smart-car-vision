@@ -1214,7 +1214,7 @@ inline bool measureGapEnd(const cv::Mat& road, const cv::Mat& blue, const cv::Po
             }
             const float distance = (mid - vehicle).dot(forward) * config::kMetersPerPixel;
             const float offset = (mid - vehicle).dot(right) * config::kMetersPerPixel;
-            if (distance < 0.09f || distance > 0.60f || std::abs(offset) > 0.34f) continue;
+            if (distance < 0.09f || distance > 0.65f || std::abs(offset) > 0.34f) continue;
             auto seen = [&](const cv::Mat& mask, float x, float y) {
                 const auto p = bird::transformBirdPointToImage(measuredMid + right * (width * x) + forward * y);
                 return p.x > 2 && p.y > 2 && p.x < mask.cols - 3 && p.y < mask.rows - 3 &&
@@ -1239,6 +1239,249 @@ inline bool measureGapEnd(const cv::Mat& road, const cv::Mat& blue, const cv::Po
         }
     }
     return false;
+}
+
+// 断路后半段出口角点检测结果（鸟瞰坐标系）：
+// 仅在检测到“下蓝上白”的横切出口端面及至少 1 个真实出口角点（单角点=侧边裁切如实车偏右，
+// 双角点=完整出口两角均在画内）且距离位于 [0.06 m, 0.90 m] 后半段窗口内时置 valid=true，
+// 彻底杜绝 0.3 m 处误抓远方白块、左侧邻道或蓝墙标语。
+struct GapExitCorners {
+    bool valid = false;
+    int cornerCount = 0;          // 1 = 单角点，2 = 双角点
+    bool hasLeftCorner = false;
+    bool hasRightCorner = false;
+    cv::Point2f leftCorner{0.f, 0.f};
+    cv::Point2f rightCorner{0.f, 0.f};
+    cv::Point imgLeftCorner{-1, -1};  // 原图 640x480 左角点像素坐标（直接作左扫线起点）
+    cv::Point imgRightCorner{-1, -1}; // 原图 640x480 右角点像素坐标（直接作右扫线起点）
+    cv::Point2f cutLeft{0.f, 0.f};
+    cv::Point2f cutRight{0.f, 0.f};
+    cv::Point2f entryMid{0.f, 0.f};
+    cv::Point2f target{0.f, 0.f};
+    float entryDistM = 0.f;
+};
+
+inline GapExitCorners detectGapExitByCorners(const cv::Mat& road, const cv::Mat& blue,
+                                             const cv::Point2f& vehicle) {
+    GapExitCorners best;
+    if (road.empty() || blue.empty() || road.rows != blue.rows || road.cols != blue.cols) return best;
+    const int W = road.cols, H = road.rows;
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(road, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
+
+    auto probeMask = [&](const cv::Mat& m, const cv::Point2f& birdPt, int minHits) -> bool {
+        const cv::Point p = bird::transformBirdPointToImage(birdPt);
+        if (p.x < 2 || p.y < 2 || p.x >= W - 2 || p.y >= H - 2) return false;
+        return cv::countNonZero(m(cv::Rect(p.x - 2, p.y - 2, 5, 5))) >= minHits;
+    };
+
+    float bestScore = -1e9f;
+    for (const auto& contour : contours) {
+        const cv::Rect bb = cv::boundingRect(contour);
+        // 过滤零碎白字（如蓝墙“NEUQ 智能”）以及极远地平线细白条（>1.12 m 外，对应进断路 0.3 m 处）。
+        if (cv::contourArea(contour) < 1600.0 || bb.br().y < 48) continue;
+        std::vector<cv::Point2f> mapped, polygon;
+        std::vector<cv::Point> mappedImg;
+        mapped.reserve(contour.size());
+        mappedImg.reserve(contour.size());
+        for (const cv::Point& p : contour) {
+            if (p.x < 0 || p.x >= W || p.y < 0 || p.y >= H) continue;
+            const float bx = UndistInverseMapW[p.y][p.x];
+            const float by = UndistInverseMapH[p.y][p.x];
+            if (std::isfinite(bx) && std::isfinite(by)) {
+                mapped.emplace_back(bx, by);
+                mappedImg.push_back(p);
+            }
+        }
+        if (mapped.size() < 20) continue;
+        cv::approxPolyDP(mapped, polygon, 9.f, true);
+        const std::size_t n = polygon.size();
+        if (n < 3) continue;
+
+        auto nearestContourImg = [&](const cv::Point2f& birdPt) -> cv::Point {
+            float bestD2 = std::numeric_limits<float>::max();
+            cv::Point out(-1, -1);
+            for (std::size_t k = 0; k < mapped.size(); ++k) {
+                const cv::Point2f d = mapped[k] - birdPt;
+                const float d2 = d.dot(d);
+                if (d2 < bestD2) {
+                    bestD2 = d2;
+                    out = mappedImg[k];
+                }
+            }
+            return out;
+        };
+
+        for (std::size_t i = 0; i < n; ++i) {
+            std::size_t idxA = i, idxB = (i + 1) % n;
+            cv::Point2f a = polygon[idxA], b = polygon[idxB];
+            bool swapped = false;
+            if (a.x > b.x) {
+                std::swap(a, b);
+                std::swap(idxA, idxB);
+                swapped = true;
+            }
+            const cv::Point2f edge = b - a;
+            const float len = static_cast<float>(cv::norm(edge));
+            if (len < 0.42f * config::kRoadHalfWidth || len > 2.65f * config::kRoadHalfWidth) continue;
+            const cv::Point2f right = edge / len;
+            // 横切出口端面大致横向（与车轴横向夹角 <= 63°）。
+            if (right.x < 0.45f) continue;
+            const cv::Point2f forward(right.y, -right.x); // 鸟瞰上方(-y)指向出口白路内部
+
+            const cv::Point imgA = nearestContourImg(a);
+            const cv::Point imgB = nearestContourImg(b);
+            if (imgA.x < 0 || imgB.x < 0) continue;
+            const bool clipLeft = (imgA.x <= 12 || imgA.y >= H - 8);
+            const bool clipRight = (imgB.x >= W - 13 || imgB.y >= H - 8);
+            if (clipLeft && clipRight) continue; // 两侧全裁切无角点
+
+            // 非裁切完整端面必须接近单车道宽度（约 2*kRoadHalfWidth = 192 px）。
+            if (!clipLeft && !clipRight &&
+                (len < 1.15f * config::kRoadHalfWidth || len > 2.55f * config::kRoadHalfWidth)) {
+                continue;
+            }
+
+            // 下蓝上白极性校验（与 measureGapEnd 镜像对称）：端面下方为蓝底断口，上方为白路出口。
+            const cv::Point2f rawMid = (a + b) * 0.5f;
+            int paired = 0, behindChecked = 0, behindBlue = 0;
+            for (int j = -4; j <= 4; ++j) {
+                const float u = j * 0.1f;
+                const cv::Point2f pt = rawMid + right * (len * u);
+                if (probeMask(blue, pt - forward * 14.f, 12) &&
+                    probeMask(road, pt + forward * 14.f, 12)) {
+                    ++paired;
+                }
+                const cv::Point2f farBack = pt - forward * 40.f;
+                const cv::Point fbImg = bird::transformBirdPointToImage(farBack);
+                if (fbImg.x >= 2 && fbImg.y >= 2 && fbImg.x < W - 2 && fbImg.y < H - 2) {
+                    ++behindChecked;
+                    if (cv::countNonZero(blue(cv::Rect(fbImg.x - 2, fbImg.y - 2, 5, 5))) >= 12) {
+                        ++behindBlue;
+                    }
+                }
+            }
+            if (paired < 6) continue;
+            if (behindChecked >= 4 && behindBlue * 2 < behindChecked) continue;
+
+            // 沿多边形远离该端面边走出 >= 22 px，检查相邻边是否明确向上折入出口白路（排除平直伪顶点）。
+            auto sideVectorUp = [&](std::size_t cornerIdx, int stepDir) -> cv::Point2f {
+                const cv::Point2f origin = polygon[cornerIdx];
+                cv::Point2f accum(0.f, 0.f);
+                for (std::size_t step = 1; step < n; ++step) {
+                    const std::size_t k = (cornerIdx + n + static_cast<std::size_t>(
+                        stepDir > 0 ? static_cast<int>(step) : -static_cast<int>(step))) % n;
+                    const cv::Point2f d = polygon[k] - origin;
+                    const float dn = static_cast<float>(cv::norm(d));
+                    if (dn >= 22.f) {
+                        accum = d / dn;
+                        break;
+                    }
+                }
+                return accum;
+            };
+            const int stepA = swapped ? +1 : -1;
+            const int stepB = swapped ? -1 : +1;
+
+            bool leftOk = false, rightOk = false;
+            if (!clipLeft) {
+                const cv::Point2f upL = sideVectorUp(idxA, stepA);
+                const bool turnUp = (cv::norm(upL) > 0.5f && upL.dot(forward) >= 0.25f);
+                const bool outBlue = probeMask(blue, a - right * 16.f + forward * 16.f, 10) ||
+                                     probeMask(blue, a - right * 22.f + forward * 4.f, 10);
+                const bool inWhite = probeMask(road, a + right * 18.f + forward * 18.f, 10);
+                leftOk = turnUp && outBlue && inWhite;
+            }
+            if (!clipRight) {
+                const cv::Point2f upR = sideVectorUp(idxB, stepB);
+                const bool turnUp = (cv::norm(upR) > 0.5f && upR.dot(forward) >= 0.25f);
+                const bool outBlue = probeMask(blue, b + right * 16.f + forward * 16.f, 10) ||
+                                     probeMask(blue, b + right * 22.f + forward * 4.f, 10);
+                const bool inWhite = probeMask(road, b - right * 18.f + forward * 18.f, 10);
+                rightOk = turnUp && outBlue && inWhite;
+            }
+
+            const int cornerCount = (leftOk ? 1 : 0) + (rightOk ? 1 : 0);
+            if (cornerCount == 0) continue;
+
+            // 由双角点中点或单角点内推一个半宽得到真正的出口入口中心，彻底消除横切边 V 形折角！
+            cv::Point2f entryMid = rawMid;
+            if (leftOk && rightOk) {
+                entryMid = (a + b) * 0.5f;
+            } else if (rightOk) {
+                entryMid = b - right * config::kRoadHalfWidth;
+            } else {
+                entryMid = a + right * config::kRoadHalfWidth;
+            }
+
+            const float forwardPx = vehicle.y - entryMid.y;
+            const float entryDistM = forwardPx * config::kMetersPerPixel;
+            const float latPx = entryMid.x - vehicle.x;
+            // 后半段提前扫角点窗口：[0.06 m, 1.05 m]（离双锥桶出口 1.05 m 内即可提前角点扫线矫正车身，
+            // 同时严格拦截 0.3 m 进断路处仍在 1.25~1.35 m 外的远出口与左侧邻道）。
+            if (entryDistM < 0.06f || entryDistM > 1.05f) continue;
+            const float maxLatPx = (cornerCount == 2) ? 235.f : 310.f;
+            if (std::abs(latPx) > maxLatPx) continue;
+            if (cornerCount == 1) {
+                const cv::Point2f visCorner = rightOk ? b : a;
+                if (std::abs(visCorner.x - vehicle.x) > 265.f) continue;
+            }
+
+            // 在同一白路连通域内部采样“横切边前方 15..210 px”区域的鸟瞰质心作为保底瞄准参考。
+            cv::Point2f aheadMid = entryMid + forward * 75.f;
+            {
+                double sumX = 0.0, sumY = 0.0;
+                int cnt = 0;
+                const int yLo = std::max(0, bb.y);
+                const int yHi = std::min(H - 1, bb.y + bb.height - 1);
+                const int xLo = std::max(0, bb.x);
+                const int xHi = std::min(W - 1, bb.x + bb.width - 1);
+                for (int py = yLo; py <= yHi; py += 4) {
+                    const uchar* rRow = road.ptr<uchar>(py);
+                    for (int px = xLo; px <= xHi; px += 4) {
+                        if (!rRow[px]) continue;
+                        const float bx = UndistInverseMapW[py][px];
+                        const float by = UndistInverseMapH[py][px];
+                        if (!std::isfinite(bx) || !std::isfinite(by)) continue;
+                        const cv::Point2f d(bx - entryMid.x, by - entryMid.y);
+                        const float along = d.dot(forward);
+                        const float cross = d.dot(right);
+                        if (along >= 15.f && along <= 210.f && std::abs(cross) <= 240.f) {
+                            sumX += bx;
+                            sumY += by;
+                            ++cnt;
+                        }
+                    }
+                }
+                if (cnt >= 25) {
+                    aheadMid = cv::Point2f(static_cast<float>(sumX / cnt), static_cast<float>(sumY / cnt));
+                }
+            }
+
+            const float aheadWeight = (entryDistM > 0.35f) ? 0.25f : 0.55f;
+            const cv::Point2f target = entryMid * (1.f - aheadWeight) + aheadMid * aheadWeight;
+
+            const float score = cornerCount * 200.f - entryDistM * 180.f -
+                                std::abs(latPx) * 0.35f + paired * 8.f;
+            if (score > bestScore) {
+                bestScore = score;
+                best.valid = true;
+                best.cornerCount = cornerCount;
+                best.hasLeftCorner = leftOk;
+                best.hasRightCorner = rightOk;
+                best.leftCorner = a;
+                best.rightCorner = b;
+                best.imgLeftCorner = imgA;
+                best.imgRightCorner = imgB;
+                best.cutLeft = a;
+                best.cutRight = b;
+                best.entryMid = entryMid;
+                best.target = target;
+                best.entryDistM = entryDistM;
+            }
+        }
+    }
+    return best;
 }
 
 static bird::CrossStateMachine crossMachine;
@@ -1509,6 +1752,8 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     // 寻找左右边线。
     int seedY = -1, leftX = -1, rightX = -1;
     bool pointedRoadEnd = false;
+    bool gapExitCornerSeeded = false;
+    GapExitCorners gapExitInfo;
     std::vector<cv::Point> debugLeft, debugRight; // 仅供绘图：不进入状态机或串口观测。
     cv::Mat sharedHsv; // HSV 模式下一帧只转换一次，赛道与路障模块共用。
     // 阶段 1：按当前模式生成起点并追踪左右边界。HSV 模式使用显式二值掩膜；
@@ -1527,7 +1772,114 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         result.mask = observation.roadMask;
         result.blueMask = observation.blueMask;
         result.blueSupport = observation.blueSupport;
-        if (observation.seedFound && !pointedRoadEnd) {
+
+        // 断路后半段出口单/双角点直接作为左右扫线起点：
+        // 无论出口端面尚未进入 seed_top_ratio（图3，~0.5~1.05 m），还是已下移进入下半画面但下方仍为蓝底
+        // 断口（图1，常规 findSeed 会把右边线起点错放在横切底边中段），一律先识别出口单/双角点，
+        // 再直接从左/右角点正上方启动 mazeWalk 扫出干净的左右真实边线，彻底消除底边横切残尾与 V 形尖刺！
+        if (!pointedRoadEnd && recentTurnSeconds <= 0.f &&
+            ringMachine.state == bird::RingState::None &&
+            crossMachine.state == bird::CrossState::None &&
+            !frenetYellowBypass.active() && !result.mask.empty() && !result.blueMask.empty()) {
+            const int maskW = result.mask.cols, maskH = result.mask.rows;
+            bool gapFloorBelow = false;
+            if (!observation.seedFound) {
+                const int x0 = maskW * 15 / 100, xMid = maskW / 2, x1 = maskW * 85 / 100;
+                const int y0 = maskH / 2, hNear = maskH * 45 / 100;
+                const cv::Rect nearRoad(x0, y0, x1 - x0, hNear);
+                const cv::Rect nearLeft(x0, y0, xMid - x0, hNear);
+                const cv::Rect nearRight(xMid, y0, x1 - xMid, hNear);
+                const double nearArea = static_cast<double>(nearRoad.area());
+                const double halfAreaL = static_cast<double>(nearLeft.area());
+                const double halfAreaR = static_cast<double>(nearRight.area());
+                const bool fullLowerBlue =
+                    (cv::countNonZero(result.blueMask(nearRoad)) / nearArea) >= 0.72 &&
+                    (cv::countNonZero(result.mask(nearRoad)) / nearArea) <= 0.04 &&
+                    (cv::countNonZero(result.blueMask(nearLeft)) / halfAreaL) >= 0.65 &&
+                    (cv::countNonZero(result.blueMask(nearRight)) / halfAreaR) >= 0.65 &&
+                    (cv::countNonZero(result.mask(nearLeft)) / halfAreaL) <= 0.06 &&
+                    (cv::countNonZero(result.mask(nearRight)) / halfAreaR) <= 0.06;
+                const int by0 = maskH * 82 / 100;
+                const cv::Rect bottomBand(x0, by0, x1 - x0, maskH - 2 - by0);
+                const double bandArea = static_cast<double>(bottomBand.area());
+                const bool bumperStillInBlue =
+                    (cv::countNonZero(result.blueMask(bottomBand)) / bandArea) >= 0.55 &&
+                    (cv::countNonZero(result.mask(bottomBand)) / bandArea) <= 0.12;
+                gapFloorBelow = fullLowerBlue || bumperStillInBlue;
+            } else if (observation.seedY >= 0 && observation.seedY <= maskH - 18) {
+                const int bx0 = maskW * 10 / 100, bw = maskW * 80 / 100;
+                const int by0 = std::min(maskH - 6, observation.seedY + 5);
+                const int bh = maskH - 2 - by0;
+                if (bh >= 10) {
+                    const cv::Rect belowSeed(bx0, by0, bw, bh);
+                    const double bArea = static_cast<double>(belowSeed.area());
+                    gapFloorBelow =
+                        (cv::countNonZero(result.blueMask(belowSeed)) / bArea) >= 0.55 &&
+                        (cv::countNonZero(result.mask(belowSeed)) / bArea) <= 0.10;
+                }
+            }
+            if (gapFloorBelow) {
+                const GapExitCorners detected = detectGapExitByCorners(
+                    result.mask, result.blueMask, options.vehiclePoint);
+                if (detected.valid) {
+                    auto seedCornerEdge = [&](const cv::Point& corner, int side) -> std::vector<cv::Point> {
+                        for (int dy = 2; dy <= 10; ++dy) {
+                            const int sy = corner.y - dy;
+                            if (sy <= 4 || sy >= maskH - 5) continue;
+                            const uchar* row = result.mask.ptr<uchar>(sy);
+                            int sx = -1;
+                            int bestDist = 1000;
+                            const int xLo = std::max(4, corner.x - 26);
+                            const int xHi = std::min(maskW - 5, corner.x + 26);
+                            for (int x = xLo; x <= xHi; ++x) {
+                                if (!row[x]) continue;
+                                const bool isEdge = (side > 0) ? (row[x - 1] == 0) : (row[x + 1] == 0);
+                                if (!isEdge) continue;
+                                const int d = std::abs(x - corner.x);
+                                if (d < bestDist) { bestDist = d; sx = x; }
+                            }
+                            if (sx >= 0) {
+                                auto line = mazeWalk(result.mask, sx, sy, side, true);
+                                if (line.size() >= 8) {
+                                    line.insert(line.begin(), corner);
+                                    return line;
+                                }
+                            }
+                        }
+                        return {};
+                    };
+                    if (detected.hasLeftCorner && detected.imgLeftCorner.x >= 0) {
+                        leftLine = seedCornerEdge(detected.imgLeftCorner, +1);
+                    }
+                    if (detected.hasRightCorner && detected.imgRightCorner.x >= 0) {
+                        rightLine = seedCornerEdge(detected.imgRightCorner, -1);
+                    }
+                    gapExitCornerSeeded = true;
+                    gapExitInfo = detected;
+                    if (!leftLine.empty() || !rightLine.empty()) {
+                        if (!leftLine.empty() && !rightLine.empty()) {
+                            seedY = std::max(leftLine.front().y, rightLine.front().y);
+                            leftX = leftLine.front().x;
+                            rightX = rightLine.front().x;
+                            result.singleEdge = false;
+                        } else if (!leftLine.empty()) {
+                            seedY = leftLine.front().y;
+                            leftX = leftLine.front().x;
+                            rightX = -1;
+                            result.singleEdge = true;
+                        } else {
+                            seedY = rightLine.front().y;
+                            leftX = -1;
+                            rightX = rightLine.front().x;
+                            result.singleEdge = true;
+                        }
+                    } else {
+                        result.singleEdge = false;
+                    }
+                }
+            }
+        }
+        if (!gapExitCornerSeeded && observation.seedFound && !pointedRoadEnd) {
             seedY = observation.seedY; leftX = observation.leftX; rightX = observation.rightX;
             if (leftX >= 0) leftLine = mazeWalk(result.mask, leftX + 1, seedY, +1, true);
             if (rightX >= 0) rightLine = mazeWalk(result.mask, rightX - 1, seedY, -1, true);
@@ -1696,7 +2048,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
 
     // 阶段 3：检测十字/环岛并推进对应状态机；特殊场景下据状态选择
     // 可用的单侧推算中线，普通赛道则沿常规中线继续。
-    const bool crossSignal = !zebraVisibleNow && bird::detectCross(
+    const bool crossSignal = !zebraVisibleNow && !gapExitCornerSeeded && bird::detectCross(
         sampleL, sampleR, leftCorner, rightCorner);
 
     const auto now = (options.imageTimestampUs >= 0)
@@ -3648,11 +4000,66 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         offTrackRingLostFrames = 0;
         offTrackRingLostSec = 0.f;
     }
-    // 丢失近边或出环车身未回正时，从还看得见的白路连通域取回正目标，不在纯蓝盲区构造虚假方向。
+    // 断路后半段出口单/双角点扫线接管：
+    // 边线已从左/右角点干净向上扫出（无底边横切残尾与 V 形尖刺），此处按“过双蓝锥桶门 -> 顺入出口弯”
+    // 计算总预瞄距离恒为 gapLook 的平滑预瞄点，并禁用跨断口 LTV-MPC（避免切向反推把左弯反转成右转撞锥桶！）。
     bool driftRecoveryActive = false;
     bool gapExitReacquireActive = false;
+    if (gapExitCornerSeeded && gapExitInfo.valid && gapFree && !frenetYellowBypass.active()) {
+        const float gapLook = std::clamp(options.lookaheadPx, 140.f, 220.f);
+        const cv::Point2f toEntry = gapExitInfo.entryMid - vehiclePoint;
+        const float dEntry = static_cast<float>(cv::norm(toEntry));
+        cv::Point2f target = gapExitInfo.target;
+        if (dEntry >= gapLook) {
+            // 距出口双锥桶门仍 >= 预瞄距：先以入口中点(85%)为主对正双锥桶通道，防止提前左切撞内侧蓝锥桶！
+            cv::Point2f gateBlend = gapExitInfo.entryMid;
+            if (selectedCenter != nullptr && selectedCenter->size() >= 2) {
+                cv::Point2f earlyAhead;
+                if (bird::findPreviewPoint(*selectedCenter, gapExitInfo.entryMid, earlyAhead, 55.f)) {
+                    gateBlend = gapExitInfo.entryMid * 0.85f + earlyAhead * 0.15f;
+                }
+            } else {
+                gateBlend = gapExitInfo.entryMid * 0.85f + gapExitInfo.target * 0.15f;
+            }
+            const cv::Point2f toGate = gateBlend - vehiclePoint;
+            const float dGate = static_cast<float>(cv::norm(toGate));
+            target = (dGate > gapLook && dGate > 1.f)
+                ? (vehiclePoint + toGate * (gapLook / dGate))
+                : gateBlend;
+        } else {
+            // 已临近出口双锥桶门（< 预瞄距）：剩余预瞄弧长顺着角点扫出的干净中线平滑切入出口弯道！
+            const float remLook = std::max(35.f, gapLook - dEntry);
+            if (selectedCenter != nullptr && selectedCenter->size() >= 2) {
+                cv::Point2f curvePt;
+                if (bird::findPreviewPoint(*selectedCenter, gapExitInfo.entryMid, curvePt, remLook)) {
+                    target = curvePt;
+                }
+            }
+        }
+        const auto gapPp = control::calculatePurePursuit(
+            vehiclePoint, target, config::kMetersPerPixel, config::kWheelBaseMeters);
+        if (gapPp.valid && std::isfinite(gapPp.curvature)) {
+            const float kCap = (gapExitInfo.entryDistM > 0.35f) ? 1.8f : 3.5f;
+            pp = gapPp;
+            pp.curvature = std::clamp(pp.curvature, -kCap, kCap);
+            pp.steeringDegrees = std::atan(config::kWheelBaseMeters * pp.curvature) *
+                                 180.f / static_cast<float>(CV_PI);
+            previewPoint = target;
+            hasPreview = true;
+            gapExitReacquireActive = true;
+            ringEstimated = false;
+            selected = {selectedCenter, "GAP_EXIT_REACQUIRE"};
+            debugLeft.clear();
+            debugRight.clear();
+            debugSample.clear();
+            debugCenter.clear();
+            hasDebugPreview = false;
+            if (state != bird::CrossState::None) crossMachine = {};
+        }
+    }
+    // 丢失近边或出环车身未回正时，从还看得见的白路连通域取回正目标，不在纯蓝盲区构造虚假方向。
     const bool exitDriftAllowed = leftOut || rightOut || endingRing;
-    if (!pp.valid && !(enteringRing && ringMachine.fastEntryCommitted) &&
+    if (!pp.valid && !gapExitReacquireActive && !(enteringRing && ringMachine.fastEntryCommitted) &&
         !pointedRoadEnd && options.mode == TrackMode::Hsv && gapFree && !result.mask.empty() &&
         !result.blueMask.empty() && !frenetYellowBypass.active() &&
         (ringState == bird::RingState::None || exitDriftAllowed || (!result.seedFound && recentTurnSeconds > 0.f))) {
@@ -3662,8 +4069,13 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         const bool centeredGap = recentTurnSeconds <= 0.f && !exitDriftAllowed &&
             cv::countNonZero(result.blueMask(nearRoad)) >= 0.68 * nearRoad.area() &&
             cv::countNonZero(result.mask(nearRoad)) <= 0.05 * nearRoad.area();
+        const double whiteRatio = cv::countNonZero(result.mask) / std::max(1.0, area);
+        // 直道刚进纯蓝断口（fullWhite <= 0.14 且未检测到 0.90 m 内出口角点）时禁止 DRIFT_RECOVER 抢占，
+        // 让后续 GAP_BLIND 正常上报 Element::Gap 进入 F407 断路陀螺仪硬锁状态！
+        const bool suppressDriftInBlueGap = centeredGap && !result.seedFound && whiteRatio <= 0.14;
         // 环岛宽阔出环分叉口常见白路占比 75%~88%、仅顶角露蓝 1.5%~4%；放宽到 [1.5%蓝, 90%白] 避免宽口误拒回正。
-        if (cv::countNonZero(result.blueMask) >= 0.015 * area && cv::countNonZero(result.mask) <= 0.90 * area) {
+        if (!suppressDriftInBlueGap &&
+            cv::countNonZero(result.blueMask) >= 0.015 * area && whiteRatio <= 0.90) {
             const auto centers = track::recoverRoadCenters(result.mask, recentTurnDirection);
             // 从最近的可信白路向前看一小段，避免远方相邻赛道把车头拉反。
             const auto span = std::min<std::size_t>(centers.size(), 18);
@@ -3698,83 +4110,6 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
                             selectedCenter = nullptr;
                             if (state != bird::CrossState::None) crossMachine = {};
                         }
-                    }
-                }
-            }
-        }
-    }
-    /* 断路出口提前追新路中线：车已完全进入蓝色断口（近端无白路），但前方约 1 m 已露出
-     * 出口白路面。旧链路因近端 seedTopRatio 限制拿不到种子，只能维持 GAP_BLIND/丢线，
-     * 要等白路进入近端扫描行才开始巡线。这里直接提取前方连续白路中线并输出不带 bit4
-     * 的实测 Pure Pursuit 曲率，F407 连续收到 2 帧 measured_road 即退出断路并开始追回
-     * 新赛道中线；待近端 seed 恢复后由正常双边/MPC 巡线无缝接管。 */
-    if (!pp.valid && !result.seedFound && !pointedRoadEnd &&
-        options.mode == TrackMode::Hsv && gapFree && !frenetYellowBypass.active() &&
-        !result.mask.empty() && !result.blueMask.empty() &&
-        ringState == bird::RingState::None && state == bird::CrossState::None) {
-        const int maskW = result.mask.cols, maskH = result.mask.rows;
-        const int x0 = maskW * 15 / 100, xMid = maskW / 2, x1 = maskW * 85 / 100;
-        const int y0 = maskH / 2, hNear = maskH * 45 / 100;
-        const cv::Rect nearRoad(x0, y0, x1 - x0, hNear);
-        const cv::Rect nearLeft(x0, y0, xMid - x0, hNear);
-        const cv::Rect nearRight(xMid, y0, x1 - xMid, hNear);
-        const double nearArea = static_cast<double>(nearRoad.area());
-        const double halfAreaL = static_cast<double>(nearLeft.area());
-        const double halfAreaR = static_cast<double>(nearRight.area());
-        const double nearBlue = cv::countNonZero(result.blueMask(nearRoad)) / nearArea;
-        const double nearWhite = cv::countNonZero(result.mask(nearRoad)) / nearArea;
-        const double leftBlue = cv::countNonZero(result.blueMask(nearLeft)) / halfAreaL;
-        const double rightBlue = cv::countNonZero(result.blueMask(nearRight)) / halfAreaR;
-        const double leftWhite = cv::countNonZero(result.mask(nearLeft)) / halfAreaL;
-        const double rightWhite = cv::countNonZero(result.mask(nearRight)) / halfAreaR;
-        const bool blueGapForeground = nearBlue >= 0.72 && nearWhite <= 0.04 &&
-            leftBlue >= 0.65 && rightBlue >= 0.65 &&
-            leftWhite <= 0.06 && rightWhite <= 0.06;
-        if (blueGapForeground) {
-            const auto samples = track::recoverGapExitRoadSamples(result.mask);
-            if (samples.size() >= 80) {
-                /* 用整片出口白路在鸟瞰地平面上的面积质心确定"新路中线方向"：
-                 * 单独取最近像素容易落在弯道近端外角上（例如左弯只见右侧路角，
-                 * 会误打右转）。质心天然落在可见路面中心，左弯偏左、右弯偏右。 */
-                double sumX = 0.0, sumY = 0.0;
-                int validSamples = 0;
-                for (const auto& c : samples) {
-                    if (c.x < 0 || c.x >= maskW || c.y < 0 || c.y >= maskH) continue;
-                    const float bx = UndistInverseMapW[c.y][c.x];
-                    const float by = UndistInverseMapH[c.y][c.x];
-                    if (!std::isfinite(bx) || !std::isfinite(by)) continue;
-                    const float forwardPx = vehiclePoint.y - by;
-                    const float lateralPx = bx - vehiclePoint.x;
-                    if (forwardPx < 30.f || forwardPx > 700.f || std::abs(lateralPx) > 420.f) continue;
-                    sumX += bx;
-                    sumY += by;
-                    ++validSamples;
-                }
-                if (validSamples >= 60) {
-                    const cv::Point2f roadCenter(static_cast<float>(sumX / validSamples),
-                                                 static_cast<float>(sumY / validSamples));
-                    const cv::Point2f toRoad = roadCenter - vehiclePoint;
-                    const float roadDistance = static_cast<float>(cv::norm(toRoad));
-                    /* 按常规预瞄弦长缩放目标点，使曲率增益与近端正常 Pure Pursuit
-                     * 一致，避免出口路还远时 1/d² 把纠偏压得过弱、拖到进路面才开始转。 */
-                    const float gapLook = std::clamp(options.lookaheadPx, 140.f, 240.f);
-                    cv::Point2f target = roadCenter;
-                    if (roadDistance > gapLook && roadDistance > 1.f) {
-                        target = vehiclePoint + toRoad * (gapLook / roadDistance);
-                    }
-                    const auto gapPp = control::calculatePurePursuit(
-                        vehiclePoint, target, config::kMetersPerPixel, config::kWheelBaseMeters);
-                    if (gapPp.valid && std::isfinite(gapPp.curvature)) {
-                        pp = gapPp;
-                        pp.curvature = std::clamp(pp.curvature, -4.8f, 4.8f);
-                        pp.steeringDegrees = std::atan(config::kWheelBaseMeters * pp.curvature) *
-                                             180.f / static_cast<float>(CV_PI);
-                        previewPoint = target;
-                        hasPreview = true;
-                        gapExitReacquireActive = true;
-                        selected = {nullptr, "GAP_EXIT_REACQUIRE"};
-                        selectedCenter = nullptr;
-                        if (state != bird::CrossState::None) crossMachine = {};
                     }
                 }
             }
@@ -4093,6 +4428,30 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         drawBirdMarker(crossIcar.upperL, cv::Scalar(255, 0, 255), 6);
         drawBirdMarker(crossIcar.upperR, cv::Scalar(255, 0, 255), 6);
     }
+    // 断路后半段出口单/双角点可视化：青绿圈标角点、绿线标横切端面、黄圈标重建入口中心。
+    if (gapExitReacquireActive && gapExitInfo.valid && (renderBird || renderMaze)) {
+        if (gapExitInfo.hasLeftCorner) drawBirdMarker(gapExitInfo.leftCorner, cv::Scalar(0, 255, 180), 7);
+        if (gapExitInfo.hasRightCorner) drawBirdMarker(gapExitInfo.rightCorner, cv::Scalar(0, 255, 180), 7);
+        drawBirdMarker(gapExitInfo.entryMid, cv::Scalar(0, 255, 255), 5);
+        if (renderBird) {
+            const cv::Point p0(cvRound(gapExitInfo.cutLeft.x), cvRound(gapExitInfo.cutLeft.y));
+            const cv::Point p1(cvRound(gapExitInfo.cutRight.x), cvRound(gapExitInfo.cutRight.y));
+            if (p0.x >= 0 && p0.x < birdView.cols && p0.y >= 0 && p0.y < birdView.rows &&
+                p1.x >= 0 && p1.x < birdView.cols && p1.y >= 0 && p1.y < birdView.rows) {
+                cv::line(birdView, p0, p1, cv::Scalar(0, 255, 120), 2, cv::LINE_AA);
+            }
+        }
+        if (renderMaze) {
+            const cv::Point m0 = bird::transformBirdPointToImage(gapExitInfo.cutLeft);
+            const cv::Point m1 = bird::transformBirdPointToImage(gapExitInfo.cutRight);
+            if (m0.x >= 0 && m1.x >= 0) {
+                cv::line(vis, m0, m1, cv::Scalar(0, 255, 120), 2, cv::LINE_AA);
+                cv::putText(vis, cv::format("GAP EXIT %dC %.2fm", gapExitInfo.cornerCount, gapExitInfo.entryDistM),
+                            cv::Point(std::max(8, std::min(m0.x, m1.x)), std::max(24, std::min(m0.y, m1.y) - 10)),
+                            cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(0, 255, 180), 2, cv::LINE_AA);
+            }
+        }
+    }
     if (spurroadBridge.valid && usingRingTurn && (renderBird || renderMaze)) {
         drawBirdMarker(spurroadBridge.corner, cv::Scalar(255, 255, 0), 7);
     }
@@ -4332,7 +4691,8 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     // 当 MPC 产出有效最优曲率时，覆盖 pp.curvature 并经 TYPE=1 直接发给 F407 200Hz 陀螺+航向锁执行；
     // 若丢失中线或关闭 --no-mpc，则自动清空 MPC 历史并无缝回退 Step 1 后轴反推 LQR。
     if (options.enableMpc && selectedCenter != nullptr && selectedCenter->size() >= 6 &&
-        axlePose.valid && !yellowBypassActive && !driftRecoveryActive && !ringEstimated) {
+        axlePose.valid && !yellowBypassActive && !driftRecoveryActive && !ringEstimated &&
+        !gapExitReacquireActive) {
         const float mpcSpeedMps = options.ringSpeedKnown
             ? std::clamp(options.ringSpeedMps, 0.35f, 3.0f)
             : 1.0f;
@@ -4557,19 +4917,28 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     }
     // 丢线期间保留最近转弯方向，累计有效循迹时间或重新看到双直边后解除。
     const bool straightBanks = result.seedFound && bird::isLongStraight(sampleL) && bird::isLongStraight(sampleR);
-    // MPC 正常只传曲率。直道额外传独立的航向位，供断路前保存世界系方向；
-    // 不设置横向位，避免触发底盘的第二套位置反馈。
-    if (result.mpcActive && options.curvature.publishPose && ordinaryTrack && straightBanks && publishedCurvature && !estimated &&
-        !driftRecoveryActive && !yellowBypassActive && !followingCorner &&
-        bird::straightApproach(sampleL, sampleR)) {
-        const auto tangent = (sampleL[30] - sampleL[4]) + (sampleR[30] - sampleR[4]);
+    // MPC 正常只传曲率。直道（含 90° 出弯接断路的短直道）额外传独立的航向位，
+    // 供 F407 断路前保存真实世界系直道方向，保证车头直直进断路；不设横向位以免触发双位置反馈。
+    const bool shortStraightForGap = result.seedFound && !result.singleEdge &&
+        sampleL.size() >= 16 && sampleR.size() >= 16 &&
+        result.trackCurvatureValid && std::abs(result.trackCurvatureInvM) < 0.55f;
+    if (result.mpcActive && options.curvature.publishPose && ordinaryTrack &&
+        (straightBanks || shortStraightForGap) && publishedCurvature && !estimated &&
+        !driftRecoveryActive && !yellowBypassActive && !followingCorner && !gapExitReacquireActive) {
+        const std::size_t idxFarL = std::min<std::size_t>(30, sampleL.size() - 1);
+        const std::size_t idxFarR = std::min<std::size_t>(30, sampleR.size() - 1);
+        const std::size_t idxNearL = std::min<std::size_t>(4, idxFarL);
+        const std::size_t idxNearR = std::min<std::size_t>(4, idxFarR);
+        const auto tangent = (sampleL[idxFarL] - sampleL[idxNearL]) +
+                             (sampleR[idxFarR] - sampleR[idxNearR]);
         const float heading = std::atan2(tangent.x, -tangent.y);
-        if (std::isfinite(heading) && std::abs(heading) <= 0.22f) {
+        const float maxHdg = straightBanks ? 0.22f : 0.30f;
+        if (std::isfinite(heading) && std::abs(heading) <= maxHdg) {
             result.wireObservation.headingMrad = static_cast<std::int16_t>(std::lround(heading * 1000.f));
             result.wireObservation.validMask |= vision_link::HeadingValid;
         }
     }
-    if (result.seedFound && !straightBanks && !driftRecoveryActive && !ringEstimated &&
+    if (result.seedFound && !straightBanks && !driftRecoveryActive && !ringEstimated && !gapExitReacquireActive &&
         ((pp.valid && std::abs(pp.curvature) > 1.0f) ||
          (result.trackCurvatureValid && std::abs(result.trackCurvatureInvM) > 1.0f))) {
         recentTurnSeconds = 0.30f;

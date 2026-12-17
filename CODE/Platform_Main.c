@@ -87,6 +87,7 @@ static uint8_t result_status;
 static uint8_t live_tile_mask;
 static uint8_t live_tiles_cache[4][9];
 static volatile uint8_t live_reset_pending;
+static volatile uint8_t sudoku_solve_failed_req;
 
 /* 完赛收尾：等车停稳、给最后一帧数独最多 1 s，然后求解。 */
 static uint8_t finish_tiles[4][9];
@@ -109,8 +110,10 @@ static uint8_t status_prev_flags;
 static uint32_t status_prev_session;
 static uint8_t status_prev_lap;
 static uint8_t status_prev_active;
+static uint8_t status_prev_sudoku_epoch;
 static uint16_t status_prev_la[5];
 static uint8_t s_motion_epoch;
+static uint8_t s_sudoku_epoch;
 static uint32_t status_busy_drops;
 static uint32_t pit_dt_us_max;
 
@@ -401,6 +404,10 @@ static void vision_status_tick(uint32_t now)
     {
         active_flags |= VISION_STATUS_ACTIVE_SUDOKU;
     }
+    if (car.motion == CAR_MOTION_RACE && track.sudoku_stage == TRACK_SUDOKU_REWIND)
+    {
+        active_flags |= VISION_STATUS_ACTIVE_SUDOKU_PAUSE;
+    }
     if (car.motion == CAR_MOTION_RACE && track.ring_active)
     {
         active_flags |= VISION_STATUS_ACTIVE_RING;
@@ -447,6 +454,7 @@ static void vision_status_tick(uint32_t now)
                         session != status_prev_session ||
                         status_lap != status_prev_lap ||
                         active_flags != status_prev_active ||
+                        s_sudoku_epoch != status_prev_sudoku_epoch ||
                         memcmp(cur_la, status_prev_la, sizeof cur_la) != 0);
     if (!changed && (uint32_t)(now - status_last_ms) < period_ms)
     {
@@ -481,7 +489,9 @@ static void vision_status_tick(uint32_t now)
     s.uptime_ms = now;
     s.speed_mmps = chassis_speed_mmps();   /* STATUS v2：车体实测速度 */
     s.lap = status_lap;
-    s.tile_mask = copy_tiles(NULL, now);
+    /* tile_mask 低 4 位为已确认子块位图，高 4 位为无解清空重置纪元 s_sudoku_epoch（0..15 循环）。 */
+    s.tile_mask = (uint8_t)((copy_tiles(NULL, now) & 0x0FU) |
+                            ((s_sudoku_epoch & 0x0FU) << 4));
 
     /* 里程、航向与采样时刻取自同一控制拍快照；字段写入前逐项校验有限性与范围，失效清有效位。 */
     if (pack_i32_scaled(track.distance, 1000.0f, &odom_mm))
@@ -549,6 +559,7 @@ static void vision_status_tick(uint32_t now)
     status_prev_session = session;
     status_prev_lap = status_lap;
     status_prev_active = active_flags;
+    status_prev_sudoku_epoch = s_sudoku_epoch;
     memcpy(status_prev_la, cur_la, sizeof cur_la);
     status_valid = 1U;
 }
@@ -624,15 +635,18 @@ static void poll_menu(void)
         uint8_t cur_mask = 0U;
         uint8_t cur_finish_pending;
         uint8_t cur_locked;
+        uint8_t cur_rewinding;
 
         memset(cur_tiles, 0, sizeof cur_tiles);
         mask = __get_PRIMASK();
         __disable_irq();
         cur_finish_pending = finish_pending;
+        cur_rewinding = (uint8_t)(car.motion == CAR_MOTION_RACE &&
+                                  track.sudoku_stage == TRACK_SUDOKU_REWIND);
         cur_locked = (uint8_t)(result_status == SUDOKU_SOLVED ||
                                (track.phase == TRACK_SEGMENT_FINISHED &&
                                 car.motion != CAR_MOTION_RACE));
-        if (!cur_finish_pending && !cur_locked)
+        if (!cur_finish_pending && !cur_locked && !cur_rewinding)
         {
             cur_mask = copy_tiles(cur_tiles, now);
         }
@@ -643,7 +657,7 @@ static void poll_menu(void)
             live_tile_mask = 0U;
             memset(live_tiles_cache, 0, sizeof live_tiles_cache);
         }
-        else if (!cur_finish_pending && !cur_locked && cur_mask != 0U &&
+        else if (!cur_finish_pending && !cur_locked && !cur_rewinding && cur_mask != 0U &&
                  (cur_mask != live_tile_mask ||
                   memcmp(cur_tiles, live_tiles_cache, sizeof cur_tiles) != 0))
         {
@@ -661,11 +675,25 @@ static void poll_menu(void)
                 mask = __get_PRIMASK();
                 __disable_irq();
                 if (!finish_pending && result_status != SUDOKU_SOLVED &&
+                    !(car.motion == CAR_MOTION_RACE && track.sudoku_stage == TRACK_SUDOKU_REWIND) &&
                     !(track.phase == TRACK_SEGMENT_FINISHED && car.motion != CAR_MOTION_RACE))
                 {
                     memcpy(result_board, solved_board, sizeof result_board);
                     result_status = (uint8_t)solved;
-                    finish_tile_mask = 15U;
+                    if (solved == SUDOKU_SOLVED)
+                    {
+                        finish_tile_mask = 15U;
+                    }
+                    else if (car.motion == CAR_MOTION_RACE)
+                    {
+                        /* 比赛中 4 块收齐但无解/冲突/多解：请求控制环清空并低速倒回物理第 1 块重扫！ */
+                        sudoku_solve_failed_req = 1U;
+                        finish_tile_mask = 0U;
+                    }
+                    else
+                    {
+                        finish_tile_mask = 15U;
+                    }
                     Menu_ShowResult(&menu);
                 }
                 __set_PRIMASK(mask);
@@ -677,6 +705,7 @@ static void poll_menu(void)
                 mask = __get_PRIMASK();
                 __disable_irq();
                 if (!finish_pending && result_status != SUDOKU_SOLVED &&
+                    !(car.motion == CAR_MOTION_RACE && track.sudoku_stage == TRACK_SUDOKU_REWIND) &&
                     !(track.phase == TRACK_SEGMENT_FINISHED && car.motion != CAR_MOTION_RACE))
                 {
                     memcpy(result_board, partial_board, sizeof result_board);
@@ -1188,6 +1217,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         Track_StartWithRpm(&track, (float)lp_launch.lap1_rpm);
 #if BOARD_VISION_ENABLE
         s_motion_epoch++;
+        s_sudoku_epoch = 0U;
 #endif
         sync_track_all_slots();
         apply_active_speed_slot(Track_ActiveSlot(&track));
@@ -1196,6 +1226,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         race_session = sess;
         result_status = SUDOKU_COLLECTING;
         finish_tile_mask = 0U;
+        sudoku_solve_failed_req = 0U;
         live_reset_pending = 1U;
         menu_start = START_STOP_FIRST;
         if (car.bt_telem_mode != BT_TELEM_BINARY)
@@ -1249,13 +1280,42 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         s_pit_motion.gyro_fresh = gyro_fresh_snap;
         s_pit_motion.valid = 1U;
 #endif
-        /* 每拍同步四态独立参数及已确认数独块位图，并在切圈/进出环岛时无扰切换速度环 PID。 */
+        /* 每拍同步四态独立参数、已确认数独块位图及求解状态；倒回物理第 1 块期间保持视觉数独缓存清空。 */
         sync_track_all_slots();
+        if (track.sudoku_stage == TRACK_SUDOKU_REWIND)
+        {
+            CarVision_ClearTiles(&vision);
+        }
         Track_SetSudokuTiles(&track, copy_tiles(NULL, now));
+        {
+            uint8_t solve_st = (uint8_t)TRACK_SUDOKU_SOLVE_PENDING;
+            if (sudoku_solve_failed_req)
+            {
+                sudoku_solve_failed_req = 0U;
+                solve_st = (uint8_t)TRACK_SUDOKU_SOLVE_FAILED;
+            }
+            else if (result_status == SUDOKU_SOLVED)
+            {
+                solve_st = (uint8_t)TRACK_SUDOKU_SOLVE_OK;
+            }
+            Track_SetSudokuSolveState(&track, solve_st);
+        }
         TrackDrive cmd = Track_Step(&track,
                                     (fresh && !Uart_VisionFault()) ? &o : NULL,
                                     l * metres, r * metres, dt_us * 0.000001f,
                                     gyro_rate_snap, gyro_fresh_snap, still, now);
+        if (track.sudoku_clear_req)
+        {
+            track.sudoku_clear_req = 0U;
+            CarVision_ClearTiles(&vision);
+#if BOARD_VISION_ENABLE
+            s_sudoku_epoch = (uint8_t)((s_sudoku_epoch + 1U) & 0x0FU);
+#endif
+            result_status = SUDOKU_COLLECTING;
+            finish_tile_mask = 0U;
+            sudoku_solve_failed_req = 0U;
+            live_reset_pending = 1U;
+        }
         apply_active_speed_slot(Track_ActiveSlot(&track));
 
         if (track.phase == TRACK_SEGMENT_FAULT)

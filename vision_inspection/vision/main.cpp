@@ -1049,6 +1049,8 @@ int main(int argc, char** argv) {
         std::uint32_t lastLinkSession = 0;
         std::uint32_t sudokuSession = visionSession;
         bool lastAutonomous = false;
+        std::uint8_t lastSudokuEpoch = 0U;
+        bool lastSudokuPause = false;
         sudoku::TagZone lastTagZone{};
         std::uint64_t lastTagZoneMs = 0;
         double sudokuMsLast = 0.0;
@@ -1380,11 +1382,16 @@ int main(int argc, char** argv) {
                         handshake->status()->state == vision_link::F407State::Run &&
                         (handshake->status()->flags & vision_link::Autonomous);
                     const bool hasV3Status = handshake->status() && handshake->status()->hasV3;
+                    const std::uint8_t statusSudokuEpoch = hasV3Status ? handshake->status()->sudokuEpoch : 0U;
+                    const bool statusSudokuPause = autonomous && handshake->status() && handshake->status()->hasV4 &&
+                        ((handshake->status()->activeFlags & vision_link::ActiveSudokuPause) != 0U);
                     if (tileReader) {
                         if (autonomous && !lastAutonomous) {
                             resetSudokuState();
                             lastLinkSession = handshake->session();
                             sudokuSession = handshake->session();
+                            lastSudokuEpoch = statusSudokuEpoch;
+                            lastSudokuPause = statusSudokuPause;
                         } else if (handshake->session() != lastLinkSession) {
                             const bool firstBind = (lastLinkSession == 0U);
                             lastLinkSession = handshake->session();
@@ -1396,6 +1403,27 @@ int main(int argc, char** argv) {
                             } else {
                                 stopSudokuResendAndWorkers();
                             }
+                            lastSudokuEpoch = statusSudokuEpoch;
+                            lastSudokuPause = statusSudokuPause;
+                        } else if (autonomous && hasV3Status) {
+                            if (statusSudokuEpoch != lastSudokuEpoch) {
+                                /* F407 通知本场数独无解清空重扫（epoch 推进）：双端同步清空锁存/重发与异步任务。 */
+                                lastSudokuEpoch = statusSudokuEpoch;
+                                resetSudokuState();
+                                if (args.status) {
+                                    std::cout << "[sudoku] F407 rescan epoch=" << int(statusSudokuEpoch)
+                                              << " pause=" << int(statusSudokuPause) << " -> reset" << std::endl;
+                                }
+                            } else if (lastSudokuPause && !statusSudokuPause) {
+                                /* 倒回物理第 1 块结束，即将重新正面顺扫：若仍有残余锁存再兜底清空一次。 */
+                                if (tileLatchedFlag[0] || tileLatchedFlag[1] || tileLatchedFlag[2] || tileLatchedFlag[3] ||
+                                    dashHasSolution || dashHasUniqueSolution) {
+                                    resetSudokuState();
+                                }
+                            }
+                            lastSudokuPause = statusSudokuPause;
+                        } else {
+                            lastSudokuPause = false;
                         }
                     }
                     lastAutonomous = autonomous;
@@ -1509,6 +1537,7 @@ int main(int argc, char** argv) {
             options.lap = 0;
             options.sudokuZoneActive = false;
             bool f407SudokuActive = false;
+            bool f407SudokuPause = false;
             float activeLookahead = args.lookaheadPx;
             float activeRingLookahead = args.ringLookaheadPx;
             const bool f407HasStatus = handshake && handshake->status().has_value();
@@ -1518,7 +1547,7 @@ int main(int argc, char** argv) {
                 (handshake->status()->flags & vision_link::Autonomous) != 0;
             const bool f407FinishPending = f407HasStatus &&
                 (handshake->status()->flags & vision_link::FinishPending) != 0;
-            const std::uint8_t ackedMask = f407HasV3 ? handshake->status()->tileMask : 0U;
+            const std::uint8_t ackedMask = f407HasV3 ? static_cast<std::uint8_t>(handshake->status()->tileMask & 0x0FU) : 0U;
             if (f407HasStatus) {
                 const auto& st = *handshake->status();
                 if (!options.ringSpeedKnown && st.hasSpeed && linkMs() - lastSpeedAtMs <= 2 * vision_link::kStatusPeriodMs) {
@@ -1533,7 +1562,7 @@ int main(int argc, char** argv) {
                 }
                 if (st.hasV3) {
                     options.lap = f407Autonomous ? st.lap : 0;
-                    if (sudokuSession == handshake->session()) dashAckedMask = st.tileMask;
+                    if (sudokuSession == handshake->session()) dashAckedMask = static_cast<std::uint8_t>(st.tileMask & 0x0FU);
                 }
                 if (st.hasV4) {
                     const bool isLap2 = (options.lap >= 2);
@@ -1541,7 +1570,10 @@ int main(int argc, char** argv) {
                     const std::uint16_t ringPx = isLap2 ? st.lap2RingLookaheadPx : st.lap1RingLookaheadPx;
                     if (basePx > 0) activeLookahead = static_cast<float>(basePx);
                     if (ringPx > 0) activeRingLookahead = static_cast<float>(ringPx);
-                    const bool localSudokuVisible = (f407Autonomous && options.lap >= 2 && st.tileMask != 0x0FU &&
+                    f407SudokuPause = f407Autonomous &&
+                        (st.activeFlags & vision_link::ActiveSudokuPause) != 0;
+                    const bool localSudokuVisible = (f407Autonomous && options.lap >= 2 &&
+                        !f407SudokuPause && (st.tileMask & 0x0FU) != 0x0FU &&
                         lastTagZone.visible && linkMs() - lastTagZoneMs <= 350);
                     f407SudokuActive = f407Autonomous &&
                         (st.activeFlags & vision_link::ActiveSudokuZone) != 0;
@@ -1559,62 +1591,61 @@ int main(int argc, char** argv) {
              *   台架/启动阶段不应把主循迹拖到 10 fps；
              * - STATUS v3+：仅在自主比赛运行中（RUN+Autonomous）且 lap>=2 跑，
              *   完赛停车（STOP）后即使旧固件仍报 lap=2 也绝不重新开启数独；
+             * - F407 无解倒回物理第 1 块期间（ActiveSudokuPause）暂停识别与发包，保持双边视觉居中倒车；
              * - 本场已唯一解算成功且 F407 已 ACK(0x0F) 后直接锁定停止扫描，
              *   避免过第 3 条斑马线再次看到数独板时重复识别或覆盖已有答案。 */
             const bool sudokuSolvedAndAcked = handshake && dashHasUniqueSolution &&
-                (!f407HasV3 || ackedMask == 0x0FU);
+                !f407SudokuPause && (!f407HasV3 || ackedMask == 0x0FU);
             const bool sudokuLapOk = !handshake ||
                 (f407HasStatus &&
+                 !f407SudokuPause &&
                  !sudokuSolvedAndAcked &&
                  (!f407HasV3 || (f407Autonomous && options.lap >= 2)));
             sudokuMsLast = 0.0;
             auto result = img_handle(current, false, options);
-            // 第二圈数独区：放行全部 4 块自由识别（严禁阻塞后续块导致前移漏锁），
-            // 上报 Tag 优先级：1) 任意未确认块的 Tag（同块双 Tag 同现优先近端奇数 Tag，仅见顶角偶数 Tag 原样报距）；
-            //                  2) 若画面只剩已确认块的 Tag 也照常上报，告知 F407“前方仍在数独区内，继续往前走”！
-            // 全部 4/4 子块均获 F407 ACK（ackedMask == 0x0F）后停止发射 Tag。
-            // 不再按顺位拦截后续块：车在数独状态一直往前走，沿途见到哪块都能立刻识别确认。
+            // 第二圈数独区：4 块物理摆放顺序任意（严禁硬编码 Tag 0/1 优先或按编号阻塞），
+            // 上报 Tag 优先级：1) 任意未确认块中距离车体最近（画面底端 y 最大、同块优先近端奇数 Tag）的 Tag；
+            //                  2) 若画面只剩已确认块，也上报最近的一个，告知 F407“前方仍在数独区内，不触发 0.50 m 盲前倒车”！
+            // 全部 4/4 子块均获 F407 ACK（ackedMask == 0x0F）或无解回退暂停（f407SudokuPause）时停止发射 Tag。
             const int strictExpectedTile = -1;
             sudoku::TagZone reportTagZone = lastTagZone;
-            if (f407Autonomous && options.lap >= 2 && ackedMask != 0x0FU && linkMs() - dashTagsAtMs <= 350 && !dashTagIds.empty()) {
-                sudoku::TagZone p0{}, pUnconf{}, pConf{};
-                bool p0HasOdd = false, pUnconfHasOdd = false;
-                int pUnconfBestTile = 99;
-                int pConfBestTile = -1;
+            if (f407Autonomous && options.lap >= 2 && !f407SudokuPause && ackedMask != 0x0FU &&
+                linkMs() - dashTagsAtMs <= 350 && !dashTagIds.empty()) {
+                std::array<sudoku::TagZone, 4> bestPerTile{};
+                std::array<bool, 4> tileHasOdd{};
                 for (std::size_t i = 0; i < dashTagIds.size() && i < dashTagCorners.size() && i < dashTagSizes.size(); ++i) {
                     const int id = dashTagIds[i];
                     const auto& quad = dashTagCorners[i];
                     if (id < 0 || id > 7 || quad.size() != 4) continue;
-                    const int tileIdx = id / 2;
+                    const std::size_t tileIdx = static_cast<std::size_t>(id / 2);
                     const float sz = dashTagSizes[i];
                     const bool isOdd = (id & 1) != 0;
-                    const bool unconfirmed = (ackedMask & (1U << tileIdx)) == 0U;
                     std::array<cv::Point2f, 4> pts{quad[0], quad[1], quad[2], quad[3]};
                     std::sort(pts.begin(), pts.end(), [](const cv::Point2f& a, const cv::Point2f& b) {
                         return a.y < b.y;
                     });
                     const cv::Point2f bottom = (pts[2] + pts[3]) * 0.5f;
-                    if (tileIdx == 0 && unconfirmed) {
-                        if (!p0.visible || (isOdd && !p0HasOdd) || (isOdd == p0HasOdd && sz > p0.pixelSize)) {
-                            p0 = sudoku::TagZone{true, id, sz, bottom};
-                            p0HasOdd = isOdd;
-                        }
-                    } else if (unconfirmed) {
-                        if (!pUnconf.visible || tileIdx < pUnconfBestTile ||
-                            (tileIdx == pUnconfBestTile && ((isOdd && !pUnconfHasOdd) || (isOdd == pUnconfHasOdd && sz > pUnconf.pixelSize)))) {
-                            pUnconf = sudoku::TagZone{true, id, sz, bottom};
-                            pUnconfBestTile = tileIdx;
-                            pUnconfHasOdd = isOdd;
-                        }
-                    } else {
-                        if (!pConf.visible || tileIdx > pConfBestTile || (tileIdx == pConfBestTile && sz > pConf.pixelSize)) {
-                            pConf = sudoku::TagZone{true, id, sz, bottom};
-                            pConfBestTile = tileIdx;
-                        }
+                    auto& cur = bestPerTile[tileIdx];
+                    if (!cur.visible || (isOdd && !tileHasOdd[tileIdx]) ||
+                        (isOdd == tileHasOdd[tileIdx] &&
+                         (bottom.y > cur.bottomCenter.y || (bottom.y == cur.bottomCenter.y && sz > cur.pixelSize)))) {
+                        cur = sudoku::TagZone{true, id, sz, bottom};
+                        tileHasOdd[tileIdx] = isOdd;
                     }
                 }
-                if (p0.visible) reportTagZone = p0;
-                else if (pUnconf.visible) reportTagZone = pUnconf;
+                sudoku::TagZone pUnconf{}, pConf{};
+                for (std::size_t t = 0; t < 4; ++t) {
+                    const auto& cand = bestPerTile[t];
+                    if (!cand.visible) continue;
+                    const bool unconfirmed = (ackedMask & (1U << t)) == 0U;
+                    auto& dst = unconfirmed ? pUnconf : pConf;
+                    if (!dst.visible ||
+                        cand.bottomCenter.y > dst.bottomCenter.y ||
+                        (cand.bottomCenter.y == dst.bottomCenter.y && cand.pixelSize > dst.pixelSize)) {
+                        dst = cand;
+                    }
+                }
+                if (pUnconf.visible) reportTagZone = pUnconf;
                 else if (pConf.visible) reportTagZone = pConf;
             }
             const bool allowTagOverride =
@@ -1622,7 +1653,7 @@ int main(int argc, char** argv) {
                 (f407SudokuActive &&
                  (result.wireObservation.element == vision_link::Element::Cross ||
                   result.wireObservation.element == vision_link::Element::Ring));
-            if (f407Autonomous && options.lap >= 2 && ackedMask != 0x0FU && reportTagZone.visible &&
+            if (f407Autonomous && options.lap >= 2 && !f407SudokuPause && ackedMask != 0x0FU && reportTagZone.visible &&
                 linkMs() - lastTagZoneMs <= 350 && allowTagOverride) {
                 result.wireObservation.element = vision_link::Element::Tag;
                 result.wireObservation.tagId = static_cast<std::uint8_t>(reportTagZone.id);
@@ -1668,7 +1699,7 @@ int main(int argc, char** argv) {
             // - 离线图片/视频模式：保持同步逐帧确定性执行，确保 CSV 与逐帧回放严格对齐。
             auto handleSudokuBatch = [&](const AsyncSudokuBatch& batch) {
                 if (batch.generation != sudokuGeneration.load(std::memory_order_relaxed)) return;
-                if (sudokuSolvedAndAcked) return;
+                if (sudokuSolvedAndAcked || f407SudokuPause) return;
                 if (handshake && f407HasV3 && !f407Autonomous && !f407FinishPending) return;
                 // 主线程只使用批次快照，不直接读 tileReader，避免与异步 worker 竞争。
                 tileLatchedFlag = batch.latched;
@@ -1728,6 +1759,7 @@ int main(int argc, char** argv) {
                     const auto age = std::chrono::duration<double, std::milli>(Clock::now() - batch.capturedAt).count();
                     // TYPE=2 不受 200 ms 处理年龄限制；离线回放没有发送器时 sent 恒为 false。
                     const bool sendable = visionSender && handshake &&
+                        !f407SudokuPause &&
                         vision_link::maySendBusiness(*handshake) &&
                         (!f407HasV3 || f407Autonomous || f407FinishPending) &&
                         (sudokuSession == 0U || sudokuSession == handshake->session());
@@ -1823,7 +1855,7 @@ int main(int argc, char** argv) {
                 reportSudokuMs += batch.elapsedMs;
                 ++reportSudokuRuns;
             };
-            const int sudokuEveryEff = f407SudokuActive ? 1 : args.sudokuEvery;
+            const int sudokuEveryEff = (f407SudokuActive && !f407SudokuPause) ? 1 : args.sudokuEvery;
             if (asyncSudokuEnabled) {
                 std::deque<AsyncSudokuBatch> readyBatches;
                 {
@@ -1866,6 +1898,7 @@ int main(int argc, char** argv) {
             // 旧 F407（只发 v2）没有 tile_mask，按次数上限停止，不会无限刷。
             // 仅在当前比赛会话仍处于自主运行或完赛收尾窗内才允许重发，绝不把上一场旧块发进新会话。
             const bool sudokuResendAllowed = visionSender && handshake &&
+                !f407SudokuPause &&
                 vision_link::maySendBusiness(*handshake) &&
                 (!f407HasV3 || f407Autonomous || f407FinishPending) &&
                 (sudokuSession == 0U || sudokuSession == handshake->session());
