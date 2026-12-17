@@ -1294,6 +1294,10 @@ static obstacle::Stabilizer obstacleStabilizer;
 // 路障隔帧检测的跨帧缓存：只在检测帧推进稳定器，跳帧帧复用上一帧结果。
 static obstacle::Observation lastObstacleObservation;
 static int obstacleFrameCounter = 0;
+// 黄障绕障位姿保持：黄障滚出底部视野后，在设定时间内继续发布 bit0/bit1，
+// 让 F407 的回正/交回阶段仍有真实道路中线横向+航向闭环，避免纯推算漂移导致回正过冲。
+static std::chrono::steady_clock::time_point yellowPoseHoldUntil{};
+static constexpr auto kYellowPoseHold = std::chrono::milliseconds(2000);
 static int framesSinceMeasuredTrack = 1000;
 static float recentTurnSeconds = 0.f;
 static float recentTurnDirection = 0.f;
@@ -1444,6 +1448,7 @@ inline void resetVisionState() {
     ltvMpc.reset();
     lastObstacleObservation = obstacle::Observation{};
     obstacleFrameCounter = 0;
+    yellowPoseHoldUntil = {};
     framesSinceMeasuredTrack = 1000;
     recentTurnSeconds = 0.f;
     recentTurnDirection = 0.f;
@@ -3645,6 +3650,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     }
     // 丢失近边或出环车身未回正时，从还看得见的白路连通域取回正目标，不在纯蓝盲区构造虚假方向。
     bool driftRecoveryActive = false;
+    bool gapExitReacquireActive = false;
     const bool exitDriftAllowed = leftOut || rightOut || endingRing;
     if (!pp.valid && !(enteringRing && ringMachine.fastEntryCommitted) &&
         !pointedRoadEnd && options.mode == TrackMode::Hsv && gapFree && !result.mask.empty() &&
@@ -3692,6 +3698,83 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
                             selectedCenter = nullptr;
                             if (state != bird::CrossState::None) crossMachine = {};
                         }
+                    }
+                }
+            }
+        }
+    }
+    /* 断路出口提前追新路中线：车已完全进入蓝色断口（近端无白路），但前方约 1 m 已露出
+     * 出口白路面。旧链路因近端 seedTopRatio 限制拿不到种子，只能维持 GAP_BLIND/丢线，
+     * 要等白路进入近端扫描行才开始巡线。这里直接提取前方连续白路中线并输出不带 bit4
+     * 的实测 Pure Pursuit 曲率，F407 连续收到 2 帧 measured_road 即退出断路并开始追回
+     * 新赛道中线；待近端 seed 恢复后由正常双边/MPC 巡线无缝接管。 */
+    if (!pp.valid && !result.seedFound && !pointedRoadEnd &&
+        options.mode == TrackMode::Hsv && gapFree && !frenetYellowBypass.active() &&
+        !result.mask.empty() && !result.blueMask.empty() &&
+        ringState == bird::RingState::None && state == bird::CrossState::None) {
+        const int maskW = result.mask.cols, maskH = result.mask.rows;
+        const int x0 = maskW * 15 / 100, xMid = maskW / 2, x1 = maskW * 85 / 100;
+        const int y0 = maskH / 2, hNear = maskH * 45 / 100;
+        const cv::Rect nearRoad(x0, y0, x1 - x0, hNear);
+        const cv::Rect nearLeft(x0, y0, xMid - x0, hNear);
+        const cv::Rect nearRight(xMid, y0, x1 - xMid, hNear);
+        const double nearArea = static_cast<double>(nearRoad.area());
+        const double halfAreaL = static_cast<double>(nearLeft.area());
+        const double halfAreaR = static_cast<double>(nearRight.area());
+        const double nearBlue = cv::countNonZero(result.blueMask(nearRoad)) / nearArea;
+        const double nearWhite = cv::countNonZero(result.mask(nearRoad)) / nearArea;
+        const double leftBlue = cv::countNonZero(result.blueMask(nearLeft)) / halfAreaL;
+        const double rightBlue = cv::countNonZero(result.blueMask(nearRight)) / halfAreaR;
+        const double leftWhite = cv::countNonZero(result.mask(nearLeft)) / halfAreaL;
+        const double rightWhite = cv::countNonZero(result.mask(nearRight)) / halfAreaR;
+        const bool blueGapForeground = nearBlue >= 0.72 && nearWhite <= 0.04 &&
+            leftBlue >= 0.65 && rightBlue >= 0.65 &&
+            leftWhite <= 0.06 && rightWhite <= 0.06;
+        if (blueGapForeground) {
+            const auto samples = track::recoverGapExitRoadSamples(result.mask);
+            if (samples.size() >= 80) {
+                /* 用整片出口白路在鸟瞰地平面上的面积质心确定"新路中线方向"：
+                 * 单独取最近像素容易落在弯道近端外角上（例如左弯只见右侧路角，
+                 * 会误打右转）。质心天然落在可见路面中心，左弯偏左、右弯偏右。 */
+                double sumX = 0.0, sumY = 0.0;
+                int validSamples = 0;
+                for (const auto& c : samples) {
+                    if (c.x < 0 || c.x >= maskW || c.y < 0 || c.y >= maskH) continue;
+                    const float bx = UndistInverseMapW[c.y][c.x];
+                    const float by = UndistInverseMapH[c.y][c.x];
+                    if (!std::isfinite(bx) || !std::isfinite(by)) continue;
+                    const float forwardPx = vehiclePoint.y - by;
+                    const float lateralPx = bx - vehiclePoint.x;
+                    if (forwardPx < 30.f || forwardPx > 700.f || std::abs(lateralPx) > 420.f) continue;
+                    sumX += bx;
+                    sumY += by;
+                    ++validSamples;
+                }
+                if (validSamples >= 60) {
+                    const cv::Point2f roadCenter(static_cast<float>(sumX / validSamples),
+                                                 static_cast<float>(sumY / validSamples));
+                    const cv::Point2f toRoad = roadCenter - vehiclePoint;
+                    const float roadDistance = static_cast<float>(cv::norm(toRoad));
+                    /* 按常规预瞄弦长缩放目标点，使曲率增益与近端正常 Pure Pursuit
+                     * 一致，避免出口路还远时 1/d² 把纠偏压得过弱、拖到进路面才开始转。 */
+                    const float gapLook = std::clamp(options.lookaheadPx, 140.f, 240.f);
+                    cv::Point2f target = roadCenter;
+                    if (roadDistance > gapLook && roadDistance > 1.f) {
+                        target = vehiclePoint + toRoad * (gapLook / roadDistance);
+                    }
+                    const auto gapPp = control::calculatePurePursuit(
+                        vehiclePoint, target, config::kMetersPerPixel, config::kWheelBaseMeters);
+                    if (gapPp.valid && std::isfinite(gapPp.curvature)) {
+                        pp = gapPp;
+                        pp.curvature = std::clamp(pp.curvature, -4.8f, 4.8f);
+                        pp.steeringDegrees = std::atan(config::kWheelBaseMeters * pp.curvature) *
+                                             180.f / static_cast<float>(CV_PI);
+                        previewPoint = target;
+                        hasPreview = true;
+                        gapExitReacquireActive = true;
+                        selected = {nullptr, "GAP_EXIT_REACQUIRE"};
+                        selectedCenter = nullptr;
+                        if (state != bird::CrossState::None) crossMachine = {};
                     }
                 }
             }
@@ -3946,7 +4029,8 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     }
     if (options.enableZebra && options.mode == TrackMode::Hsv &&
         ringState == bird::RingState::None && gapFree &&
-        result.zebra.confirmed && result.wireObservation.element == vision_link::Element::None) {
+        result.zebra.confirmed && !gapExitReacquireActive &&
+        result.wireObservation.element == vision_link::Element::None) {
         result.wireObservation.element = vision_link::Element::FinishCandidate;
         result.wireObservation.confidence = vision_link::confidencePermille(result.zebra.confidence);
         /* tag_id 与圈数无关：斑马线事件不使用 tag_id，保持 255。 */
@@ -4168,16 +4252,19 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         result.gap.phase == task::GapPhase::Disabled;
     const bool elementRoute = state != bird::CrossState::None || anyCrossSignal || crossFilled ||
         ringState != bird::RingState::None || leftRingBegin || rightRingBegin;
-    const bool publishRoute = result.gap.phase == task::GapPhase::Disabled &&
-        (ordinaryTrack || driftRecoveryActive || gyroPredictedActive || (options.curvature.publishElements && elementRoute));
+    /* 断路出口提前追新路中线时，即便视觉端接了 gap 状态机处于 Crossing，
+     * 也允许把前方已露出的新路面曲率按实测发出去（F407 侧同样按 measured_road 接回）。 */
+    const bool publishRoute = (result.gap.phase == task::GapPhase::Disabled || gapExitReacquireActive) &&
+        (ordinaryTrack || driftRecoveryActive || gyroPredictedActive || gapExitReacquireActive ||
+         (options.curvature.publishElements && elementRoute));
     // 单边帧默认按估计值(bit4)发送；--single-edge-trusted 时改按实测语义发送。
     // 重要：当 yellowBypassActive==true 时，即便车体深入赛道外蓝区导致双白边短暂出画（seedFound=false），
     // 仍以鸟瞰系摄像头外虚拟轨道的实测曲率继续发车，并屏蔽断路 Gap 误报！
     // 冷启动（近期从未正常循线）下触发的 DRIFT_RECOVER 强制带 bit4 估计位，绝不骗过 F407 发车 READY 安全检查；
     // 跑起来后 1.5s 内甩尾漂出则保持全速实测回正救车。
-    const bool estimated = ringEstimated ||
+    const bool estimated = gapExitReacquireActive ? false : (ringEstimated ||
         (result.singleEdge && !options.singleEdgeTrusted && !yellowBypassActive) ||
-        (driftRecoveryActive && framesSinceMeasuredTrack > 300);
+        (driftRecoveryActive && framesSinceMeasuredTrack > 300));
     axle_frenet::Pose axlePose;
     /* 近端预瞄点处的道路几何曲率（bit5）：
      *   沿选中中线从车辆最近点向前走 lookahead 距离，取该处中线的 Menger
@@ -4314,7 +4401,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         debug_draw::drawPurePursuit(birdView, pp, hasPreview, ppCalibrated);
     }
     lastRingTurnKappa = pp.valid ? pp.curvature : 0.f;
-    if (!gapFree || yellowBypassActive || options.mode != TrackMode::Hsv) {
+    if (!gapFree || yellowBypassActive || options.mode != TrackMode::Hsv || gapExitReacquireActive) {
         roadPredictor.reset();
     } else if (!gyroPredictedActive && !ringEstimated && !driftRecoveryActive &&
                pp.valid && selectedCenter != nullptr && selectedCenter->size() >= 8 &&
@@ -4382,15 +4469,34 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         gyroPredictedActive)
         wireOptions.publishSingleEdge = true;
     const bool publishedCurvature = vision_link::mapCurvature(
-        wirePp, result.seedFound || ringEstimated || crossFarBridged || yellowBypassActive || driftRecoveryActive,
-        hasPreview || ringEstimated || yellowBypassActive || driftRecoveryActive, publishRoute,
-        wireOptions, result.wireObservation, estimated);
+        wirePp, result.seedFound || ringEstimated || crossFarBridged || yellowBypassActive || driftRecoveryActive ||
+            gapExitReacquireActive,
+        hasPreview || ringEstimated || yellowBypassActive || driftRecoveryActive || gapExitReacquireActive,
+        publishRoute, wireOptions, result.wireObservation, estimated);
     // Step 2 启用 MPC 时，普通高速赛段关闭 bit0|bit1 防止模式切换抽搐；
     // 但在第二圈数独寻板/识别/倒车状态（options.sudokuZoneActive）下，低速需要双边线精确横向+航向居中，
     // 当双边实测位姿有效且在普通直道上时主动放开 bit0|bit1 供 F407 前进居中与倒车双边纠偏。
     vision_link::CurvatureOptions poseMapOpts = options.curvature;
-    const bool wantSudokuDoubleEdgePose = options.sudokuZoneActive && ordinaryTrack &&
-        result.roadPose.valid && !estimated && !driftRecoveryActive && !yellowBypassActive;
+    /* 黄障接近/绕障期间放行 bit0 横向 + bit1 航向：F407 端黄障绕障轨迹改为道路系
+     * C2 S 曲线 + LQR 闭环，必须拿到真实道路中线的横向/航向误差才能在弯道上
+     * 贴着本道中线绕行并平滑回正（默认 MPC 模式下平时不发 bit0/bit1）。 */
+    const bool yellowPoseSceneOk = ringState == bird::RingState::None &&
+        state == bird::CrossState::None && gapFree && !yellowBypassActive;
+    const bool yellowSeenForPose = options.curvature.publishPose && yellowPoseSceneOk &&
+        result.obstacles.hasPrimary && result.obstacles.primary.stable &&
+        result.obstacles.primary.onTrack && result.obstacles.primary.distanceValid &&
+        result.obstacles.primary.color == obstacle::Color::Yellow &&
+        result.obstacles.primary.forwardDistanceMm <= 1000.f;
+    if (yellowSeenForPose) {
+        yellowPoseHoldUntil = now + kYellowPoseHold;
+    }
+    const bool yellowPoseHoldActive = yellowPoseHoldUntil.time_since_epoch().count() != 0 &&
+        now < yellowPoseHoldUntil;
+    const bool yellowNearForPose = options.curvature.publishPose && yellowPoseSceneOk &&
+        (yellowSeenForPose || yellowPoseHoldActive);
+    const bool wantSudokuDoubleEdgePose = (options.sudokuZoneActive || yellowNearForPose) &&
+        ordinaryTrack && result.roadPose.valid && !estimated &&
+        !driftRecoveryActive && !yellowBypassActive;
     if (!wantSudokuDoubleEdgePose && (result.mpcActive ||
         (options.enableMpc && (publishedCurvature || enteringRing || runningRing || leftOut || rightOut)))) {
         poseMapOpts.publishPose = false;
@@ -4475,7 +4581,8 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         recentTurnSeconds = std::max(0.f, recentTurnSeconds - stateDt);
         if (recentTurnSeconds == 0.f) recentTurnDirection = 0.f;
     }
-    if (ordinaryTrack && !yellowBypassActive && options.curvature.enabled && !straightBanks &&
+    if (ordinaryTrack && !yellowBypassActive && !gapExitReacquireActive &&
+        options.curvature.enabled && !straightBanks &&
         result.wireObservation.element == vision_link::Element::None &&
         measureGapEnd(result.mask, result.blueMask, vehiclePoint, result.wireObservation)) {
         pp = {};
@@ -4483,7 +4590,8 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         hasPreview = false;
         selected = {nullptr, "GAP_APPROACH"};
         selectedCenter = nullptr;
-    } else if (ordinaryTrack && !yellowBypassActive && !driftRecoveryActive && !result.seedFound && !result.blueMask.empty()) {
+    } else if (ordinaryTrack && !yellowBypassActive && !driftRecoveryActive && !gapExitReacquireActive &&
+               !result.seedFound && !result.blueMask.empty()) {
         // 严格直道断路判定：
         // 1) 车前近区整体蓝底 >= 72% 且白道 <= 4%；
         // 2) 左右半区必须对称均被蓝底覆盖（各 >= 65% 蓝、<= 6% 白），排除转弯冲出单侧残留白道；
@@ -4694,7 +4802,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
                                result.obstacles.primary.forwardDistanceMm < 1050.f)) {
         recV = std::min(recV, 1.50f);
     }
-    if (driftRecoveryActive || result.singleEdge) {
+    if (driftRecoveryActive || gapExitReacquireActive || result.singleEdge) {
         recV = std::min(recV, 1.45f);
     }
     result.recommendedSpeedMps = std::clamp(recV, 0.85f, 2.50f);

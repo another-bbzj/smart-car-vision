@@ -475,6 +475,49 @@ inline std::vector<cv::Point> recoverRoadCenters(const cv::Mat& road, float rece
     return centers;
 }
 
+// 断路出口远距路面提取：车已完全进入蓝色断口、近端没有赛道起点（seedFound=false）时，
+// 出口白路常贴着画面上沿/左沿仅露出远端一段，既不会被近端 seedTopRatio 采到，
+// 也常被 recoverRoadCenters 的“顶边裁切小块”过滤误拒。这里只接受足够大、非右侧
+// 围挡/标语碎片（H21 右侧蓝墙白字会落在画面右 1/3）的白色连通域，返回该连通域在
+// 原图上的 4px 采样点（供上层用 IPM 查表求真实鸟瞰面积质心，而不是被近端角点带偏）。
+inline std::vector<cv::Point> recoverGapExitRoadSamples(const cv::Mat& road) {
+    constexpr int scale = 4;
+    if (road.empty() || road.rows < 80 || road.cols < 80) return {};
+    cv::Mat reduced, labels, stats, centroids;
+    cv::resize(road, reduced, {}, 1.0 / scale, 1.0 / scale, cv::INTER_NEAREST);
+    const int count = cv::connectedComponentsWithStats(reduced, labels, stats, centroids);
+    const int rw = reduced.cols, rh = reduced.rows;
+    int best = 0;
+    float bestScore = -1.f;
+    for (int i = 1; i < count; ++i) {
+        const int* box = stats.ptr<int>(i);
+        if (box[cv::CC_STAT_AREA] < 80 || box[cv::CC_STAT_WIDTH] < 9 ||
+            box[cv::CC_STAT_HEIGHT] < 6) continue;
+        // 质心落在右侧约 1/3 的白色多为围挡/标语（H21 右侧蓝墙白字），不是出口路面；
+        // 出口路面即使右弯也会横跨画面中部，质心不会那么靠右。
+        const float cx = static_cast<float>(centroids.at<double>(i, 0));
+        if (cx > rw * 0.68f) continue;
+        const float lateral = cx - rw * 0.5f;
+        const float bottom = static_cast<float>(box[cv::CC_STAT_TOP] + box[cv::CC_STAT_HEIGHT]);
+        // 优先取离车更近（画面更靠下）的一片连续白路，兼顾居中与宽度。
+        const float score = bottom - 0.08f * std::abs(lateral) + 0.02f * box[cv::CC_STAT_WIDTH];
+        if (score > bestScore) {
+            bestScore = score;
+            best = i;
+        }
+    }
+    std::vector<cv::Point> samples;
+    if (best == 0) return samples;
+    samples.reserve(static_cast<std::size_t>(stats.ptr<int>(best)[cv::CC_STAT_AREA]));
+    for (int y = 0; y < rh; ++y) {
+        const auto* row = labels.ptr<int>(y);
+        for (int x = 0; x < rw; ++x) {
+            if (row[x] == best) samples.emplace_back(x * scale + scale / 2, y * scale + scale / 2);
+        }
+    }
+    return samples;
+}
+
 // 阶段 5：把前端步骤串成单帧处理：BGR 转 HSV -> 白色候选/蓝底掩膜
 // -> 形态学小修补 -> 强制排除蓝底 -> 桥接斑马线/数独黑墨迹 -> 起点搜索。返回结果供边线跟踪使用。
 inline Observation segment(const cv::Mat& bgr, const FrontendConfig& c) {

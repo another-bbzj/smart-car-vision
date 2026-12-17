@@ -226,7 +226,7 @@ int main(void)
     press(&menu,&car,KEY_BACK,START_READY);
     {
         CarParams saved;
-        assert(LAUNCH_ITEM_COUNT == 14);
+        assert(LAUNCH_ITEM_COUNT == 15);
         press(&menu,&car,KEY_DOWN,START_READY);
         assert(menu.item[MENU_LAUNCH_CTRL] == LAUNCH_ITEM_LAP1_RING_RPM);
         press(&menu,&car,KEY_OK,START_READY);
@@ -1265,6 +1265,43 @@ int main(void)
         TrackLapProfile lp;
         Menu_GetLapProfile(&menu, &lp);
         assert(lp.yellow_rpm == TRACK_YELLOW_DEFAULT_RPM - TRACK_RPM_STEP_FINE);
+    }
+
+    /* 黄障偏移调节验证：默认 23cm，单按 ±1cm，范围 15..35cm，编辑页显示公式说明。 */
+    Menu_Init(&menu);
+    car.state = CAR_STOP;
+    menu.depth = 1;
+    menu.group = MENU_LAUNCH_CTRL;
+    menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_YELLOW_OFFSET;
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 2 &&
+           menu.candidate == TRACK_YELLOW_OFFSET_DEFAULT_CM);
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.candidate == TRACK_YELLOW_OFFSET_DEFAULT_CM + TRACK_YELLOW_OFFSET_STEP_CM);
+    press(&menu,&car,KEY_OK,START_READY);
+    {
+        TrackLapProfile lp;
+        Menu_GetLapProfile(&menu, &lp);
+        assert(lp.yellow_offset_cm == TRACK_YELLOW_OFFSET_DEFAULT_CM + TRACK_YELLOW_OFFSET_STEP_CM);
+    }
+    /* 上下限夹紧 */
+    menu.candidate = TRACK_YELLOW_OFFSET_MIN_CM;
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.candidate == TRACK_YELLOW_OFFSET_MIN_CM);
+    menu.candidate = TRACK_YELLOW_OFFSET_MAX_CM;
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.candidate == TRACK_YELLOW_OFFSET_MAX_CM);
+    /* 编辑页说明行渲染（row4 公式说明，row5 范围/调法提示）。 */
+    {
+        MenuView mv;
+        memset(&mv, 0, sizeof mv);
+        mv.menu.depth = 2;
+        mv.menu.group = MENU_LAUNCH_CTRL;
+        mv.menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_YELLOW_OFFSET;
+        mv.menu.candidate = TRACK_YELLOW_OFFSET_DEFAULT_CM;
+        mv.state = CAR_STOP;
+        for (row = 0; row < LCD_ROWS; ++row) Menu_DrawRow(&mv, row, board, 0);
+        assert(strstr(rows[4], "车半宽"));
+        assert(strstr(rows[5], "更贴障"));
     }
 
     /* 断路轮速调节验证（发车控制页 -> 断路轮速：默认 0 随圈速 -> UP 首步 200 -> DOWN 195 -> 确认 -> 调回 0）。 */

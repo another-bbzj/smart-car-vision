@@ -116,6 +116,21 @@ int main(int argc, char** argv) {
         check(missed.wireObservation.element != vision_link::Element::Gap &&
                   !missed.pursuit.valid, "an unfinished turn does not arm blind gap travel from a pointed edge");
         resetVisionState();
+        // 断路出口早抓线：车已完全在蓝底断口中，前方约 0.5~1.2 m 露出左弯出口白路。
+        // 必须输出不带 bit4 的实测左转曲率给 F407 提前追新中线，而不是 GAP_BLIND/BLOCKED。
+        cv::Mat exitRoad = blue.clone();
+        cv::fillConvexPoly(exitRoad,
+                           std::vector<cv::Point>{{20,90},{110,45},{250,40},{390,70},
+                                                  {430,105},{360,145},{220,162},{90,150}},
+                           cv::Scalar(220,220,220));
+        const auto gapExit = img_handle(exitRoad, false, turnOptions);
+        check(gapExit.selectedSide == "GAP_EXIT_REACQUIRE" && gapExit.previewFound &&
+                  gapExit.pursuit.valid && gapExit.pursuit.curvature < -0.05f &&
+                  (gapExit.wireObservation.validMask & vision_link::CurvatureValid) != 0 &&
+                  (gapExit.wireObservation.validMask & vision_link::EstimatedCurvature) == 0 &&
+                  gapExit.wireObservation.element != vision_link::Element::Gap,
+              "blue gap with visible exit road ahead acquires centerline and reports measured curvature early");
+        resetVisionState();
         // 参考点移到画面外仍可预瞄；主链路计算不得偷偷使用旧的固定坐标。
         ProcessOptions customVehicle = options;
         customVehicle.vehiclePoint = {325.f, 513.f};

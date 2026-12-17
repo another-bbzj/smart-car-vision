@@ -183,10 +183,10 @@ test('分片帧保留到下一个数据块', () => {
   assert.equal(h.S.rpm[1], 8);
 });
 
-test('参数编辑：76 项界面参数、缩放显示、越界钳制、节流下发', async () => {
+test('参数编辑：77 项界面参数、缩放显示、越界钳制、节流下发', async () => {
   const h = harness();
   const {run, S, sent, advance} = h;
-  assert.equal(run('Object.keys(paramUI).length'), 76);
+  assert.equal(run('Object.keys(paramUI).length'), 77);
   S.connected = true;
 
   assert.equal(run('scaledText(PARAM_META[11], 125)'), '1.25');
@@ -202,6 +202,12 @@ test('参数编辑：76 项界面参数、缩放显示、越界钳制、节流�
   assert.ok(pw, 'CMD 11 应已发送');
   assert.equal(pw[4], 0);
   assert.equal((pw[5] << 24) | (pw[6] << 16) | (pw[7] << 8) | pw[8], 900);
+
+  // 黄障偏移 idx88：范围 15..35 cm，越界钳制
+  run(`paramUI[88].control.value='99'; paramUI[88].control.dispatchEvent(new Event('change'))`);
+  assert.equal(S.params[88], 35);
+  run(`paramUI[88].control.value='2'; paramUI[88].control.dispatchEvent(new Event('change'))`);
+  assert.equal(S.params[88], 15);
 });
 
 test('台架启动自动 ARM 并下发速度/曲率，停止发送关闭帧', async () => {

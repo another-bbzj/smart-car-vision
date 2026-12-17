@@ -293,6 +293,8 @@ static int valid_lap(const TrackLapProfile *l) {
            l->sudoku_rpm >= TRACK_MIN_RPM && l->sudoku_rpm <= TRACK_MAX_RPM &&
            l->sudoku_lookahead_px >= TRACK_LOOKAHEAD_MIN_PX && l->sudoku_lookahead_px <= TRACK_LOOKAHEAD_MAX_PX &&
            l->yellow_rpm >= TRACK_MIN_RPM && l->yellow_rpm <= TRACK_MAX_RPM &&
+           l->yellow_offset_cm >= TRACK_YELLOW_OFFSET_MIN_CM &&
+           l->yellow_offset_cm <= TRACK_YELLOW_OFFSET_MAX_CM &&
            (l->gap_rpm == 0U || (l->gap_rpm >= TRACK_MIN_RPM && l->gap_rpm <= TRACK_MAX_RPM)) &&
            l->diff_out_pct <= TRACK_DIFF_MAX_PCT && l->diff_in_pct <= TRACK_DIFF_MAX_PCT &&
            (l->diff_out_pct > 0U || l->diff_in_pct > 0U);
@@ -473,6 +475,7 @@ int CarParams_Equal(const CarParams *a,const CarParams *b) {
            rpm_encode_step5(a->lap.sudoku_rpm)==rpm_encode_step5(b->lap.sudoku_rpm) &&
            a->lap.sudoku_lookahead_px==b->lap.sudoku_lookahead_px &&
            rpm_encode_step5(a->lap.yellow_rpm)==rpm_encode_step5(b->lap.yellow_rpm) &&
+           a->lap.yellow_offset_cm == b->lap.yellow_offset_cm &&
            (a->lap.gap_rpm == 0U ? 0U : (unsigned)rpm_encode_step5(a->lap.gap_rpm) + 1U) ==
            (b->lap.gap_rpm == 0U ? 0U : (unsigned)rpm_encode_step5(b->lap.gap_rpm) + 1U) &&
            a->lap.diff_out_pct == b->lap.diff_out_pct &&
@@ -562,7 +565,7 @@ static void decode_v6_core_words(const uint32_t *r, CarParams *p) {
     /* v13 起该 6 位改存 a_lat_limit（步进 0.5 m/s²）；旧记录在 decode_v7 用默认 10 m/s²。 */
     p->nav.k_y_x100=(uint16_t)(((r[12]>>18)&0xFFU)*10U);
     p->nav.curve_slow_enable=((r[12]>>26)&1U) ? 0U : 1U;
-    p->nav.curve_min_outer_rpm=(r[1]>=10U && r[1]<=13U)?(uint16_t)(100U+(((r[12]>>27)&0x0FU)*50U)):(uint16_t)TRACK_CORNER_MIN_OUTER_RPM;
+    p->nav.curve_min_outer_rpm=(r[1]>=10U && r[1]<=14U)?(uint16_t)(100U+(((r[12]>>27)&0x0FU)*50U)):(uint16_t)TRACK_CORNER_MIN_OUTER_RPM;
     p->nav.pure_stanley_enable=(uint8_t)((r[12]>>31)&1U);
 
     p->curve.curve_limit_milli=(uint16_t)((r[13]&0xFFU)*100U);
@@ -669,7 +672,7 @@ static int decode(const uint32_t *r,CarParams *p) {
         p->nav.ay_max_x100=(uint16_t)(((r[12]>>12)&0x3FU)*10U);
         p->nav.heading_kp_x100=(uint16_t)(((r[12]>>18)&0xFFU)*10U);
         p->nav.curve_slow_enable=((r[12]>>26)&1U) ? 0U : 1U;
-        p->nav.curve_min_outer_rpm=(r[1]>=10U && r[1]<=13U)?(uint16_t)(100U+(((r[12]>>27)&0x0FU)*50U)):(uint16_t)TRACK_CORNER_MIN_OUTER_RPM;
+        p->nav.curve_min_outer_rpm=(r[1]>=10U && r[1]<=14U)?(uint16_t)(100U+(((r[12]>>27)&0x0FU)*50U)):(uint16_t)TRACK_CORNER_MIN_OUTER_RPM;
         p->nav.pure_stanley_enable=(uint8_t)((r[12]>>31)&1U);
 
         p->curve.curve_limit_milli=(uint16_t)((r[13]&0xFFU)*100U);
@@ -692,12 +695,12 @@ static int decode(const uint32_t *r,CarParams *p) {
 static int decode_v7(const uint32_t r[32], CarParams *p) {
     unsigned s;
     if (r[0] != PID_PARAM_MAGIC ||
-        (r[1] != 7U && r[1] != 8U && r[1] != 9U && r[1] != 10U && r[1] != 11U && r[1] != 12U && r[1] != 13U) ||
+        r[1] < 7U || r[1] > 14U ||
         (r[3] & 0xFFU) != 32U ||
-        (r[1] != 9U && r[1] != 10U && r[1] != 11U && r[1] != 12U && r[1] != 13U && (r[3] >> 16) != 0U) ||
-        ((r[1] == 9U || r[1] == 10U || r[1] == 11U || r[1] == 12U || r[1] == 13U) &&
+        (r[1] < 9U && (r[3] >> 16) != 0U) ||
+        (r[1] >= 9U &&
          (((r[3] >> 16) & 0xFFU) > 160U || ((r[3] >> 24) & 0xFFU) > 160U)) ||
-        ((r[1] == 10U || r[1] == 11U || r[1] == 12U || r[1] == 13U) &&
+        (r[1] >= 10U &&
          (((r[12] >> 27) & 0x0FU) > 14U || ((r[21] >> 27) & 0x0FU) > 14U)) ||
         r[31] != PID_PARAM_COMMIT || r[30] != crc_words(r, 30U)) {
         return 0;
@@ -744,7 +747,7 @@ static int decode_v7(const uint32_t r[32], CarParams *p) {
     p->nav_lap2.v0_x100             = (uint16_t)(((r[21] >> 7) & 0x1FU) * 5U);
     p->nav_lap2.k_y_x100            = (uint16_t)(((r[21] >> 18) & 0xFFU) * 10U);
     p->nav_lap2.curve_slow_enable   = ((r[21] >> 26) & 1U) ? 0U : 1U;
-    p->nav_lap2.curve_min_outer_rpm    = (r[1]>=10U && r[1]<=13U) ? (uint16_t)(100U + (((r[21] >> 27) & 0x0FU) * 50U)) : (uint16_t)TRACK_CORNER_MIN_OUTER_RPM;
+    p->nav_lap2.curve_min_outer_rpm    = (r[1]>=10U && r[1]<=14U) ? (uint16_t)(100U + (((r[21] >> 27) & 0x0FU) * 50U)) : (uint16_t)TRACK_CORNER_MIN_OUTER_RPM;
     p->nav_lap2.pure_stanley_enable = (uint8_t)((r[21] >> 31) & 1U);
 
     p->curve_slot[2].curve_limit_milli = (uint16_t)((r[22] & 0xFFU) * 100U);
@@ -800,19 +803,27 @@ static int decode_v7(const uint32_t r[32], CarParams *p) {
         p->nav_lap2.gyro_kd_x100 = kd11_decode_x100(kd2_code);
     }
 
-    if (r[1] == 10U || r[1] == 11U || r[1] == 12U || r[1] == 13U) {
+    if (r[1] >= 10U && r[1] <= 14U) {
         p->nav.curve_max_outer_rpm = (uint16_t)(100U + ((r[3] >> 16) & 0xFFU) * 5U);
         p->nav_lap2.curve_max_outer_rpm = (uint16_t)(100U + ((r[3] >> 24) & 0xFFU) * 5U);
     }
 
-    if (r[1] == 13U) {
-        /* v13：侧向加速度上限 a_lat_limit（字段 ay_max_x100，250..2500，步进50）
+    if (r[1] >= 13U) {
+        /* v13/v14：侧向加速度上限 a_lat_limit（字段 ay_max_x100，250..2500，步进50）
          * 复用原 ay 的 6 位槽：code = a_lat_x100/50（5..50）。 */
         p->nav.ay_max_x100 = (uint16_t)(((r[12] >> 12) & 0x3FU) * 50U);
         p->nav_lap2.ay_max_x100 = (uint16_t)(((r[21] >> 12) & 0x3FU) * 50U);
     }
-    if (r[1] == 12U || r[1] == 13U) {
-        /* v12/v13：每圈单独保存旧曲率阈值兼容字段（不参与控制）。 */
+    /* v14：r[2] 高 16 位存黄障右偏 cm（低 16 位仍为递增序号）；旧记录回退默认 23 cm。 */
+    p->lap.yellow_offset_cm = (uint16_t)TRACK_YELLOW_OFFSET_DEFAULT_CM;
+    if (r[1] >= 14U) {
+        uint32_t off_cm = (r[2] >> 16) & 0xFFU;
+        if (off_cm >= TRACK_YELLOW_OFFSET_MIN_CM && off_cm <= TRACK_YELLOW_OFFSET_MAX_CM) {
+            p->lap.yellow_offset_cm = (uint16_t)off_cm;
+        }
+    }
+    if (r[1] >= 12U) {
+        /* v12 及以后：每圈单独保存旧曲率阈值兼容字段（不参与控制）。 */
         (void)0;
         uint32_t pair1 = ((r[13] >> 26) & 0xFU) | (((r[25] >> 27) & 0x1FU) << 4) |
                          (((r[23] >> 11) & 3U) << 9);
@@ -852,11 +863,15 @@ static int scan(const CarParamsIO *io,Scan *s) {
         for(off=0;off<io->sector_bytes;off+=64) {
             if(!io->read(io->ctx,bank,off,r)) return 0;
             if(chunk_not_erased(r)) s->used[bank]=off+64;
-            if(r[0]==PID_PARAM_MAGIC && (r[1]==7U || r[1]==8U || r[1]==9U || r[1]==10U || r[1]==11U || r[1]==12U || r[1]==13U) && off+128<=io->sector_bytes) {
+            if(r[0]==PID_PARAM_MAGIC && r[1]>=7U && r[1]<=14U && off+128<=io->sector_bytes) {
                 if(!io->read(io->ctx,bank,off+64,r+16)) return 0;
                 if(chunk_not_erased(r+16)) s->used[bank]=off+128;
-                if(decode_v7(r,&p) && (!s->found || (r[2]!=s->sequence && r[2]-s->sequence<0x80000000U))) {
-                    s->found=1; s->sequence=r[2]; s->bank=bank; s->params=p;
+                if(decode_v7(r,&p)) {
+                    /* v14 起 r[2] 高 16 位存黄障偏移，低 16 位才是递增序号。 */
+                    uint32_t seq = (r[1] >= 14U) ? (r[2] & 0xFFFFU) : r[2];
+                    if(!s->found || (seq!=s->sequence && seq-s->sequence<0x80000000U)) {
+                        s->found=1; s->sequence=seq; s->bank=bank; s->params=p;
+                    }
                 }
                 off+=64;
             } else if(decode(r,&p) && (!s->found || (r[2]!=s->sequence && r[2]-s->sequence<0x80000000U))) {
@@ -912,8 +927,14 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
     memset(r,0xff,sizeof r);
     th_pair1 = thresh_pair_encode(p->nav.gentle_thresh_x100, p->nav.sharp_thresh_x100);
     th_pair2 = thresh_pair_encode(p->nav_lap2.gentle_thresh_x100, p->nav_lap2.sharp_thresh_x100);
-    /* v13 128 字节双块记录：复用 v12 布局，6 位 ay 槽改存侧向加速度上限 (m/s²×100/50)。 */
-    r[0]=PID_PARAM_MAGIC; r[1]=13U; r[2]=s.found?s.sequence+1U:1U;
+    /* v14 128 字节双块记录：复用 v13 布局，r[2] 高 16 位追加黄障右偏 cm（低 16 位为序号）。 */
+    {
+        uint32_t seq16 = ((s.found ? s.sequence : 0U) + 1U) & 0xFFFFU;
+        uint16_t yoff = Track_ClampYellowOffsetCm(p->lap.yellow_offset_cm);
+        if (seq16 == 0U) seq16 = 1U;
+        r[0]=PID_PARAM_MAGIC; r[1]=14U;
+        r[2]=seq16 | ((uint32_t)yoff << 16);
+    }
     r[3]=32U | (((uint32_t)rpm_encode_step5(p->lap.yellow_rpm) + 1U) << 8) |
          (((uint32_t)quantize_step((uint16_t)(p->nav.curve_max_outer_rpm - 100U), 5U) & 0xFFU) << 16) |
          (((uint32_t)quantize_step((uint16_t)(p->nav_lap2.curve_max_outer_rpm - 100U), 5U) & 0xFFU) << 24);
@@ -1120,7 +1141,7 @@ CarParamsStatus CarParams_FlashSave(const CarParams *params) {
 #endif /* PID_STORAGE_WITH_FLASH */
 
 /* ========================================================================== */
-/*          蓝牙参数索引 (CMD 11/12): 逐项读写 CarParams 全部 84 个字段         */
+/*          蓝牙参数索引 (CMD 11/12): 逐项读写 CarParams 全部 89 个字段         */
 /* ========================================================================== */
 
 /* 辅助：float 读取为放大 100 倍的 int32（四舍五入）。 */
@@ -1250,6 +1271,9 @@ int32_t CarParams_ReadIndex(const CarParams *p, uint8_t index)
     if (index == 85U) return (int32_t)p->nav.sharp_thresh_x100;
     if (index == 86U) return (int32_t)p->nav_lap2.gentle_thresh_x100;
     if (index == 87U) return (int32_t)p->nav_lap2.sharp_thresh_x100;
+
+    /* 88: 黄障右绕横向偏移（cm，15..35）。 */
+    if (index == 88U) return (int32_t)p->lap.yellow_offset_cm;
 
     /* 11-22: 四槽速度 PID（float ×100）。 */
     if (index <= 22U)
@@ -1395,6 +1419,15 @@ int CarParams_WriteIndex(CarParams *p, uint8_t index, int32_t value)
         if (dst == &nav->gentle_thresh_x100 && value >= (int32_t)nav->sharp_thresh_x100) return 0;
         if (dst == &nav->sharp_thresh_x100 && value <= (int32_t)nav->gentle_thresh_x100) return 0;
         *dst = (uint16_t)value;
+        return 1;
+    }
+
+    /* 88: 黄障右绕横向偏移（cm，15..35，步进 1）。 */
+    if (index == 88U)
+    {
+        if (value < (int32_t)TRACK_YELLOW_OFFSET_MIN_CM ||
+            value > (int32_t)TRACK_YELLOW_OFFSET_MAX_CM) return 0;
+        p->lap.yellow_offset_cm = (uint16_t)value;
         return 1;
     }
 

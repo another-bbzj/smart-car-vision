@@ -179,6 +179,12 @@ static float active_yellow_speed_mps(const TrackState *r)
     return TRACK_RPM_TO_MPS(Track_ClampRpm((float)y_rpm));
 }
 
+/* 菜单可调的黄障右绕横向偏移（米）；旧/无效值回退默认 23 cm。 */
+static float active_yellow_offset_m(const TrackState *r)
+{
+    return (float)Track_ClampYellowOffsetCm(r->profile.yellow_offset_cm) * 0.01f;
+}
+
 static float active_gap_speed_mps(const TrackState *r)
 {
     if (r->profile.gap_rpm >= TRACK_MIN_RPM)
@@ -530,6 +536,7 @@ void Track_SetLapProfile(TrackState *r, const TrackLapProfile *p)
     r->profile.yellow_rpm             = clamp_u16(
         (p->yellow_rpm >= TRACK_MIN_RPM ? p->yellow_rpm : (uint16_t)TRACK_YELLOW_DEFAULT_RPM),
         (uint16_t)TRACK_MIN_RPM, rpm_hi);
+    r->profile.yellow_offset_cm       = Track_ClampYellowOffsetCm(p->yellow_offset_cm);
     r->profile.gap_rpm                = (p->gap_rpm >= TRACK_MIN_RPM)
                                       ? clamp_u16(p->gap_rpm, (uint16_t)TRACK_MIN_RPM, rpm_hi)
                                       : 0U;
@@ -869,6 +876,83 @@ static TrackDrive gap_line_drive(TrackState *r, float speed, uint8_t explicit_ga
     const float heading = r->yaw - r->gap_axis_yaw;
     const float omega = 2.0f * v * sinf(aim - heading) / look;
     return make_drive(r, target, limit(omega, 4.0f), gyro, gyro_ok, dt);
+}
+
+/*
+ * 五次 C2 光滑多项式 s(u) = 10u³ - 15u⁴ + 6u⁵：
+ * 起止位置、一阶斜率、二阶曲率均为 0，用于生成无折角、无曲率跳变的绕障 S 曲线横向偏移。
+ * 同时返回一阶导 d1 与二阶导 d2（对 u），供航向目标与曲率前馈使用。
+ */
+static float bypass_quintic(float u, float *d1, float *d2)
+{
+    if (u < 0.0f) u = 0.0f;
+    if (u > 1.0f) u = 1.0f;
+    {
+        float u2 = u * u;
+        float om = 1.0f - u;
+        if (d1 != NULL) *d1 = 30.0f * u2 * om * om;
+        if (d2 != NULL) *d2 = 60.0f * u * om * (1.0f - 2.0f * u);
+        return u * u2 * (10.0f + u * (-15.0f + 6.0f * u));
+    }
+}
+
+/*
+ * 道路系绕障横向偏移 l(s)（米，左正；右绕 offset 为负）及其对弧长的一阶导/二阶导：
+ *   [0, s_p0]        : 五次 S 曲线从 0 平滑外切到 offset
+ *   [s_p0, s_p1]     : 平行清尾段保持 offset
+ *   [s_p1, s_end]    : 五次 S 曲线从 offset 平滑回切到 0
+ *   s >= s_end       : 回到道路中线偏移 0（交回视觉前继续按中线闭环）
+ */
+static float bypass_offset_profile(float s, float s_p0, float s_p1, float s_end,
+                                   float offset, float *dlds, float *d2lds2)
+{
+    float d1 = 0.0f, d2 = 0.0f;
+    float out = 0.0f;
+    if (s <= 0.0f) {
+        out = 0.0f;
+    } else if (s < s_p0) {
+        float L = (s_p0 > 0.05f) ? s_p0 : 0.05f;
+        float v = bypass_quintic(s / L, &d1, &d2);
+        out = offset * v;
+        d1 = offset * d1 / L;
+        d2 = offset * d2 / (L * L);
+    } else if (s <= s_p1) {
+        out = offset;
+    } else if (s < s_end) {
+        float L = s_end - s_p1;
+        float v;
+        if (L < 0.15f) L = 0.15f;
+        v = bypass_quintic((s - s_p1) / L, &d1, &d2);
+        out = offset * (1.0f - v);
+        d1 = -offset * d1 / L;
+        d2 = -offset * d2 / (L * L);
+    } else {
+        out = 0.0f;
+    }
+    if (dlds != NULL) *dlds = d1;
+    if (d2lds2 != NULL) *d2lds2 = d2;
+    return out;
+}
+
+/* 当前圈近端预瞄距离（米）：视觉 bit5 曲率测的是车轴前方该距离处的几何曲率，
+ * 绕障/速度规划按里程回查 curve_at_distance 得到车轴当前位置的曲率。 */
+static float nav_near_preview_m(const TrackState *r)
+{
+    const uint8_t lap2 = (uint8_t)(r->lap >= 2U);
+    uint16_t base_px = lap2 ? r->profile.lap2_lookahead_px : r->profile.lap1_lookahead_px;
+    const uint16_t ring_px = lap2 ? r->profile.lap2_ring_lookahead_px : r->profile.lap1_ring_lookahead_px;
+    float extra_px = fmaxf(0.0f, fminf((r->v_meas_mps - 1.10f) * 85.0f, 115.0f));
+    const int tight_look = r->ring_active || (fabsf(r->curve_cmd) >= 2.2f && ring_px > 0U);
+    float d;
+    if (tight_look && ring_px > 0U)
+    {
+        base_px = ring_px;
+        extra_px = fminf(extra_px * 0.15f, 15.0f);
+    }
+    if (base_px == 0U) base_px = (uint16_t)TRACK_LAP1_LOOKAHEAD_DEFAULT_PX;
+    d = ((float)base_px + extra_px) * TRACK_VISION_M_PER_PX;
+    if (d < 0.20f) d = 0.20f;
+    return d;
 }
 
 static uint32_t obs_sample_ms(const CarVisionObservation *o, uint32_t now)
@@ -2082,19 +2166,27 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         else if (!(r->sudoku_stage == TRACK_SUDOKU_FWD ||
                    r->sudoku_stage == TRACK_SUDOKU_DWELL ||
                    r->sudoku_stage == TRACK_SUDOKU_REVERSE) &&
-                 r->yellow_frames >= TRACK_YELLOW_CONFIRM_FRAMES &&
-                 (!r->have_curve || fabsf(r->last_curve) < TRACK_BYPASS_MAX_ENTRY_CURVE) &&
-                 (!gyro_ok || !isfinite(gyro) || fabsf(gyro) < TRACK_BYPASS_MAX_ENTRY_GYRO))
+                 r->yellow_frames >= TRACK_YELLOW_CONFIRM_FRAMES)
         {
-            float obs_d = fmaxf(0.25f, fminf(r->yellow_dist_m, 0.80f));
-            /* 严格使用入障瞬间的纯陀螺直道航向与零横向偏移（彻底删除 bend_ahead，
-             * 杜绝残留弯道曲率把陀螺基准歪向左 40° 导致直碾黄盘后再猛左拐冲进环岛！）。 */
+            float obs_d = fmaxf(0.25f, fminf(r->yellow_dist_m, 1.00f));
+            /* 弯道上的黄障也必须触发：轨迹改为道路系 (s, l(s)) 偏移 + 道路曲率
+             * 前馈 + LQR 闭环，不再要求预先拉直入直道，也不锁死直行航向。 */
+            float init_lat = 0.0f, init_hdg = 0.0f;
+            if (r->est_pose_valid && isfinite(r->est_lateral_m) && isfinite(r->est_heading_rad))
+            {
+                init_lat = limit(r->est_lateral_m, 1.0f);
+                init_hdg = limit(r->est_heading_rad, 1.57f);
+            }
             enter(r, TRACK_SEGMENT_BYPASS, now);
             r->entry_yaw = r->yaw;
             r->offset = 0.0f;
             r->obstacle_m = obs_d;
             r->goal_m = obs_d + TRACK_BYPASS_AFTER_M;
             r->bypass_stage = TRACK_BYPASS_OUT;
+            r->bypass_s_m = 0.0f;
+            r->bypass_lat_m = init_lat;
+            r->bypass_hdg_rad = init_hdg;
+            r->bypass_road_yaw = r->yaw - init_hdg;
             r->yellow_frames = 0U;
             r->yellow_approach_frames = 0U;
             r->held_element = VISION_ELEMENT_YELLOW;
@@ -2352,6 +2444,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             /* 断路超距/超时直接交回正常巡线重新抓线，绝不锁故障瘫痪！ */
             r->phase = TRACK_SEGMENT_TRACK;
             r->gap_edge_samples = 0U;
+            r->clear_frames = 0U;
             r->straight_m = 0.0f;
             r->est_pose_valid = 0U;
             r->anchor_valid = 0U;
@@ -2367,10 +2460,12 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             }
             else if (new_frame)
             {
-                if (s >= TRACK_GAP_LENGTH_M && measured_road) ++r->clear_frames;
+                /* 断路出口的新路面一进入视野就立刻交回视觉巡线去追中线，
+                 * 不再等走满 1.6 m 才开始回正，避免出断路后压外侧/撞罚时路障。 */
+                if (measured_road) ++r->clear_frames;
                 else r->clear_frames = 0U;
             }
-            if (r->clear_frames < 3U)
+            if (r->clear_frames < 2U)
             {
                 const uint8_t has_gap_rpm = (uint8_t)(r->profile.gap_rpm >= TRACK_MIN_RPM);
                 float gap_v = active_gap_speed_mps(r);
@@ -2392,6 +2487,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             }
             r->phase = TRACK_SEGMENT_TRACK;
             r->gap_edge_samples = 0U;
+            r->clear_frames = 0U;
             r->straight_m = 0.0f;
             r->est_pose_valid = 0U;
             r->anchor_valid = 0U;
@@ -2401,107 +2497,76 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         }
     }
 
-    /* ---- BYPASS 段：200Hz 陀螺仪固定角度 + 编码器里程三段式闭环右绕（全程屏蔽视觉防抓邻道/十字） ----
-     *   1) OUT    : 固定右偏航角 (-26°) 精准切出至横向偏移 -0.21 m（右绕远离左侧 15cm 紧邻环岛）；
-     *   2) PASS   : 陀螺锁 0° 平行直行清尾越过黄障 (+0.18 m)，完全无视镜头中任何邻道或十字；
-     *   3) RETURN : 固定左偏航角 (+24°) 精准回正到原赛道中心线 (offset≈0, heading≈0) 再交回视觉巡线。 */
+    /* ---- BYPASS 段：道路系 (s, l(s)) 五次 C2 光滑 S 曲线绕障 + LQR 横向/航向闭环 ----
+     *   l(s) 相对真实道路中线定义（不屏蔽视觉，不再锁死入障直行航向）：
+     *     1) OUT    : [0, s_p0]     五次多项式 0 -> side*offset_cm，从触发点立即平滑外切；
+     *     2) PASS   : [s_p0, s_p1]  保持 side*offset_cm 平行清尾越过障碍；
+     *     3) RETURN : [s_p1, s_end] 五次多项式平滑回切到道路中线 (l=0, l'=0)；
+     *   offset_cm 来自 profile.yellow_offset_cm（菜单“黄障偏移”，默认 23 cm）。
+     *   每拍用陀螺航向 + 里程 + 视觉 bit5 道路曲率把 s/l 投影到当帧道路中线上，
+     *   并用视觉位姿 (bit0/bit1) 修正横向/航向估计 —— 弯道黄障也沿真实道路弯道
+     *   绕行并平滑回到本道中线，低速/高速均靠闭环横向跟踪而非固定转角盲走。 */
     if (r->phase == TRACK_SEGMENT_BYPASS)
     {
-        float side = TRACK_BYPASS_SIDE;
-        float peak_y = side * TRACK_BYPASS_OFFSET_M;
-        float s_out = fmaxf(0.26f, r->obstacle_m + 0.04f);
-        float s_pass = r->obstacle_m + TRACK_BYPASS_CLEAR_M;
-        float theta_des = 0.0f;
+        const float side = TRACK_BYPASS_SIDE;
+        const float offset_side = side * active_yellow_offset_m(r);
+        const float obs_s = r->obstacle_m;
+        float s_p0 = obs_s - TRACK_BYPASS_CLEAR_FRONT_M;
+        float s_p1 = obs_s + TRACK_BYPASS_CLEAR_M;
+        float s_end = obs_s + TRACK_BYPASS_AFTER_M;
         int rejoin = 0;
 
-        r->offset += ds * sinf(heading);
-        r->goal_m -= ds * cosf(heading);
+        if (s_p0 < 0.18f) s_p0 = 0.18f;
+        if (s_p0 > s_p1) s_p0 = s_p1 - 0.04f;
+        if (s_end < s_p1 + 0.20f) s_end = s_p1 + 0.20f;
+
+        /* 进入/保持绕障的相对道路中线估计：先用上一拍值按本拍里程推进，
+         * 若本帧收到视觉实测横向+航向位姿则直接对齐真实道路中线。 */
+        {
+            float k_road = 0.0f;
+            float prev_hdg = r->bypass_hdg_rad;
+            float new_hdg;
+            if (r->track_curve_valid && isfinite(r->curve_track))
+            {
+                float d_near = nav_near_preview_m(r);
+                k_road = limit(curve_at_distance(r, r->distance - d_near), curve_limit_inv_m(r));
+            }
+            r->bypass_s_m += ds;
+            r->bypass_road_yaw += k_road * ds;
+            new_hdg = limit(r->yaw - r->bypass_road_yaw, 1.57f);
+            r->bypass_lat_m = limit(r->bypass_lat_m + ds * sinf(0.5f * (prev_hdg + new_hdg)), 1.0f);
+            r->bypass_hdg_rad = new_hdg;
+            if (new_frame && o != NULL && r->est_pose_valid &&
+                (o->valid_mask & VISION_LATERAL_VALID) &&
+                (o->valid_mask & VISION_HEADING_VALID) &&
+                !(o->valid_mask & VISION_CURVATURE_ESTIMATED) &&
+                o->confidence >= 0.35f)
+            {
+                r->bypass_lat_m = limit(r->est_lateral_m, 1.0f);
+                r->bypass_hdg_rad = limit(r->est_heading_rad, 1.57f);
+                r->bypass_road_yaw = r->yaw - r->bypass_hdg_rad;
+            }
+        }
+        r->offset = r->bypass_lat_m;
+        r->goal_m -= ds * cosf(r->bypass_hdg_rad);
         along = r->obstacle_m + TRACK_BYPASS_AFTER_M - r->goal_m;
 
-        /* 超时或超距不再锁死故障，直接平滑交回正常视觉巡线。 */
+        if (r->bypass_s_m < s_p0) r->bypass_stage = TRACK_BYPASS_OUT;
+        else if (r->bypass_s_m < s_p1) r->bypass_stage = TRACK_BYPASS_PASS;
+        else r->bypass_stage = TRACK_BYPASS_RETURN;
+
+        /* 超时/大偏航不再锁故障；走完 s_end 且横向/航向收敛后无缝交回视觉巡线。 */
         if (now - r->entered_ms > TRACK_BYPASS_TIMEOUT_MS ||
-            fabsf(heading) > 1.55f || r->goal_m < -0.35f)
+            fabsf(r->bypass_hdg_rad) > 1.55f || r->goal_m < -0.35f)
         {
             rejoin = 1;
         }
-        else
+        else if (r->bypass_s_m >= s_end + 0.05f &&
+                 ((fabsf(r->bypass_lat_m) < 0.035f &&
+                   fabsf(r->bypass_hdg_rad) < 0.70f * TRACK_BYPASS_REJOIN_HEADING_RAD) ||
+                  r->bypass_s_m >= s_end + 0.25f))
         {
-            if (r->bypass_stage == TRACK_BYPASS_NONE)
-            {
-                r->bypass_stage = TRACK_BYPASS_OUT;
-            }
-            if (r->bypass_stage == TRACK_BYPASS_OUT)
-            {
-                if (side * r->offset >= 0.90f * TRACK_BYPASS_OFFSET_M || along >= s_out)
-                {
-                    r->bypass_stage = TRACK_BYPASS_PASS;
-                }
-            }
-            if (r->bypass_stage == TRACK_BYPASS_PASS)
-            {
-                if (along >= s_pass)
-                {
-                    r->bypass_stage = TRACK_BYPASS_RETURN;
-                    r->clear_frames = 0U;
-                }
-            }
-
-            if (r->bypass_stage == TRACK_BYPASS_OUT)
-            {
-                /* 阶段 1：干脆外切右偏航角（-32°，近距自动加大至 -38°），尽快达到安全右偏 0.23 m 并收平。 */
-                float lat_err = peak_y - r->offset;
-                float out_ang = (r->obstacle_m < 0.48f) ? 0.66f : TRACK_BYPASS_OUT_ANGLE_RAD;
-                theta_des = limit(5.0f * lat_err, out_ang);
-            }
-            else if (r->bypass_stage == TRACK_BYPASS_PASS)
-            {
-                /* 阶段 2：陀螺航向锁 0° 平行越障清尾（+0.15 m），完全屏蔽镜头邻道/十字干扰。 */
-                float lat_err = peak_y - r->offset;
-                theta_des = limit(2.5f * lat_err, 0.16f);
-            }
-            else
-            {
-                /* 阶段 3（两级回切+严格拉直）：
-                 *   3a 远中线（|offset| > 5.5 cm）：干脆回切（+31°）快速收拢；
-                 *   3b 近中线（|offset| <= 5.5 cm）：切入强阻尼拉直（限幅 ±8°），必须车头彻底回正（|heading|<4.9°）
-                 *      才允许交回视觉，彻底解决“车身还没回正就冲进后方 180° 急弯”的问题！ */
-                float lat_err = 0.0f - r->offset;
-                if (fabsf(r->offset) <= TRACK_BYPASS_ALIGN_OFFSET_M)
-                {
-                    theta_des = limit(2.2f * lat_err, 0.14f);
-                }
-                else
-                {
-                    theta_des = limit(4.5f * lat_err, TRACK_BYPASS_RET_ANGLE_RAD);
-                }
-
-                if (new_frame)
-                {
-                    int vis_near = (!o || !(o->valid_mask & VISION_LATERAL_VALID))
-                                 ? (fabsf(r->offset) < 0.045f)
-                                 : (fabsf(o->lateral_m) < 0.065f);
-                    if (along >= s_pass + 0.14f &&
-                        fabsf(r->offset) < 0.050f &&
-                        fabsf(heading) < TRACK_BYPASS_REJOIN_HEADING_RAD &&
-                        measured_road && o && o->element != VISION_ELEMENT_YELLOW && vis_near)
-                    {
-                        if (r->clear_frames < 0xFFU) r->clear_frames++;
-                    }
-                    else
-                    {
-                        r->clear_frames = 0U;
-                    }
-                }
-
-                if ((r->goal_m <= 0.04f && fabsf(r->offset) < 0.045f &&
-                     fabsf(heading) < TRACK_BYPASS_REJOIN_HEADING_RAD) ||
-                    (r->clear_frames >= 3U && fabsf(r->offset) < 0.050f &&
-                     fabsf(heading) < TRACK_BYPASS_REJOIN_HEADING_RAD) ||
-                    (r->goal_m <= -0.15f))
-                {
-                    rejoin = 1;
-                }
-            }
+            rejoin = 1;
         }
 
         if (rejoin)
@@ -2521,16 +2586,48 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         }
         else
         {
+            const TrackNavParams *np = active_nav_params(r);
+            float ld = 0.0f, ldd = 0.0f;
+            float l_target = bypass_offset_profile(r->bypass_s_m, s_p0, s_p1, s_end,
+                                                   offset_side, &ld, &ldd);
+            float psi_t = atanf(ld);
+            float e_lat = limit(r->bypass_lat_m - l_target, TRACK_LQR_LAT_LIMIT_M);
+            float e_hdg = limit(r->bypass_hdg_rad - psi_t, TRACK_HEADING_ERR_LIMIT_RAD);
+            float k_road = 0.0f;
+            float k_prof, k_ff, v_for_ctrl, denom, cos_psi, omega_ff;
+            float k_y = (float)np->k_y_x100 * 0.01f;
+            float k_psi = (float)np->k_psi_x100 * 0.01f;
+            float ff_gain = (float)np->ff_gain_x100 * 0.01f;
+            float lqr_k1, lqr_k2, omega_ref_bypass;
             float bypass_v = active_lap_speed_mps(r);
             float v_yellow = active_yellow_speed_mps(r);
             float omega_cap = omega_limit_rad_s(r);
-            float omega_ref_bypass;
+
+            if (r->track_curve_valid && isfinite(r->curve_track))
+            {
+                float d_near = nav_near_preview_m(r);
+                k_road = limit(curve_at_distance(r, r->distance - d_near), curve_limit_inv_m(r));
+            }
+            {
+                float n3 = (1.0f + ld * ld) * sqrtf(1.0f + ld * ld);
+                k_prof = ldd / (n3 > 1e-4f ? n3 : 1e-4f);
+            }
+            k_ff = limit(k_road + k_prof, 10.0f);
+            v_for_ctrl = (r->v_meas_mps > 0.15f) ? r->v_meas_mps : fmaxf(0.15f, r->speed_cmd);
+            denom = fmaxf(TRACK_LQR_DENOM_MIN, 1.0f - k_ff * e_lat);
+            cos_psi = fmaxf(TRACK_LQR_COS_MIN, cosf(e_hdg));
+            omega_ff = ff_gain * (v_for_ctrl * k_ff * cos_psi) / denom;
+            lqr_k1 = TRACK_LQR_K1_GAIN_SCALE * k_y;
+            lqr_k2 = sqrtf(0.5f * k_psi * k_psi + 2.0f * v_for_ctrl * lqr_k1);
+            omega_ref_bypass = limit(omega_ff - lqr_k1 * e_lat - lqr_k2 * e_hdg, omega_cap);
+            r->heading_err = -e_hdg;
+
             if (v_yellow < bypass_v) bypass_v = v_yellow;
             if (TRACK_BYPASS_SPEED_MPS > 0.0f && TRACK_BYPASS_SPEED_MPS < bypass_v)
             {
                 bypass_v = TRACK_BYPASS_SPEED_MPS;
             }
-            /* 平滑斜坡降速至黄障目标转速，防急刹打滑，同时以 8.5 航向增益让车头干脆贴合目标角并彻底拉直。 */
+            /* 平滑斜坡降速至黄障目标转速，防急刹打滑。 */
             if (!r->speed_ramp_init)
             {
                 r->speed_cmd = bypass_v;
@@ -2544,7 +2641,6 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                 else if (bypass_v < r->speed_cmd - max_down) r->speed_cmd -= max_down;
                 else r->speed_cmd = bypass_v;
             }
-            omega_ref_bypass = limit(8.5f * (theta_des - heading), omega_cap);
             return make_drive(r, r->speed_cmd, omega_ref_bypass, gyro, gyro_ok, dt);
         }
     }
