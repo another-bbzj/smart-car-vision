@@ -2444,6 +2444,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             /* 断路超距/超时直接交回正常巡线重新抓线，绝不锁故障瘫痪！ */
             r->phase = TRACK_SEGMENT_TRACK;
             r->gap_edge_samples = 0U;
+            r->clear_frames = 0U;
             r->straight_m = 0.0f;
             r->est_pose_valid = 0U;
             r->anchor_valid = 0U;
@@ -2459,10 +2460,12 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             }
             else if (new_frame)
             {
-                if (s >= TRACK_GAP_LENGTH_M && measured_road) ++r->clear_frames;
+                /* 断路出口的新路面一进入视野就立刻交回视觉巡线去追中线，
+                 * 不再等走满 1.6 m 才开始回正，避免出断路后压外侧/撞罚时路障。 */
+                if (measured_road) ++r->clear_frames;
                 else r->clear_frames = 0U;
             }
-            if (r->clear_frames < 3U)
+            if (r->clear_frames < 2U)
             {
                 const uint8_t has_gap_rpm = (uint8_t)(r->profile.gap_rpm >= TRACK_MIN_RPM);
                 float gap_v = active_gap_speed_mps(r);
@@ -2484,6 +2487,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             }
             r->phase = TRACK_SEGMENT_TRACK;
             r->gap_edge_samples = 0U;
+            r->clear_frames = 0U;
             r->straight_m = 0.0f;
             r->est_pose_valid = 0U;
             r->anchor_valid = 0U;

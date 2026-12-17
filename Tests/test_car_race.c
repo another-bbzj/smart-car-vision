@@ -909,31 +909,24 @@ static void gap_requires_full_distance_and_consecutive_road_frames(void)
 
     o.element = VISION_ELEMENT_NONE;
     o.valid_mask = VISION_CURVATURE_VALID;
-    for (unsigned i = 0; i < 3U; ++i)
-    {
-        ++o.sequence;
-        float distance = (i == 0U) ? 1.10f : 0.0f;
-        Track_Step(&r, &o, distance, distance, 0.005f, 0, 0, 0, now += 5U);
-    }
-    assert(r.phase == TRACK_SEGMENT_GAP && r.clear_frames == 0U);
-
+    /* 新路面出现即连续 3 帧确认后提前交回视觉（即使还没走满 1.6 m）。 */
     ++o.sequence;
     Track_Step(&r, &o, 0.10f, 0.10f, 0.005f, 0, 0, 0, now += 5U);
-    Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 0, now += 5U);
-    assert(r.clear_frames == 1U);
+    assert(r.phase == TRACK_SEGMENT_GAP && r.clear_frames == 1U);
 
     ++o.sequence;
     o.valid_mask |= VISION_CURVATURE_ESTIMATED;
     Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 0, now += 5U);
-    assert(r.clear_frames == 0U);
+    assert(r.phase == TRACK_SEGMENT_GAP && r.clear_frames == 0U);
 
     o.valid_mask = VISION_CURVATURE_VALID;
-    for (unsigned i = 0; i < 3U; ++i)
+    for (unsigned i = 0; i < 2U; ++i)
     {
         ++o.sequence;
         Track_Step(&r, &o, 0, 0, 0.005f, 0, 0, 0, now += 5U);
-        assert(r.phase == (i < 2U ? TRACK_SEGMENT_GAP : TRACK_SEGMENT_TRACK));
+        assert(r.phase == (i == 0U ? TRACK_SEGMENT_GAP : TRACK_SEGMENT_TRACK));
     }
+    assert(r.gap_edge_samples == 0U);
 
     /* 3. 屏幕设定断路轮速 gap_rpm = 180 rpm 时，进入断路主动按 180 rpm 控速（不论原圈速 400 rpm）。 */
     {
