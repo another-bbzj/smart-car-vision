@@ -1258,6 +1258,8 @@ struct GapExitCorners {
     cv::Point2f cutRight{0.f, 0.f};
     cv::Point2f entryMid{0.f, 0.f};
     cv::Point2f target{0.f, 0.f};
+    cv::Point2f lineRightDir{1.f, 0.f}; // 出口横边由左角点指向右角点的单位方向（鸟瞰系）
+    cv::Point2f forwardDir{0.f, -1.f};  // 出口横边法向，指向出口白路内部（鸟瞰系）
     float entryDistM = 0.f;
 };
 
@@ -1417,9 +1419,9 @@ inline GapExitCorners detectGapExitByCorners(const cv::Mat& road, const cv::Mat&
             const float forwardPx = vehicle.y - entryMid.y;
             const float entryDistM = forwardPx * config::kMetersPerPixel;
             const float latPx = entryMid.x - vehicle.x;
-            // 后半段提前扫角点窗口：[0.06 m, 1.05 m]（离双锥桶出口 1.05 m 内即可提前角点扫线矫正车身，
-            // 同时严格拦截 0.3 m 进断路处仍在 1.25~1.35 m 外的远出口与左侧邻道）。
-            if (entryDistM < 0.06f || entryDistM > 1.05f) continue;
+            // 断路确认后尽早使用出口角点：[0.06 m, 1.45 m]；由调用方蓝底断口、角点极性/宽度与
+            // 前向走廊门控共同排除 0.3 m 处左侧邻道及远处零碎白块，保证进断路后就能开始纠偏。
+            if (entryDistM < 0.06f || entryDistM > 1.45f) continue;
             const float maxLatPx = (cornerCount == 2) ? 235.f : 310.f;
             if (std::abs(latPx) > maxLatPx) continue;
             if (cornerCount == 1) {
@@ -1477,6 +1479,8 @@ inline GapExitCorners detectGapExitByCorners(const cv::Mat& road, const cv::Mat&
                 best.cutRight = b;
                 best.entryMid = entryMid;
                 best.target = target;
+                best.lineRightDir = right;
+                best.forwardDir = forward;
                 best.entryDistM = entryDistM;
             }
         }
@@ -1542,6 +1546,7 @@ static int obstacleFrameCounter = 0;
 static std::chrono::steady_clock::time_point yellowPoseHoldUntil{};
 static constexpr auto kYellowPoseHold = std::chrono::milliseconds(2000);
 static int framesSinceMeasuredTrack = 1000;
+static int gapBlueFloorStreak = 0; // 连续蓝底断路前景帧数：≥2 才允许忽略弯道遗留 recentTurnSeconds 启用出口角点
 static float recentTurnSeconds = 0.f;
 static float recentTurnDirection = 0.f;
 static float lastRingTurnKappa = 0.f;
@@ -1693,6 +1698,7 @@ inline void resetVisionState() {
     obstacleFrameCounter = 0;
     yellowPoseHoldUntil = {};
     framesSinceMeasuredTrack = 1000;
+    gapBlueFloorStreak = 0;
     recentTurnSeconds = 0.f;
     recentTurnDirection = 0.f;
     lastRingTurnKappa = 0.f;
@@ -1777,7 +1783,10 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         // 无论出口端面尚未进入 seed_top_ratio（图3，~0.5~1.05 m），还是已下移进入下半画面但下方仍为蓝底
         // 断口（图1，常规 findSeed 会把右边线起点错放在横切底边中段），一律先识别出口单/双角点，
         // 再直接从左/右角点正上方启动 mazeWalk 扫出干净的左右真实边线，彻底消除底边横切残尾与 V 形尖刺！
-        if (!pointedRoadEnd && recentTurnSeconds <= 0.f &&
+        // 不要用弯道遗留的 recentTurnSeconds 阻塞断路出口角点：从弯道斜入断路后该计时会
+        // 因 seedFound=false 冻结在 >0，导致角点一直在画面里却永远不进入出口扫线分支。
+        // 这里仍以 gapFloorBelow(蓝底断口)+角点极性/宽度/前向走廊校验防误触，普通弯道不会满足。
+        if (!pointedRoadEnd &&
             ringMachine.state == bird::RingState::None &&
             crossMachine.state == bird::CrossState::None &&
             !frenetYellowBypass.active() && !result.mask.empty() && !result.blueMask.empty()) {
@@ -1818,7 +1827,16 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
                         (cv::countNonZero(result.mask(belowSeed)) / bArea) <= 0.10;
                 }
             }
-            if (gapFloorBelow) {
+            if (!gapFloorBelow) {
+                gapBlueFloorStreak = 0;
+            } else if (!observation.seedFound && cv::countNonZero(result.mask) >= 600 &&
+                       gapBlueFloorStreak < 100) {
+                ++gapBlueFloorStreak;
+            }
+            /* 正常弯道丢线（recentTurnSeconds>0）只有当连续 2 帧都是蓝底断路前景后才解除角点门控；
+             * 单帧白块分支（partial 等）仍交给 DRIFT_RECOVER 选最近道路，避免误入出口角点分支。 */
+            const bool gapCornerAllowed = recentTurnSeconds <= 0.f || gapBlueFloorStreak >= 2;
+            if (gapFloorBelow && gapCornerAllowed) {
                 const GapExitCorners detected = detectGapExitByCorners(
                     result.mask, result.blueMask, options.vehiclePoint);
                 if (detected.valid) {
@@ -4039,9 +4057,16 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         const auto gapPp = control::calculatePurePursuit(
             vehiclePoint, target, config::kMetersPerPixel, config::kWheelBaseMeters);
         if (gapPp.valid && std::isfinite(gapPp.curvature)) {
-            const float kCap = (gapExitInfo.entryDistM > 0.35f) ? 1.8f : 3.5f;
+            /* 出口横边法向给出出口处新路航向：在纯追踪位置纠偏之外叠加显式航向纠偏项。
+             * 否则车头斜且横向偏移与偏航方向相反时，线到出口中心的方位角可能互相抵消，
+             * PP 曲率≈0，表现为“识别了断路但车头回不正”。复合导航关闭时 F407 只吃
+             * 曲率+陀螺航向锁，所以航向纠偏必须在这里算进 bit2 曲率。 */
+            const float gapLookM = std::max(0.20f, gapLook * config::kMetersPerPixel);
+            const float roadHeadingSin = std::clamp(gapExitInfo.forwardDir.x, -1.f, 1.f);
+            const float kHeading = 1.0f * 2.0f * roadHeadingSin / gapLookM;
+            const float kCap = (gapExitInfo.entryDistM > 0.35f) ? 4.5f : 3.5f;
             pp = gapPp;
-            pp.curvature = std::clamp(pp.curvature, -kCap, kCap);
+            pp.curvature = std::clamp(gapPp.curvature + kHeading, -kCap, kCap);
             pp.steeringDegrees = std::atan(config::kWheelBaseMeters * pp.curvature) *
                                  180.f / static_cast<float>(CV_PI);
             previewPoint = target;
@@ -4932,9 +4957,22 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         const auto tangent = (sampleL[idxFarL] - sampleL[idxNearL]) +
                              (sampleR[idxFarR] - sampleR[idxNearR]);
         const float heading = std::atan2(tangent.x, -tangent.y);
-        const float maxHdg = straightBanks ? 0.22f : 0.30f;
+        /* 出弯斜入断路的短直道车头偏角常 >17°；原 maxHdg=0.30 rad 会让 HeadingValid 消失，
+         * F407 无法在进 GAP 前采样到真实道路轴线。短直道允许到 0.75 rad(43°)，仍要求双边、
+         * 曲率<0.55 与长度>=16 点，弯道不会误发。 */
+        const float maxHdg = straightBanks ? 0.22f : 0.75f;
         if (std::isfinite(heading) && std::abs(heading) <= maxHdg) {
             result.wireObservation.headingMrad = static_cast<std::int16_t>(std::lround(heading * 1000.f));
+            result.wireObservation.validMask |= vision_link::HeadingValid;
+        }
+    }
+    /* 断路出口角点扫线时同时发布出口横边法向航向（与 measureGapEnd 同一航向编码约定），
+     * 供 F407 GAP 段在复合导航关闭时单独更新断路引导轴向。 */
+    if (gapExitReacquireActive && gapExitInfo.valid && publishedCurvature && !estimated &&
+        options.curvature.publishPose && result.wireObservation.element == vision_link::Element::None) {
+        const float exitHdg = std::atan2(gapExitInfo.lineRightDir.y, gapExitInfo.lineRightDir.x);
+        if (std::isfinite(exitHdg) && std::abs(exitHdg) <= 1.30f) {
+            result.wireObservation.headingMrad = static_cast<std::int16_t>(std::lround(exitHdg * 1000.f));
             result.wireObservation.validMask |= vision_link::HeadingValid;
         }
     }

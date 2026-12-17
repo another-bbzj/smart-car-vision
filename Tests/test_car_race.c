@@ -690,6 +690,109 @@ static void edge_correction_curvature_not_braking(void)
     assert(r.speed_cmd > 0.66f && r.speed_cmd < 0.68f);
 }
 
+/* 斜入断路（偏角 >26°）：单帧高置信端面轴向不能再被旧 0.45rad 门限丢弃；
+ * GAP 首段直接航向回正角速度要足够，且出口角点发布的 HeadingValid 可实时刷新引导轴向；
+ * 大偏角时允许在更小断路里程就接回连续实测出口曲率，而不是等走完 0.55/0.75 m。 */
+static void gap_skewed_entry_axis_and_guide(void)
+{
+    TrackState r;
+    CarVisionObservation o = {0};
+    TrackDrive cmd;
+    uint32_t now = 0U;
+
+    Track_StartWithRpm(&r, 300.0f);
+    {   /* 复合导航开关固定关闭：GAP 入口/回正不得依赖 stanley_enable 分支。 */
+        TrackNavParams np;
+        Track_NavDefaults(&np);
+        np.stanley_enable = 0U;
+        np.pure_stanley_enable = 0U;
+        Track_SetNavParams(&r, &np);
+    }
+    o.confidence = 0.9f;
+    o.valid_mask = VISION_CURVATURE_VALID;
+    o.curvature_inv_m = 0.0f;
+    for (unsigned i = 1U; i <= 6U; ++i)
+    {
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.05f, 0.05f, 0.005f, 0.0f, 1, 0, now += 20U);
+    }
+    assert(r.straight_m >= TRACK_GAP_MIN_STRAIGHT_M);
+    o.element = VISION_ELEMENT_GAP;
+    o.valid_mask = 0U;
+    for (unsigned i = 1U; i <= 2U; ++i)
+    {
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.01f, 0.01f, 0.005f, 0.0f, 1, 0, now += 20U);
+    }
+    assert(r.phase == TRACK_SEGMENT_TRACK && r.gap_frames == 2U);
+    /* 单帧端面姿态：车头相对道路向左歪 0.70 rad (40°)，超过旧 0.45 门限。 */
+    o.valid_mask = VISION_HEADING_VALID | VISION_LATERAL_VALID | VISION_DISTANCE_VALID;
+    o.heading_rad = -0.70f;
+    o.lateral_m = 0.04f;
+    o.distance_m = 0.30f;
+    ++o.sequence;
+    cmd = Track_Step(&r, &o, 0.01f, 0.01f, 0.005f, 0.0f, 1, 0, now += 5U);
+    assert(r.phase == TRACK_SEGMENT_GAP);
+    assert(fabsf(r.entry_yaw - (r.yaw + 0.70f)) < 0.03f);
+    assert(r.omega_ref > 3.0f); /* 旧上限 2.8 rad/s 且轴被拒时为 0 */
+    assert(cmd.turn_pwm > 1000.0f);
+
+    /* 出口角点扫线帧：实测曲率 + 出口横边航向位，更新 GAP 引导轴（不依赖复合导航开关）。 */
+    o.element = VISION_ELEMENT_NONE;
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_HEADING_VALID;
+    o.curvature_inv_m = 0.0f;
+    o.heading_rad = 0.20f;
+    o.confidence = 0.95f;
+    o.processing_age_ms = 0U;
+    ++o.sequence;
+    (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, now += 5U);
+    assert(r.gap_guide_valid == 1U);
+    assert(fabsf(r.gap_guide_yaw - r.gap_axis_yaw) > 0.40f);
+
+    /* 大偏角下提前允许连续实测曲率：走 ~0.25 m（仍 < 旧 0.55 m 门槛）连续 2 帧即退出 GAP。 */
+    for (unsigned i = 0U; i < TRACK_GAP_EXIT_CONFIRM_FRAMES; ++i)
+    {
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, (i == 0U) ? 0.25f : 0.0f, (i == 0U) ? 0.25f : 0.0f,
+                         0.005f, 0.0f, 1, 0, now += 5U);
+        assert(r.phase == (i + 1U < TRACK_GAP_EXIT_CONFIRM_FRAMES ? TRACK_SEGMENT_GAP : TRACK_SEGMENT_TRACK));
+    }
+    assert(r.gap_edge_samples == 0U);
+
+    /* 第二段：复合导航关闭下，弯后斜短直道以 0.70 rad(40°) 车-路夹角发布 HeadingValid，
+     * F407 也必须建立 gap_road_yaw 并在进入 GAP 时直接使用该真实轴向回正。 */
+    {
+        TrackState r2;
+        CarVisionObservation o2 = {0};
+        TrackNavParams np;
+        Track_StartWithRpm(&r2, 300.0f);
+        Track_NavDefaults(&np);
+        np.stanley_enable = 0U;
+        np.pure_stanley_enable = 0U;
+        Track_SetNavParams(&r2, &np);
+        o2.confidence = 0.95f;
+        o2.valid_mask = VISION_CURVATURE_VALID | VISION_HEADING_VALID;
+        o2.curvature_inv_m = 0.0f;
+        o2.heading_rad = 0.70f;
+        for (unsigned i = 1U; i <= 6U; ++i)
+        {
+            ++o2.sequence;
+            (void)Track_Step(&r2, &o2, 0.05f, 0.05f, 0.005f, 0.0f, 1, 0, now += 20U);
+        }
+        assert(r2.gap_road_samples >= 2U);
+        o2.valid_mask = 0U;
+        o2.element = VISION_ELEMENT_GAP;
+        for (unsigned i = 1U; i <= 3U; ++i)
+        {
+            ++o2.sequence;
+            (void)Track_Step(&r2, &o2, 0.01f, 0.01f, 0.005f, 0.0f, 1, 0, now += 20U);
+        }
+        assert(r2.phase == TRACK_SEGMENT_GAP);
+        assert(fabsf(r2.entry_yaw - (r2.yaw - 0.70f)) < 0.03f);
+        assert(fabsf(r2.omega_ref) > 3.0f);
+    }
+}
+
 /* 出断加速参数：仅 GAP→TRACK 后的短保持段限制加速，首拍不跳变；进入黄障绕行立即清除；
  * 普通加速/减速/黄障绕障使用原斜率不受该参数影响。 */
 static void gap_out_accel_limit_scoped_to_gap_exit(void)
@@ -3459,6 +3562,7 @@ int main(void)
     precise_yellow_and_red_obstacles();
     gap_requires_full_distance_and_consecutive_road_frames();
     gap_out_accel_limit_scoped_to_gap_exit();
+    gap_skewed_entry_axis_and_guide();
     gap_keeps_measured_approach_heading();
     angled_gap_requires_two_consistent_edges();
     gap_single_edge_axis_straightens_diagonal_entry();

@@ -723,6 +723,7 @@ static void enter(TrackState *r, TrackPhase phase, uint32_t now)
     r->est_pose_valid = 0U;
     r->speed_ramp_init = 0U;
     r->gap_out_hold_active = 0U;
+    r->gap_guide_valid = 0U;
 }
 
 /* GAP 正常/超时退出时启动“出断加速限制”保持段，并保留当前断路 command speed 作为斜坡初值。
@@ -963,10 +964,15 @@ static TrackDrive gap_line_drive(TrackState *r, float speed, uint8_t explicit_ga
     const float target = explicit_gap_rpm ? speed : fminf(speed, 1.05f);
     const float v = fmaxf(target, r->v_meas_mps);
     const float look = fminf(0.68f, fmaxf(0.38f, v * 0.36f));
-    const float aim = atan2f(-r->gap_left_m, look);
-    const float heading = r->yaw - r->gap_axis_yaw;
-    const float omega = 2.0f * v * sinf(aim - heading) / look;
-    return make_drive(r, target, limit(omega, 4.0f), gyro, gyro_ok, dt);
+    /* gap_axis_yaw 是端面测量坐标轴；gap_guide_yaw 可由出口横边法向实时刷新。
+     * 坐标目标 aim 仍相对 gap_axis_yaw，换算到引导轴后叠加与速度无关的航向刚度项，
+     * 避免低速/gap_rpm 较小时 2*v/look 把回正压得过弱。 */
+    const float guide_yaw = r->gap_guide_valid ? r->gap_guide_yaw : r->gap_axis_yaw;
+    const float aim = atan2f(-r->gap_left_m, look) + (r->gap_axis_yaw - guide_yaw);
+    const float heading = r->yaw - guide_yaw;
+    const float err = aim - heading;
+    const float omega = (2.0f * v / look + TRACK_GAP_AXIS_STIFFEN) * sinf(err);
+    return make_drive(r, target, limit(omega, TRACK_GAP_OMEGA_MAX), gyro, gyro_ok, dt);
 }
 
 /*
@@ -1716,6 +1722,22 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             }
             else r->gap_road_samples = 0U;
         }
+        /* GAP 段：出口角点扫线同时给出出口横边法向航向（HeadingValid，实测帧）时，
+         * 实时刷新引导轴向供 gyro 航向纠偏使用，且不依赖复合导航开关。 */
+        if (new_frame && r->phase == TRACK_SEGMENT_GAP && measured_road &&
+            (o->valid_mask & VISION_HEADING_VALID) &&
+            !(o->valid_mask & VISION_CURVATURE_ESTIMATED) &&
+            o->confidence >= 0.35f && isfinite(o->heading_rad) &&
+            fabsf(o->heading_rad) <= 1.30f)
+        {
+            anchor_from_history(r, o->processing_age_ms);
+            const float road_yaw = r->anchor_yaw - o->heading_rad;
+            if (isfinite(road_yaw) && fabsf(road_yaw - r->yaw) <= 1.35f)
+            {
+                r->gap_guide_yaw = road_yaw;
+                r->gap_guide_valid = 1U;
+            }
+        }
         if (new_frame && r->held_element != 0U && o->element != r->held_element)
         {
             float rearm_m = (r->held_element == VISION_ELEMENT_RED)
@@ -2277,7 +2299,8 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                  * 单帧端面轴向保留给 GAP 段继续使用（≥2 帧才切端面直线跟踪）。 */
                 const int edge_axis_ok = edge_samples == 1U &&
                     edge_age <= TRACK_GAP_EDGE_AXIS_AGE_MS &&
-                    fabsf(r->gap_axis_yaw - r->yaw) <= TRACK_GAP_ROAD_HEADING_MAX;
+                    isfinite(r->gap_axis_yaw) &&
+                    fabsf(r->gap_axis_yaw - r->yaw) <= TRACK_GAP_EDGE_AXIS_MAX_RAD;
                 const int road_axis_ok = r->gap_road_samples >= 2U &&
                     (uint32_t)(now - r->gap_road_ms) <= TRACK_GAP_AXIS_HOLD_MS &&
                     fabsf(r->gap_road_yaw - r->yaw) <= TRACK_GAP_ROAD_HEADING_MAX;
@@ -2285,6 +2308,8 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                 else if (gap_align || road_axis_ok) r->entry_yaw = r->gap_road_yaw;
                 else r->entry_yaw = r->yaw;
             }
+            r->gap_guide_yaw = r->entry_yaw;
+            r->gap_guide_valid = 1U;
             r->gap_road_samples = 0U;
             r->last_gap = r->distance;
         }
@@ -2555,16 +2580,19 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         return stop;
     }
 
-    heading = r->yaw - r->entry_yaw;
+    heading = r->yaw - (r->gap_guide_valid ? r->gap_guide_yaw : r->entry_yaw);
 
     /* GAP：前半段由编码器最小里程硬锁陀螺仪/端面直线（防 0.3 m 处误抓远端白块或邻道早退）；
-     * 进入后半段（离出口 ~0.70 m）后，连续收到 3 帧实测道路（出口单/双角点扫线或近端真双边线）
-     * 即平滑切回视觉矫正车身，避免出断路压外侧。 */
+     * 进入后半段（离出口 ~0.70 m）后，连续收到 2 帧实测道路（出口单/双角点扫线或近端真双边线）
+     * 即平滑切回视觉矫正车身，避免出断路压外侧。斜入且航向误差大时提前放行已确认的角点曲率。 */
     if (r->phase == TRACK_SEGMENT_GAP)
     {
-        const float rejoin_min_m = (r->gap_edge_samples >= 2U)
-                                 ? TRACK_GAP_REJOIN_EDGE_MIN_M
-                                 : TRACK_GAP_REJOIN_BLIND_MIN_M;
+        const float base_rejoin_min_m = (r->gap_edge_samples >= 2U)
+                                      ? TRACK_GAP_REJOIN_EDGE_MIN_M
+                                      : TRACK_GAP_REJOIN_BLIND_MIN_M;
+        const float rejoin_min_m = (fabsf(heading) > TRACK_GAP_EARLY_REJOIN_ERR_RAD)
+                                 ? fminf(base_rejoin_min_m, TRACK_GAP_EARLY_REJOIN_MIN_M)
+                                 : base_rejoin_min_m;
         if (r->gap_edge_samples >= 2U) s = r->gap_along_m;
         if (s > 2.20f || now - r->entered_ms > 8000U)
         {
@@ -2608,8 +2636,10 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                 {
                     gap_v = TRACK_GAP_ALIGN_SPEED_MPS;
                 }
-                /* 进断路初期果断回正到真实断路直道轴向，减小因 90° 出弯残余偏角造成的横向漂移。 */
-                return make_drive(r, gap_v, limit(-4.8f * heading, 2.8f), gyro, gyro_ok, dt);
+                /* 进断路初期果断回正到真实断路直道/出口引导轴向，减小因 90° 出弯残余偏角造成的横向漂移。
+                 * 直接航向项与车速无关，角速度上限放宽到 4 rad/s，避免偏角大时回正不足。 */
+                return make_drive(r, gap_v, limit(-TRACK_GAP_HEADING_KP * heading, TRACK_GAP_OMEGA_MAX),
+                                  gyro, gyro_ok, dt);
             }
             r->phase = TRACK_SEGMENT_TRACK;
             r->gap_edge_samples = 0U;
@@ -3276,7 +3306,8 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     {
         float align_v = (r->profile.gap_rpm >= TRACK_MIN_RPM) ? active_gap_speed_mps(r) : speed;
         r->heading_err = r->gap_road_yaw - r->yaw;
-        return make_drive(r, align_v, limit(3.5f * r->heading_err, 1.8f), gyro, gyro_ok, dt);
+        return make_drive(r, align_v, limit(TRACK_GAP_HEADING_KP * r->heading_err, TRACK_GAP_OMEGA_MAX),
+                          gyro, gyro_ok, dt);
     }
 
     /* 预览制动包络所需的距离与“车当前位置”曲率（视觉近端曲率延迟 d_near）。 */

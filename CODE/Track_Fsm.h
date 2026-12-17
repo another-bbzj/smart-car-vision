@@ -39,7 +39,13 @@
 #define TRACK_GAP_STRAIGHT_CURVE_MAX    0.85f    /* 判定为直道的最大实测曲率，1/m（弯道不累加直道里程） */
 #define TRACK_GAP_MAX_ENTRY_CURVE       0.90f    /* 触发断路时允许的最大当前曲率，1/m */
 #define TRACK_GAP_MAX_ENTRY_GYRO        0.85f    /* 触发断路时允许的最大陀螺角速度，rad/s */
-#define TRACK_GAP_ROAD_HEADING_MAX      0.45f    /* 直道帧可建立道路轴向的最大车-路夹角（斜入断路也能量到轴向），rad */
+#define TRACK_GAP_ROAD_HEADING_MAX      0.85f    /* 直道帧可建立道路轴向的最大车-路夹角（斜入断路也能量到轴向），rad（约49°） */
+#define TRACK_GAP_EDGE_AXIS_MAX_RAD     1.15f    /* 单帧高置信端面轴向可接受的最大车头偏角，rad（约66°）；斜入时不再丢弃真实轴向 */
+#define TRACK_GAP_HEADING_KP            4.8f     /* GAP 段/入口无路时的直接航向误差角速度增益，1/s */
+#define TRACK_GAP_AXIS_STIFFEN          3.0f     /* gap_line_drive 在几何路径项之外叠加的航向刚度，rad/s/rad */
+#define TRACK_GAP_OMEGA_MAX             4.0f     /* GAP 回正角速度上限，rad/s（高于原 2.8 保证带偏角进断路也能回正） */
+#define TRACK_GAP_EARLY_REJOIN_ERR_RAD  0.12f    /* 出断前引导航向误差超过该值时提前允许角点实测曲率参与 */
+#define TRACK_GAP_EARLY_REJOIN_MIN_M    0.20f    /* 大偏角时提前接回视觉的最小断路内里程，m */
 #define TRACK_GAP_AXIS_HOLD_MS          600U     /* 入断路口后道路轴向保持时间，毫秒 */
 #define TRACK_GAP_EDGE_AXIS_AGE_MS      350U     /* 单帧断路端面轴向可用于摆正进断路的最大年龄，毫秒 */
 #define TRACK_GAP_ALIGN_ENTER_RAD       0.10f    /* 认为已摆正的最大航向误差，rad（约 5.7°） */
@@ -658,6 +664,8 @@ typedef struct {
     float gap_axis_yaw, gap_along_m, gap_left_m;
     uint32_t gap_edge_ms;
     uint8_t gap_edge_samples;
+    float gap_guide_yaw;      /* GAP 段当前引导轴向（可由出口横边法向实时刷新；与 gap_axis_yaw 坐标轴分离） */
+    uint8_t gap_guide_valid;  /* 1=gap_guide_yaw 有效 */
     float last_curve;           /* 最后一次接受的曲率，1/m（允许单边估计） */
     float last_measured_curve;  /* 最后一次实测曲率，1/m（不含单边估计） */
     float target_rpm;           /* 第一圈巡航转速，rpm；<=0 时回退到 0.55 m/s */
