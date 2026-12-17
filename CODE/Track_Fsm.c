@@ -441,6 +441,8 @@ static void copy_nav_clamped(TrackNavParams *dst, const TrackNavParams *p)
     dst->reserved[0] = 0U;
     dst->reserved[1] = 0U;
     dst->reserved[2] = 0U;
+    dst->reserved[3] = 0U;
+    dst->reserved[4] = 0U;
 }
 
 void Track_SetNavParams(TrackState *r, const TrackNavParams *p)

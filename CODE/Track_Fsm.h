@@ -520,7 +520,7 @@ typedef struct {
     uint16_t curve_min_outer_rpm;    /* 已删除外轮限制，兼容 Flash/蓝牙保留 */
     uint16_t curve_max_outer_rpm;    /* 已删除外轮限制，兼容 Flash/蓝牙保留 */
     uint8_t  pure_stanley_enable; /* 1=纯斯坦利模式(屏蔽曲率接收,仅用横偏+航向角) */
-    uint8_t  reserved[3];         /* 4 字节对齐保留，固定为 0，便于 memcmp 严格比对 */
+    uint8_t  reserved[5];         /* 4 字节对齐保留（44 B 无隐式填充），固定为 0，便于 memcmp 严格比对 */
 } TrackNavParams;
 
 /* 环岛专用 PID 与目标转速参数（视觉进入 RUNNING 到出环 OUT 期间自动生效，菜单可在线调节）。 */
@@ -854,6 +854,8 @@ static inline void Track_NavDefaults(TrackNavParams *p)
     p->reserved[0] = 0U;
     p->reserved[1] = 0U;
     p->reserved[2] = 0U;
+    p->reserved[3] = 0U;
+    p->reserved[4] = 0U;
 }
 
 void Track_SetNavParams(TrackState *r, const TrackNavParams *p);
