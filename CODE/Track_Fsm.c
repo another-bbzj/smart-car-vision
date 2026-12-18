@@ -264,6 +264,11 @@ static float active_accel_up_mps2(const TrackState *r)
         float lim = (float)Track_ClampGapOutAccelX100(r->profile.gap_out_accel_x100) * 0.01f;
         if (lim < a) a = lim;
     }
+    if (r && r->ring_out_hold_active)
+    {
+        float lim = (float)Track_ClampRingOutAccelX100(r->profile.ring_out_accel_x100) * 0.01f;
+        if (lim < a) a = lim;
+    }
     return a;
 }
 
@@ -613,6 +618,7 @@ void Track_SetLapProfile(TrackState *r, const TrackLapProfile *p)
         (uint16_t)TRACK_MIN_RPM, rpm_hi);
     r->profile.yellow_offset_cm       = Track_ClampYellowOffsetCm(p->yellow_offset_cm);
     r->profile.gap_out_accel_x100     = Track_ClampGapOutAccelX100(p->gap_out_accel_x100);
+    r->profile.ring_out_accel_x100    = Track_ClampRingOutAccelX100(p->ring_out_accel_x100);
     r->profile.gap_rpm                = (p->gap_rpm >= TRACK_MIN_RPM)
                                       ? clamp_u16(p->gap_rpm, (uint16_t)TRACK_MIN_RPM, rpm_hi)
                                       : 0U;
@@ -723,6 +729,7 @@ static void enter(TrackState *r, TrackPhase phase, uint32_t now)
     r->est_pose_valid = 0U;
     r->speed_ramp_init = 0U;
     r->gap_out_hold_active = 0U;
+    r->ring_out_hold_active = 0U;
     r->gap_guide_valid = 0U;
 }
 
@@ -733,6 +740,19 @@ static void begin_gap_out_hold(TrackState *r, uint32_t now)
     r->gap_out_hold_active = 1U;
     r->gap_out_hold_until_odom = r->distance + TRACK_GAP_OUT_HOLD_M;
     r->gap_out_hold_entry_ms = now;
+    if (!isfinite(r->speed_cmd) || r->speed_cmd < 0.0f)
+    {
+        r->speed_cmd = fmaxf(0.0f, r->v_meas_mps);
+    }
+    r->speed_ramp_init = 1U;
+}
+
+/* 环岛出环（ring_active 从 1 -> 0）后启动“出环加速限制”保持段，保留当前环岛出口速度作为斜坡初值。 */
+static void begin_ring_out_hold(TrackState *r, uint32_t now)
+{
+    r->ring_out_hold_active = 1U;
+    r->ring_out_hold_until_odom = r->distance + TRACK_RING_OUT_HOLD_M;
+    r->ring_out_hold_entry_ms = now;
     if (!isfinite(r->speed_cmd) || r->speed_cmd < 0.0f)
     {
         r->speed_cmd = fmaxf(0.0f, r->v_meas_mps);
@@ -1228,6 +1248,12 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     {
         r->gap_out_hold_active = 0U;
     }
+    if (r->ring_out_hold_active &&
+        (r->distance >= r->ring_out_hold_until_odom ||
+         (uint32_t)(now - r->ring_out_hold_entry_ms) >= TRACK_RING_OUT_HOLD_MS))
+    {
+        r->ring_out_hold_active = 0U;
+    }
 
     history_push(r);
 
@@ -1561,6 +1587,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         {
             uint8_t was_armed = r->ring_fs_armed;
             r->ring_active = 1U;
+            r->ring_out_hold_active = 0U; /* 重新进入环岛/环内期间不施加出环加速限制 */
             r->last_ring_ms = now;
             if (obs_fresh_rx && measured_road && (o->valid_mask & VISION_DISTANCE_VALID) &&
                 o->distance_m > 0.0f && !r->entry_confirmed)
@@ -1752,9 +1779,14 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     r->degraded = 0U;
     if (r->ring_active && (uint32_t)(now - r->last_ring_ms) > TRACK_RING_HOLD_MS)
     {
+        const uint8_t was_ring_active = r->ring_active;
         r->ring_active = 0U;
         r->entry_confirmed = 0U;
         r->entry_braking = 0U;
+        if (was_ring_active && r->phase == TRACK_SEGMENT_TRACK)
+        {
+            begin_ring_out_hold(r, now);
+        }
     }
 
     /* ---- 斑马线信号确认、视觉过线计圈与低速窗口保持 ---- */

@@ -378,6 +378,7 @@ const PARAM_GROUPS = [
     { idx: 79, name: '断路目标转速', min: 0, max: 900, step: 5, unit: 'rpm (0=随圈速)', scale: 1,
       snap: v => (v !== 0 && v < 20) ? 20 : v },
     { idx: 89, name: '断路出口加速上限（仅出断后,减速不变）', min: 20, max: 200, step: 10, unit: 'm/s²', scale: 100 },
+    { idx: 90, name: '环岛出环加速上限（仅出环后,减速不变）', min: 20, max: 200, step: 10, unit: 'm/s²', scale: 100 },
     { idx: 80, name: '外轮差速系数', min: 0, max: 200, step: 5, unit: '%', scale: 1,
       snap: (v, all) => (v === 0 && all[81] === 0) ? 100 : v },
     { idx: 81, name: '内轮差速系数', min: 0, max: 200, step: 5, unit: '%', scale: 1,
@@ -462,7 +463,7 @@ const PARAM_GROUPS = [
     { idx: 78, name: 'k_y', min: 0, max: 1500, step: 1, unit: '×0.01', scale: 100 }
   ]}
 ];
-const PARAM_COUNT = 90;
+const PARAM_COUNT = 91;
 const PARAM_META = {};
 PARAM_GROUPS.forEach(g => g.params.forEach(p => { PARAM_META[p.idx] = p; }));
 

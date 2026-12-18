@@ -36,7 +36,7 @@
 #define PID_FLASH_BASE           0x08040000U  /* 参数区起始地址 */
 #define PID_FLASH_SECTOR_BYTES   0x20000U     /* 单扇区大小，字节 */
 
-/* 掉电参数：4 态独立速度环/转向限幅 + 一/二圈常态角速度环与导航环 + 一/二圈环岛独立闭环 PID + 分圈/数独/黄障/出断加速配置（v15 128 字节，含黄障右偏与出断加速）。 */
+/* 掉电参数：4 态独立速度环/转向限幅 + 一/二圈常态角速度环与导航环 + 一/二圈环岛独立闭环 PID + 分圈/数独/黄障/出断加速配置（v16 128 字节，含黄障右偏、出断加速与出环加速）。 */
 typedef struct {
     float gain[2][3];                              /* 槽 0（一圈常态）左右轮速度环，兼容旧口径 */
     TrackCurveParams curve;                        /* 槽 0（一圈常态）转向限幅 */
@@ -119,7 +119,7 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io, const CarParams *params);
 
 /* ---------------------------------------------------------------------------
  * 蓝牙参数索引 (CMD 11/12)
- * 功能：覆盖 Track_Fsm 全部 90 项参数/兼容字段，支持逐项读取/写入。
+ * 功能：覆盖 Track_Fsm 全部 91 项参数/兼容字段，支持逐项读取/写入。
  * 索引布局：
  *   0-10  圈速/预瞄（TrackLapProfile 前 11 项）
  *   11-22 四槽速度 PID（Kp/Ki/Kd × 4 槽）
@@ -138,8 +138,9 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io, const CarParams *params);
  *   84-87 兼容保留：旧缓弯/急弯曲率阈值（不再参与限速；连续曲率限速改用侧向加速度上限）
  *   88    黄障右绕横向偏移 yellow_offset_cm（15..35 cm，默认 23）
  *   89    断路出口后恢复目标车速加速上限 gap_out_accel_x100（20..200=0.20..2.00 m/s²，步进10，默认60）
+ *   90    环岛出环后恢复目标车速加速上限 ring_out_accel_x100（20..200=0.20..2.00 m/s²，步进10，默认60）
  * ------------------------------------------------------------------------- */
-#define CAR_PARAM_COUNT 90U
+#define CAR_PARAM_COUNT 91U
 
 int32_t CarParams_ReadIndex(const CarParams *p, uint8_t index);
 int CarParams_WriteIndex(CarParams *p, uint8_t index, int32_t value);

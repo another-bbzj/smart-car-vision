@@ -226,7 +226,7 @@ int main(void)
     press(&menu,&car,KEY_BACK,START_READY);
     {
         CarParams saved;
-        assert(LAUNCH_ITEM_COUNT == 16);
+        assert(LAUNCH_ITEM_COUNT == 17);
         press(&menu,&car,KEY_DOWN,START_READY);
         assert(menu.item[MENU_LAUNCH_CTRL] == LAUNCH_ITEM_LAP1_RING_RPM);
         press(&menu,&car,KEY_OK,START_READY);
@@ -1366,6 +1366,44 @@ int main(void)
         mv.menu.group = MENU_LAUNCH_CTRL;
         mv.menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_GAP_OUT_ACCEL;
         mv.menu.candidate = TRACK_GAP_OUT_ACCEL_DEFAULT_X100;
+        mv.state = CAR_STOP;
+        for (row = 0; row < LCD_ROWS; ++row) Menu_DrawRow(&mv, row, board, 0);
+        assert(strstr(rows[2], "0.60"));
+        assert(strstr(rows[4], "减速不变"));
+    }
+
+    /* 出环加速调节验证：默认 0.60 m/s²，单按 ±0.10，范围 0.20..2.00，编辑页显示说明。 */
+    Menu_Init(&menu);
+    car.state = CAR_STOP;
+    menu.depth = 1;
+    menu.group = MENU_LAUNCH_CTRL;
+    menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_RING_OUT_ACCEL;
+    assert(press(&menu,&car,KEY_OK,START_READY) == MENU_IDLE && menu.depth == 2 &&
+           menu.candidate == TRACK_RING_OUT_ACCEL_DEFAULT_X100);
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.candidate == TRACK_RING_OUT_ACCEL_DEFAULT_X100 + TRACK_RING_OUT_ACCEL_STEP_X100);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    press(&menu,&car,KEY_OK,START_READY);
+    {
+        TrackLapProfile lp;
+        Menu_GetLapProfile(&menu, &lp);
+        assert(lp.ring_out_accel_x100 == TRACK_RING_OUT_ACCEL_DEFAULT_X100);
+    }
+    menu.depth = 2;
+    menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_RING_OUT_ACCEL;
+    menu.candidate = TRACK_RING_OUT_ACCEL_MIN_X100;
+    press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.candidate == TRACK_RING_OUT_ACCEL_MIN_X100);
+    menu.candidate = TRACK_RING_OUT_ACCEL_MAX_X100;
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.candidate == TRACK_RING_OUT_ACCEL_MAX_X100);
+    {
+        MenuView mv;
+        memset(&mv, 0, sizeof mv);
+        mv.menu.depth = 2;
+        mv.menu.group = MENU_LAUNCH_CTRL;
+        mv.menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_RING_OUT_ACCEL;
+        mv.menu.candidate = TRACK_RING_OUT_ACCEL_DEFAULT_X100;
         mv.state = CAR_STOP;
         for (row = 0; row < LCD_ROWS; ++row) Menu_DrawRow(&mv, row, board, 0);
         assert(strstr(rows[2], "0.60"));

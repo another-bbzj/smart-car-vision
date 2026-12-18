@@ -897,6 +897,111 @@ static void gap_out_accel_limit_scoped_to_gap_exit(void)
     }
 }
 
+/* 环岛出环加速参数：环内/普通巡线不生效，仅 ring_active 清除（出环）后 1 m/2 s 内限制加速；
+ * 重新进入环岛（收到 Element::Ring）立即清除；减速与复合导航关闭场景不受影响。 */
+static void ring_out_accel_limit_scoped_to_ring_exit(void)
+{
+    TrackState r;
+    CarVisionObservation o = {0};
+    TrackDrive cmd;
+    uint32_t now = 0U;
+    const float ring_v = TRACK_RPM_TO_MPS(120.0f);
+
+    Track_StartWithRpm(&r, 500.0f);
+    {
+        TrackNavParams np;
+        Track_NavDefaults(&np);
+        np.stanley_enable = 0U;
+        np.pure_stanley_enable = 0U;
+        Track_SetNavParams(&r, &np);
+    }
+    r.ring.rpm = 120U;
+    r.profile.ring_out_accel_x100 = 30U; /* 0.30 m/s² */
+
+    /* 进入环岛：环内目标速度降到 120 rpm，出环加速保持不生效。 */
+    o.confidence = 0.92f;
+    o.valid_mask = VISION_CURVATURE_VALID;
+    o.curvature_inv_m = 0.0f;
+    o.element = VISION_ELEMENT_NONE;
+    ++o.sequence;
+    (void)Track_Step(&r, &o, 0.05f, 0.05f, 0.005f, 0.0f, 1, 0, now += 5U);
+    assert(r.ring_out_hold_active == 0U);
+
+    o.element = VISION_ELEMENT_RING;
+    for (unsigned i = 0U; i < 300U; ++i)
+    {
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, now += 5U);
+        assert(r.ring_out_hold_active == 0U);
+        assert(r.ring_active == 1U);
+        if (fabsf(r.speed_cmd - ring_v) < 0.02f) break;
+    }
+    assert(fabsf(r.speed_cmd - ring_v) < 0.02f);
+
+    /* 出环：停止 Element::Ring，超过 220 ms 保持后 ring_active 清除并启动出环加速保持。 */
+    o.element = VISION_ELEMENT_NONE;
+    float before_exit = r.speed_cmd;
+    int exited = 0;
+    for (unsigned i = 0U; i < 60U && !exited; ++i)
+    {
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, now += 5U);
+        if (!r.ring_active)
+        {
+            exited = 1;
+            assert(r.ring_out_hold_active == 1U);
+            float dv = r.speed_cmd - before_exit;
+            assert(dv >= 0.0f && dv <= 0.30f * 0.005f + 1e-4f); /* 出环首拍不得跳速 */
+        }
+        before_exit = r.speed_cmd;
+    }
+    assert(exited);
+    (void)cmd;
+
+    /* 出环保持段内按 0.30 m/s² 缓慢恢复目标车速。 */
+    {
+        float before = r.speed_cmd;
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, now += 5U);
+        float dv = r.speed_cmd - before;
+        assert(r.ring_out_hold_active == 1U);
+        assert(dv >= 0.0f && dv <= 0.30f * 0.005f + 1e-4f);
+        assert(r.speed_cmd < TRACK_RPM_TO_MPS(500.0f) - 0.05f);
+    }
+
+    /* 出环恢复途中再次进入环岛/其它赛段：立即清除出环加速保持。 */
+    {
+        o.element = VISION_ELEMENT_RING;
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, now += 5U);
+        assert(r.ring_active == 1U && r.ring_out_hold_active == 0U);
+        o.element = VISION_ELEMENT_NONE;
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, now += 5U);
+        assert(r.ring_out_hold_active == 0U);
+    }
+
+    /* 参数越界/未按步进回退默认 0.60；有效值写入 profile。 */
+    {
+        TrackState q;
+        TrackLapProfile lp;
+        Track_Start(&q);
+        Track_LapDefaults(&lp);
+        lp.ring_out_accel_x100 = 0U;
+        Track_SetLapProfile(&q, &lp);
+        assert(q.profile.ring_out_accel_x100 == TRACK_RING_OUT_ACCEL_DEFAULT_X100);
+        lp.ring_out_accel_x100 = 15U;
+        Track_SetLapProfile(&q, &lp);
+        assert(q.profile.ring_out_accel_x100 == TRACK_RING_OUT_ACCEL_DEFAULT_X100);
+        lp.ring_out_accel_x100 = 35U;
+        Track_SetLapProfile(&q, &lp);
+        assert(q.profile.ring_out_accel_x100 == TRACK_RING_OUT_ACCEL_DEFAULT_X100);
+        lp.ring_out_accel_x100 = 130U;
+        Track_SetLapProfile(&q, &lp);
+        assert(q.profile.ring_out_accel_x100 == 130U);
+    }
+}
+
 /* 斜入断路：只收到一帧高置信端面姿态时，也要用它的轴向作为 GAP 参考航向，
  * 不要锁死入弯瞬间的歪车头；GAP 段应立刻向道路轴向修正。 */
 static void gap_single_edge_axis_straightens_diagonal_entry(void)
@@ -2652,6 +2757,7 @@ static void lap_separated_ring_and_sudoku_speeds(void)
     lp.lap2_rpm = 270U;
     lp.lap2_ring_rpm = 185U;
     lp.sudoku_rpm = 125U;
+    lp.ring_out_accel_x100 = TRACK_RING_OUT_ACCEL_MAX_X100; /* 本节只验证分圈轮速，关闭出环减速斜坡干扰 */
     Track_SetLapProfile(&r, &lp);
 
     o.valid_mask = VISION_CURVATURE_VALID;
@@ -3562,6 +3668,7 @@ int main(void)
     precise_yellow_and_red_obstacles();
     gap_requires_full_distance_and_consecutive_road_frames();
     gap_out_accel_limit_scoped_to_gap_exit();
+    ring_out_accel_limit_scoped_to_ring_exit();
     gap_skewed_entry_axis_and_guide();
     gap_keeps_measured_approach_heading();
     angled_gap_requires_two_consistent_edges();

@@ -63,6 +63,16 @@
 #define TRACK_GAP_OUT_ACCEL_REPEAT_X100  50U     /* 长按连发步进 0.50 m/s² */
 #define TRACK_GAP_OUT_HOLD_M             1.00f   /* 出断后加速限制保持里程，m */
 #define TRACK_GAP_OUT_HOLD_MS            2000U   /* 出断后加速限制最长时间，ms */
+/* 环岛出环后恢复目标车速的加速上限（仅离开环岛/ring_active 清除后的短保持段生效，
+ * 不影响环岛内、黄障绕行、红障或普通巡线；进入其它赛段立即清除）。
+ * 参数 ring_out_accel（菜单“出环加速”）范围 0.20..2.00 m/s²，步进 0.10，默认 0.60；Flash v16 保存。 */
+#define TRACK_RING_OUT_ACCEL_DEFAULT_X100 60U    /* 默认出环加速上限 ×100，0.60 m/s² */
+#define TRACK_RING_OUT_ACCEL_MIN_X100     20U    /* 下限 0.20 m/s² */
+#define TRACK_RING_OUT_ACCEL_MAX_X100     200U   /* 上限 2.00 m/s² */
+#define TRACK_RING_OUT_ACCEL_STEP_X100    10U    /* 单按步进 0.10 m/s² */
+#define TRACK_RING_OUT_ACCEL_REPEAT_X100  50U    /* 长按连发步进 0.50 m/s² */
+#define TRACK_RING_OUT_HOLD_M             1.00f  /* 出环后加速限制保持里程，m */
+#define TRACK_RING_OUT_HOLD_MS            2000U  /* 出环后加速限制最长时间，ms */
 #define TRACK_RING_DEFAULT_RPM          450U     /* 第一圈环岛 RUNNING->OUT 默认目标转速，rpm */
 #define TRACK_RING_LAP2_DEFAULT_RPM     420U     /* 第二圈环岛 RUNNING->OUT 默认目标转速，rpm */
 #define TRACK_RING_HOLD_MS              220U     /* 环岛标志短时丢帧保持时间，毫秒 */
@@ -583,6 +593,7 @@ typedef struct {
     uint16_t diff_in_pct;            /* 转弯内轮减速差速系数 ×100（0..200 -> 0.00..2.00，默认 100） */
     uint16_t yellow_offset_cm;       /* 黄障右绕横向偏移，cm（15..35，默认 23，菜单“黄障偏移”，Flash v14 保存） */
     uint16_t gap_out_accel_x100;     /* 断路出口后恢复目标车速加速上限 ×100（20..200 步进10，默认60，菜单“出断加速”，Flash v15 保存） */
+    uint16_t ring_out_accel_x100;    /* 环岛出环后恢复目标车速加速上限 ×100（20..200 步进10，默认60，菜单“出环加速”，Flash v16 保存） */
 } TrackLapProfile;
 
 /* 四态独立参数槽：一圈常态 / 一圈环岛 / 二圈常态 / 二圈环岛（速度环/转向限幅按槽独立，掉电保存）。 */
@@ -730,6 +741,10 @@ typedef struct {
     uint8_t gap_out_hold_active; /* 1=正在执行出断后的小加速度恢复 */
     float gap_out_hold_until_odom; /* 出断加速限制结束里程，m */
     uint32_t gap_out_hold_entry_ms; /* 出断加速限制起始时刻，ms */
+    /* 环岛出环后恢复目标车速的加速上限保持状态（仅 ring_active 清除后的短保持段生效）。 */
+    uint8_t ring_out_hold_active; /* 1=正在执行出环后的小加速度恢复 */
+    float ring_out_hold_until_odom; /* 出环加速限制结束里程，m */
+    uint32_t ring_out_hold_entry_ms; /* 出环加速限制起始时刻，ms */
     /* 黄障道路系 C2 S 曲线绕障状态（相对真实道路中线，左正）。 */
     float bypass_s_m;           /* 进入绕障后的行驶弧长，m */
     float bypass_lat_m;         /* 相对道路中线的横向偏移估计，m（左正，右绕为负） */
@@ -942,6 +957,7 @@ static inline void Track_LapDefaults(TrackLapProfile *p)
     p->yellow_offset_cm = TRACK_YELLOW_OFFSET_DEFAULT_CM;
     p->gap_rpm = TRACK_GAP_DEFAULT_RPM;
     p->gap_out_accel_x100 = TRACK_GAP_OUT_ACCEL_DEFAULT_X100;
+    p->ring_out_accel_x100 = TRACK_RING_OUT_ACCEL_DEFAULT_X100;
     p->diff_out_pct = TRACK_DIFF_DEFAULT_PCT;
     p->diff_in_pct = TRACK_DIFF_DEFAULT_PCT;
 }
@@ -960,6 +976,15 @@ static inline uint16_t Track_ClampGapOutAccelX100(uint16_t acc)
     if (acc < TRACK_GAP_OUT_ACCEL_MIN_X100 || acc > TRACK_GAP_OUT_ACCEL_MAX_X100 ||
         (acc % TRACK_GAP_OUT_ACCEL_STEP_X100) != 0U)
         return (uint16_t)TRACK_GAP_OUT_ACCEL_DEFAULT_X100;
+    return acc;
+}
+
+/* 出环加速上限越界/未按 0.10 步进（含旧记录/未初始化 0）时回退默认 0.60 m/s²；菜单编辑另行夹紧。 */
+static inline uint16_t Track_ClampRingOutAccelX100(uint16_t acc)
+{
+    if (acc < TRACK_RING_OUT_ACCEL_MIN_X100 || acc > TRACK_RING_OUT_ACCEL_MAX_X100 ||
+        (acc % TRACK_RING_OUT_ACCEL_STEP_X100) != 0U)
+        return (uint16_t)TRACK_RING_OUT_ACCEL_DEFAULT_X100;
     return acc;
 }
 
