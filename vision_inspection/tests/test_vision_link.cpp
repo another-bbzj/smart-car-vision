@@ -190,6 +190,16 @@ int main() {
                   s.lap1LookaheadPx == 300 && s.sudokuLookaheadPx == 280 &&
                   s.activeFlags == (ActiveSudokuZone | ActiveSudokuPause),
                   "STATUS v5 decodes sudokuEpoch (tile_mask hi4) and ActiveSudokuPause (active_flags bit7) without disturbing 9-bit lookaheads");
+            // flags bit7 VisionRequest：F407 请求香橙派开相机/视觉；必须可被图像端接受。
+            auto visionReqV5 = statusV5_1;
+            visionReqV5[10] = static_cast<std::uint8_t>(visionReqV5[10] | VisionRequest);
+            const auto rc = crc16(visionReqV5.data() + 2, 58);
+            visionReqV5[60] = static_cast<std::uint8_t>(rc >> 8);
+            visionReqV5[61] = static_cast<std::uint8_t>(rc & 0xff);
+            check(decodeStatus(visionReqV5.data(), visionReqV5.size(), s) && s.hasV5 &&
+                  (s.flags & VisionRequest) != 0 && (s.flags & AllowHello) == 0 &&
+                  s.state == F407State::Run,
+                  "STATUS v5 flags bit7 VisionRequest accepted without disturbing other flags");
         }
         for (bool streaming : {false, true}) {
             const auto camera = encodeCameraStatus(0x11223344, streaming);

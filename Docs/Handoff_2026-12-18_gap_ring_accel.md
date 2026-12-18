@@ -120,6 +120,13 @@
 - 范围：仅改 `CODE/Task_Fsm.c/.h` 与 `Tests/test_car_core.c`、`Tests/test_car_race.c`；`Pid.c`、`Track_Fsm.c`、菜单/Flash/倒车/低速制动混控分支未改。
 - 测试：核心用例新增外轮削顶内轮补偿（对称/非对称/内轮钳0）、固定积分限幅±3000、大 turn 动态预算 2000→3000 恢复；全量 host C 测试（core/fault_log/pid/vision/sudoku/menu/params/race/startup 0/1）通过。
 
+### 4.3 视觉页控自动开关（STATUS flags bit7 `VISION_REQUEST`）
+
+- F407（`Platform_Main.c`）：进入“发车页→发车控制”（`MENU_LAUNCH_CTRL`）自动请求开视觉；离开到其它页面自动关；在发车控制页按停车（UP 急停/蓝牙 STOP/完赛停车）关并锁存，仍留在该页也不会自动重开；重新进入该页、按“发车启动 OK”（重新请求并预备）或蓝牙/网页发车请求会清除锁存重新开。比赛中（`CAR_RUN`）始终保持请求=1。
+- STATUS `flags` bit7 新增 `VISION_REQUEST`（`VISION_STATUS_FLAG_VISION_REQUEST`，`vision_link.hpp` 的 `VisionRequest=128`）；图像端解码已放开 bit7。
+- 香橙派（`vision_inspection/vision/main.cpp`）：`--camera + --vision-uart` 时启用状态门控，开机不立即打开相机；保持 UART 监听，收到 STATUS bit7=1 才打开/恢复相机处理，bit7=0 释放相机并跳过发帧，只发相机状态 0；`run.sh --bg` 进程常驻，不杀进程。离线 `--image/--video` 和无 UART 模式保持原行为。
+- 测试：`vision_inspection/tests/test_vision_link.cpp` 新增 bit7 解码用例并通过；F407 Keil 0 error/0 warning；host C 测试回归。香橙派需重新编译部署 `vision`（`bash run.sh` 会自动 build）才能生效。
+
 ## 五、下一步建议（给下一窗口）
 
 1. 在 Keil 工程中编译当前未提交的 F407 改动（确认 0 Error/0 Warning），备份 S6/S7 参数区后只擦除固件扇区烧录；回读比对并确认参数区不变。

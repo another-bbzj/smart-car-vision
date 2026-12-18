@@ -99,6 +99,38 @@ static uint8_t finish_timing, finish_tile_mask;
 /* 整车是否静止（停车且双轮转速近似为零），陀螺零偏标定用。 */
 static volatile uint8_t chassis_still;
 
+/* 视觉开关请求：仅“发车控制”页或比赛中请求香橙派开相机；
+ * 离开页面自动关；在发车控制页按停车也关，直到重新进入页面、再次发车/OK 或蓝牙/网页发车请求。
+ * 香橙派通过 STATUS flags bit7（VISION_REQUEST）读取该请求，不依赖硬件电源控制线。 */
+static uint8_t vision_request;
+static uint8_t vision_stop_latch;
+static uint8_t vision_page_prev;
+static uint8_t vision_stop_event;
+static uint8_t vision_start_event;
+
+static void vision_gate_tick(void)
+{
+    uint8_t in_launch_page = (menu.group == MENU_LAUNCH_CTRL) ? 1U : 0U;
+
+    if (!in_launch_page || !vision_page_prev)
+    {
+        vision_stop_latch = 0U;      /* 离开发车控制页或首次进入：清停车锁存 */
+    }
+    if (vision_start_event || car.web_auto_launch)
+    {
+        vision_stop_latch = 0U;
+    }
+    if (vision_stop_event)
+    {
+        vision_stop_latch = 1U;
+    }
+    vision_start_event = 0U;
+    vision_stop_event = 0U;
+    vision_request = (uint8_t)(((in_launch_page && !vision_stop_latch) ||
+                                car.state == CAR_RUN || car.web_auto_launch) ? 1U : 0U);
+    vision_page_prev = in_launch_page;
+}
+
 #if BOARD_VISION_ENABLE
 /* F407 -> Pi STATUS 帧调度状态：周期发送 + 状态变化立即发送；
  * s_motion_epoch 独立于清零的 TrackState，每次里程/航向基准重置递增。 */
@@ -443,6 +475,10 @@ static void vision_status_tick(uint32_t now)
     if (CarVision_LinkAlive(&vision, now))
     {
         flags |= VISION_STATUS_FLAG_LINK_ALIVE;
+    }
+    if (vision_request)
+    {
+        flags |= VISION_STATUS_FLAG_VISION_REQUEST;
     }
 
 #if VISION_STATUS_USE_V5
@@ -986,6 +1022,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
     /* 停车优先于排队的 OK，也优先于本拍收到的蓝牙 ARM 与发车前校零；整段按住都算停车/取消。 */
     if (up && (car.state != CAR_STOP || stop_release_ms || launch_calib != LAUNCH_CALIB_IDLE))
     {
+        vision_stop_event = 1U;
         Car_LocalStop(&car);
         Menu_Disarm(&menu);
         if (launch_calib != LAUNCH_CALIB_IDLE)
@@ -1009,6 +1046,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         car.bt_stop_req = 0U;
         car.bt_start_req = 0U;
         car.web_auto_launch = 0U;
+        vision_stop_event = 1U;
         Car_LocalStop(&car);
         Menu_Disarm(&menu);
         launch_calib = LAUNCH_CALIB_IDLE;
@@ -1016,6 +1054,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
 
     if (finish_pending)
     {
+        vision_stop_event = 1U;
         Car_LocalStop(&car);
         Menu_Disarm(&menu);
         launch_calib = LAUNCH_CALIB_IDLE;
@@ -1066,6 +1105,11 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         {
             continue;
         }
+        if (key.type == KEY_EVENT_PRESS && key.id == KEY_OK && car.state == CAR_STOP &&
+            menu.group == MENU_LAUNCH_CTRL && menu.item[MENU_LAUNCH_CTRL] == LAUNCH_ITEM_START)
+        {
+            vision_start_event = 1U; /* 停车后仍留在发车控制页：再按发车启动重新请求视觉 */
+        }
 
         action = Menu_Key(&menu, key, &car, menu_start);
         if (action == MENU_SAVE_PARAMS)
@@ -1085,6 +1129,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
     if (car.bt_start_req)
     {
         car.bt_start_req = 0U;
+        vision_start_event = 1U;
         if (launch_calib != LAUNCH_CALIB_IDLE)
         {
             car.bt_start_reason = 0U;
@@ -1369,6 +1414,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         }
         race_was_on = 0U;
     }
+    vision_gate_tick();
 }
 
 /*

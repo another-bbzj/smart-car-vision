@@ -71,6 +71,7 @@
 #define VISION_STATUS_FLAG_OBS_FRESH        (1U << 4)
 #define VISION_STATUS_FLAG_AUTONOMOUS       (1U << 5)
 #define VISION_STATUS_FLAG_LINK_ALIVE       (1U << 6)
+#define VISION_STATUS_FLAG_VISION_REQUEST   (1U << 7) /* 1=F407 请求 Pi 打开相机/视觉处理（发车控制页或比赛中） */
 
 /* STATUS 帧负载内容。字段顺序与协议文档 3.2 节一致。 */
 typedef struct
