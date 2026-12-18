@@ -331,6 +331,32 @@ int main(void)
         assert(lp.sudoku_entry_back_cm == TRACK_SUDOKU_ENTRY_BACK_DEFAULT_CM + TRACK_SUDOKU_ENTRY_BACK_STEP_CM);
     }
     press(&menu,&car,KEY_BACK,START_READY);
+    press(&menu,&car,KEY_DOWN,START_READY);        /* 数独角 Kp */
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.candidate == TRACK_SUDOKU_YAW_KP_DEFAULT_X100);
+    press(&menu,&car,KEY_UP,START_READY);
+    press(&menu,&car,KEY_OK,START_READY);
+    press(&menu,&car,KEY_BACK,START_READY);
+    press(&menu,&car,KEY_DOWN,START_READY);        /* 数独角 Ki */
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.candidate == TRACK_SUDOKU_YAW_KI_DEFAULT_X100);
+    press(&menu,&car,KEY_UP,START_READY);
+    press(&menu,&car,KEY_OK,START_READY);
+    press(&menu,&car,KEY_BACK,START_READY);
+    press(&menu,&car,KEY_DOWN,START_READY);        /* 数独阻尼 Kd */
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.candidate == TRACK_SUDOKU_GYRO_KD_DEFAULT_X100);
+    press(&menu,&car,KEY_UP,START_READY);
+    press(&menu,&car,KEY_OK,START_READY);
+    {
+        uint32_t kp_x100, kd_x100;
+        uint16_t ki_x100;
+        Menu_GetSudokuPid(&menu, &kp_x100, &ki_x100, &kd_x100);
+        assert(kp_x100 == TRACK_SUDOKU_YAW_KP_DEFAULT_X100 + 10U);
+        assert(ki_x100 == TRACK_SUDOKU_YAW_KI_DEFAULT_X100 + 1U);
+        assert(kd_x100 == TRACK_SUDOKU_GYRO_KD_DEFAULT_X100 + 100U);
+    }
+    press(&menu,&car,KEY_BACK,START_READY);
     press(&menu,&car,KEY_BACK,START_READY);        /* 返回第二圈 */
     assert(menu.group == MENU_TUNE_LAP2 && menu.item[MENU_TUNE_LAP2] == TUNE_LAP2_ITEM_SUDOKU);
     press(&menu,&car,KEY_UP,START_READY);          /* 第二圈 -> 环岛 */

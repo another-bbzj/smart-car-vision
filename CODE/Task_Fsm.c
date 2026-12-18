@@ -64,7 +64,7 @@ static int sync_avg_pid(Car_Core *c)
                                 TASK_AVG_PID_INTEGRAL_FRACTION,
                                 PID_FF_DEAD_RUN_AVG,
                                 PID_FF_GAIN_AVG,
-                                PID_FF_KA);
+                                TASK_AVG_PID_FF_KA);
 }
 
 /* 差速系数统一清洗：非法/全零回退 1.0/1.0，混控与积分预算使用同一份结果。 */
@@ -158,7 +158,10 @@ static void reset_motion(Car_Core *c)
     speed_window_clear(c);
     open_loop_clear(c);
     c->direct_mix = 0U;
+    c->avg_ref_init = 0U;
     c->target_avg_rpm = 0.0f;
+    c->prev_avg_ref = 0.0f;
+    c->avg_ref_accel = 0.0f;
     c->turn_pwm = 0.0f;
     Car_PidInc_reset(&c->pid_avg);
 
@@ -479,7 +482,10 @@ uint8_t Car_SetOpenLoop(Car_Core *c, unsigned wheel, float pwm)
 
     open_loop_clear(c);
     c->direct_mix = 0U;
+    c->avg_ref_init = 0U;
     c->target_avg_rpm = 0.0f;
+    c->prev_avg_ref = 0.0f;
+    c->avg_ref_accel = 0.0f;
     c->turn_pwm = 0.0f;
     Car_PidInc_reset(&c->pid_avg);
     c->target[0] = 0.0f;
@@ -642,13 +648,37 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
         {
             c->output[0] = 0.0f;
             c->output[1] = 0.0f;
+            c->avg_ref_init = 0U;
+            c->prev_avg_ref = 0.0f;
+            c->avg_ref_accel = 0.0f;
             Car_PidInc_reset(&c->pid_avg);
         }
         else
         {
-            float pwm_base = Car_PidInc_update_dt(&c->pid_avg, avg_ref, avg_speed, 0.0f, dt);
+            float ref_accel = 0.0f;
+            float pwm_base;
             float turn;
             float k_out, k_in;
+
+            /* 实时目标角加速度惯量前馈：首拍对齐基准零冲击，后续目标爬升/急降时零滞后注入惯量推力。 */
+            if (c->avg_ref_init && dt > 1e-4f)
+            {
+                float raw_acc = clamp((avg_ref - c->prev_avg_ref) / dt, TASK_AVG_PID_ACCEL_LIMIT_RPM_S);
+                float acc_alpha = dt / (TASK_AVG_PID_ACCEL_TAU_S + dt);
+                c->avg_ref_accel += acc_alpha * (raw_acc - c->avg_ref_accel);
+                if (absolute(c->avg_ref_accel) > 8.0f)
+                {
+                    ref_accel = c->avg_ref_accel;
+                }
+            }
+            else
+            {
+                c->avg_ref_accel = 0.0f;
+                c->avg_ref_init = 1U;
+            }
+            c->prev_avg_ref = avg_ref;
+
+            pwm_base = Car_PidInc_update_dt(&c->pid_avg, avg_ref, avg_speed, ref_accel, dt);
 
             if (c->pid_avg.fault)
             {
@@ -659,11 +689,27 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
                 return;
             }
 
+            /* 中高目标转速欠速瞬态弹射推力：起步、出弯、出环冲直道期间实测轮速显著落后时，
+             * 非线性放大纵向推力直顶满占空比快速提速；进入稳态误差带（<=55 rpm）自动归零不超调。 */
+            if (avg_ref >= TASK_SPEED_SURGE_MIN_REF_RPM &&
+                c->pid_avg.kp > 0.0f && c->pid_avg.kv > 0.0f)
+            {
+                float speed_err = avg_ref - avg_speed;
+                if (speed_err > TASK_SPEED_SURGE_ERR_START_RPM)
+                {
+                    float surge = (speed_err - TASK_SPEED_SURGE_ERR_START_RPM) * TASK_SPEED_SURGE_GAIN_PWM_RPM;
+                    if (surge > TASK_SPEED_SURGE_MAX_PWM) surge = TASK_SPEED_SURGE_MAX_PWM;
+                    pwm_base = clamp(pwm_base + surge, BOARD_PWM_LIMIT);
+                }
+            }
+
             sanitized_diff_gains(c, &k_out, &k_in);
 
-            /* 高速前进时，外轮削掉的 excess 会由内轮同步扣除（见下方混控），
-             * pwm_base 超过 10000 - turn_out 后对实际输出已无贡献；
-             * 这里把速度环积分向该可用预算回收，避免弯中积分白白顶高、出弯窜车。 */
+            /* 高速前进动态抗积分饱和与带载积分保护：
+             *   1) 外轮削顶时按 base_budget = 10000 - turn_out_cap 回收多余积分，防止出弯窜车；
+             *   2) 修复空载前馈（~9000 PWM）在高速带载区误把积分压零导致轮速卡 500 rpm 的问题：
+             *      当启用前馈（kv>0）且实测车速仍低于目标转速时，保留不超过 60% 可用预算的带载积分保底
+             *      （上限 1800 PWM）以克服地面摩擦与电池压降；达标或纯积分模式严格按 base_budget 封顶。 */
             if (avg_ref > TASK_INNER_REV_MAX_RPM)
             {
                 float turn_abs = absolute(clamp(c->turn_pwm, TASK_TURN_PWM_LIMIT));
@@ -676,6 +722,14 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
                 if (!(base_budget >= 0.0f)) base_budget = 0.0f;
                 base_no_i = c->pid_avg.p_term + c->pid_avg.d_term + c->pid_avg.ff_term;
                 i_upper = base_budget - base_no_i;
+                if (c->pid_avg.kv > 0.0f && avg_speed < avg_ref - 5.0f)
+                {
+                    float load_floor = 0.60f * base_budget;
+                    if (load_floor > TASK_AVG_PID_LOAD_RESERVE_PWM)
+                        load_floor = TASK_AVG_PID_LOAD_RESERVE_PWM;
+                    if (i_upper < load_floor)
+                        i_upper = load_floor;
+                }
                 if (!(i_upper >= 0.0f)) i_upper = 0.0f;
                 if (i_upper > TASK_AVG_PID_INTEGRAL_LIMIT_PWM)
                     i_upper = TASK_AVG_PID_INTEGRAL_LIMIT_PWM;

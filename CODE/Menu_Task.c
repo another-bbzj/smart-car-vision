@@ -197,10 +197,13 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"二圈环限幅",       MENU_LAP2_RING, RING_CFG_ITEM_CURVE,     0, 0, 0, 0},
     {"保存参数到Flash",  MENU_LAP2_RING, RING_CFG_ITEM_SAVE,      0, 0, 0, 0},
 
-    /* 第二圈 -> 数独 (MENU_SUDOKU_CFG) 项：数独轮速 + 预瞄距离 + 初退距离 + 保存 */
+    /* 第二圈 -> 数独 (MENU_SUDOKU_CFG) 项：数独轮速 + 预瞄距离 + 初退距离 + 独立PID + 保存 */
     {"数独轮速",         MENU_SUDOKU_CFG, SUDOKU_ITEM_RPM,       0, 0, 0, 0},
     {"数独预瞄距离",     MENU_SUDOKU_CFG, SUDOKU_ITEM_LOOKAHEAD, 0, 0, 0, 0},
     {"数独后退距离",     MENU_SUDOKU_CFG, SUDOKU_ITEM_ENTRY_BACK, 0, 0, 0, 0},
+    {"数独角 Kp",        MENU_SUDOKU_CFG, SUDOKU_ITEM_YAW_KP,   0, 0, 0, 0},
+    {"数独角 Ki",        MENU_SUDOKU_CFG, SUDOKU_ITEM_YAW_KI,   0, 0, 0, 0},
+    {"数独阻尼 Kd",      MENU_SUDOKU_CFG, SUDOKU_ITEM_YAW_KD,   0, 0, 0, 0},
     {"保存参数到Flash",  MENU_SUDOKU_CFG, SUDOKU_ITEM_SAVE,      0, 0, 0, 0},
 
     /* 双轮速度环 (MENU_LEFT_PID) 项 */
@@ -568,6 +571,9 @@ void Menu_Init(MenuState *m)
     m->yaw_kp_lap2 = TRACK_YAW_KP;
     m->yaw_ki_lap2 = TRACK_YAW_KI;
     m->yaw_lap2_configured = 1U;
+    m->sudoku_yaw_kp_x100 = TRACK_SUDOKU_YAW_KP_DEFAULT_X100;
+    m->sudoku_yaw_ki_x100 = TRACK_SUDOKU_YAW_KI_DEFAULT_X100;
+    m->sudoku_gyro_kd_x100 = TRACK_SUDOKU_GYRO_KD_DEFAULT_X100;
     Track_LapDefaults(&m->lap);
     m->curve_enable = 0U;                              /* 曲率滤波已删除，固定直通 */
 }
@@ -827,6 +833,13 @@ void Menu_GetYawForLap(const MenuState *m, const Car_Core *car, uint8_t lap2,
         if (kp) *kp = k_p;
         if (ki) *ki = k_i;
     }
+}
+
+void Menu_GetSudokuPid(const MenuState *m, uint32_t *kp_x100, uint16_t *ki_x100, uint32_t *kd_x100)
+{
+    if (kp_x100) *kp_x100 = m ? m->sudoku_yaw_kp_x100 : TRACK_SUDOKU_YAW_KP_DEFAULT_X100;
+    if (ki_x100) *ki_x100 = m ? m->sudoku_yaw_ki_x100 : TRACK_SUDOKU_YAW_KI_DEFAULT_X100;
+    if (kd_x100) *kd_x100 = m ? m->sudoku_gyro_kd_x100 : TRACK_SUDOKU_GYRO_KD_DEFAULT_X100;
 }
 
 static TrackNavParams nav_effective_lap(const MenuState *m, uint8_t lap2)
@@ -1112,6 +1125,53 @@ static uint8_t ring_apply(MenuState *m, Car_Core *car, unsigned item, unsigned c
     default:
         return FB_INVALID;
     }
+}
+
+static int sudoku_pid_item(unsigned group, unsigned item)
+{
+    return group == MENU_SUDOKU_CFG && item >= SUDOKU_ITEM_YAW_KP && item <= SUDOKU_ITEM_YAW_KD;
+}
+
+static unsigned sudoku_pid_value(const MenuState *m, unsigned item)
+{
+    if (item == SUDOKU_ITEM_YAW_KP) return m ? m->sudoku_yaw_kp_x100 : TRACK_SUDOKU_YAW_KP_DEFAULT_X100;
+    if (item == SUDOKU_ITEM_YAW_KI) return m ? m->sudoku_yaw_ki_x100 : TRACK_SUDOKU_YAW_KI_DEFAULT_X100;
+    return m ? m->sudoku_gyro_kd_x100 : TRACK_SUDOKU_GYRO_KD_DEFAULT_X100;
+}
+
+static unsigned sudoku_pid_step(unsigned item, unsigned current, uint8_t key_id, uint8_t key_type)
+{
+    unsigned max, step;
+    if (item == SUDOKU_ITEM_YAW_KP) {
+        max = ~0U;
+        step = kp_step_amount(current, key_type);
+    } else if (item == SUDOKU_ITEM_YAW_KI) {
+        max = 50000U;
+        step = key_type == KEY_EVENT_REPEAT ? 10U : 1U;
+    } else {
+        max = TRACK_GYRO_KD_MAX_X100;
+        step = kd_step_amount(current, key_type);
+    }
+    if (key_id == KEY_UP) return current > max - step ? max : current + step;
+    return current < step ? 0U : current - step;
+}
+
+static uint8_t sudoku_pid_apply(MenuState *m, Car_Core *car, unsigned item, unsigned candidate)
+{
+    if (car->state != CAR_STOP) return FB_STOP;
+    if (item == SUDOKU_ITEM_YAW_KP) {
+        m->sudoku_yaw_kp_x100 = candidate;
+    } else if (item == SUDOKU_ITEM_YAW_KI) {
+        if (candidate > 50000U) return FB_INVALID;
+        m->sudoku_yaw_ki_x100 = (uint16_t)candidate;
+    } else if (item == SUDOKU_ITEM_YAW_KD) {
+        if (candidate > TRACK_GYRO_KD_MAX_X100) return FB_INVALID;
+        m->sudoku_gyro_kd_x100 = candidate;
+    } else {
+        return FB_INVALID;
+    }
+    m->candidate = candidate;
+    return FB_APPLIED;
 }
 
 void Menu_GetLapProfile(const MenuState *m, TrackLapProfile *out)
@@ -1930,6 +1990,8 @@ static void load_edit_candidate(MenuState *m, const Car_Core *car)
 
     if (lap_param_for(group, item) != LAP_PARAM_NONE) {
         m->candidate = lap_cfg_value(m, group, item);
+    } else if (sudoku_pid_item(group, item)) {
+        m->candidate = sudoku_pid_value(m, item);
     } else if (group == MENU_CURVE && item < CURVE_ITEM_SAVE) {
         TrackCurveParams c = curve_effective_slot(m, menu_active_slot(m));
         m->candidate = curve_value(&c, item);
@@ -2017,6 +2079,8 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
                           ? m->candidate
                           : (m->candidate ? m->candidate : lap_cfg_value(m, m->group, item));
             m->candidate = lap_cfg_step(m->group, item, base, key.id, key.type);
+        } else if (sudoku_pid_item(m->group, item)) {
+            m->candidate = sudoku_pid_step(item, m->candidate, key.id, key.type);
         } else if (m->group == MENU_SENSORS && item == 3U) {
             /* 故障记录页：UP 第 1 页（0..5），DOWN 第 2 页（6..8）。 */
             m->fault_page = (key.id == KEY_UP) ? 0U : 1U;
@@ -2129,6 +2193,9 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
         } else if (ring_page && item < RING_ITEM_SAVE) {
             /* 环岛闭环 PID 子页：按一/二圈独立应用到内存，BACK 丢弃。 */
             m->feedback = ring_apply(m, car, item, m->candidate);
+        } else if (sudoku_pid_item(m->group, item)) {
+            /* 数独区独立角速度环 PID：停车时应用到菜单状态，发车/比赛中同步到 Track_Fsm。 */
+            m->feedback = sudoku_pid_apply(m, car, item, m->candidate);
         } else if (is_lap_param) {
             /* 轮速 / 预瞄参数：停车时按 OK 应用到内存并经 STATUS v4 实时同步视觉端。 */
             m->feedback = lap_cfg_apply(m, car, m->group, item, m->candidate);
@@ -2284,6 +2351,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         } else if (group == MENU_GUIDE) {
             snprintf(s,sizeof s,"上下翻条  OK直达调参  返回");
         } else if (lap_param_for(group, item) != LAP_PARAM_NONE ||
+                   sudoku_pid_item(group, item) ||
                    (is_pid_group(group) && item < 3U) ||
                    (group == MENU_YAW && item < YAW_ITEM_SAVE) ||
                    (group == MENU_NAV && item < NAV_ITEM_SAVE) ||
@@ -2642,6 +2710,30 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             snprintf(s,sizeof s,"设%3u/%upx L%4.0f R%4.0f",cur_rpm,cur_la,(double)spd0,(double)spd1);
         }
         }
+    } else if (sudoku_pid_item(group, item)) {
+        unsigned cur = sudoku_pid_value(m, item);
+        unsigned edit = m->candidate;
+        const char *desc4 = item == SUDOKU_ITEM_YAW_KP ? "数独角速度比例 | 肉增抖降"
+                          : (item == SUDOKU_ITEM_YAW_KI ? "数独角速度积分 | 消跑偏"
+                                                        : "数独陀螺阻尼 | 抑甩尾过冲");
+        const char *range_txt = item == SUDOKU_ITEM_YAW_KP ? "不限上限 (>=0)"
+                              : (item == SUDOKU_ITEM_YAW_KI ? "0.00..500.00"
+                                                            : "0.00..10000.00");
+        const char *flash_row7 = !v->params_saved ? "调好后进保存页写Flash"
+                               : (v->params_dirty ? "*有未存修改,进保存页写Flash" : "已与Flash保存一致");
+        UI_Style_Enum flash_style = (!v->params_saved) ? UI_STYLE_HINT
+                                  : (v->params_dirty ? UI_STYLE_WARN : UI_STYLE_GOOD);
+        if (row == 2) snprintf(s,sizeof s,"当前 %.2f",cur / 100.0);
+        if (row == 3) {
+            style = UI_STYLE_EDIT;
+            snprintf(s,sizeof s,"编辑 %.2f",edit / 100.0);
+        }
+        if (row == 4) { style = UI_STYLE_HINT; snprintf(s,sizeof s,"%s",desc4); }
+        if (row == 5) snprintf(s,sizeof s,"范围 %s",range_txt);
+        if (row == 6) snprintf(s,sizeof s,"%s",m->feedback == FB_APPLIED ? "已生效" :
+                               (v->state != CAR_STOP || m->feedback == FB_STOP ? "请先停车再应用" :
+                               (m->feedback == FB_INVALID ? "参数无效" : "按返回键放弃修改")));
+        if (row == 7) { style = flash_style; snprintf(s,sizeof s,"%s",flash_row7); }
     } else if (lap_param_for(group, item) != LAP_PARAM_NONE) {
         unsigned cur_val = lap_cfg_value(m, group, item);
         int is_la = lap_cfg_is_lookahead(group, item);

@@ -95,8 +95,8 @@
 #define TRACK_RING_FS_SWEEP_SECOND_RAD  0.96f    /* 原地找线二段（反向修正过转）扫摆上限（约 55°），rad */
 #define TRACK_RING_FS_SWEEP_MAX_MS      2800U    /* 原地找线最长保护时间（超限暂停待命，见线或引导立即唤醒），毫秒 */
 #define TRACK_ENTRY_FAST_MPS            1.25f
-#define TRACK_ENTRY_RECOVER_MPS         0.90f
-#define TRACK_ENTRY_RESPONSE_M          0.10f
+#define TRACK_ENTRY_RECOVER_MPS         1.55f    /* 高速入环响应偏慢时的保护托底线速（约 455 rpm，消除旧 0.90 m/s 急刹顿挫） */
+#define TRACK_ENTRY_RESPONSE_M          0.10f    /* 入环首段死区无响应监测起点，米 */
 #define TRACK_ENTRY_MAX_M               0.40f
 #define TRACK_ENTRY_MIN_YAW_RAD         0.10472f  /* 约 6°，只确认转向有响应 */
 #define TRACK_ENTRY_MAX_YAW_RAD         0.34907f  /* 约 20°，故障判定所需转角上限（防尖峰曲率误判） */
@@ -259,6 +259,7 @@
 #define TRACK_SUDOKU_ENTRY_BACK_REPEAT_CM  25U
 #define TRACK_SUDOKU_ENTRY_BACK_DEFAULT_CM 30U
 #define TRACK_SUDOKU_DWELL_MS           600U     /* 倒车回扫见到未确认块最佳区时短停 0.6 s 零模糊抓帧时间，毫秒（保留兼容） */
+#define TRACK_SUDOKU_FIRST_CONFIRM_MS   2500U    /* 首次进数独区看到未确认块：原地停车等待视觉确认的最长时间，毫秒 */
 #define TRACK_SUDOKU_DWELL_COOLDOWN_MS  600U     /* 两次短停最小冷却间隔，毫秒（保留兼容） */
 #define TRACK_SUDOKU_FAR_TAG_MIN_M      0.42f    /* 顶角偶数 Tag(0/2/4/6) 最佳停拍下限（保证底角奇数 Tag 在画内），米 */
 #define TRACK_SUDOKU_FAR_TAG_MAX_M      1.15f    /* 顶角偶数 Tag(0/2/4/6) 最佳停拍上限，米 */
@@ -281,6 +282,10 @@
 #define TRACK_SUDOKU_TOTAL_TIMEOUT_MS   30000U   /* 保留兼容宏（严格 4/4 模式下未识完 4 块绝不退出数独状态） */
 #define TRACK_SUDOKU_REV_YAW_KP         3.5f     /* 倒车陀螺航向锁比例增益，(rad/s)/rad */
 #define TRACK_SUDOKU_REV_OMEGA_MAX      1.8f     /* 倒车转向角速度上限，rad/s */
+/* 数独区专用角速度环 PID 默认值（菜单“数独区”可独立调节，不影响一圈/二圈与环岛 PID）。 */
+#define TRACK_SUDOKU_YAW_KP_DEFAULT_X100    600U   /* 6.00 */
+#define TRACK_SUDOKU_YAW_KI_DEFAULT_X100    250U   /* 2.50 */
+#define TRACK_SUDOKU_GYRO_KD_DEFAULT_X100   1000U  /* 10.00 */
 #define TRACK_SUDOKU_REV_LAT_GAIN       1.2f     /* 倒车双边横向纠偏航向偏置斜率，rad/m */
 #define TRACK_SUDOKU_REV_LAT_MAX_RAD    0.14f    /* 倒车双边横向纠偏航向偏置上限（±8°），rad */
 
@@ -426,11 +431,10 @@
 #define TRACK_PREVIEW_FAR_EXTRA_M   0.20f      /* 远端至少再比近端远多少，米 */
 #define TRACK_PRECORNER_BRAKE_DIST_M  0.80f    /* 近端进入该距离直接压到所在档速度，米 */
 #define TRACK_CURVE_HIST_LEN        96U        /* 曲率-里程延迟队列：96×5ms=480ms */
-/* 每帧最大行程限速（vision_track_lab 的 max_frame_distance 经验）：
- * v_max = 0.08 m / 实际视觉帧间隔。14.8 FPS 时约 1.18 m/s，30 FPS 时约
- * 2.4 m/s，50 FPS 时 4.0 m/s。帧率低时先限制直道速度，否则一帧移动
- * 12 cm，任何前瞻/刹车都来不及；提高直道速度的前提是把实际 FPS 提上去。 */
-#define TRACK_MAX_FRAME_TRAVEL_M    0.08f
+/* 每帧最大行程保护上限：底层已有 200 Hz 陀螺仪+里程计惯导插值（每帧间 6~10 拍闭环），
+ * 放宽至 0.28 m/帧，彻底解除实车 20~30 FPS 下旧 0.08 m 造成的 ~470-550 rpm 隐形天花板，
+ * 仅在相机严重卡顿（<10 FPS）时温和托底限速。 */
+#define TRACK_MAX_FRAME_TRAVEL_M    0.28f
 #define TRACK_HEADING_ERR_LIMIT_RAD 0.70f    /* 航向偏差限幅（±40°），防异常跳变甩头 */
 
 /* ---------------------------------------------------------------------------
@@ -468,10 +472,22 @@
 #define TRACK_LAT_ACCEL_STEP_MPS2     0.50f
 #define TRACK_LAT_ACCEL_DEFAULT_MPS2 4.50f
 #define TRACK_MAX_LAT_ACCEL_MPS2     TRACK_LAT_ACCEL_DEFAULT_MPS2 /* 兼容旧引用 */
-#define TRACK_ERR_SLOW_PSI_GAIN     1.5f     /* 航向误差主动降速系数 */
-#define TRACK_ERR_SLOW_LAT_GAIN     3.0f     /* 横向误差主动降速系数 */
-#define TRACK_ACCEL_UP_MPS2         2.0f     /* 固定加速斜率（原菜单参数已删除），m/s² */
-#define TRACK_DECEL_DOWN_MPS2       6.5f     /* 固定减速斜率（原菜单参数已删除），m/s² */
+#define TRACK_ERR_SLOW_PSI_GAIN     1.5f     /* 超出切弯自由带后的航向误差保护降速系数 */
+#define TRACK_ERR_SLOW_LAT_GAIN     3.0f     /* 超出切弯自由带后的横向误差保护降速系数 */
+#define TRACK_ERR_FREE_LAT_M        0.065f   /* 帅气切弯横向内切免降速自由带（6.5 cm 内 100% 保速） */
+#define TRACK_ERR_FREE_PSI_RAD      0.14f    /* 帅气切弯航向迎角免降速自由带（~8° 内 100% 保速） */
+#define TRACK_ACCEL_UP_MPS2         4.8f     /* 满血纵向加速斜率（原 2.0 过慢致直道达不到目标转速），m/s² */
+#define TRACK_DECEL_DOWN_MPS2       8.5f     /* 干脆晚刹减速斜率（配合高加速实现晚刹快出），m/s² */
+#define TRACK_APEX_EXIT_CURVE_RATIO 0.72f    /* 近端前视曲率回落至车轴历史曲率 72% 以下判定过弯心提前开油 */
+#define TRACK_APEX_EXIT_NEAR_WEIGHT 0.70f    /* 过弯心出弯时速度包络的前视直道释放权重 */
+#define TRACK_RING_ENTRY_FF_MAX_YAW 0.38f    /* 入环首段（<22°）开放前瞻曲率引导切入，帅气入环，rad */
+#define TRACK_RING_ENTRY_FF_LEAD    0.65f    /* 入环首段前瞻曲率前馈引导权重 */
+#define TRACK_RING_OUT_RELEASE_M    0.18f    /* 出环直道回正稳走满 18 cm 立即解除慢加速锁满血冲刺，m */
+#define TRACK_GAP_OUT_RELEASE_M     0.25f    /* 出断路直道回正稳走满 25 cm 立即解除慢加速锁，m */
+#define TRACK_GYRO_LOAD_FF_GAIN     0.14f    /* 高速带载过弯轮胎侧偏摩擦速度自适应前馈系数，s/m */
+#define TRACK_GYRO_STRAIGHT_REF_RAD 0.45f    /* 直道微扰柔化与弯道满力直通的分界角速度，rad/s */
+#define TRACK_GYRO_STRAIGHT_KNEE    0.18f    /* 直道高增益（参数拉满）微振二阶柔化拐点，rad/s */
+#define TRACK_GYRO_TURNIN_D_SCALE   0.22f    /* 入弯同向建角阶段微分阻尼衰减比，消除入弯反抽打架 */
 
 /* ---------------------------------------------------------------------------
  * 入弯预瞄前馈
@@ -495,12 +511,15 @@
 #define TRACK_PREVIEW_FF_ERR_SUPPRESS_M 0.02f /* 横偏超过该值且前瞻曲率恰为纠偏方向时抑制前馈，防重复纠偏 */
 #endif
 
-/* 轻微内切：在普通赛道弯内把横向目标向弯心偏 2 cm（0=不偏置）。 */
+/* 渐进贴弯心内切（赛车线偏置）：弯内按曲率比例平滑向内弯心贴靠（上限 4.2 cm），预抵消离心外推并缩短过弯半径提速。 */
 #ifndef TRACK_INSIDE_BIAS_ENABLE
 #define TRACK_INSIDE_BIAS_ENABLE       1U
 #endif
 #ifndef TRACK_INSIDE_BIAS_M
-#define TRACK_INSIDE_BIAS_M            0.005f
+#define TRACK_INSIDE_BIAS_M            0.042f
+#endif
+#ifndef TRACK_INSIDE_BIAS_GAIN_M
+#define TRACK_INSIDE_BIAS_GAIN_M       0.016f /* 每 1/m 曲率对应的内切目标偏置，m/(1/m) */
 #endif
 #ifndef TRACK_INSIDE_BIAS_MIN_INV_M
 #define TRACK_INSIDE_BIAS_MIN_INV_M    0.35f  /* 曲率大于该值才启用内切偏置 */
@@ -724,6 +743,7 @@ typedef struct {
     uint8_t sudoku_road_yaw_valid;   /* 1=已锁存数独区陀螺仪参考航向 */
     uint8_t sudoku_dwell_from_rev;   /* 1=本次短停由倒车触发 */
     uint8_t sudoku_entry_back_done;  /* 1=本次发车首次进入数独区的初始后退已执行/无需执行 */
+    uint8_t sudoku_first_hold_done;  /* 1=首次进数独区看到未确认块后的停车等待已执行 */
     float sudoku_zone_entry_odom;    /* 进入数独区时的里程，m */
     float sudoku_zone_until_odom;    /* 兼容保留里程字段，m */
     uint32_t sudoku_zone_entry_ms;   /* 进入数独状态的总起始时间，ms */
@@ -784,6 +804,10 @@ typedef struct {
     float gyro_deriv;           /* 低通滤波后的角加速度 d(gyro)/dt，rad/s² */
     float yaw_kp, yaw_ki;       /* 一圈常态陀螺角速度环增益（命令 9/菜单标度） */
     float yaw_kp_lap2, yaw_ki_lap2; /* 二圈常态陀螺角速度环独立增益 */
+    uint32_t sudoku_yaw_kp_x100;    /* 数独区独立角速度环 Kp ×100 */
+    uint16_t sudoku_yaw_ki_x100;    /* 数独区独立角速度环 Ki ×100 */
+    uint32_t sudoku_gyro_kd_x100;   /* 数独区独立陀螺微分阻尼 Kd ×100 */
+    uint8_t sudoku_pid_valid;       /* 1=数独区独立 PID 已配置，进入数独区时替代二圈常态 PID */
     uint8_t yaw_enable;         /* 一圈常态：1=启用陀螺角速度闭环，0=仅用运动学前馈 */
     uint8_t yaw_enable_lap2;    /* 二圈常态：1=启用陀螺角速度闭环，0=仅用运动学前馈 */
     uint8_t curve_slots_valid;  /* 1=四态转向限幅已单独配置 */
@@ -794,9 +818,13 @@ typedef struct {
     uint8_t curve_estimated;    /* 1=当前 last_curve 来自单边补线估计 */
     uint8_t track_curve_valid;  /* 1=最新帧 bit5 置位 */
 
-    /* 延迟对齐航向锁外环状态（200 Hz 历史缓冲 + 拍照时刻锚点） */
+    /* 延迟对齐因果航向锁外环状态（200 Hz 历史缓冲 + 拍照/收帧双时刻因果锚点） */
     float yaw_hist[TRACK_YAW_HIST_LEN];
     float dist_hist[TRACK_YAW_HIST_LEN];
+    float cmd_yaw_hist[TRACK_YAW_HIST_LEN];
+    float road_yaw_hist[TRACK_YAW_HIST_LEN];
+    float cmd_yaw;              /* 200 Hz 已下发转向曲率积分航向，rad */
+    float road_yaw;             /* 200 Hz 车轴处历史几何道路切线积分航向，rad */
     uint8_t hist_idx;
     uint8_t hist_fill;
     /* 曲率-里程历史：用 d_near 前视觉报告的曲率得到“车现在所在点”的曲率，
@@ -811,7 +839,11 @@ typedef struct {
     uint8_t have_vision_frame;
     float anchor_yaw;           /* 最近有效视觉帧拍照时刻的历史航向，rad */
     float anchor_dist;          /* 最近有效视觉帧拍照时刻的历史里程，m */
-    float heading_err;          /* 当前航向锁偏差 = κ·Δs - Δyaw，rad */
+    float anchor_cmd_yaw;       /* 拍照时刻的历史指令曲率积分航向，rad */
+    float anchor_road_yaw;      /* 拍照时刻的历史车轴道路切线航向，rad */
+    float anchor_rx_dist;       /* 新视觉帧到达时刻的里程，m */
+    float anchor_rx_cmd_yaw;    /* 新视觉帧到达时刻的指令曲率积分航向，rad */
+    float heading_err;          /* 当前因果航向锁偏差 = Δψ_ideal - Δyaw，rad */
     uint8_t anchor_valid;       /* 1=航向锁锚点有效 */
 
     /* 复合道路系状态（视觉 bit0/bit1 + 200 Hz 惯导增量 + 四维速度斜坡） */
@@ -1007,6 +1039,7 @@ static inline uint16_t Track_ClampSudokuEntryBackCm(uint16_t cm)
 
 void Track_SetRingParams(TrackState *r, const TrackRingParams *p);
 void Track_SetRingParamsLap2(TrackState *r, const TrackRingParams *p);
+void Track_SetSudokuPid(TrackState *r, uint32_t yaw_kp_x100, uint16_t yaw_ki_x100, uint32_t gyro_kd_x100);
 void Track_SetLapProfile(TrackState *r, const TrackLapProfile *p);
 void Track_SetSudokuTiles(TrackState *r, uint8_t tile_mask);
 void Track_SetSudokuSolveState(TrackState *r, uint8_t solve_state);

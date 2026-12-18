@@ -319,6 +319,8 @@ static void history_push(TrackState *r)
 
     r->yaw_hist[idx] = r->yaw;
     r->dist_hist[idx] = r->distance;
+    r->cmd_yaw_hist[idx] = r->cmd_yaw;
+    r->road_yaw_hist[idx] = r->road_yaw;
     idx++;
     if (idx >= TRACK_YAW_HIST_LEN) idx = 0U;
     r->hist_idx = (uint8_t)idx;
@@ -401,6 +403,10 @@ static void anchor_from_history(TrackState *r, uint16_t age_ms)
     {
         r->anchor_yaw = r->yaw;
         r->anchor_dist = r->distance;
+        r->anchor_cmd_yaw = r->cmd_yaw;
+        r->anchor_road_yaw = r->road_yaw;
+        r->anchor_rx_dist = r->distance;
+        r->anchor_rx_cmd_yaw = r->cmd_yaw;
         r->anchor_valid = 1U;
         return;
     }
@@ -411,6 +417,10 @@ static void anchor_from_history(TrackState *r, uint16_t age_ms)
     past_idx = ((unsigned)r->hist_idx + TRACK_YAW_HIST_LEN - 1U - delay_ticks) % TRACK_YAW_HIST_LEN;
     r->anchor_yaw = r->yaw_hist[past_idx];
     r->anchor_dist = r->dist_hist[past_idx];
+    r->anchor_cmd_yaw = r->cmd_yaw_hist[past_idx];
+    r->anchor_road_yaw = r->road_yaw_hist[past_idx];
+    r->anchor_rx_dist = r->distance;
+    r->anchor_rx_cmd_yaw = r->cmd_yaw;
     r->anchor_valid = 1U;
 }
 
@@ -571,6 +581,17 @@ void Track_SetRingParamsLap2(TrackState *r, const TrackRingParams *p)
     if (!r || !p) return;
     copy_ring_clamped(&r->ring_lap2, p);
     r->ring_lap2_valid = 1U;
+}
+
+void Track_SetSudokuPid(TrackState *r, uint32_t yaw_kp_x100, uint16_t yaw_ki_x100, uint32_t gyro_kd_x100)
+{
+    if (!r) return;
+    if (yaw_ki_x100 > 50000U) yaw_ki_x100 = 50000U;
+    if (gyro_kd_x100 > TRACK_GYRO_KD_MAX_X100) gyro_kd_x100 = TRACK_GYRO_KD_MAX_X100;
+    r->sudoku_yaw_kp_x100 = yaw_kp_x100;
+    r->sudoku_yaw_ki_x100 = yaw_ki_x100;
+    r->sudoku_gyro_kd_x100 = gyro_kd_x100;
+    r->sudoku_pid_valid = 1U;
 }
 
 uint16_t Track_ClampLookaheadPx(uint16_t px, uint16_t max_px)
@@ -815,6 +836,12 @@ static float gyro_turn_pwm(TrackState *r, float ref_raw, float gyro,
         ki_pwm = ((float)rp->yaw_ki_x100 * 0.01f) * TRACK_GYRO_PWM_SCALE;
         kd_val = (float)rp->gyro_kd_x100 * 0.01f;
     }
+    else if (r->sudoku_zone_active && r->sudoku_pid_valid)
+    {
+        kp_pwm = ((float)r->sudoku_yaw_kp_x100 * 0.01f) * TRACK_GYRO_PWM_SCALE;
+        ki_pwm = ((float)r->sudoku_yaw_ki_x100 * 0.01f) * TRACK_GYRO_PWM_SCALE;
+        kd_val = (float)r->sudoku_gyro_kd_x100 * 0.01f;
+    }
     else
     {
         const TrackNavParams *np = active_nav_params(r);
@@ -823,20 +850,62 @@ static float gyro_turn_pwm(TrackState *r, float ref_raw, float gyro,
         kd_val = (float)np->gyro_kd_x100 * 0.01f;
     }
 
-    p_term = kp_pwm * e;
-    d_term = limit(-kd_val * r->gyro_deriv, TRACK_GYRO_PWM_LIMIT);
-    integ = limit(r->yaw_integral + ki_pwm * e * dt, TRACK_GYRO_I_LIMIT_PWM);
-
-    raw_pwm = pwm_ff + p_term + integ + d_term;
-    out_pwm = limit(raw_pwm, TRACK_GYRO_PWM_LIMIT);
-
-    if (raw_pwm != out_pwm && e * out_pwm > 0.0f)
     {
-        out_pwm = limit(pwm_ff + p_term + r->yaw_integral + d_term, TRACK_GYRO_PWM_LIMIT);
-    }
-    else
-    {
-        r->yaw_integral = integ;
+        /* 角速度内环动态权重重构（满足“参数拉满、转弯拉满力、直道稳舵不打架”）：
+         *   1) 带载横向摩擦速度前馈：高速过弯由零噪声前馈主动分担轮胎侧偏阻力；
+         *   2) 直道微振柔化 vs 弯道满力直通：直道（|ω_ref|<0.45）底盘高频微振（|e|<0.40）采用光滑二阶压缩，
+         *      消除高 Kp 在直道诱发的左右削顶掉速；一旦进入弯道或大扰动 100% 满比例释放；
+         *   3) 入弯同向建角免反抽：主动入弯且角速度向目标爬升未达 90% 时，微分阻尼降至 22%，
+         *      杜绝高 Kd 在入弯发力瞬间反向抽打抵消 P 项；达标或出弯立即 100% 满阻尼锁死超调；
+         *   4) 弯中防微分噪声反相打架：持续转弯且未发生真实甩尾超调时，禁止单拍微分毛刺将差速扭矩
+         *      反打成反向满幅（终结 10000/0 左右交替砍半轮速），真实超调甩尾则完全放开反打救车。 */
+        float load_ff = (fabsf(v) > 0.60f && fabsf(ref) >= TRACK_GYRO_STRAIGHT_REF_RAD)
+                      ? (TRACK_GYRO_FF_PWM * TRACK_GYRO_LOAD_FF_GAIN * fminf(fabsf(v), 3.0f) * ref)
+                      : 0.0f;
+        float e_p = e;
+        float d_scale = 1.0f;
+
+        if (fabsf(ref) < TRACK_GYRO_STRAIGHT_REF_RAD && fabsf(e) < 0.40f)
+        {
+            float ae = fabsf(e);
+            e_p = e * (ae / (ae + TRACK_GYRO_STRAIGHT_KNEE));
+        }
+        if (fabsf(ref) >= 0.60f && (e * ref) > 0.0f &&
+            (r->gyro_deriv * ref) > 0.0f && fabsf(gyro) < 0.90f * fabsf(ref))
+        {
+            d_scale = TRACK_GYRO_TURNIN_D_SCALE;
+        }
+
+        p_term = kp_pwm * e_p;
+        d_term = limit(-kd_val * d_scale * r->gyro_deriv, TRACK_GYRO_PWM_LIMIT);
+        integ = limit(r->yaw_integral + ki_pwm * e * dt, TRACK_GYRO_I_LIMIT_PWM);
+
+        raw_pwm = pwm_ff + load_ff + p_term + integ + d_term;
+        if (fabsf(ref) >= 0.55f && (gyro * ref) >= -0.15f &&
+            fabsf(gyro) <= 1.25f * fabsf(ref) + 0.40f)
+        {
+            float floor_pwm = 0.10f * pwm_ff;
+            if (ref > 0.0f && raw_pwm < floor_pwm) raw_pwm = floor_pwm;
+            else if (ref < 0.0f && raw_pwm > floor_pwm) raw_pwm = floor_pwm;
+        }
+        out_pwm = limit(raw_pwm, TRACK_GYRO_PWM_LIMIT);
+
+        if (raw_pwm != out_pwm && e * out_pwm > 0.0f)
+        {
+            float raw_hold = pwm_ff + load_ff + p_term + r->yaw_integral + d_term;
+            if (fabsf(ref) >= 0.55f && (gyro * ref) >= -0.15f &&
+                fabsf(gyro) <= 1.25f * fabsf(ref) + 0.40f)
+            {
+                float floor_pwm = 0.10f * pwm_ff;
+                if (ref > 0.0f && raw_hold < floor_pwm) raw_hold = floor_pwm;
+                else if (ref < 0.0f && raw_hold > floor_pwm) raw_hold = floor_pwm;
+            }
+            out_pwm = limit(raw_hold, TRACK_GYRO_PWM_LIMIT);
+        }
+        else
+        {
+            r->yaw_integral = integ;
+        }
     }
 
     r->turn_pwm = out_pwm;
@@ -1097,7 +1166,7 @@ static int entry_response_missed(TrackState *r, float ds)
         return 0;
     }
     expected = fabsf(r->entry_k) * r->entry_travel_m;
-    if (r->entry_travel_m >= TRACK_ENTRY_RESPONSE_M && actual < 0.5f * expected)
+    if (r->entry_travel_m >= TRACK_ENTRY_RESPONSE_M && actual < 0.28f * expected)
         r->entry_recover = 1U;
     need = 0.5f * expected;
     if (need > TRACK_ENTRY_MAX_YAW_RAD) need = TRACK_ENTRY_MAX_YAW_RAD;
@@ -1140,10 +1209,24 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     ensure_profile_init(r);
     pure_stanley = active_nav_params(r)->pure_stanley_enable ? 1 : 0;
 
-    /* 航向融合：陀螺短时更可信（85%），轮速差在丢陀螺时兜底（15%）。 */
-    if (gyro_ok && isfinite(gyro)) dyaw = 0.85f * gyro * dt + 0.15f * dyaw;
+    /* 惯导航向解耦：陀螺在线时 100% 采用 200 Hz 纯陀螺角速度积分，
+     * 彻底剥离满力过弯时外轮驱动滑转与内轮卸载造成的 15% 轮速差虚高偏航角污染；
+     * 仅在陀螺离线时回退轮速差里程计航向兜底。 */
+    if (gyro_ok && isfinite(gyro)) dyaw = gyro * dt;
     r->yaw += dyaw;
     r->distance += ds;
+    {
+        float ds_fwd = fmaxf(0.0f, ds);
+        float k_cmd_prev = (r->have_curve && isfinite(r->curve_cmd))
+                         ? limit(r->curve_cmd, curve_limit_inv_m(r)) : 0.0f;
+        float d_near_prev = nav_near_preview_m(r);
+        float k_axle_prev = (r->distance > d_near_prev && r->curve_hist_fill > 0U)
+                          ? limit(curve_at_distance(r, r->distance - d_near_prev), curve_limit_inv_m(r))
+                          : ((r->track_curve_valid && isfinite(r->curve_track))
+                             ? limit(r->curve_track, curve_limit_inv_m(r)) : k_cmd_prev);
+        r->cmd_yaw += k_cmd_prev * ds_fwd;
+        r->road_yaw += k_axle_prev * ds_fwd;
+    }
     if (r->phase == TRACK_SEGMENT_TRACK && entry_response_missed(r, ds))
     {
         r->fault_reason = TRACK_FAULT_RING_ENTRY;
@@ -1432,7 +1515,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                     !(o->valid_mask & VISION_CURVATURE_ESTIMATED) &&
                     o->confidence >= 0.35f)
                 {
-                    float ds_lag, dyaw_lag, k_path, vis_hdg_now, vis_lat_now;
+                    float ds_lag, dyaw_lag, k_path, d_road_lag, vis_hdg_now, vis_lat_now;
 
                     anchor_from_history(r, o->processing_age_ms);
                     ds_lag = sudoku_is_reversing(r)
@@ -1442,7 +1525,12 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                     k_path = (o->valid_mask & VISION_TRACK_CURVATURE_VALID)
                            ? limit(o->track_curvature_inv_m, curve_limit_inv_m(r))
                            : (r->have_curve && isfinite(r->last_curve) ? r->last_curve : 0.0f);
-                    vis_hdg_now = limit(o->heading_rad + dyaw_lag - k_path * ds_lag, 1.57f);
+                    /* 位姿延迟外推采用拍照至当前时刻车轴真实走过的历史道路转角，
+                     * 避免入弯前直道把 0.5m 前方预瞄弯曲率提前扣到当前车轴造成虚假偏航跳变。 */
+                    d_road_lag = sudoku_is_reversing(r)
+                               ? (k_path * ds_lag)
+                               : (r->road_yaw - r->anchor_road_yaw);
+                    vis_hdg_now = limit(o->heading_rad + dyaw_lag - d_road_lag, 1.57f);
                     vis_lat_now = limit(o->lateral_m + ds_lag * sinf(0.5f * (o->heading_rad + vis_hdg_now)), 1.0f);
 
                     if (!r->est_pose_valid)
@@ -2032,7 +2120,10 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                 {
                     if (tag_hit || tile_mask != 0U)
                     {
-                        /* 5 s 低速寻板窗内见到任意数独（不限顺序）-> 立即切低速前进识别。 */
+                        const int first_unconfirmed = tag_hit && tag_tile < 4U &&
+                            ((tile_mask & (uint8_t)(1U << tag_tile)) == 0U);
+                        /* 5 s 低速寻板窗内见到任意数独（不限顺序）-> 立即切低速前进识别；
+                         * 首次进数独区看到的这块若尚未确认，先原地停车等待视觉确认（有超时兜底）。 */
                         r->sudoku_zone_entry_ms = now;
                         r->sudoku_target_tile = pending;
                         r->sudoku_skip_mask = 0U;
@@ -2041,7 +2132,16 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                         r->sudoku_target_seen_ms = now;
                         r->sudoku_dwell_end_ms = 0U;
                         r->sudoku_progress_odom = r->distance;
-                        r->sudoku_stage = TRACK_SUDOKU_FWD;
+                        if (!r->sudoku_first_hold_done && first_unconfirmed)
+                        {
+                            r->sudoku_first_hold_done = 1U;
+                            r->sudoku_dwell_from_rev = 0U;
+                            r->sudoku_stage = TRACK_SUDOKU_DWELL;
+                        }
+                        else
+                        {
+                            r->sudoku_stage = TRACK_SUDOKU_FWD;
+                        }
                         r->sudoku_stage_ms = now;
                     }
                     else if ((uint32_t)(now - r->sudoku_stage_ms) >= TRACK_SUDOKU_SEARCH_MS)
@@ -2072,7 +2172,20 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             else if (r->sudoku_stage == TRACK_SUDOKU_FWD)
             {
                 r->sudoku_zone_active = 1U;
-                if (tag_hit || newly_confirmed != 0U)
+                if (!r->sudoku_first_hold_done && tag_hit && tag_tile < 4U &&
+                    !(tile_mask & (uint8_t)(1U << tag_tile)))
+                {
+                    /* 首次进数独区在前进路径上首次看到未确认块：原地停车直到视觉确认（超时兜底）。 */
+                    r->sudoku_first_hold_done = 1U;
+                    r->sudoku_dwell_from_rev = 0U;
+                    r->sudoku_dwell_end_ms = 0U;
+                    r->sudoku_target_seen = 1U;
+                    r->sudoku_target_seen_ms = now;
+                    r->sudoku_progress_odom = r->distance;
+                    r->sudoku_stage = TRACK_SUDOKU_DWELL;
+                    r->sudoku_stage_ms = now;
+                }
+                else if (tag_hit || newly_confirmed != 0U)
                 {
                     /* 只要前方还能看到任意数独 Tag 或刚确认新块：刷新里程基线，继续低速往前扫！ */
                     r->sudoku_target_seen = 1U;
@@ -2088,12 +2201,19 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             }
             else if (r->sudoku_stage == TRACK_SUDOKU_DWELL)
             {
+                const uint32_t dwell_limit = r->sudoku_dwell_from_rev
+                                           ? TRACK_SUDOKU_DWELL_MS : TRACK_SUDOKU_FIRST_CONFIRM_MS;
                 r->sudoku_zone_active = 1U;
-                if (!all_tiles && (uint32_t)(now - r->sudoku_stage_ms) >= TRACK_SUDOKU_DWELL_MS)
+                if (!all_tiles && (uint32_t)(now - r->sudoku_stage_ms) >= dwell_limit)
                 {
                     r->sudoku_dwell_end_ms = (now != 0U) ? now : 1U;
                     r->sudoku_stage = r->sudoku_dwell_from_rev ? TRACK_SUDOKU_REVERSE : TRACK_SUDOKU_FWD;
                     r->sudoku_stage_ms = now;
+                    if (!r->sudoku_dwell_from_rev)
+                    {
+                        r->sudoku_target_seen_ms = now;
+                        r->sudoku_progress_odom = r->distance;
+                    }
                 }
             }
             else if (r->sudoku_stage == TRACK_SUDOKU_REVERSE)
@@ -3182,6 +3302,24 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                          (!gyro_ok || !isfinite(gyro) || fabsf(gyro) < TRACK_GAP_MAX_ENTRY_GYRO))
                       ? (r->straight_m + fmaxf(0.0f, ds)) : 0.0f;
     }
+    /* 帅气出环 / 出断路快速冲刺：一旦离开环岛/断路后实测双边直道已稳定拉直满 18 cm（出断 25 cm），
+     * 立即提前释放慢加速恢复锁，无缝切入 4.8 m/s² 满血直线加速！ */
+    if (r->ring_out_hold_active && measured_road &&
+        (r->distance - (r->ring_out_hold_until_odom - TRACK_RING_OUT_HOLD_M)) >= TRACK_RING_OUT_RELEASE_M &&
+        r->straight_m >= TRACK_RING_OUT_RELEASE_M &&
+        fabsf(r->last_measured_curve) < 0.38f &&
+        (!gyro_ok || !isfinite(gyro) || fabsf(gyro) < 0.45f))
+    {
+        r->ring_out_hold_active = 0U;
+    }
+    if (r->gap_out_hold_active && measured_road &&
+        (r->distance - (r->gap_out_hold_until_odom - TRACK_GAP_OUT_HOLD_M)) >= TRACK_GAP_OUT_RELEASE_M &&
+        r->straight_m >= TRACK_GAP_OUT_RELEASE_M &&
+        fabsf(r->last_measured_curve) < 0.35f &&
+        (!gyro_ok || !isfinite(gyro) || fabsf(gyro) < 0.40f))
+    {
+        r->gap_out_hold_active = 0U;
+    }
 
 #if TRACK_SUDOKU_ZONE_ENABLE
     /* ---- 数独短停零模糊抓帧与陀螺仪+双边线纠偏倒车执行器 ---- */
@@ -3435,14 +3573,19 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             decel_down = fmaxf(decel_down, TRACK_RING_FS_DECEL_MPS2);
         }
 
-        /* 跟踪误差降速是独立功能（由降速惩罚倍率控制），不受急弯降速开关约束。 */
-        if (err_scale > 0.0f && r->est_pose_valid)
+        /* 误差降速去内耗重构：环岛内免除几何横偏砍速；普通赛道提供 6.5cm / 8° 帅气切弯自由带，
+         * 自由带内 100% 保速过弯，仅严重偏离赛道时按超额偏差施加保护降速。 */
+        if (err_scale > 0.0f && r->est_pose_valid && !r->ring_active)
         {
-            float err_denom = 1.0f
-                            + err_scale * (TRACK_ERR_SLOW_PSI_GAIN * fabsf(r->est_heading_rad)
-                                         + TRACK_ERR_SLOW_LAT_GAIN * fabsf(r->est_lateral_m));
-            float v_err = speed / err_denom;
-            if (v_err < v_des) v_des = v_err;
+            float psi_ex = fmaxf(0.0f, fabsf(r->est_heading_rad) - TRACK_ERR_FREE_PSI_RAD);
+            float lat_ex = fmaxf(0.0f, fabsf(r->est_lateral_m) - TRACK_ERR_FREE_LAT_M);
+            if (psi_ex > 0.0f || lat_ex > 0.0f)
+            {
+                float err_denom = 1.0f
+                                + err_scale * (1.8f * psi_ex + 3.2f * lat_ex);
+                float v_err = speed / err_denom;
+                if (v_err < v_des) v_des = v_err;
+            }
         }
         v_des = frame_travel_limit(r, v_des);
 
@@ -3502,22 +3645,22 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                             curve_limit_inv_m(r));
         }
         float k_ff = k_track;
-        /* 入弯预瞄前馈：前瞻曲率（MPC/纯跟踪）比近端轨道曲率更急时，按 LEAD 比例
-         * 提前给出转向前馈；出弯前瞻先回落，不会提前回正切弯。环岛内仍严格用
-         * 近端圆拟合曲率，杜绝前瞻曲率覆写导致稳态内切。 */
+        /* 入弯与入环首段预瞄前馈：
+         *   - 普通赛道前瞻曲率更急时按 LEAD=1.0 提前打角入弯；
+         *   - 入环切入首段（ring_accum_yaw < 0.38 rad ≈ 22°）开放 0.65 前瞻引导，实现果断帅气入环；
+         *   - 进入稳态环岛圆弧（>=22°）后严格锁回近端圆拟合曲率 k_track，杜绝稳态弦割切内岛。 */
 #if TRACK_PREVIEW_FF_ENABLE
-        if (!r->ring_active)
+        if (!r->ring_active || (r->ring_yaw_valid && r->ring_accum_yaw < TRACK_RING_ENTRY_FF_MAX_YAW))
         {
+            float ff_lead = r->ring_active ? TRACK_RING_ENTRY_FF_LEAD : TRACK_PREVIEW_FF_LEAD;
             float k_prev = limit(r->curve_cmd, curve_limit_inv_m(r));
             float same_dir = ((k_prev * k_track) >= 0.0f) || (fabsf(k_track) < 0.15f);
-            /* 纯跟踪/MPC 曲率含“纠正当前横偏”的分量：横偏明显且该分量方向正好在纠偏时，
-             * 交给 LQR 反馈处理，不能再次当前馈（否则重复纠正、画龙/内切）。 */
             float corrective = (fabsf(r->est_lateral_m) > TRACK_PREVIEW_FF_ERR_SUPPRESS_M) &&
                                ((r->est_lateral_m * k_prev) < 0.0f);
             if (same_dir && !corrective && fabsf(k_prev) > fabsf(k_track) &&
                 fabsf(k_prev) >= TRACK_PREVIEW_FF_MIN_INV_M)
             {
-                k_ff = limit(k_track + TRACK_PREVIEW_FF_LEAD * (k_prev - k_track),
+                k_ff = limit(k_track + ff_lead * (k_prev - k_track),
                              curve_limit_inv_m(r));
             }
         }
@@ -3555,21 +3698,39 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             decel_down = fmaxf(decel_down, TRACK_RING_FS_DECEL_MPS2);
         }
 
-        /* 跟踪误差降速是独立功能（由降速惩罚倍率控制），不受急弯降速开关约束。 */
-        if (err_scale > 0.0f)
+        /* 误差降速去内耗重构：环岛内免除几何横偏砍速；普通赛道提供 6.5cm / 8° 帅气切弯自由带，
+         * 自由带内 100% 保速满力过弯，仅严重脱轨偏离时按超额误差平滑保护。 */
+        if (err_scale > 0.0f && !r->ring_active)
         {
-            float err_denom = 1.0f
-                            + err_scale * (TRACK_ERR_SLOW_PSI_GAIN * fabsf(r->est_heading_rad)
-                                         + TRACK_ERR_SLOW_LAT_GAIN * fabsf(r->est_lateral_m));
-            float v_err = speed / err_denom;
-            if (v_err < v_des) v_des = v_err;
+            float psi_ex = fmaxf(0.0f, fabsf(r->est_heading_rad) - TRACK_ERR_FREE_PSI_RAD);
+            float lat_ex = fmaxf(0.0f, fabsf(r->est_lateral_m) - TRACK_ERR_FREE_LAT_M);
+            if (psi_ex > 0.0f || lat_ex > 0.0f)
+            {
+                float err_denom = 1.0f
+                                + err_scale * (1.8f * psi_ex + 3.2f * lat_ex);
+                float v_err = speed / err_denom;
+                if (v_err < v_des) v_des = v_err;
+            }
         }
-        /* 急弯降速开关只控制按曲率阈值分档的降速：
-         * 直道保持巡航，弯前按“制动距离+反应距离”平滑降速；
-         * 车轴当前位置的延迟曲率再强制 v<=该档限速，防止连续弯超速。 */
+        /* 连续曲率速度包络 + 摩擦圆保护下的过弯心提前开油（Apex-Exit Early Unclamp）：
+         *   - 入弯前按制动距离平滑降速；
+         *   - 仅当近端前视 k_near 已看进出弯直道，且车身实测陀螺曲率 |ω_gyro/v| 也已开始回正出弯时，
+         *     才提前释放车轴历史曲率限速（受实测陀螺侧向负载托底），做到既不突破弯心抓地极限外推，
+         *     又在车头回正瞬间立刻满油门弹射出弯！ */
         if (np->curve_slow_enable && !r->ring_active)
         {
-            v_des = preview_brake_limit(v_des, speed_k_current, 0.0f, np, r);
+            float k_cur_eff = fabsf(speed_k_current);
+            float k_body = (gyro_ok && isfinite(gyro) && r->v_meas_mps > 0.35f)
+                         ? (fabsf(gyro) / r->v_meas_mps)
+                         : fabsf(r->curve_cmd);
+            if (k_near < TRACK_APEX_EXIT_CURVE_RATIO * k_cur_eff &&
+                k_body < 0.85f * k_cur_eff)
+            {
+                float k_blend = (1.0f - TRACK_APEX_EXIT_NEAR_WEIGHT) * k_cur_eff
+                              + TRACK_APEX_EXIT_NEAR_WEIGHT * k_near;
+                k_cur_eff = fmaxf(k_blend, 0.88f * k_body);
+            }
+            v_des = preview_brake_limit(v_des, k_cur_eff, 0.0f, np, r);
             v_des = preview_brake_limit(v_des, k_near, speed_preview_near_m, np, r);
             if (r->far_curve_valid)
             {
@@ -3604,12 +3765,12 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
          *     均严格零稳态内切；
          *   - K2 = sqrt(K_psi^2 + 2 * v * K1) 数学保证阻尼比 ζ > 0.707，全速域无震荡画龙。 */
         v_for_ctrl = (r->v_meas_mps > 0.15f) ? r->v_meas_mps : fmaxf(0.15f, speed);
-        /* 轻微内切：弯内把横向目标向弯心偏 2 cm；环岛/直线不偏置。 */
+        /* 渐进贴弯心赛车线偏置：按曲率比例平滑向弯心贴靠（最高 4.2 cm），环岛/直线不偏置。 */
         float inside_target = 0.0f;
 #if TRACK_INSIDE_BIAS_ENABLE
         if (!r->ring_active && fabsf(k_ff) > TRACK_INSIDE_BIAS_MIN_INV_M)
         {
-            inside_target = (k_ff >= 0.0f) ? TRACK_INSIDE_BIAS_M : -TRACK_INSIDE_BIAS_M;
+            inside_target = limit(TRACK_INSIDE_BIAS_GAIN_M * k_ff, TRACK_INSIDE_BIAS_M);
         }
 #endif
         lat_clamped = limit(r->est_lateral_m - inside_target, TRACK_LQR_LAT_LIMIT_M);
@@ -3617,8 +3778,28 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         denom = fmaxf(TRACK_LQR_DENOM_MIN, 1.0f - k_ff * lat_clamped);
         cos_psi = fmaxf(TRACK_LQR_COS_MIN, cosf(psi_clamped));
         omega_ff = ff_gain * (v_for_ctrl * k_ff * cos_psi) / denom;
-        lqr_k1 = TRACK_LQR_K1_GAIN_SCALE * k_y;
-        lqr_k2 = sqrtf(0.5f * k_psi * k_psi + 2.0f * v_for_ctrl * lqr_k1);
+        /* 相位裕度软拐点 LQR 增益重构：常态增益区 100% 线性无损直通，当菜单“参数拉满”（极高 Ky / Kpsi）时，
+         * 在临界无超调带宽处平滑软饱和进入最优甜点区（K1→28, K2→17.5），既拉满过弯咬合力又零延迟震荡！ */
+        {
+            float fd_loop = (r->vision_frame_dt > 0.008f && r->vision_frame_dt <= 0.12f)
+                          ? r->vision_frame_dt : 0.020f;
+            float tau_loop = fminf(0.100f, fmaxf(0.042f, fd_loop + 0.020f));
+            float k1_raw = TRACK_LQR_K1_GAIN_SCALE * k_y;
+            float k1_knee = 22.0f;
+            float k1_head = fmaxf(4.0f, (0.72f / (fmaxf(0.70f, v_for_ctrl) * tau_loop * tau_loop)) - k1_knee);
+            float k2_cap = fmaxf(13.5f, 0.96f / tau_loop);
+            if (k1_raw <= k1_knee)
+            {
+                lqr_k1 = k1_raw;
+            }
+            else
+            {
+                float ex = k1_raw - k1_knee;
+                lqr_k1 = k1_knee + (ex * k1_head) / (ex + k1_head);
+            }
+            lqr_k2 = sqrtf(0.5f * k_psi * k_psi + 2.0f * v_for_ctrl * lqr_k1);
+            if (lqr_k2 > k2_cap) lqr_k2 = k2_cap;
+        }
         omega_target = omega_ff - lqr_k1 * lat_clamped - lqr_k2 * psi_clamped;
         r->heading_err = -psi_clamped;
         return make_drive(r, speed, omega_target, gyro, gyro_ok, dt);
@@ -3656,12 +3837,21 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             decel_down = fmaxf(decel_down, TRACK_RING_FS_DECEL_MPS2);
         }
 
-        /* 急弯降速开关只控制按曲率阈值分档的降速（与 LQR 分支一致）：
-         * 直道保持巡航，弯前按 sqrt(v_band²+2·a_brake·(d-reaction)) 平滑降速；
-         * 车轴当前位置的延迟曲率再强制 v<=该档限速，防止连续弯超速。 */
+        /* 连续曲率速度包络 + 摩擦圆保护下的过弯心提前开油（与 LQR 分支严格同步）： */
         if (np->curve_slow_enable && !r->ring_active)
         {
-            v_des = preview_brake_limit(v_des, speed_k_current, 0.0f, np, r);
+            float k_cur_eff = fabsf(speed_k_current);
+            float k_body = (gyro_ok && isfinite(gyro) && r->v_meas_mps > 0.35f)
+                         ? (fabsf(gyro) / r->v_meas_mps)
+                         : fabsf(r->curve_cmd);
+            if (abs_k < TRACK_APEX_EXIT_CURVE_RATIO * k_cur_eff &&
+                k_body < 0.85f * k_cur_eff)
+            {
+                float k_blend = (1.0f - TRACK_APEX_EXIT_NEAR_WEIGHT) * k_cur_eff
+                              + TRACK_APEX_EXIT_NEAR_WEIGHT * abs_k;
+                k_cur_eff = fmaxf(k_blend, 0.88f * k_body);
+            }
+            v_des = preview_brake_limit(v_des, k_cur_eff, 0.0f, np, r);
             v_des = preview_brake_limit(v_des, abs_k, speed_preview_near_m, np, r);
             if (r->far_curve_valid)
             {
@@ -3747,9 +3937,13 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         else if (r->anchor_valid && Track_ActiveYawEnable(r) && gyro_ok &&
                  isfinite(gyro) && speed >= TRACK_YAW_MIN_SPEED_MPS)
         {
+            /* 因果历史曲率积分航向锁：
+             *   Δψ_ideal = (收帧时刻已执行曲率航向 - 拍照时刻已执行曲率航向) + k_eff · 收帧后帧间续行里程
+             * 彻底消除出弯收到直道新帧时用 k_new=0 回乘过去 40 ms 弯内里程引发的猛烈反向反打抽搐！ */
             float k_eff = (v_eff > 0.05f) ? (omega_v / v_eff) * r->curve_cmd : r->curve_cmd;
-            float ds_since = fmaxf(0.0f, r->distance - r->anchor_dist);
-            float ideal_dyaw = k_eff * ds_since;
+            float lag_cmd_dyaw = r->anchor_rx_cmd_yaw - r->anchor_cmd_yaw;
+            float coast_ds = fmaxf(0.0f, r->distance - r->anchor_rx_dist);
+            float ideal_dyaw = lag_cmd_dyaw + k_eff * coast_ds;
             float actual_dyaw = r->yaw - r->anchor_yaw;
             float heading_kp = (float)(r->ring_active ? active_ring_params(r)->k_psi_x100 : np->heading_kp_x100) * 0.01f;
             r->heading_err = limit(ideal_dyaw - actual_dyaw, TRACK_HEADING_ERR_LIMIT_RAD);

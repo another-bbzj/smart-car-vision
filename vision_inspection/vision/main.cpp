@@ -1059,7 +1059,6 @@ int main(int argc, char** argv) {
         sudoku::TagZone lastTagZone{};
         std::uint64_t lastTagZoneMs = 0;
         double sudokuMsLast = 0.0;
-        std::mutex sudokuReaderMutex;
         std::atomic<std::uint32_t> sudokuGeneration{0};
         std::ofstream csv;
         std::ofstream sudokuCsv;
@@ -1113,6 +1112,7 @@ int main(int argc, char** argv) {
         std::uint64_t lastCameraStatusMs = 0;
         std::uint64_t lastSpeedAtMs = 0;
         std::atomic<bool> cameraStreaming{false};
+        std::atomic<std::uint64_t> lastDecodedMs{0};
         std::atomic<bool> cameraEnabled{!visionGateActive};
         // 异步相机采集线程（仅 --camera 启用）：在独立核心上并行完成 V4L2 grab + MJPG 解码，
         // 始终保留最新一帧供主线程消费，彻底避免 MJPG 解码与算法串行叠加掉帧。
@@ -1122,6 +1122,7 @@ int main(int argc, char** argv) {
             cv::Mat latestFrame;
             Clock::time_point latestTimestamp{};
             std::uint64_t latestSeq = 0;
+            double maxGrabGapMs = 0, maxDecodeMs = 0;
             std::atomic<bool> stop{false};
             std::thread worker;
             ~AsyncCameraGrabber() {
@@ -1134,36 +1135,87 @@ int main(int argc, char** argv) {
         if (args.source == "--camera") {
             grabber.worker = std::thread([&] {
                 std::uint64_t nextRetryMs = 0;
+#if CV_VERSION_MAJOR == 4 && CV_VERSION_MINOR >= 5
+                std::vector<cv::VideoCapture> streams;
+                std::vector<int> ready;
+                bool useWaitAny = true;
+#endif
                 while (!grabber.stop.load(std::memory_order_relaxed)) {
                     if (!cameraEnabled.load(std::memory_order_relaxed)) {
                         cameraStreaming.store(false, std::memory_order_relaxed);
+#if CV_VERSION_MAJOR == 4 && CV_VERSION_MINOR >= 5
+                        streams.clear();
+#endif
                         if (capture.isOpened()) capture.release();
                         {
                             std::lock_guard<std::mutex> lock(grabber.mutex);
                             if (!grabber.latestFrame.empty()) grabber.latestFrame.release();
+                            grabber.latestTimestamp = {};
                         }
                         nextRetryMs = 0;
                         std::this_thread::sleep_for(std::chrono::milliseconds(20));
                         continue;
                     }
                     cv::Mat decoded;
-                    const bool grabbed = capture.isOpened() && capture.grab();
-                    const auto grabbedAt = Clock::now();
-                    if (!grabbed || !capture.retrieve(decoded) || decoded.empty()) {
+                    Clock::time_point grabbedAt{};
+                    bool ok = false;
+                    try {
+                        bool grabbed = false;
+#if CV_VERSION_MAJOR == 4 && CV_VERSION_MINOR >= 5
+                        // V4L2 首帧启动后使用限时等待。waitAny 已 grab，不能再 grab 丢掉一帧。
+                        if (useWaitAny && !streams.empty()) {
+                            try {
+                                grabbed = cv::VideoCapture::waitAny(streams, ready, 250000000) && !ready.empty();
+                            } catch (const cv::Exception& ex) {
+                                if (ex.code != cv::Error::StsNotImplemented) throw;
+                                useWaitAny = false;
+                                streams.clear();
+                                grabbed = capture.grab();
+                            }
+                        } else
+#endif
+                        {
+                            grabbed = capture.isOpened() && capture.grab();
+                        }
+                        grabbedAt = Clock::now();
+                        ok = grabbed && capture.retrieve(decoded) && !decoded.empty();
+#if CV_VERSION_MAJOR == 4 && CV_VERSION_MINOR >= 5
+                        if (ok && useWaitAny && streams.empty()) streams.push_back(capture);
+#endif
+                    } catch (const cv::Exception& ex) {
+                        std::cerr << "[camera] capture failed: " << ex.what() << '\n';
+                    }
+                    if (!ok) {
+#if CV_VERSION_MAJOR == 4 && CV_VERSION_MINOR >= 5
+                        streams.clear();
+#endif
+                        // 超时后先关闭故障流，重试间隔内不能退回无超时的首帧 grab。
+                        if (capture.isOpened()) capture.release();
                         cameraStreaming.store(false, std::memory_order_relaxed);
                         const auto nowMs = linkMs();
                         if (nowMs >= nextRetryMs) {
                             nextRetryMs = nowMs + 500;
-                            const bool reopened = openCamera(true);
+                            bool reopened = false;
+                            try { reopened = openCamera(true); }
+                            catch (const cv::Exception& ex) {
+                                std::cerr << "[camera] reopen error: " << ex.what() << '\n';
+                            }
                             std::cerr << "[camera] frame read failed; reopen "
                                       << (reopened ? "succeeded" : "failed") << '\n';
                         }
                         std::this_thread::sleep_for(std::chrono::milliseconds(20));
                         continue;
                     }
+                    const auto decodedAt = Clock::now();
+                    lastDecodedMs.store(linkMs(), std::memory_order_relaxed);
                     cameraStreaming.store(true, std::memory_order_relaxed);
                     {
                         std::lock_guard<std::mutex> lock(grabber.mutex);
+                        if (grabber.latestTimestamp != Clock::time_point{})
+                            grabber.maxGrabGapMs = std::max(grabber.maxGrabGapMs,
+                                std::chrono::duration<double, std::milli>(grabbedAt - grabber.latestTimestamp).count());
+                        grabber.maxDecodeMs = std::max(grabber.maxDecodeMs,
+                            std::chrono::duration<double, std::milli>(decodedAt - grabbedAt).count());
                         grabber.latestFrame = std::move(decoded);
                         grabber.latestTimestamp = grabbedAt;
                         ++grabber.latestSeq;
@@ -1172,9 +1224,7 @@ int main(int argc, char** argv) {
                 }
             });
         }
-        // 独立后台异步数独线程（仅 --camera 且开启 --sudoku 时启用）：
-        // 香橙派 Zero 3 等 4 核 ARM64 上，ArUco+MLP 数独识别放在单独核心异步执行，
-        // 主线程零阻塞持续以 50~60 FPS 发送 TYPE=1，彻底消除 obs_age 飙高触发 F407 LOW_LATENCY！
+        // 相机模式下数独识别由后台线程执行，主循环只提交图像和接收结果。
         struct AsyncSudokuBatch {
             std::vector<sudoku::ConfirmedTile> confirmed;
             Clock::time_point capturedAt{};
@@ -1202,6 +1252,7 @@ int main(int argc, char** argv) {
             int pendingExpectedTile = -1;
             bool hasPending = false;
             bool busy = false;
+            bool resetPending = false;
             std::deque<AsyncSudokuBatch> results;
             std::atomic<bool> stop{false};
             std::thread worker;
@@ -1222,6 +1273,7 @@ int main(int argc, char** argv) {
                     Clock::time_point jobStamp{};
                     int jobFrameIndex = 0;
                     bool jobHotZone = false;
+                    bool resetReader = false;
                     int jobExpectedTile = -1;
                     std::uint32_t gen = 0;
                     {
@@ -1237,6 +1289,8 @@ int main(int argc, char** argv) {
                         jobExpectedTile = sudokuWorker.pendingExpectedTile;
                         sudokuWorker.hasPending = false;
                         sudokuWorker.busy = true;
+                        resetReader = sudokuWorker.resetPending;
+                        sudokuWorker.resetPending = false;
                         gen = sudokuGeneration.load(std::memory_order_relaxed);
                     }
                     const auto tS0 = Clock::now();
@@ -1245,7 +1299,7 @@ int main(int argc, char** argv) {
                     batch.frameIndex = jobFrameIndex;
                     batch.generation = gen;
                     {
-                        std::lock_guard<std::mutex> readerLock(sudokuReaderMutex);
+                        if (resetReader) tileReader->reset();
                         batch.confirmed = tileReader->readAll(jobFrame, sudoku::Config{}, jobHotZone, jobExpectedTile);
                         batch.elapsedMs = std::chrono::duration<double, std::milli>(Clock::now() - tS0).count();
                         batch.ids = tileReader->lastIds();
@@ -1276,16 +1330,14 @@ int main(int argc, char** argv) {
             });
         }
         // 新会话或 F407 进入自主 RUN（新一轮发车）时清空数独锁存/重发状态。
-        // 异步 worker 可能正持有 tileReader：用 reader 锁 + generation 丢弃旧结果。
+        // 异步识别器只由 worker 重置，主循环无需等待在途识别。
         auto resetSudokuState = [&] {
             if (tileReader) {
-                sudokuGeneration.fetch_add(1, std::memory_order_relaxed);
-                {
-                    std::lock_guard<std::mutex> lock(sudokuReaderMutex);
-                    tileReader->reset();
-                }
                 {
                     std::lock_guard<std::mutex> lock(sudokuWorker.mutex);
+                    sudokuGeneration.fetch_add(1, std::memory_order_relaxed);
+                    if (asyncSudokuEnabled) sudokuWorker.resetPending = true;
+                    else tileReader->reset();
                     sudokuWorker.hasPending = false;
                     sudokuWorker.pendingFrame.release();
                     sudokuWorker.results.clear();
@@ -1319,8 +1371,8 @@ int main(int argc, char** argv) {
         // 只作废在途异步任务并停掉旧会话的 TYPE=2 重发，避免把上一场的旧块发进新会话。
         auto stopSudokuResendAndWorkers = [&] {
             if (tileReader) {
-                sudokuGeneration.fetch_add(1, std::memory_order_relaxed);
                 std::lock_guard<std::mutex> lock(sudokuWorker.mutex);
+                sudokuGeneration.fetch_add(1, std::memory_order_relaxed);
                 sudokuWorker.hasPending = false;
                 sudokuWorker.pendingFrame.release();
                 sudokuWorker.results.clear();
@@ -1356,6 +1408,16 @@ int main(int argc, char** argv) {
         };
         double processTotalMs = 0;
         auto reportStart = start;
+        auto nextTcpPreview = start;
+        std::optional<Clock::time_point> prevFrameStamp;
+        auto previewResume = start;
+        auto nextStallLog = start + std::chrono::milliseconds(200);
+        std::optional<Clock::time_point> lastTrackSent;
+        double maxSendGapMs = 0, maxDecodeMs = 0, maxCameraGapMs = 0;
+        int sendErrors = 0;
+        std::uint64_t overwritten = 0;
+        double maxFrameGapMs = 0, maxProcessingMs = 0, maxReadyAgeMs = 0;
+        int over20ms = 0;
         int reportFrames = 0, reportValid = 0, uartSent = 0, uartStale = 0, reportSudokuRuns = 0;
         double reportCaptureMs = 0, reportProcessingMs = 0, reportSudokuMs = 0;
         // 阶段 3：逐帧处理。记录来源时间和处理耗时；CSV 对每帧留档，
@@ -1472,7 +1534,9 @@ int main(int argc, char** argv) {
                                   << handshake->session() << std::dec << '\n';
                     }
                     if (now - lastCameraStatusMs >= vision_link::kCameraStatusPeriodMs) {
-                        visionSender->sendCameraStatus(cameraStreaming.load(std::memory_order_relaxed));
+                        const auto decoded = lastDecodedMs.load(std::memory_order_relaxed);
+                        visionSender->sendCameraStatus(cameraStreaming.load(std::memory_order_relaxed) &&
+                                                       linkMs() - decoded <= vision_link::kMaxObservationAgeMs);
                         lastCameraStatusMs = now;
                     }
                 } catch (const std::exception& ex) {
@@ -1485,6 +1549,10 @@ int main(int argc, char** argv) {
                 }
             }
             if (visionGateActive && !cameraEnabled.load(std::memory_order_relaxed)) {
+                lastTrackSent.reset();
+                prevFrameStamp.reset();
+                hasPrevExposureUs = false;
+                nextStallLog = Clock::now() + std::chrono::milliseconds(200);
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
                 continue;
             }
@@ -1502,15 +1570,27 @@ int main(int argc, char** argv) {
             } else if (args.source == "--camera") {
                 std::unique_lock<std::mutex> lock(grabber.mutex);
                 const bool ready = grabber.cv.wait_for(
-                    lock, std::chrono::milliseconds(100), [&] {
+                    lock, std::chrono::milliseconds(5), [&] {
                         return grabber.latestSeq > consumedCameraSeq ||
                                grabber.stop.load(std::memory_order_relaxed);
                     });
                 if (!ready || grabber.latestSeq <= consumedCameraSeq || grabber.latestFrame.empty()) {
+                    lock.unlock();
+                    if (Clock::now() >= nextStallLog) {
+                        nextStallLog = Clock::now() + std::chrono::seconds(1);
+                        const auto lastDecode = lastDecodedMs.load();
+                        std::cerr << "[camera] no new frame, last_decode_ms_ago="
+                                  << linkMs() - lastDecode << '\n';
+                    }
                     continue; // 无新帧时回到循环顶部继续推进串口握手与相机状态上报。
                 }
+                nextStallLog = Clock::now() + std::chrono::milliseconds(200);
+                maxCameraGapMs = std::max(maxCameraGapMs, grabber.maxGrabGapMs);
+                maxDecodeMs = std::max(maxDecodeMs, grabber.maxDecodeMs);
+                grabber.maxGrabGapMs = grabber.maxDecodeMs = 0;
                 current = std::move(grabber.latestFrame);
                 captureStart = grabber.latestTimestamp;
+                overwritten += grabber.latestSeq - consumedCameraSeq - 1;
                 consumedCameraSeq = grabber.latestSeq;
                 lock.unlock();
                 sourceMs = std::chrono::duration<double, std::milli>(captureStart - start).count();
@@ -1519,19 +1599,25 @@ int main(int argc, char** argv) {
                 sourceMs = capture.get(cv::CAP_PROP_POS_MSEC);
             }
             const auto frameReceived = Clock::now();
+            // 只限制实车 TCP 预览刷新，控制、录像回放、本地显示不抽帧。
+            options.tcpPreviewDue = args.tcp && (args.source != "--camera" ||
+                (!lowLatency && frameReceived >= nextTcpPreview && frameReceived >= previewResume));
+            if (options.tcpPreviewDue) nextTcpPreview = frameReceived + std::chrono::milliseconds(80);
             const auto t0 = frameReceived;
             // 传入实车真实帧间隔（秒），确保 30fps / 60fps 下环岛/十字/绕障状态机时间尺度完全一致。
-            static bool hasPrevFrameStamp = false;
-            static Clock::time_point prevFrameStamp{};
-            if (args.source == "--camera" && hasPrevFrameStamp) {
-                const float realDt = static_cast<float>(std::chrono::duration<double>(captureStart - prevFrameStamp).count());
+            if (args.source == "--camera" && prevFrameStamp) {
+                const float realDt = static_cast<float>(std::chrono::duration<double>(captureStart - *prevFrameStamp).count());
+                if (realDt > 0.030f) {
+                    options.tcpPreviewDue = false;
+                    previewResume = frameReceived + std::chrono::milliseconds(500);
+                }
+                maxFrameGapMs = std::max(maxFrameGapMs, realDt * 1000.0);
                 options.frameDtSec = std::clamp(realDt, 0.008f, 0.080f);
             } else {
                 options.frameDtSec = 0.f;
             }
             if (args.source == "--camera") {
                 prevFrameStamp = captureStart;
-                hasPrevFrameStamp = true;
             }
             options.ringSpeedMps = 0.f;
             options.ringSpeedKnown = false;
@@ -1706,6 +1792,13 @@ int main(int argc, char** argv) {
             const auto frameReady = Clock::now();
             const double ms = std::chrono::duration<double, std::milli>(frameReady - t0).count();
             processTotalMs += ms;
+            maxProcessingMs = std::max(maxProcessingMs, ms);
+            maxReadyAgeMs = std::max(maxReadyAgeMs,
+                std::chrono::duration<double, std::milli>(frameReady - captureStart).count());
+            if (ms > 20.0) {
+                ++over20ms;
+                previewResume = frameReady + std::chrono::milliseconds(500);
+            }
             valid += result.pursuit.valid;
             if (visionSender && handshake) {
                 // 超时就跳过本帧，绝不把实际 >200ms 的旧图伪装成 200ms。
@@ -1720,7 +1813,11 @@ int main(int argc, char** argv) {
                 if (freshness.send && vision_link::maySendBusiness(*handshake)) {
                     if (safeUartCall([&] { visionSender->sendTrack(freshness.ageMs, result.wireObservation); })) {
                         ++uartSent;
-                    }
+                        const auto sentAt = Clock::now();
+                        if (lastTrackSent) maxSendGapMs = std::max(maxSendGapMs,
+                            std::chrono::duration<double, std::milli>(sentAt - *lastTrackSent).count());
+                        lastTrackSent = sentAt;
+                    } else ++sendErrors;
                 } else if (!freshness.send) ++uartStale;
             }
             // 数独识别：
@@ -1885,7 +1982,10 @@ int main(int argc, char** argv) {
                 reportSudokuMs += batch.elapsedMs;
                 ++reportSudokuRuns;
             };
-            const int sudokuEveryEff = (f407SudokuActive && !f407SudokuPause) ? 1 : args.sudokuEvery;
+            // 非数独区掉帧时只降低后台预搜索频率，进入数独区后仍按每帧投递。
+            const bool underLoad = asyncSudokuEnabled && (lowLatency || frameReady < previewResume);
+            const int sudokuEveryEff = (f407SudokuActive && !f407SudokuPause) ? 1 :
+                (underLoad ? std::max(4, args.sudokuEvery) : args.sudokuEvery);
             if (asyncSudokuEnabled) {
                 std::deque<AsyncSudokuBatch> readyBatches;
                 {
@@ -1893,7 +1993,8 @@ int main(int argc, char** argv) {
                     if (!sudokuWorker.results.empty()) readyBatches.swap(sudokuWorker.results);
                     if (sudokuLapOk && frames % sudokuEveryEff == 0 &&
                         !sudokuWorker.busy && !sudokuWorker.hasPending) {
-                        sudokuWorker.pendingFrame = current.clone();
+                        // 采集线程每次 retrieve 到新的 Mat，引用计数保活即可。
+                        sudokuWorker.pendingFrame = current;
                         sudokuWorker.pendingStamp = captureStart;
                         sudokuWorker.pendingFrameIndex = frames;
                         sudokuWorker.pendingHotZone = f407SudokuActive;
@@ -1957,11 +2058,11 @@ int main(int argc, char** argv) {
             reportValid += result.pursuit.valid;
             reportCaptureMs += std::chrono::duration<double, std::milli>(frameReceived - waitStart).count();
             reportProcessingMs += ms;
-            remote.imshow("Camera", current);
+            if (options.tcpPreviewDue) remote.imshow("Camera", current);
             // 仅当上位机 TCP 订阅了 maze/dashboard/hud/sim 或本地开启 --show 时，合成 1000x528 仿真级复合仪表盘；
             // 无客户端连接且无本地显示时零拷贝、零绘制开销，不影响正式 60fps 跑图。
-            const bool wantTcpDash = remote.wants("maze") || remote.wants("dashboard") ||
-                remote.wants("hud") || remote.wants("sim");
+            const bool wantTcpDash = options.tcpPreviewDue && (remote.wants("maze") || remote.wants("dashboard") ||
+                remote.wants("hud") || remote.wants("sim"));
             cv::Mat dash;
             if (wantTcpDash || args.show) {
                 debug_draw::DashboardTelemetry dt;
@@ -2084,6 +2185,11 @@ int main(int argc, char** argv) {
                 std::cout << "fps=" << dashFps
                           << " capture_ms=" << reportCaptureMs / reportFrames
                           << " processing_ms=" << reportProcessingMs / reportFrames
+                          << " proc_max_ms=" << maxProcessingMs << " over20ms=" << over20ms
+                          << " gap_max_ms=" << maxFrameGapMs << " overwritten=" << overwritten
+                          << " grab_gap_max_ms=" << maxCameraGapMs << " decode_max_ms=" << maxDecodeMs
+                          << " tx_gap_max_ms=" << maxSendGapMs << " tx_errors=" << sendErrors
+                          << " ready_age_max_ms=" << maxReadyAgeMs
                           << " pp_valid=" << reportValid << '/' << reportFrames
                           << " uart_sent=" << uartSent << " uart_stale_dropped=" << uartStale
                           << (asyncSudokuEnabled ? " sudoku_async_ms=" : " sudoku_ms=")
@@ -2099,6 +2205,11 @@ int main(int argc, char** argv) {
                 if (!std::cerr) std::cerr.clear();
                 reportFrames = reportValid = uartSent = uartStale = reportSudokuRuns = 0;
                 reportCaptureMs = reportProcessingMs = reportSudokuMs = 0;
+                maxFrameGapMs = maxProcessingMs = maxReadyAgeMs = 0;
+                maxSendGapMs = maxCameraGapMs = maxDecodeMs = 0;
+                sendErrors = 0;
+                over20ms = 0;
+                overwritten = 0;
                 reportStart = reportNow;
             }
             // 阶段 4：可选的交互预览。离线视频可暂停逐帧检查，ESC/q 结束。
