@@ -525,6 +525,43 @@ static void test_decoupled_avg_speed_and_turn_pwm(void)
     Car_RaceDirect(&c, 300.0f, 2500.0f, ref_rpm); /* 超额 1000 PWM -> 泄放 0.5*1000*1.0*(5/120)=20.833 */
     Car_Tick(&c, 11, 11);
     assert(fabsf(c.pid_avg.integral - (1000.0f - 500.0f * (0.005f / 0.120f))) < 1e-2f);
+
+    /* 带载积分保护 + 目标加速度前馈 + 欠速弹射补偿：
+     *   1) 直道已建立 1600 PWM 带载/压降补偿积分后进入 800 rpm 高速弯（实测 736 rpm 欠速带载，turn=2500），
+     *      旧逻辑会因 ff≈9000 PWM 在入弯第 1 拍把积分强行清 0，新逻辑保底保留 1600..1800 PWM 带载积分；
+     *      一旦实测达标/微超速（>=800 rpm）立即按预算压回防出弯窜车；
+     *   2) 目标转速从 450 -> 490 rpm 爬升时，加速度前馈与欠速弹射显著推高 pwm_base 加速响应。 */
+    Car_Init(&c);
+    assert(Car_StartRace(&c));
+    c.pid_avg.integral = 1600.0f;
+    for (unsigned i = 0U; i < 12U; ++i) {
+        Car_RaceDirect(&c, 800.0f, 2500.0f, ref_rpm);
+        Car_Tick(&c, 27, 27); /* 27 counts / 5ms ≈ 736.4 rpm，处于高速弯欠速带载态 */
+    }
+    assert(c.pid_avg.integral >= 1550.0f && c.pid_avg.integral <= TASK_AVG_PID_LOAD_RESERVE_PWM + 1.0f);
+    for (unsigned i = 0U; i < 15U; ++i) {
+        Car_RaceDirect(&c, 800.0f, 2500.0f, ref_rpm);
+        Car_Tick(&c, 30, 30); /* 30 counts / 5ms ≈ 818.2 rpm，已达标/微超速 -> 立即压回防窜车 */
+    }
+    assert(c.pid_avg.integral < 50.0f);
+
+    {
+        Car_Core c_ramp, c_flat;
+        Car_Init(&c_ramp);
+        Car_Init(&c_flat);
+        assert(Car_StartRace(&c_ramp) && Car_StartRace(&c_flat));
+        for (unsigned i = 0U; i < 10U; ++i) {
+            Car_RaceDirect(&c_ramp, 450.0f, 0.0f, ref_rpm);
+            Car_Tick(&c_ramp, 16, 16); /* ~436 rpm */
+            Car_RaceDirect(&c_flat, 450.0f, 0.0f, ref_rpm);
+            Car_Tick(&c_flat, 16, 16);
+        }
+        Car_RaceDirect(&c_ramp, 490.0f, 0.0f, ref_rpm); /* +40 rpm / 5ms 加速斜坡触发 Ka 前馈 */
+        Car_Tick(&c_ramp, 16, 16);
+        Car_RaceDirect(&c_flat, 450.0f, 0.0f, ref_rpm);
+        Car_Tick(&c_flat, 16, 16);
+        assert(c_ramp.pwm_base > c_flat.pwm_base + 500.0f);
+    }
 }
 
 int main(void)

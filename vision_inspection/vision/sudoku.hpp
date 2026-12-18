@@ -3,6 +3,7 @@
 #include <opencv2/opencv.hpp>
 #include <opencv2/aruco.hpp>
 #include "sudoku_digit_model.hpp"
+#include "sudoku_verifier.hpp"
 #include <algorithm>
 #include <array>
 #include <functional>
@@ -137,7 +138,7 @@ struct DetectedMarkers {
     std::vector<std::vector<cv::Point2f>> corners;
 };
 
-inline DetectedMarkers detectTags(const cv::Mat& bgr, bool enableZeroTagRescue = true) {
+inline DetectedMarkers detectTags(const cv::Mat& bgr, bool enableZeroTagRescue = true, bool tagOnly = false) {
     DetectedMarkers found;
     if (bgr.empty() || bgr.type() != CV_8UC3) return found;
     cv::Mat grayFull;
@@ -206,6 +207,7 @@ inline DetectedMarkers detectTags(const cv::Mat& bgr, bool enableZeroTagRescue =
         }
         return false;
     };
+    if (tagOnly && !found.ids.empty()) return found;
     const bool runPass2 = hasUnpairedTag(found.ids) || (found.ids.empty() && enableZeroTagRescue);
     if (runPass2) {
         std::vector<int> ids2;
@@ -215,6 +217,7 @@ inline DetectedMarkers detectTags(const cv::Mat& bgr, bool enableZeroTagRescue =
         cv::filter2D(gray, sharp, CV_8U, kVert, cv::Point(-1, -1), 0.0, cv::BORDER_REPLICATE);
         cv::aruco::detectMarkers(sharp, dictionary, corners2, ids2, params);
         mergeScaled(ids2, corners2, 1.0f);
+        if (tagOnly) return found;
 
         // 零 Tag 热区探针或仍有落单 Tag：CLAHE 对比度增强 + 1.5x 上采样（专救远距/低对比度/强透视压扁 Tag）。
         if (hasUnpairedTag(found.ids) || (found.ids.empty() && enableZeroTagRescue)) {
@@ -885,6 +888,21 @@ inline std::uint8_t classifyGlyph(const cv::Mat& glyph, const Config& c,
     std::uint8_t bestDigit = 0;
     double bestProb = 0.0, secondProb = 0.0;
     sudoku_model::predictDigit(glyph, bestDigit, bestProb, secondProb);
+    // 独立训练的 8x8 密度分类器只否决冲突样本，不把未知格强行改成数字。
+    if (bestProb < 0.995 && glyph.size() == cv::Size(24, 32) && bestDigit >= 1 && bestDigit <= 6) {
+        float logits[6];
+        for (int d = 0; d < 6; ++d) logits[d] = sudoku_model::verifier[d][64];
+        for (int y = 0; y < 8; ++y) for (int x = 0; x < 8; ++x) {
+            int sum = 0;
+            for (int dy = 0; dy < 4; ++dy) {
+                const auto* p = glyph.ptr<uchar>(4*y+dy) + 3*x;
+                sum += p[0] + p[1] + p[2];
+            }
+            for (int d = 0; d < 6; ++d)
+                logits[d] += sudoku_model::verifier[d][8*y+x] * (sum / 3060.f);
+        }
+        if (*std::max_element(logits, logits+6) > logits[bestDigit-1] + 3.f) return 255;
+    }
     confidence = std::clamp(bestProb, 0.0, 1.0);
     if (softDigit) *softDigit = bestDigit;
     if (softConf) *softConf = confidence;

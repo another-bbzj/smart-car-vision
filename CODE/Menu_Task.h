@@ -220,6 +220,9 @@ enum {
     SUDOKU_ITEM_YAW_KP,        /* 数独区独立角速度环 Kp (不限上限，>=0) */
     SUDOKU_ITEM_YAW_KI,        /* 数独区独立角速度环 Ki (0.00..500.00) */
     SUDOKU_ITEM_YAW_KD,        /* 数独区独立角速度环 Kd (0.00..10000.00) */
+    SUDOKU_ITEM_STOP_CM,       /* 板近缘停车距离 cm */
+    SUDOKU_ITEM_ORBIT_RADIUS,  /* 绕桩半径 cm */
+    SUDOKU_ITEM_ORBIT_ENABLE,  /* 盲盒开关 */
     SUDOKU_ITEM_SAVE,          /* 保存参数到Flash */
     SUDOKU_ITEM_COUNT
 };
@@ -314,6 +317,8 @@ typedef struct {
     uint32_t sudoku_yaw_kp_x100;                       /* 数独区独立角速度环 Kp ×100 */
     uint16_t sudoku_yaw_ki_x100;                       /* 数独区独立角速度环 Ki ×100 */
     uint32_t sudoku_gyro_kd_x100;                      /* 数独区独立角速度环 Kd ×100 */
+    uint16_t sudoku_stop_cm, orbit_radius_cm;            /* 仅本次通电有效 */
+    uint8_t orbit_enable;
 } MenuState;
 
 /* 一屏数据快照：平台层在临界区一次性填好，主循环逐行渲染。 */
@@ -324,6 +329,7 @@ typedef struct {
     uint8_t vis_pred_active, ring_failsafe;                    /* 陀螺前瞻预测续行 / 环岛保护状态 */
     uint8_t zebra_cross_count;                                 /* 斑马线完全过线计数 */
     uint8_t zebra_active, sudoku_zone_active, ring_active, obs_approach, bypass_stage; /* 斑马线/数独区限速/环岛中/路障预减速/绕障子阶段 */
+    uint8_t orbit_stage;                                      /* 盲盒阶段 0..7 */
     uint8_t sudoku_stage, sudoku_target_tile;                  /* 数独子状态(TrackSudokuStage)与当前目标块(0..3) */
     uint8_t fault_derate;                                      /* 1=当前处于故障降额（参考轮速 90%） */
     uint8_t imu_present, gyro_ok;                              /* 陀螺在位/数据新鲜 */

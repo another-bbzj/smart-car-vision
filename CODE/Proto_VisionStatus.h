@@ -52,7 +52,9 @@
 #define VISION_STATUS_RACE_PERIOD_MS    20U   /* 比赛期间 STATUS v5 发送周期，毫秒（50 Hz） */
 #define VISION_STATUS_MIN_GAP_MS        20U   /* 变化立即发送的最小间隔，毫秒 */
 
-/* v5 motion_flags 位定义（偏移 54），高 4 位保留必须清零，与图像端逐位一致。 */
+/* v5 motion_flags 高半字节：0普通，4找桩，8..11停稳读指定块。 */
+#define VISION_STATUS_FIND_POST 0x40U
+#define VISION_STATUS_READ_TILE 0x80U
 #define VISION_STATUS_MOTION_YAW_VALID  (1U << 0) /* 累计航向有效（陀螺融合或轮差降级） */
 #define VISION_STATUS_MOTION_GYRO_FRESH (1U << 1) /* 陀螺仪本拍新鲜有效（否则 gyro_mrad_s=0 且视为降级） */
 #define VISION_STATUS_MOTION_ODOM_VALID (1U << 2) /* 编码器累计里程有效 */
@@ -101,7 +103,7 @@ typedef struct
     /* v5 追加字段：底盘真实累计航向、实测角速度、运动有效位、重置纪元与诊断指令。 */
     int32_t yaw_mrad;                /* 连续累计航向，mrad（左正，不对 2pi 取模） */
     int16_t gyro_mrad_s;             /* 实测陀螺角速度，mrad/s（左正，无新鲜陀螺时置 0 且清 bit1） */
-    uint8_t motion_flags;            /* VISION_STATUS_MOTION_* (bit0..3)，高 4 位清零 */
+    uint8_t motion_flags;            /* bit0..3 运动量，高半字节为任务指令 */
     uint8_t motion_epoch;            /* 里程/航向基准重置纪元（独立于 TrackState，每次重置递增） */
     int16_t omega_ref_mrad_s;        /* 目标角速度 omega_ref，mrad/s（诊断用） */
     int16_t speed_cmd_mmps;          /* 当前下发目标线速度 speed_cmd，mm/s（诊断用） */

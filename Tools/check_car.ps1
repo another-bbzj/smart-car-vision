@@ -83,6 +83,11 @@ try {
     & (Join-Path $carOutput 'test_car_race.exe')
     if ($LASTEXITCODE -ne 0) { throw 'Race tests failed' }
 
+    clang -std=c99 -Wall -Wextra -Werror $inc Tests/test_final_orbit.c CODE/Track_Fsm.c -o build/test_final_orbit.exe
+    if ($LASTEXITCODE -ne 0) { throw 'Orbit test compilation failed' }
+    & (Join-Path $carOutput 'test_final_orbit.exe')
+    if ($LASTEXITCODE -ne 0) { throw 'Orbit tests failed' }
+
     $carProject = Join-Path $carRoot 'MDK-ARM/NEUQ_STM32F407VET6_Opensource_Library.uvprojx'
     $carLog = Join-Path $carOutput 'keil_car.log'
     if (!(Test-Path -LiteralPath $Keil)) { throw "Keil executable missing: $Keil" }

@@ -300,6 +300,12 @@ static void test_status_golden(void)
         s.speed_cmd_mmps = -100;
         assert(VisionStatus_EncodeV5(&s, out5) == VISION_STATUS_V5_FRAME_SIZE);
         assert(memcmp(out5, golden_v5_2, sizeof golden_v5_2) == 0);
+        for (unsigned task = 8; task <= 11; ++task) {
+            s.motion_flags = (uint8_t)((task << 4) | VISION_STATUS_MOTION_ODOM_VALID);
+            assert(VisionStatus_EncodeV5(&s,out5)==62 && out5[54]==s.motion_flags);
+        }
+        s.motion_flags=VISION_STATUS_FIND_POST;
+        assert(VisionStatus_EncodeV5(&s,out5)==62 && out5[54]==0x40);
         assert(VisionStatus_EncodeV5(NULL, out5) == 0U);
         assert(VisionStatus_EncodeV5(&s, NULL) == 0U);
 

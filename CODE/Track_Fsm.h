@@ -21,6 +21,7 @@
 
 #include "Pid.h"
 #include "Proto_Vision.h"
+#include "Orbit.h"
 
 /* ---------------------------------------------------------------------------
  * 赛场几何（实车标定，单位：米）
@@ -235,8 +236,8 @@
  *   4) 前进期间一旦前方识别不到数独且未收齐 4 块，继续低速前进并用编码器计距：
  *      - 若 0.50 m 内再次见到数独，清零计距继续前进；
  *      - 若连续无板前进超过 0.50 m 仍未满 4 块，才切入低速倒退（TRACK_SUDOKU_REVERSE，
- *        陀螺仪锁直 + 双边线温和纠偏），漏块进清晰区时短停 0.6 s 零模糊抓帧；
- *   5) 4 块收齐后保持低速等待唯一解校验（Sudoku_SolveDetailed）：
+ *        陀螺仪锁直 + 双边线温和纠偏），漏块进清晰区时停车识别；
+ *   5) 4 块收齐后停车等待唯一解校验（Sudoku_SolveDetailed）：
  *      - 唯一解算成功（TRACK_SUDOKU_SOLVE_OK）才切入 TRACK_SUDOKU_DONE 退出数独恢复二圈速度；
  *      - 算不出来（TRACK_SUDOKU_SOLVE_FAILED）则双端清空，低速倒回物理第 1 块正前方起扫点
  *        （TRACK_SUDOKU_REWIND），再从物理第 1 块正面重新顺扫，不设次数上限直至唯一解出！
@@ -259,7 +260,7 @@
 #define TRACK_SUDOKU_ENTRY_BACK_REPEAT_CM  25U
 #define TRACK_SUDOKU_ENTRY_BACK_DEFAULT_CM 30U
 #define TRACK_SUDOKU_DWELL_MS           600U     /* 倒车回扫见到未确认块最佳区时短停 0.6 s 零模糊抓帧时间，毫秒（保留兼容） */
-#define TRACK_SUDOKU_FIRST_CONFIRM_MS   2500U    /* 首次进数独区看到未确认块：原地停车等待视觉确认的最长时间，毫秒 */
+#define TRACK_SUDOKU_FIRST_CONFIRM_MS   2500U    /* 每块每次停车等待确认上限，超时仍留在数独区补扫 */
 #define TRACK_SUDOKU_DWELL_COOLDOWN_MS  600U     /* 两次短停最小冷却间隔，毫秒（保留兼容） */
 #define TRACK_SUDOKU_FAR_TAG_MIN_M      0.42f    /* 顶角偶数 Tag(0/2/4/6) 最佳停拍下限（保证底角奇数 Tag 在画内），米 */
 #define TRACK_SUDOKU_FAR_TAG_MAX_M      1.15f    /* 顶角偶数 Tag(0/2/4/6) 最佳停拍上限，米 */
@@ -648,7 +649,8 @@ typedef enum {
     TRACK_FAULT_GAP,            /* 断路超限 */
     TRACK_FAULT_BYPASS,         /* 绕障超限 */
     TRACK_FAULT_RED,            /* 红障超时 */
-    TRACK_FAULT_RING_ENTRY      /* 入环窗口内没有形成有效同向转角 */
+    TRACK_FAULT_RING_ENTRY,     /* 入环窗口内没有形成有效同向转角 */
+    TRACK_FAULT_ORBIT
 } TrackFaultReason;
 
 /* 绕障三段式子状态（外切 -> 平行越障清尾 -> 平滑回切）。 */
@@ -671,7 +673,7 @@ typedef enum {
     TRACK_SUDOKU_OFF = 0,       /* 0：非数独状态 */
     TRACK_SUDOKU_SEARCH,        /* 1：过第 2 条斑马线车尾后的 5 s 低速寻数独窗口 */
     TRACK_SUDOKU_FWD,           /* 2：数独状态低速前进识别（无序入态，丢板走满 0.5 m 再倒退） */
-    TRACK_SUDOKU_DWELL,         /* 3：倒车补漏块期间见清晰区短停 0.6 s 零模糊抓帧 */
+    TRACK_SUDOKU_DWELL,         /* 3：前进或倒车停拍，四块收齐后保持停车等解算 */
     TRACK_SUDOKU_REVERSE,       /* 4：读完未满 4 块倒车（数独限速+双边线摆正，至看到斑马线转 FWD） */
     TRACK_SUDOKU_REWIND,        /* 5：4 块无解清空后倒车（数独限速+双边线摆正，至看到斑马线转 FWD） */
     TRACK_SUDOKU_DONE,          /* 6：4 块已收齐且唯一解算成功，恢复二圈巡航 */
@@ -687,6 +689,7 @@ typedef enum {
 /* 巡线状态：里程/航向积分、赛段快照与陀螺角速度环内部状态。 */
 typedef struct {
     TrackPhase phase;
+    OrbitState orbit;
     TrackFaultReason fault_reason;
     float distance, yaw;
     float lap2_start_m;         /* 进入第 2 圈时的累计里程基准，m */
@@ -743,7 +746,9 @@ typedef struct {
     uint8_t sudoku_road_yaw_valid;   /* 1=已锁存数独区陀螺仪参考航向 */
     uint8_t sudoku_dwell_from_rev;   /* 1=本次短停由倒车触发 */
     uint8_t sudoku_entry_back_done;  /* 1=本次发车首次进入数独区的初始后退已执行/无需执行 */
-    uint8_t sudoku_first_hold_done;  /* 1=首次进数独区看到未确认块后的停车等待已执行 */
+    uint16_t sudoku_stop_cm;         /* 停拍时板近缘至车轴距离，15..65 cm，未配置默认35 */
+    uint8_t sudoku_hold_tile;        /* 本次停车等待的物理块，0..3，4=已齐等解 */
+    float sudoku_hold_odom;          /* 防止超时后同位置原地反复停拍 */
     float sudoku_zone_entry_odom;    /* 进入数独区时的里程，m */
     float sudoku_zone_until_odom;    /* 兼容保留里程字段，m */
     uint32_t sudoku_zone_entry_ms;   /* 进入数独状态的总起始时间，ms */

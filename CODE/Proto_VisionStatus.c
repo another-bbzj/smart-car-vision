@@ -156,6 +156,9 @@ uint16_t VisionStatus_EncodeV5(const VisionStatus *s, uint8_t out[VISION_STATUS_
     encode_common_v4_body(s, out);
 
     mflags = (uint8_t)(s->motion_flags & 0x0FU);
+    if ((s->motion_flags & 0xF0U) == VISION_STATUS_FIND_POST ||
+        (s->motion_flags & 0xC0U) == VISION_STATUS_READ_TILE)
+        mflags = s->motion_flags;
     put_u32(out + 48, (uint32_t)s->yaw_mrad);
     put_i16(out + 52, s->gyro_mrad_s);
     out[54] = mflags;

@@ -592,29 +592,29 @@ inline Observation segment(const cv::Mat& bgr, const FrontendConfig& c) {
     }
     // 形态学直接写到 roadMask，省掉 whiteMask 的整帧 clone。
     // 只对白色像素外接框（外扩 >= 核半径）做闭运算，结果与整幅处理逐像素一致。
+    if (whiteMaxX < 0) {
+        out.roadMask = cv::Mat::zeros(rows, cols, CV_8UC1);
+        return out;
+    }
+    const int pad = c.closeKernel;
+    const int x0 = std::max(0, whiteMinX - pad);
+    const int y0 = std::max(0, whiteMinY - pad);
+    const int x1 = std::min(cols, whiteMaxX + pad + 1);
+    const int y1 = std::min(rows, whiteMaxY + pad + 1);
+    const cv::Rect roi(x0, y0, x1 - x0, y1 - y0);
+    out.roadMask = cv::Mat::zeros(rows, cols, CV_8UC1);
+    auto lane = out.roadMask(roi);
     if (c.closeKernel > 1) {
         const cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE,
             cv::Size(c.closeKernel, c.closeKernel));
-        if (whiteMaxX < 0) {
-            out.roadMask = cv::Mat::zeros(rows, cols, CV_8UC1);
-        } else {
-            const int pad = c.closeKernel;
-            const int x0 = std::max(0, whiteMinX - pad);
-            const int y0 = std::max(0, whiteMinY - pad);
-            const int x1 = std::min(cols, whiteMaxX + pad + 1);
-            const int y1 = std::min(rows, whiteMaxY + pad + 1);
-            const cv::Rect roi(x0, y0, x1 - x0, y1 - y0);
-            cv::Mat closed;
-            cv::morphologyEx(out.whiteMask(roi), closed, cv::MORPH_CLOSE, kernel);
-            out.roadMask = cv::Mat::zeros(rows, cols, CV_8UC1);
-            closed.copyTo(out.roadMask(roi));
-        }
+        cv::morphologyEx(out.whiteMask(roi), lane, cv::MORPH_CLOSE, kernel);
     } else {
-        out.roadMask = out.whiteMask.clone();
+        out.whiteMask(roi).copyTo(lane);
     }
-    out.roadMask.setTo(0, out.blueMask);
+    lane.setTo(0, out.blueMask(roi));
+    // 黑条桥接需要原图边界；封闭孔洞只可能在白色包围盒内。
     bridgeOnTrackBlackInk(out.roadMask, out.blueMask, out.hsv);
-    fillSmallNonBlueHoles(out.roadMask, out.blueMask, c.maxHoleArea);
+    fillSmallNonBlueHoles(lane, out.blueMask(roi), c.maxHoleArea);
     findSeed(out, c);
     return out;
 }

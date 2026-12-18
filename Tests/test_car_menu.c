@@ -357,6 +357,37 @@ int main(void)
         assert(kd_x100 == TRACK_SUDOKU_GYRO_KD_DEFAULT_X100 + 100U);
     }
     press(&menu,&car,KEY_BACK,START_READY);
+    assert(menu.sudoku_stop_cm == 35 && menu.orbit_radius_cm == 24 && menu.orbit_enable == 1);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.candidate == 35);
+    for (int i=0; i<12; ++i) press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.candidate == 65);
+    for (int i=0; i<12; ++i) press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.candidate == 15);
+    press(&menu,&car,KEY_UP,START_READY);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.sudoku_stop_cm == 20);
+    press(&menu,&car,KEY_BACK,START_READY);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.candidate == 24);
+    for (int i=0; i<12; ++i) press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.candidate == 28);
+    for (int i=0; i<12; ++i) press(&menu,&car,KEY_DOWN,START_READY);
+    assert(menu.candidate == 21);
+    press(&menu,&car,KEY_UP,START_READY);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.orbit_radius_cm == 22);
+    press(&menu,&car,KEY_BACK,START_READY);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    press(&menu,&car,KEY_OK,START_READY);
+    press(&menu,&car,KEY_DOWN,START_READY);
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.orbit_enable == 0);
+    press(&menu,&car,KEY_UP,START_READY);
+    press(&menu,&car,KEY_BACK,START_READY);
+    assert(menu.orbit_enable == 0);
     press(&menu,&car,KEY_BACK,START_READY);        /* 返回第二圈 */
     assert(menu.group == MENU_TUNE_LAP2 && menu.item[MENU_TUNE_LAP2] == TUNE_LAP2_ITEM_SUDOKU);
     press(&menu,&car,KEY_UP,START_READY);          /* 第二圈 -> 环岛 */
@@ -1207,6 +1238,11 @@ int main(void)
     assert(strstr(rows[3],"CMD165") && strstr(rows[4],"PWM+90/+24"));
     Menu_DrawRow(&view,8,board,0);
     assert(strstr(rows[8],"2/2圈") && strstr(rows[8],"过2"));
+    view.menu.orbit_radius_cm = 24;
+    view.orbit_stage = 4;
+    Menu_DrawRow(&view,6,board,0);
+    assert(strstr(rows[6],"绕桩") && strstr(rows[6],"R24cm"));
+    view.orbit_stage = 0;
 
     view.menu.depth = 2;
     view.menu.group = MENU_YAW;

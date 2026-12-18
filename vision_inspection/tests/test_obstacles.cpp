@@ -296,9 +296,7 @@ int main() {
                       "standalone yellow obstacle memory (no speed telemetry) persists >1.26s after yellow drops out");
             }
 
-            // 8. 跑飞后全图视觉寻回回归（修复“跑着跑着跑飞了就一点赛道都不识别”）：
-            //    车体完全冲入蓝区，仅在画面上半区右上方 (y=60..190, x=410..620) 露出白路（远高于 seedTopRatio=0.55），
-            //    即使不开启 singleEdgeTrusted，也必须立即输出向右回正的 DRIFT_RECOVER 曲率而非盲飞 BLOCKED！
+            // 8. 相同右上角白路：直道后有明确出口角点，弯道后只能按估计帧回正。
             {
                 cv::Mat offTrack(480, 640, CV_8UC3, cv::Scalar(180, 50, 20)); // 纯蓝底
                 cv::rectangle(offTrack, cv::Rect(420, 60, 190, 125), cv::Scalar(225, 225, 225), cv::FILLED);
@@ -317,8 +315,24 @@ int main() {
                 check(recRes.pursuit.valid && recRes.pursuit.curvature > 0.3f &&
                       (recRes.wireObservation.validMask & vision_link::CurvatureValid) != 0 &&
                       (recRes.wireObservation.validMask & vision_link::EstimatedCurvature) == 0 &&
-                      recRes.selectedSide.rfind("DRIFT_RECOVER", 0) == 0,
-                      "off-track frame with white road only in upper-right quadrant recovers rightward steering instead of going blind");
+                      recRes.wireObservation.curvatureMilli < -300 &&
+                      recRes.selectedSide == "GAP_EXIT_REACQUIRE",
+                      "after straight, measured gap corners recover to the right");
+                resetVisionState();
+                recOpt.curvature.publishSingleEdge = true;
+                recOpt.frameDtSec = .05f;
+                cv::Mat turn(480,640,CV_8UC3,cv::Scalar(180,50,20));
+                cv::fillConvexPoly(turn, std::vector<cv::Point>{{520,0},{639,0},{639,230},{505,479},
+                    {177,479},{245,305},{347,146}}, cv::Scalar(220,220,220));
+                const auto before = img_handle(turn,false,recOpt);
+                const auto drift = img_handle(offTrack,false,recOpt);
+                check(before.pursuit.valid && before.pursuit.curvature > 1.f &&
+                      drift.pursuit.valid && drift.pursuit.curvature > .3f &&
+                      drift.selectedSide == "DRIFT_RECOVER_R" &&
+                      (drift.wireObservation.validMask & vision_link::CurvatureValid) &&
+                      (drift.wireObservation.validMask & vision_link::EstimatedCurvature) &&
+                      drift.wireObservation.curvatureMilli < -300,
+                      "at 20 FPS an isolated upper-right patch after a right bend is an estimated recovery");
             }
         }
         std::cout << "All obstacle tests passed. Color thresholds need venue calibration.\n";

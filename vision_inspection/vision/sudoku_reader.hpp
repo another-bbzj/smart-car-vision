@@ -107,14 +107,15 @@ public:
     // strictExpectedTile in [0..3] 时严格执行 1->2->3->4 顺序确认：仍全图检测全部 0..7 Tag（供 F407 见后块立即倒车），
     // 但仅允许当前目标块 strictExpectedTile 累计投票与锁存上报，彻底杜绝远距模糊帧提前误锁后续块！
     std::vector<ConfirmedTile> readAll(const cv::Mat& bgr, const Config& c = {},
-                                       bool forceZeroRescue = false, int strictExpectedTile = -1) {
+                                       bool forceZeroRescue = false, int strictExpectedTile = -1,
+                                       bool allowDigits = true, int preferredTile = -1) {
         std::vector<ConfirmedTile> confirmed;
         if (bgr.empty() || bgr.type() != CV_8UC3) { reset(); return confirmed; }
         // 热区自适应去模糊调度：看到任意 Tag 后保持 25 帧全火力运动模糊救援（覆盖整段 4 块数独直道），
         // 远离数独区的空赛道仅每 4 次扫描做 1 次锐化探针，ARM64 空赛道单帧耗时直降 4x！
         const int probeMod = forceZeroRescue ? 2 : 4;
         const bool runZeroRescue = (motionRescueHotFrames_ > 0) || ((zeroTagProbeCounter_++ % probeMod) == 0);
-        const auto markers = detectTags(bgr, runZeroRescue); // 一帧只做一次 ArUco 检测
+        const auto markers = detectTags(bgr, runZeroRescue, !allowDigits);
         if (!markers.ids.empty()) motionRescueHotFrames_ = 25;
         else if (motionRescueHotFrames_ > 0) --motionRescueHotFrames_;
         lastIds_ = markers.ids;               // 供终端打印：判断标签族是否印对
@@ -142,6 +143,14 @@ public:
         }
         for (int index = 0; index < 4; ++index) {
             const auto slotIdx = static_cast<std::size_t>(index);
+            // 行驶时只找 Tag。切换板或再次移动后从零计票，已确认块保持锁存。
+            if (!allowDigits || (preferredTile >= 0 && index != preferredTile)) {
+                states_[slotIdx] = State{};
+                voteFrames_[slotIdx] = tileMissedFrames_[slotIdx] = 0;
+                for (auto& arr : cellVotes_[slotIdx]) arr.fill(0.0);
+                for (auto& arr : cellHits_[slotIdx]) arr.fill(0);
+                continue;
+            }
             if (strictExpectedTile >= 0) {
                 if (index > strictExpectedTile) {
                     // 严格顺序 0->1->2->3：当前目标块尚未确认前，绝不提前累计或锁存更靠后的块，

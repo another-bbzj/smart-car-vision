@@ -233,6 +233,24 @@ int main() {
               batch[6].seq == 0 && batch[6].yawMrad == -3350 && batch[6].motionEpoch == 3,
               "fragmented v5 frame and seq 0xFFFF->0 wrap reassemble cleanly");
 
+        // 模拟对端停读：写满后必须快速返回，解除拥塞后下一包应完整可读。
+        bool blocked = false;
+        for (int n = 0; n < 8192 && !blocked; ++n) {
+            const auto before = std::chrono::steady_clock::now();
+            try { sender.sendTrack(7, o); }
+            catch (const std::runtime_error& e) {
+                blocked = std::string(e.what()).find("would block") != std::string::npos;
+                if (!blocked) throw;
+                const auto elapsed = std::chrono::steady_clock::now() - before;
+                check(elapsed < std::chrono::milliseconds(20), "backpressure releases within a frame");
+            }
+        }
+        check(blocked, "paused reader saturates PTY");
+        while (!drain(master, 10).empty()) {}
+        sender.sendTrack(7, o);
+        const auto resumed = drain(master, 200);
+        check(resumed.size() == kTrackFrameSize && resumed[3] == kTypeTrack,
+              "track transmission resumes after backpressure");
         ::close(master);
         std::cout << "All pseudo-terminal serial tests passed. Real F407 and wiring remain untested.\n";
         return 0;

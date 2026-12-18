@@ -1,4 +1,5 @@
 #include "vision_link.hpp"
+#include "final_task.hpp"
 #include "frame_freshness.hpp"
 #include <limits>
 #include <iostream>
@@ -168,7 +169,7 @@ int main() {
             badCrc[61] ^= 0xFF;
             check(!decodeStatus(badCrc.data(), badCrc.size(), s) && s.seq == 0xFFFF && s.motionEpoch == 7,
                   "STATUS v5 bad CRC rejected without overwriting snapshot");
-            // 保留位 motion_flags bit4..7 非零必须拒绝
+            // 未定义的高半字节仍需拒绝。
             auto badFlags = statusV5_1;
             badFlags[54] |= 0x10;
             const auto c = crc16(badFlags.data() + 2, 58);
@@ -177,6 +178,32 @@ int main() {
             check(!decodeStatus(badFlags.data(), badFlags.size(), s) && s.seq == 0xFFFF,
                   "STATUS v5 nonzero reserved motion_flags rejected");
             check(!decodeStatus(statusV5_1.data(), 61, s), "STATUS v5 truncated to 61 bytes rejected");
+            for (int tile=0;tile<4;++tile) {
+                auto f = statusV5_1;
+                f[8]=1; f[10]|=Autonomous; f[36]=2; f[37]=0; f[47]|=ActiveSudokuZone;
+                f[34]=f[35]=f[52]=f[53]=f[58]=f[59]=0;
+                f[54]=0x87 | (tile<<4);
+                const auto crc = crc16(f.data()+2,58);
+                f[60]=crc>>8; f[61]=crc&255;
+                F407Status a;
+                check(decodeStatus(f.data(),f.size(),a) && final_task::captureTile(a,20)==tile &&
+                      final_task::captureTile(a,101)==-1, "fresh stopped target only");
+                a.speedMmps=100;
+                check(final_task::captureTile(a,10)==-1,"moving frame cannot vote");
+                a.speedMmps=0; a.tileMask=15;
+                check(final_task::captureTile(a,10)==-1,"acked tile cannot vote");
+                a.motionFlags=0x47;
+                check(final_task::findingPost(a,30) && !final_task::findingPost(a,200),"post request freshness");
+            }
+            for (auto color:{Element::GreenObstacle,Element::YellowObstacle}) {
+                TrackObservation p;
+                p.element=color; p.validMask=LateralValid|CurvatureValid;
+                final_task::postPosition(p,510,210);
+                check(p.tagId==255,"adjacent lane post rejected");
+                final_task::postPosition(p,510,-42);
+                check(p.tagId==7 && p.distanceMm==510 && p.lateralMm==42 &&
+                    p.validMask==(DistanceValid|CurvatureValid),"post center and control remain distinct");
+            }
             // 数独无解重扫扩展位：tile_mask 高 4 位 sudokuEpoch + active_flags bit7 ActiveSudokuPause
             auto pauseV5 = statusV5_2;
             pauseV5[37] = static_cast<std::uint8_t>(0x0Au | (5u << 4));

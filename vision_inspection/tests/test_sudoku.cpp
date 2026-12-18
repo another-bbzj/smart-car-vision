@@ -312,6 +312,19 @@ int main() {
                 }
             }
             sudoku::TileReader ordered(2);
+            sudoku::TileReader nearReader(2);
+            for (int i = 0; i < 4; ++i)
+                check(nearReader.readAll(scene, {}, true, -1, false, 1).empty() &&
+                      nearReader.tagZone().visible && !nearReader.tileLatched(1),
+                      "moving pass finds tags without voting");
+            for (int i = 0; i < 3; ++i)
+                check(nearReader.readAll(scene, {}, true, -1, true, 2).empty() &&
+                      !nearReader.tileLatched(1), "far board not eligible");
+            check(nearReader.readAll(scene, {}, true, -1, true, 1).empty() &&
+                  nearReader.readAll(scene, {}, true, -1, false, 1).empty() &&
+                  nearReader.readAll(scene, {}, true, -1, true, 1).empty() &&
+                  nearReader.readAll(scene, {}, true, -1, true, 1).size() == 1 &&
+                  nearReader.latchedCells(1) == gt1, "stationary votes restart after motion");
             const auto b0 = ordered.readAll(scene, sudoku::Config{}, true, 0);
             const auto b1 = ordered.readAll(scene, sudoku::Config{}, true, 0);
             const bool sawTag2 = std::find(ordered.lastIds().begin(), ordered.lastIds().end(), 2) != ordered.lastIds().end();

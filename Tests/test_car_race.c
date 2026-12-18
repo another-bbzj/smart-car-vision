@@ -520,8 +520,8 @@ static void lap2_switches_at_zebra_rear_edge_and_starts_5s_search(void)
         o.received_ms = now_ms;
         cmd = Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, 0.0f, 1U, 0U, now_ms);
     }
-    assert(r.sudoku_stage == TRACK_SUDOKU_OFF && r.sudoku_zone_active == 0U);
-    assert(fabsf(cmd.target_rpm - 260.0f) < 2.0f);
+    assert(r.sudoku_stage == TRACK_SUDOKU_REVERSE && r.sudoku_zone_active == 1U);
+    assert(cmd.target_rpm < 0.f);
 }
 
 /* 回退分支刹车进弯时必须用实测车速算 ω=v·κ：a_lat=5、κ=10 时指令速度先降到
@@ -1054,6 +1054,11 @@ static void two_laps(void)
     Track_Start(&r);
     for (ticks = 0; ticks < 160000 && r.phase != TRACK_SEGMENT_FINISHED; ++ticks)
     {
+        if (r.lap >= 2U)
+        {
+            Track_SetSudokuTiles(&r, 15U);
+            Track_SetSudokuSolveState(&r, TRACK_SUDOKU_SOLVE_OK);
+        }
         float position = fmodf(r.distance, TRACK_LAP_M);
         TrackPhase before = r.phase;
         if (ticks % 8 == 0)
@@ -2020,14 +2025,16 @@ static void zebra_signal_deceleration_and_lap_count(void)
     assert(r.zebra_cross_count == 2U && r.lap == 2U && r.phase == TRACK_SEGMENT_TRACK);
     assert(r.sudoku_stage == TRACK_SUDOKU_SEARCH && r.sudoku_zone_active == 1U);
     assert(fabsf(r.lap2_start_m - r.distance) < 1e-3f);
-    /* 5 s 低速搜索无结果后恢复第 2 圈设定转速 220 rpm。 */
+    /* 旧三线测试须先独立满足四块和唯一解门禁。 */
+    Track_SetSudokuTiles(&r, 15U);
+    Track_SetSudokuSolveState(&r, TRACK_SUDOKU_SOLVE_OK);
     for (i = 0U; i < 1150U; ++i)
     {
         o.received_ms = 725U + i * 5U;
         ++o.sequence;
         cmd = Track_Step(&r, &o, 0.004f, 0.004f, 0.005f, 0.0f, 1, 0, 725U + i * 5U);
     }
-    assert(r.lap == 2U && r.sudoku_stage == TRACK_SUDOKU_OFF && fabsf(cmd.target_rpm - 220.0f) < 1.5f);
+    assert(r.lap == 2U && r.sudoku_stage == TRACK_SUDOKU_DONE && fabsf(cmd.target_rpm - 220.0f) < 1.5f);
 
     /* 第 3 条斑马线（任意短跑道 20 m 处）：刚识别到即锁存最前端距离 0.70 m；
      * 车尾未过前保持 220 rpm 不减速；车尾刚过最前端（>= 0.70 + 0.25 = 0.95 m）立刻完赛停车！ */
@@ -2400,8 +2407,8 @@ static void sudoku_zone_lap2_100rpm(void)
         ++o.sequence;
         cmd = Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1, 0, 700U + i * 5U);
     }
-    assert(r.sudoku_zone_active == 1U && r.sudoku_stage == TRACK_SUDOKU_FWD);
-    assert(fabsf(cmd.target_rpm - (float)TRACK_SUDOKU_SPEED_RPM) < 1.5f);
+    assert(r.sudoku_zone_active == 1U && r.sudoku_stage == TRACK_SUDOKU_DWELL);
+    assert(cmd.target_rpm == 0.f);
 
     /* 收到唯一解算成功（TRACK_SUDOKU_SOLVE_OK）：立即退出数独状态并平滑提速恢复。 */
     Track_SetSudokuSolveState(&r, TRACK_SUDOKU_SOLVE_OK);
@@ -2539,7 +2546,7 @@ static void sudoku_ordered_reverse_and_double_edge_centering(void)
     assert(r.sudoku_road_yaw_valid && fabsf(r.sudoku_road_yaw - 0.10f) < 0.03f);
 
     /* 1. 乱序摆放：第一块看到的是 Tile 3（远端偶 Tag id=6，距 0.80 m），绝不先倒车；
-     *    首次进数独区看到未确认块先停车等待视觉确认（DWELL）。 */
+     *    首次见板近缘距车 52 cm，先低速接近。 */
     o.element = VISION_ELEMENT_TAG;
     o.tag_id = 6U;
     o.valid_mask |= VISION_DISTANCE_VALID;
@@ -2549,7 +2556,7 @@ static void sudoku_ordered_reverse_and_double_edge_centering(void)
     o.received_ms = t;
     cmd = Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1U, 0U, t);
     expected_first_odom = r.distance + (0.80f - TRACK_SUDOKU_BOARD_SPAN_M);
-    assert(r.sudoku_stage == TRACK_SUDOKU_DWELL && r.sudoku_zone_active == 1U);
+    assert(r.sudoku_stage == TRACK_SUDOKU_FWD && r.sudoku_zone_active == 1U);
     assert(r.sudoku_first_board_valid == 1U && r.sudoku_first_tile_id == 3U);
     assert(fabsf(r.sudoku_first_board_odom - expected_first_odom) < 0.01f);
     assert(cmd.target_rpm > 0.0f);
@@ -2632,6 +2639,10 @@ static void sudoku_ordered_reverse_and_double_edge_centering(void)
     assert(r.sudoku_first_tile_id == 2U);
     assert(r.sudoku_first_board_odom < expected_first_odom - 0.20f);
     expected_first_odom = r.sudoku_first_board_odom;
+    assert(r.sudoku_stage == TRACK_SUDOKU_DWELL && r.sudoku_hold_tile == 2U && r.sudoku_dwell_from_rev);
+    Track_SetSudokuTiles(&r, 0x0EU);
+    ++o.sequence; t += 20U; o.received_ms = t;
+    (void)Track_Step(&r, &o, 0.f, 0.f, .005f, 0.f, 1U, 1U, t);
     assert(r.sudoku_stage == TRACK_SUDOKU_REVERSE);
 
     /* 倒车期间看到斑马线（视觉原发 FinishCandidate/ZEBRA）：立即切回低速前进。 */
@@ -2806,7 +2817,15 @@ static void sudoku_entry_backoff_speed_and_both_edge_align(void)
         ++o.sequence; t += 20U; o.received_ms = t;
         (void)Track_Step(&r, &o, 0.01f, 0.01f, 0.005f, 0.0f, 1U, 0U, t);
     }
-    assert(r.sudoku_stage == TRACK_SUDOKU_ENTRY_BACK && r.sudoku_zone_active == 1U);
+    assert(r.sudoku_stage == TRACK_SUDOKU_SEARCH && r.sudoku_zone_active == 1U);
+    o.element = VISION_ELEMENT_TAG;
+    o.tag_id = 1U;
+    o.distance_m = .07f;
+    o.valid_mask |= VISION_DISTANCE_VALID;
+    ++o.sequence; t += 20U; o.received_ms = t;
+    (void)Track_Step(&r, &o, 0.f, 0.f, .005f, 0.f, 1U, 0U, t);
+    assert(r.sudoku_stage == TRACK_SUDOKU_ENTRY_BACK);
+    o.element = VISION_ELEMENT_NONE;
 
     /* 两边线同时给航向误差（车头偏左 +0.20 rad）与横偏（偏左 0.05 m）：
      * 倒车必须输出负角速度纠正航向、正向横偏项抵消后合力仍应为负。 */
@@ -3928,6 +3947,141 @@ int main(void)
                fabsf(car.pid_speed[1].kp - 22.5f) < 0.001f &&
                fabsf(car.pid_avg.integral - 1234.0f) < 0.001f);
         Car_LocalStop(&car);
+
+        /* 权重重构专项回归：
+         *   1) 22 FPS (frame_dt=45 ms) 实车帧率下直道不再被旧 0.08m/帧卡在 520 rpm，可满血冲上 800 rpm；
+         *   2) 因果历史曲率航向锁：40 ms 相机延迟下从急弯 (k=3.5) 切入出弯直道 (k=0) 零反向反打毛刺；
+         *   3) “参数拉满”（Kp=80, Kd=250）过弯时：入弯建角免微分反抽拉满 +10000 PWM，弯中单拍陀螺毛刺不反相翻转成负满幅，真实甩尾超调立即反向救车；
+         *   4) 环岛帅气入出：环内免除误差砍速跑满 ring_rpm，出环拉直满 18 cm 立即解除慢加速锁切 4.8 m/s² 满血加速。 */
+        {
+            TrackState rf;
+            TrackNavParams npf;
+            CarVisionObservation of = {0};
+            uint32_t tf = 0U;
+
+            /* (1) 22 FPS 低帧率直道满速 800 rpm 验证 */
+            Track_StartWithRpm(&rf, 800.0f);
+            Track_NavDefaults(&npf);
+            npf.ay_max_x100 = 1000U;
+            Track_SetNavParams(&rf, &npf);
+            of.valid_mask = VISION_CURVATURE_VALID | VISION_TRACK_CURVATURE_VALID;
+            of.confidence = 1.0f;
+            for (unsigned step = 0U; step < 160U; ++step) {
+                const CarVisionObservation *pkt = NULL;
+                tf += 5U;
+                if (step % 9U == 0U) { /* 每 45 ms (22.2 FPS) 来一帧 */
+                    ++of.sequence;
+                    of.received_ms = tf;
+                    pkt = &of;
+                }
+                (void)Track_Step(&rf, pkt, 0.012f, 0.012f, 0.005f, 0.0f, 1U, 0U, tf);
+            }
+            assert(rf.speed_cmd > TRACK_RPM_TO_MPS(795.0f));
+
+            /* (2) 因果航向锁：弯道 k=3.5 走满 40 ms 后收到出弯直道帧 k=0，heading_err 不产生反向反打尖峰 */
+            Track_StartWithRpm(&rf, 600.0f);
+            Track_NavDefaults(&npf);
+            npf.stanley_enable = 0U;
+            npf.curve_slow_enable = 0U;
+            npf.heading_kp_x100 = 1400U;
+            Track_SetNavParams(&rf, &npf);
+            of.sequence = 1U;
+            of.processing_age_ms = 25U; /* +15ms lag = 40ms (8 拍) */
+            of.curvature_inv_m = 3.5f;
+            of.track_curvature_inv_m = 3.5f;
+            tf = 0U;
+            for (unsigned step = 0U; step < 24U; ++step) {
+                const float v_c = TRACK_RPM_TO_MPS(600.0f);
+                const float w_c = v_c * 3.5f;
+                const CarVisionObservation *pkt = (step % 8U == 0U) ? (++of.sequence, of.received_ms = tf, &of) : NULL;
+                (void)Track_Step(&rf, pkt, v_c * 0.005f, v_c * 0.005f, 0.005f, w_c, 1U, 0U, tf);
+                tf += 5U;
+            }
+            /* 新帧在 40 ms 前拍照时已看进直道 (k=0)，而过去 40 ms 车仍在弯内按 3.5 正常旋转 */
+            ++of.sequence;
+            of.received_ms = tf;
+            of.curvature_inv_m = 0.0f;
+            of.track_curvature_inv_m = 0.0f;
+            {
+                const float v_c = TRACK_RPM_TO_MPS(600.0f);
+                (void)Track_Step(&rf, &of, v_c * 0.005f, v_c * 0.005f, 0.005f, v_c * 3.5f, 1U, 0U, tf);
+            }
+            assert(fabsf(rf.heading_err) < 0.03f);
+
+            /* (3) “参数拉满”（Kp=80, Kd=250）角速度内环防反相打架与甩尾救车 */
+            Track_Start(&rf);
+            Track_NavDefaults(&npf);
+            npf.gyro_kd_x100 = 25000U; /* Kd = 250.0 */
+            Track_SetNavParams(&rf, &npf);
+            rf.yaw_kp = 80.0f;
+            rf.yaw_ki = 11.2f;
+            rf.yaw_enable = 1U;
+            /* 入弯建角：ω_ref = 2.0*2.0 = 4.0 rad/s，gyro 从 0.5 升至 1.8 rad/s -> 不被 Kd 反抽，保持满幅 +10000 PWM */
+            (void)Track_BenchStep(&rf, 2.0f, 2.0f, 0.5f, 1U, 0.005f);
+            cmd = Track_BenchStep(&rf, 2.0f, 2.0f, 1.8f, 1U, 0.005f);
+            assert(cmd.turn_pwm > 9500.0f);
+            /* 稳态过弯单拍陀螺正向毛刺（3.7 -> 4.2 rad/s，未达真实甩尾门限）：严禁把左转弯反打成负差速 */
+            (void)Track_BenchStep(&rf, 2.0f, 2.0f, 3.7f, 1U, 0.005f);
+            cmd = Track_BenchStep(&rf, 2.0f, 2.0f, 4.2f, 1U, 0.005f);
+            assert(cmd.turn_pwm > 0.0f);
+            /* 真实大幅超调甩尾（3.7 -> 6.2 rad/s > 1.25*4.0+0.40）：立即放开反向满力阻尼救车 */
+            cmd = Track_BenchStep(&rf, 2.0f, 2.0f, 6.2f, 1U, 0.005f);
+            assert(cmd.turn_pwm < -3000.0f);
+
+            /* (4) 环岛内免除横偏砍速 + 出环拉直 18 cm 立即解除慢加速锁 */
+            Track_StartWithRpm(&rf, 800.0f);
+            {
+                TrackLapProfile lpr;
+                Track_LapDefaults(&lpr);
+                lpr.lap1_rpm = 800U;
+                lpr.lap1_ring_rpm = 600U;
+                lpr.ring_out_accel_x100 = 40U; /* 0.40 m/s² */
+                Track_SetLapProfile(&rf, &lpr);
+            }
+            Track_NavDefaults(&npf);
+            npf.err_slow_pct = 100U;
+            Track_SetNavParams(&rf, &npf);
+            of.valid_mask = VISION_CURVATURE_VALID | VISION_TRACK_CURVATURE_VALID |
+                            VISION_LATERAL_VALID | VISION_HEADING_VALID;
+            of.element = VISION_ELEMENT_RING;
+            of.curvature_inv_m = 2.2f;
+            of.track_curvature_inv_m = 2.2f;
+            of.lateral_m = 0.14f;
+            of.heading_rad = 0.22f;
+            tf = 0U;
+            for (unsigned step = 0U; step < 60U; ++step) {
+                ++of.sequence;
+                of.received_ms = (tf += 5U);
+                (void)Track_Step(&rf, &of, 0.010f, 0.010f, 0.005f, 4.0f, 1U, 0U, tf);
+            }
+            /* 环内虽有 14cm 横偏与 0.22rad 迎角，仍 100% 跑满设定的 600 rpm，不被 err_slow 砍速 */
+            assert(fabsf(rf.speed_cmd - TRACK_RPM_TO_MPS(600.0f)) < 0.03f);
+            /* 出环进直道：等待 220 ms 出环标志清除触发 ring_out_hold_active，随后稳走直道 >18 cm 提前解锁满斜率加速 */
+            of.element = VISION_ELEMENT_NONE;
+            of.curvature_inv_m = 0.0f;
+            of.track_curvature_inv_m = 0.0f;
+            of.lateral_m = 0.0f;
+            of.heading_rad = 0.0f;
+            while (rf.ring_active) {
+                ++of.sequence;
+                of.received_ms = (tf += 5U);
+                (void)Track_Step(&rf, &of, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, tf);
+            }
+            assert(rf.ring_out_hold_active == 1U);
+            for (unsigned step = 0U; step < 22U; ++step) { /* 22 * 0.01m = 0.22m >= 0.18m */
+                ++of.sequence;
+                of.received_ms = (tf += 5U);
+                (void)Track_Step(&rf, &of, 0.010f, 0.010f, 0.005f, 0.0f, 1U, 0U, tf);
+            }
+            assert(rf.ring_out_hold_active == 0U);
+            {
+                float v_before = rf.speed_cmd;
+                ++of.sequence;
+                of.received_ms = (tf += 5U);
+                (void)Track_Step(&rf, &of, 0.010f, 0.010f, 0.005f, 0.0f, 1U, 0U, tf);
+                assert(rf.speed_cmd - v_before > 0.020f); /* 已切回 4.8 m/s² (0.024 m/s/拍) 满血加速！ */
+            }
+        }
     }
 
     two_laps();

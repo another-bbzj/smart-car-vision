@@ -158,6 +158,7 @@ typedef struct
 } PitMotionSnapshot;
 
 static PitMotionSnapshot s_pit_motion;
+static uint32_t sudoku_last_motion_ms;
 #endif
 
 /* 平台层请求标志：写参数、时基重挂、菜单整屏重画。 */
@@ -438,7 +439,6 @@ static void vision_status_tick(uint32_t now)
     }
     if (car.motion == CAR_MOTION_RACE &&
         (track.sudoku_stage == TRACK_SUDOKU_REWIND ||
-         track.sudoku_stage == TRACK_SUDOKU_REVERSE ||
          track.sudoku_stage == TRACK_SUDOKU_ENTRY_BACK))
     {
         active_flags |= VISION_STATUS_ACTIVE_SUDOKU_PAUSE;
@@ -565,6 +565,17 @@ static void vision_status_tick(uint32_t now)
         }
         (void)pack_i16_scaled(track.omega_ref, 1000.0f, &omega_ref_mrad_s);
         (void)pack_i16_scaled(track.speed_cmd, 1000.0f, &speed_cmd_mmps);
+    }
+    if (car.motion == CAR_MOTION_RACE && status_lap >= 2U) {
+        if (track.sudoku_stage == TRACK_SUDOKU_DWELL && track.sudoku_hold_tile < 4U &&
+            speed_cmd_mmps == 0 && fabsf(car.speed[0]) < 2.f && fabsf(car.speed[1]) < 2.f &&
+            (uint32_t)(now - track.sudoku_stage_ms) >= 120U &&
+            (uint32_t)(now - sudoku_last_motion_ms) >= 90U) {
+            motion_flags |= (uint8_t)(VISION_STATUS_READ_TILE | (track.sudoku_hold_tile << 4));
+        } else if (track.orbit.enabled && track.sudoku_stage == TRACK_SUDOKU_DONE &&
+                   result_status == SUDOKU_SOLVED) {
+            motion_flags |= VISION_STATUS_FIND_POST;
+        }
     }
     s.motion_flags = motion_flags;
     s.motion_epoch = s_motion_epoch;
@@ -846,6 +857,7 @@ static void poll_menu(void)
         view.zebra_active = (car.motion == CAR_MOTION_RACE) ? track.zebra_active : 0;
         view.sudoku_zone_active = (car.motion == CAR_MOTION_RACE) ? track.sudoku_zone_active : 0;
         view.sudoku_stage = (car.motion == CAR_MOTION_RACE) ? track.sudoku_stage : 0;
+        view.orbit_stage = track.orbit.stage;
         view.sudoku_target_tile = (car.motion == CAR_MOTION_RACE) ? track.sudoku_target_tile : 0;
         view.ring_active = (car.motion == CAR_MOTION_RACE) ? track.ring_active : 0;
         view.obs_approach = (car.motion == CAR_MOTION_RACE) ? track.obs_approach : 0;
@@ -1267,6 +1279,8 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         /* 新比赛从空数独缓存开始；Pi 会在 STATUS 进入自主 RUN 时同步 reset。 */
         CarVision_ClearTiles(&vision);
         Track_StartWithRpm(&track, (float)lp_launch.lap1_rpm);
+        track.orbit.enabled = menu.orbit_enable;
+        track.orbit.radius_cm = menu.orbit_radius_cm;
 #if BOARD_VISION_ENABLE
         s_motion_epoch++;
         s_sudoku_epoch = 0U;
@@ -1329,6 +1343,10 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
 #if BOARD_VISION_ENABLE
         s_pit_motion.now_ms = now;
         s_pit_motion.gyro_rate = gyro_rate_snap;
+        /* 速度环停车会清速度窗口，直接核验两轮脉冲和角速度。 */
+        if (l || r || track.sudoku_stage != TRACK_SUDOKU_DWELL ||
+            (gyro_fresh_snap && fabsf(gyro_rate_snap) > .10f))
+            sudoku_last_motion_ms = now;
         s_pit_motion.gyro_fresh = gyro_fresh_snap;
         s_pit_motion.valid = 1U;
 #endif
@@ -1352,6 +1370,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
             }
             Track_SetSudokuSolveState(&track, solve_st);
         }
+        track.sudoku_stop_cm = menu.sudoku_stop_cm;
         TrackDrive cmd = Track_Step(&track,
                                     (fresh && !Uart_VisionFault()) ? &o : NULL,
                                     l * metres, r * metres, dt_us * 0.000001f,
@@ -1395,7 +1414,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
             }
             race_was_on = 0U;
         }
-        else if (!Track_ActiveYawEnable(&track))
+        else if (track.orbit.stage != ORBIT_IDLE || !Track_ActiveYawEnable(&track))
         {
             /* 旁路陀螺角速度环（仅跑速度环）时切回左右轮独立速度环 PID 闭环差速，
              * 避免 Car_RaceDirect 的纯开环前馈 PWM 被电机死区和万向轮摩擦吞掉。 */

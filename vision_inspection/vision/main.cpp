@@ -17,6 +17,7 @@
 #include "ring_motion.hpp"
 #include "sudoku_reader.hpp"
 #include "frame_freshness.hpp"
+#include "final_task.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
@@ -1250,6 +1251,7 @@ int main(int argc, char** argv) {
             int pendingFrameIndex = 0;
             bool pendingHotZone = false;
             int pendingExpectedTile = -1;
+            bool pendingDigits = false;
             bool hasPending = false;
             bool busy = false;
             bool resetPending = false;
@@ -1275,6 +1277,7 @@ int main(int argc, char** argv) {
                     bool jobHotZone = false;
                     bool resetReader = false;
                     int jobExpectedTile = -1;
+                    bool jobDigits = false;
                     std::uint32_t gen = 0;
                     {
                         std::unique_lock<std::mutex> lock(sudokuWorker.mutex);
@@ -1287,6 +1290,7 @@ int main(int argc, char** argv) {
                         jobFrameIndex = sudokuWorker.pendingFrameIndex;
                         jobHotZone = sudokuWorker.pendingHotZone;
                         jobExpectedTile = sudokuWorker.pendingExpectedTile;
+                        jobDigits = sudokuWorker.pendingDigits;
                         sudokuWorker.hasPending = false;
                         sudokuWorker.busy = true;
                         resetReader = sudokuWorker.resetPending;
@@ -1300,7 +1304,8 @@ int main(int argc, char** argv) {
                     batch.generation = gen;
                     {
                         if (resetReader) tileReader->reset();
-                        batch.confirmed = tileReader->readAll(jobFrame, sudoku::Config{}, jobHotZone, jobExpectedTile);
+                        batch.confirmed = tileReader->readAll(jobFrame, sudoku::Config{}, jobHotZone,
+                                                              -1, jobDigits, jobExpectedTile);
                         batch.elapsedMs = std::chrono::duration<double, std::milli>(Clock::now() - tS0).count();
                         batch.ids = tileReader->lastIds();
                         batch.corners = tileReader->lastCorners();
@@ -1718,15 +1723,25 @@ int main(int argc, char** argv) {
                  !sudokuSolvedAndAcked &&
                  (!f407HasV3 || (f407Autonomous && options.lap >= 2)));
             sudokuMsLast = 0.0;
+            const auto statusAge = linkMs() - lastSpeedAtMs;
+            const bool findPost = f407HasStatus && final_task::findingPost(*handshake->status(), statusAge);
+            const int captureTile = f407HasStatus ? final_task::captureTile(*handshake->status(), statusAge) : -1;
+            // 数独直道只找 Tag，省掉颜色全图扫描。解题后找桩必须使用本帧距离。
+            options.enableObstacle = args.enableObstacle && (!f407SudokuActive || findPost);
+            options.obstacleEvery = findPost ? 1 : args.obstacleEvery;
             auto result = img_handle(current, false, options);
+            if (findPost && !result.obstaclesStale && result.obstacles.hasPrimary) {
+                const auto& post = result.obstacles.primary;
+                if (post.onTrack && post.stable && post.distanceValid)
+                    final_task::postPosition(result.wireObservation, post.forwardDistanceMm, post.lateralOffsetMm);
+            }
             // 第二圈数独区：4 块物理摆放顺序任意（严禁硬编码 Tag 0/1 优先或按编号阻塞），
             // 上报 Tag 优先级：1) 任意未确认块中距离车体最近（画面底端 y 最大、同块优先近端奇数 Tag）的 Tag；
             //                  2) 若画面只剩已确认块，也上报最近的一个，告知 F407“前方仍在数独区内，不触发 0.50 m 盲前倒车”！
             // 全部 4/4 子块均获 F407 ACK（ackedMask == 0x0F）或无解回退暂停（f407SudokuPause）时停止发射 Tag。
-            const int strictExpectedTile = -1;
             sudoku::TagZone reportTagZone = lastTagZone;
             if (f407Autonomous && options.lap >= 2 && !f407SudokuPause && ackedMask != 0x0FU &&
-                linkMs() - dashTagsAtMs <= 350 && !dashTagIds.empty()) {
+                linkMs() - dashTagsAtMs <= 180 && !dashTagIds.empty()) {
                 std::array<sudoku::TagZone, 4> bestPerTile{};
                 std::array<bool, 4> tileHasOdd{};
                 for (std::size_t i = 0; i < dashTagIds.size() && i < dashTagCorners.size() && i < dashTagSizes.size(); ++i) {
@@ -1770,10 +1785,12 @@ int main(int argc, char** argv) {
                  (result.wireObservation.element == vision_link::Element::Cross ||
                   result.wireObservation.element == vision_link::Element::Ring));
             if (f407Autonomous && options.lap >= 2 && !f407SudokuPause && ackedMask != 0x0FU && reportTagZone.visible &&
-                linkMs() - lastTagZoneMs <= 350 && allowTagOverride) {
+                linkMs() - lastTagZoneMs <= 180 && allowTagOverride) {
                 result.wireObservation.element = vision_link::Element::Tag;
                 result.wireObservation.tagId = static_cast<std::uint8_t>(reportTagZone.id);
                 result.wireObservation.confidence = 800;
+                result.wireObservation.validMask &= ~vision_link::DistanceValid;
+                result.wireObservation.distanceMm = 0;
                 const int tx = std::clamp(static_cast<int>(std::lround(reportTagZone.bottomCenter.x)),
                                           0, config::kInputWidth - 1);
                 const int ty = std::clamp(static_cast<int>(std::lround(reportTagZone.bottomCenter.y)),
@@ -1783,8 +1800,10 @@ int main(int argc, char** argv) {
                 if (std::isfinite(bx) && std::isfinite(by)) {
                     const float fwdMm = (options.vehiclePoint.y - by) * (config::kMetersPerPixel * 1000.f);
                     if (fwdMm >= -40.f && fwdMm <= 2500.f) {
+                        const float travel = options.ringSpeedKnown ?
+                            options.ringSpeedMps * static_cast<float>(linkMs() - lastTagZoneMs) : 0.f;
                         result.wireObservation.distanceMm = static_cast<std::uint16_t>(
-                            std::clamp(std::lround(fwdMm), 0l, 65535l));
+                            std::clamp(std::lround(fwdMm - travel), 1l, 2500l));
                         result.wireObservation.validMask |= vision_link::DistanceValid;
                     }
                 }
@@ -1877,7 +1896,8 @@ int main(int argc, char** argv) {
                 dashTagIds = batch.ids;
                 dashTagCorners = batch.corners;
                 dashTagSizes = batch.sizes;
-                dashTagsAtMs = linkMs();
+                dashTagsAtMs = batch.capturedAt > linkStart ? static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(batch.capturedAt - linkStart).count()) : 0U;
                 lastTagZone = batch.zone;
                 lastTagZoneMs = dashTagsAtMs;
                 sudokuMsLast = batch.elapsedMs;
@@ -1998,7 +2018,8 @@ int main(int argc, char** argv) {
                         sudokuWorker.pendingStamp = captureStart;
                         sudokuWorker.pendingFrameIndex = frames;
                         sudokuWorker.pendingHotZone = f407SudokuActive;
-                        sudokuWorker.pendingExpectedTile = strictExpectedTile;
+                        sudokuWorker.pendingExpectedTile = captureTile;
+                        sudokuWorker.pendingDigits = !handshake || captureTile >= 0;
                         sudokuWorker.hasPending = true;
                         sudokuWorker.cv.notify_one();
                     }
@@ -2010,7 +2031,8 @@ int main(int argc, char** argv) {
                 batch.capturedAt = captureStart;
                 batch.frameIndex = frames;
                 batch.generation = sudokuGeneration.load(std::memory_order_relaxed);
-                batch.confirmed = tileReader->readAll(current, sudoku::Config{}, f407SudokuActive, strictExpectedTile);
+                batch.confirmed = tileReader->readAll(current, sudoku::Config{}, f407SudokuActive,
+                                                      -1, !handshake || captureTile >= 0, captureTile);
                 batch.elapsedMs = std::chrono::duration<double, std::milli>(Clock::now() - sudokuStart).count();
                 batch.ids = tileReader->lastIds();
                 batch.corners = tileReader->lastCorners();

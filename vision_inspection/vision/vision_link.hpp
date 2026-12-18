@@ -184,7 +184,9 @@ inline bool decodeStatus(const std::uint8_t* data, std::size_t size, F407Status&
     const bool v3 = (size >= kStatusV3FrameSize && data[2] >= kStatusVersionV3);
     const bool v4 = (size >= kStatusV4FrameSize && data[2] >= kStatusVersionV4);
     const bool v5 = (size >= kStatusV5FrameSize && data[2] >= kStatusVersionV5);
-    if (v5 && (data[54] & 0xF0u) != 0u) return false;
+    // v5 高半字节只接受普通、终点找桩和四个停拍请求。
+    if (v5 && (data[54] & 0xF0u) != 0u && (data[54] & 0xF0u) != 0x40u &&
+        (data[54] & 0xC0u) != 0x80u) return false;
     F407Status parsed{};
     parsed.seq = readU16(data + 6);
     parsed.state = static_cast<F407State>(data[8]);
