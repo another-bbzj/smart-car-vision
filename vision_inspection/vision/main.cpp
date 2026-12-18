@@ -1198,8 +1198,6 @@ int main(int argc, char** argv) {
             cv::Mat pendingFrame;
             Clock::time_point pendingStamp{};
             int pendingFrameIndex = 0;
-            bool pendingHotZone = false;
-            int pendingExpectedTile = -1;
             bool hasPending = false;
             bool busy = false;
             std::deque<AsyncSudokuBatch> results;
@@ -1221,8 +1219,6 @@ int main(int argc, char** argv) {
                     cv::Mat jobFrame;
                     Clock::time_point jobStamp{};
                     int jobFrameIndex = 0;
-                    bool jobHotZone = false;
-                    int jobExpectedTile = -1;
                     std::uint32_t gen = 0;
                     {
                         std::unique_lock<std::mutex> lock(sudokuWorker.mutex);
@@ -1233,8 +1229,6 @@ int main(int argc, char** argv) {
                         jobFrame = std::move(sudokuWorker.pendingFrame);
                         jobStamp = sudokuWorker.pendingStamp;
                         jobFrameIndex = sudokuWorker.pendingFrameIndex;
-                        jobHotZone = sudokuWorker.pendingHotZone;
-                        jobExpectedTile = sudokuWorker.pendingExpectedTile;
                         sudokuWorker.hasPending = false;
                         sudokuWorker.busy = true;
                         gen = sudokuGeneration.load(std::memory_order_relaxed);
@@ -1246,7 +1240,7 @@ int main(int argc, char** argv) {
                     batch.generation = gen;
                     {
                         std::lock_guard<std::mutex> readerLock(sudokuReaderMutex);
-                        batch.confirmed = tileReader->readAll(jobFrame, sudoku::Config{}, jobHotZone, jobExpectedTile);
+                        batch.confirmed = tileReader->readAll(jobFrame);
                         batch.elapsedMs = std::chrono::duration<double, std::milli>(Clock::now() - tS0).count();
                         batch.ids = tileReader->lastIds();
                         batch.corners = tileReader->lastCorners();
@@ -1637,7 +1631,6 @@ int main(int argc, char** argv) {
             // 上报 Tag 优先级：1) 任意未确认块中距离车体最近（画面底端 y 最大、同块优先近端奇数 Tag）的 Tag；
             //                  2) 若画面只剩已确认块，也上报最近的一个，告知 F407“前方仍在数独区内，不触发 0.50 m 盲前倒车”！
             // 全部 4/4 子块均获 F407 ACK（ackedMask == 0x0F）或无解回退暂停（f407SudokuPause）时停止发射 Tag。
-            const int strictExpectedTile = -1;
             sudoku::TagZone reportTagZone = lastTagZone;
             if (f407Autonomous && options.lap >= 2 && !f407SudokuPause && ackedMask != 0x0FU &&
                 linkMs() - dashTagsAtMs <= 350 && !dashTagIds.empty()) {
@@ -1896,8 +1889,6 @@ int main(int argc, char** argv) {
                         sudokuWorker.pendingFrame = current.clone();
                         sudokuWorker.pendingStamp = captureStart;
                         sudokuWorker.pendingFrameIndex = frames;
-                        sudokuWorker.pendingHotZone = f407SudokuActive;
-                        sudokuWorker.pendingExpectedTile = strictExpectedTile;
                         sudokuWorker.hasPending = true;
                         sudokuWorker.cv.notify_one();
                     }
@@ -1909,7 +1900,7 @@ int main(int argc, char** argv) {
                 batch.capturedAt = captureStart;
                 batch.frameIndex = frames;
                 batch.generation = sudokuGeneration.load(std::memory_order_relaxed);
-                batch.confirmed = tileReader->readAll(current, sudoku::Config{}, f407SudokuActive, strictExpectedTile);
+                batch.confirmed = tileReader->readAll(current);
                 batch.elapsedMs = std::chrono::duration<double, std::milli>(Clock::now() - sudokuStart).count();
                 batch.ids = tileReader->lastIds();
                 batch.corners = tileReader->lastCorners();

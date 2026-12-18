@@ -140,63 +140,30 @@ struct DetectedMarkers {
 inline DetectedMarkers detectTags(const cv::Mat& bgr, bool enableZeroTagRescue = true) {
     DetectedMarkers found;
     if (bgr.empty() || bgr.type() != CV_8UC3) return found;
-    cv::Mat grayFull;
-    cv::cvtColor(bgr, grayFull, cv::COLOR_BGR2GRAY);
-    // 超高分辨率静图（如手机拍图 >1200px）自动缩放到长边 960px 做检测再映射回原坐标，
-    // 兼顾 640×480 实车零开销与高分辨率照片自适应阈值窗口匹配。
-    float baseScale = 1.0f;
-    cv::Mat gray = grayFull;
-    const int maxDim = std::max(grayFull.cols, grayFull.rows);
-    if (maxDim > 1200) {
-        baseScale = 960.0f / static_cast<float>(maxDim);
-        cv::resize(grayFull, gray, cv::Size(), baseScale, baseScale, cv::INTER_AREA);
-    }
-    const float invBaseScale = 1.0f / baseScale;
+    cv::Mat gray;
+    cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
     // 复用字典与检测器参数，避免每帧重新分配 36h11 字典。
     static const auto dictionary = cv::aruco::getPredefinedDictionary(cv::aruco::DICT_APRILTAG_36h11);
     static const auto params = [] {
         auto p = cv::aruco::DetectorParameters::create();
-        // 3 档自适应窗口 (7, 15, 23)，minMarkerPerimeterRate=0.016 覆盖远距透视压扁的 Tag36h11（边长 >=10px）。
+        // 3 档自适应窗口 (7, 15, 23) 相比 6 档提速 2x，minMarkerPerimeterRate=0.020 过滤微小噪点轮廓
+        // （同时仍覆盖边长 >=13px 的远距 Tag36h11，且仅对通过解码的角点做亚像素精修）。
         p->adaptiveThreshWinSizeMin = 7;
         p->adaptiveThreshWinSizeMax = 23;
         p->adaptiveThreshWinSizeStep = 8;
-        p->minMarkerPerimeterRate = 0.016;
-        p->polygonalApproxAccuracyRate = 0.050;
+        p->minMarkerPerimeterRate = 0.020;
+        p->polygonalApproxAccuracyRate = 0.045;
         p->cornerRefinementMethod = cv::aruco::CORNER_REFINE_SUBPIX;
         p->cornerRefinementWinSize = 5;
         p->errorCorrectionRate = 0.8;
         return p;
     }();
-    auto mergeScaled = [&](const std::vector<int>& ids2,
-                           const std::vector<std::vector<cv::Point2f>>& corners2,
-                           float scaleToGray, const cv::Point2f& roiOffset = cv::Point2f(0.f, 0.f)) {
-        const float toOrig = scaleToGray * invBaseScale;
-        for (std::size_t i = 0; i < ids2.size(); ++i) {
-            if (std::find(found.ids.begin(), found.ids.end(), ids2[i]) == found.ids.end()) {
-                found.ids.push_back(ids2[i]);
-                std::vector<cv::Point2f> mapped;
-                mapped.reserve(corners2[i].size());
-                for (const auto& pt : corners2[i]) {
-                    mapped.emplace_back((pt.x * scaleToGray + roiOffset.x) * invBaseScale,
-                                        (pt.y * scaleToGray + roiOffset.y) * invBaseScale);
-                }
-                (void)toOrig;
-                found.corners.push_back(std::move(mapped));
-            }
-        }
-    };
-    {
-        std::vector<int> ids1;
-        std::vector<std::vector<cv::Point2f>> corners1;
-        cv::aruco::detectMarkers(gray, dictionary, corners1, ids1, params);
-        mergeScaled(ids1, corners1, 1.0f);
-    }
+    cv::aruco::detectMarkers(gray, dictionary, found.corners, found.ids, params);
 
-    // 高速纵向运动模糊、远距透视压扁与破损黑边救援通道：
+    // 高速纵向运动模糊与破损边救援通道：
     // - 只要画面中存在“落单 Tag”（某块 0..7 只检出半边、缺配对 id^1），即确认处于数独板上，
-    //   依次启用 5-tap 纵向反卷积、CLAHE + 1.5x 上采样（救远距压扁的顶角 Tag 0/2/4/6 与 Tag 7）、
-    //   AprilTag 梯度线段角点检测与 2×2 暗腐蚀黑边缝合（救撕裂/折痕/喷墨条纹的 Tag 0/1）；
-    // - 检出 0 个 Tag 时仅在 enableZeroTagRescue=true（热区/探针帧/离线单帧）触发轻量救援，空赛道零额外开销！
+    //   依次启用 5-tap 纵向反卷积、7-tap 强反卷积与 AprilTag 梯度线段角点检测（可跨过撕裂/折痕黑边救回受损 Tag）；
+    // - 检出 0 个 Tag 时仅在 enableZeroTagRescue=true（热区/探针帧/离线单帧）触发 5-tap，空赛道零额外开销！
     auto hasUnpairedTag = [](const std::vector<int>& ids) {
         for (int id : ids) {
             if (id >= 0 && id <= 7 &&
@@ -206,57 +173,49 @@ inline DetectedMarkers detectTags(const cv::Mat& bgr, bool enableZeroTagRescue =
         }
         return false;
     };
+    auto mergeDet = [&](const std::vector<int>& ids2, const std::vector<std::vector<cv::Point2f>>& corners2) {
+        for (std::size_t i = 0; i < ids2.size(); ++i) {
+            if (std::find(found.ids.begin(), found.ids.end(), ids2[i]) == found.ids.end()) {
+                found.ids.push_back(ids2[i]);
+                found.corners.push_back(corners2[i]);
+            }
+        }
+    };
     const bool runPass2 = hasUnpairedTag(found.ids) || (found.ids.empty() && enableZeroTagRescue);
     if (runPass2) {
-        std::vector<int> ids2;
-        std::vector<std::vector<cv::Point2f>> corners2;
         cv::Mat sharp;
         const cv::Mat kVert = (cv::Mat_<float>(5, 1) << -0.45f, -0.75f, 3.40f, -0.75f, -0.45f);
         cv::filter2D(gray, sharp, CV_8U, kVert, cv::Point(-1, -1), 0.0, cv::BORDER_REPLICATE);
+        std::vector<int> ids2;
+        std::vector<std::vector<cv::Point2f>> corners2;
         cv::aruco::detectMarkers(sharp, dictionary, corners2, ids2, params);
-        mergeScaled(ids2, corners2, 1.0f);
-
-        // 零 Tag 热区探针或仍有落单 Tag：CLAHE 对比度增强 + 1.5x 上采样（专救远距/低对比度/强透视压扁 Tag）。
-        if (hasUnpairedTag(found.ids) || (found.ids.empty() && enableZeroTagRescue)) {
-            static thread_local cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(2.5, cv::Size(8, 8));
-            cv::Mat enhanced;
-            clahe->apply(gray, enhanced);
-            cv::Mat up;
-            constexpr float kUp = 1.5f;
-            cv::resize(enhanced, up, cv::Size(), kUp, kUp, cv::INTER_CUBIC);
+        mergeDet(ids2, corners2);
+        // 二级救援：仍有落单 Tag 时先试 7-tap 强锐化，仍缺配对则启用 AprilTag 梯度线段检测器救回折痕/撕裂黑边。
+        if (hasUnpairedTag(found.ids)) {
+            cv::Mat sharp2;
+            const cv::Mat kVert7 = (cv::Mat_<float>(7, 1) << -0.35f, -0.60f, -0.90f, 4.70f, -0.90f, -0.60f, -0.35f);
+            cv::filter2D(gray, sharp2, CV_8U, kVert7, cv::Point(-1, -1), 0.0, cv::BORDER_REPLICATE);
             ids2.clear();
             corners2.clear();
-            cv::aruco::detectMarkers(up, dictionary, corners2, ids2, params);
-            mergeScaled(ids2, corners2, 1.0f / kUp);
-
-            // 仍有落单 Tag 时升级到 AprilTag 梯度线段检测器（支持破损/折痕/撕裂黑边与极小透视 Tag）
-            if (hasUnpairedTag(found.ids)) {
-                static const auto aprilParams = [] {
-                    auto p = cv::aruco::DetectorParameters::create();
-                    p->adaptiveThreshWinSizeMin = 5;
-                    p->adaptiveThreshWinSizeMax = 25;
-                    p->adaptiveThreshWinSizeStep = 10;
-                    p->minMarkerPerimeterRate = 0.014;
-                    p->polygonalApproxAccuracyRate = 0.055;
-                    p->cornerRefinementMethod = cv::aruco::CORNER_REFINE_APRILTAG;
-                    p->errorCorrectionRate = 0.8;
-                    return p;
-                }();
-                ids2.clear();
-                corners2.clear();
-                cv::aruco::detectMarkers(up, dictionary, corners2, ids2, aprilParams);
-                mergeScaled(ids2, corners2, 1.0f / kUp);
-
-                // 针对严重白裂口/喷墨白纹割断黑框的 Tag（如实物 Tag 0 顶边裂口）：2×2 暗腐蚀闭合裂口再检。
-                if (hasUnpairedTag(found.ids)) {
-                    cv::Mat eroded;
-                    cv::erode(up, eroded, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(2, 2)));
-                    ids2.clear();
-                    corners2.clear();
-                    cv::aruco::detectMarkers(eroded, dictionary, corners2, ids2, aprilParams);
-                    mergeScaled(ids2, corners2, 1.0f / kUp);
-                }
-            }
+            cv::aruco::detectMarkers(sharp2, dictionary, corners2, ids2, params);
+            mergeDet(ids2, corners2);
+        }
+        if (hasUnpairedTag(found.ids)) {
+            static const auto aprilParams = [] {
+                auto p = cv::aruco::DetectorParameters::create();
+                p->adaptiveThreshWinSizeMin = 5;
+                p->adaptiveThreshWinSizeMax = 25;
+                p->adaptiveThreshWinSizeStep = 10;
+                p->minMarkerPerimeterRate = 0.020;
+                p->polygonalApproxAccuracyRate = 0.045;
+                p->cornerRefinementMethod = cv::aruco::CORNER_REFINE_APRILTAG;
+                p->errorCorrectionRate = 0.8;
+                return p;
+            }();
+            ids2.clear();
+            corners2.clear();
+            cv::aruco::detectMarkers(gray, dictionary, corners2, ids2, aprilParams);
+            mergeDet(ids2, corners2);
         }
     }
     return found;
@@ -647,16 +606,15 @@ inline cv::Mat extractCellInkFromGray(const cv::Mat& cellGray, const cv::Mat& pr
         return cv::Mat::zeros(cellGray.size(), CV_8UC1);
     }
 
-    // 2. 对确认非空的格子，按本格自身纸白与墨心动态设阈值（兼顾防灰影下限 38 与连续笔画完整性，
-    //    避免 100..135 灰度的立体卡纸拼缝连成 L/U 边框污染数字字形）
-    const double localDrop = std::max(38.0, std::min(0.50 * coreDrop, 0.48 * std::max(tileDynRange, coreDrop)));
+    // 2. 对确认非空的格子，按本格自身纸白与墨心动态设阈值（兼顾防灰影下限 36 与连续笔画完整性）
+    const double localDrop = std::max(36.0, std::min(0.46 * coreDrop, 0.44 * std::max(tileDynRange, coreDrop)));
     const int thresh = static_cast<int>(std::lround(static_cast<double>(cellBg) - localDrop));
     cv::Mat out = cv::Mat::zeros(cellGray.size(), CV_8UC1);
     for (int y = 0; y < H; ++y) {
         const uchar* gRow = cellGray.ptr<uchar>(y);
         uchar* oRow = out.ptr<uchar>(y);
         for (int x = 0; x < W; ++x) {
-            if (gRow[x] <= thresh && gRow[x] * 100 <= cellBg * 72) oRow[x] = 255;
+            if (gRow[x] <= thresh && gRow[x] * 100 <= cellBg * 74) oRow[x] = 255;
         }
     }
     if (hasLines && !preMask.empty() && preMask.size() == out.size()) {
@@ -695,41 +653,18 @@ inline cv::Mat normalizeGlyphFromMask(const cv::Mat& binary,
 
     const int W = binary.cols, H = binary.rows;
     const int minCompArea = std::max(16, (W * H) / 260);
-    // 单遍统计每个连通域落在中心 64% 核心区 [0.18..0.82] 的像素数：
-    // 真实印刷数字 65%..100% 的墨迹都在核心区内，而立体卡纸块的直边/L形/U形/口形拼缝及
-    // 贴角渗入的 Tag 黑角有 75%..100% 像素紧贴外圈 18% 边缘带，一次彻底清零绝不误伤任何数字！
-    const int coreX0 = (W * 18) / 100, coreX1 = W - coreX0;
-    const int coreY0 = (H * 18) / 100, coreY1 = H - coreY0;
-    std::vector<int> coreCount(static_cast<std::size_t>(n), 0);
-    for (int y = coreY0; y < coreY1; ++y) {
-        const int* lRow = labels.ptr<int>(y);
-        for (int x = coreX0; x < coreX1; ++x) {
-            const int id = lRow[x];
-            if (id > 0 && id < n) ++coreCount[static_cast<std::size_t>(id)];
-        }
-    }
     auto isBorderOrSeamArtifact = [&](int i) {
         const int x = stats.at<int>(i, cv::CC_STAT_LEFT);
         const int y = stats.at<int>(i, cv::CC_STAT_TOP);
         const int w = stats.at<int>(i, cv::CC_STAT_WIDTH);
         const int h = stats.at<int>(i, cv::CC_STAT_HEIGHT);
-        const int area = stats.at<int>(i, cv::CC_STAT_AREA);
-        const int core = coreCount[static_cast<std::size_t>(i)];
-        const bool touchesEdge = (x <= 5 || y <= 5 || x + w >= W - 5 || y + h >= H - 5);
+        const bool touchesEdge = (x <= 3 || y <= 3 || x + w >= W - 3 || y + h >= H - 3);
         if (touchesEdge && ((w <= 12 && h >= 14) || (h <= 12 && w >= 14))) return true;
         if ((w <= 3 && h >= 16) || (h <= 3 && w >= 16)) return true;
-        // 拦截贴边直缝、L形/U形/口形卡纸框与切角渗入的 Tag 残角：核心区墨迹不足 28% 或空心稀疏大框
-        if (touchesEdge && core * 100 < area * 28) return true;
-        if (touchesEdge && w >= (W * 45) / 100 && h >= (H * 45) / 100 && area * 100 < w * h * 20) return true;
-        // 即使因边距微偏未贴边，只要超过 82% 墨迹全部位于外圈 18% 边缘带也必为拼缝/边框而非数字
-        if (core * 100 < area * 18) return true;
         const double cx = centroids.at<double>(i, 0);
         const double cy = centroids.at<double>(i, 1);
         const bool inOuterRim = (cx < W * 0.14 || cx > W * 0.86 || cy < H * 0.14 || cy > H * 0.86);
         if (touchesEdge && inOuterRim && (w <= 16 || h <= 16)) return true;
-        // 贴边且质心落入四角 24% 区域的必为切角渗入的 Tag 黑角或托盘角，绝非格子数字
-        const bool inCorner = (cx < W * 0.24 || cx > W * 0.76) && (cy < H * 0.24 || cy > H * 0.76);
-        if (touchesEdge && inCorner) return true;
         return false;
     };
 
@@ -747,19 +682,23 @@ inline cv::Mat normalizeGlyphFromMask(const cv::Mat& binary,
     if (mainId < 0) return cv::Mat::zeros(32, 24, CV_8UC1);
 
     const int mainArea = stats.at<int>(mainId, cv::CC_STAT_AREA);
+    const cv::Rect mainBox(stats.at<int>(mainId, cv::CC_STAT_LEFT),
+                           stats.at<int>(mainId, cv::CC_STAT_TOP),
+                           stats.at<int>(mainId, cv::CC_STAT_WIDTH),
+                           stats.at<int>(mainId, cv::CC_STAT_HEIGHT));
+    const int x0 = std::max(0, mainBox.x - 8), y0 = std::max(0, mainBox.y - 8);
+    const cv::Rect expanded(x0, y0,
+                            std::min(W, mainBox.x + mainBox.width + 8) - x0,
+                            std::min(H, mainBox.y + mainBox.height + 8) - y0);
+
     cv::Mat clean = cv::Mat::zeros(binary.size(), CV_8UC1);
-    clean.setTo(255, labels == mainId);
-    // 用主字形实际像素邻域（膨胀 6px）合并可能断裂的笔画，绝不用外接矩形交集避免吸进外圈 L 形拼缝！
-    cv::Mat mainNear;
-    cv::dilate(clean, mainNear, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(13, 13)));
     for (int i = 1; i < n; ++i) {
-        if (i == mainId) continue;
+        if (i == mainId) { clean.setTo(255, labels == i); continue; }
         const int area = stats.at<int>(i, cv::CC_STAT_AREA);
         if (area < std::max(10, mainArea / 6) || isBorderOrSeamArtifact(i)) continue;
-        const cv::Mat compMask = (labels == i);
-        cv::Mat overlap;
-        cv::bitwise_and(compMask, mainNear, overlap);
-        if (cv::countNonZero(overlap) > 0) clean.setTo(255, compMask);
+        const cv::Rect b(stats.at<int>(i, cv::CC_STAT_LEFT), stats.at<int>(i, cv::CC_STAT_TOP),
+                         stats.at<int>(i, cv::CC_STAT_WIDTH), stats.at<int>(i, cv::CC_STAT_HEIGHT));
+        if ((b & expanded).area() > 0) clean.setTo(255, labels == i);
     }
 
     std::vector<cv::Point> points;
