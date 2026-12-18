@@ -940,12 +940,14 @@ int main(int argc, char** argv) {
                       << (restoredAfterReopen ? ", v4l2_restored=1" : "") << '\n';
             return true;
         };
+        const bool liveStatusGate = (args.source == "--camera" &&
+                                     !args.visionUart.empty() && !args.cameraProbe);
         if (args.source == "--image") {
             image = cv::imread(args.path, cv::IMREAD_COLOR);
             if (image.empty()) throw std::runtime_error("Cannot read image: " + args.path);
         } else if (args.source == "--video") {
             if (!capture.open(args.path)) throw std::runtime_error("Cannot open video: " + args.path);
-        } else if (!openCamera(false)) {
+        } else if (!liveStatusGate && !openCamera(false)) {
             if (args.cameraProbe) {
                 std::cerr << "[camera] probe: cannot open camera " << cameraIndex << '\n';
                 return 1;
@@ -1005,6 +1007,9 @@ int main(int argc, char** argv) {
                              "Remove this flag once the F407 TX wire exists.\n";
             }
         }
+        const bool visionGateActive = liveStatusGate && visionSender && handshake;
+        if (visionGateActive)
+            std::cerr << "[camera] vision gate enabled: camera opens only while F407 STATUS requests it\n";
         if (args.racePreset)
             std::cerr << "race preset: publish_curvature=1 sudoku=1 (handshake unchanged)\n";
         if (args.singleEdgeSend)
@@ -1108,6 +1113,7 @@ int main(int argc, char** argv) {
         std::uint64_t lastCameraStatusMs = 0;
         std::uint64_t lastSpeedAtMs = 0;
         std::atomic<bool> cameraStreaming{false};
+        std::atomic<bool> cameraEnabled{!visionGateActive};
         // 异步相机采集线程（仅 --camera 启用）：在独立核心上并行完成 V4L2 grab + MJPG 解码，
         // 始终保留最新一帧供主线程消费，彻底避免 MJPG 解码与算法串行叠加掉帧。
         struct AsyncCameraGrabber {
@@ -1129,6 +1135,17 @@ int main(int argc, char** argv) {
             grabber.worker = std::thread([&] {
                 std::uint64_t nextRetryMs = 0;
                 while (!grabber.stop.load(std::memory_order_relaxed)) {
+                    if (!cameraEnabled.load(std::memory_order_relaxed)) {
+                        cameraStreaming.store(false, std::memory_order_relaxed);
+                        if (capture.isOpened()) capture.release();
+                        {
+                            std::lock_guard<std::mutex> lock(grabber.mutex);
+                            if (!grabber.latestFrame.empty()) grabber.latestFrame.release();
+                        }
+                        nextRetryMs = 0;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                        continue;
+                    }
                     cv::Mat decoded;
                     const bool grabbed = capture.isOpened() && capture.grab();
                     const auto grabbedAt = Clock::now();
@@ -1374,6 +1391,15 @@ int main(int argc, char** argv) {
                         });
                     });
                     visionSender->setSession(handshake->session());
+                    if (visionGateActive) {
+                        const bool req = handshake->status().has_value() &&
+                            ((handshake->status()->flags & vision_link::VisionRequest) != 0);
+                        if (cameraEnabled.load(std::memory_order_relaxed) != req) {
+                            cameraEnabled.store(req, std::memory_order_relaxed);
+                            std::cerr << "[camera] F407 vision request -> "
+                                      << (req ? "ON" : "OFF") << '\n';
+                        }
+                    }
                     // 新一轮自主发车（Autonomous 0->1）：清空数独锁存、求解结果与重发状态。
                     // 完赛停车后 F407 关会话触发的后台自动重绑（STOP 态会话切换）：
                     // 绝不清空已识别/已解出的数独结果（保留给裁判/仪表盘查看），
@@ -1457,6 +1483,10 @@ int main(int argc, char** argv) {
                         std::cerr << "[link] UART error: " << ex.what() << '\n';
                     }
                 }
+            }
+            if (visionGateActive && !cameraEnabled.load(std::memory_order_relaxed)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                continue;
             }
             // 低延迟模式：只保留必要的数值处理，跳过调试图和数独识别。
             const bool lowLatency = handshake && handshake->lowLatency();

@@ -116,14 +116,18 @@ int main(int argc, char** argv) {
         check(missed.wireObservation.element != vision_link::Element::Gap &&
                   !missed.pursuit.valid, "an unfinished turn does not arm blind gap travel from a pointed edge");
         resetVisionState();
-        // 断路前半段（约 0.3 m，出口白路仍在 1.15 m 以外的画面顶沿）：绝不误触发早抓线或 DRIFT_RECOVER，必须老实报 GAP_BLIND！
+        // 断路确认后，出口角点在 ~1.1 m 外也尽早参与纠偏（车头从弯道斜入时可提前回正），
+        // 但仍输出温和实测曲率而非单边饱和尖刺。
         {
             cv::Mat farExit = blue.clone();
             cv::rectangle(farExit, cv::Rect(200, 10, 240, 42), cv::Scalar(220, 220, 220), cv::FILLED);
             const auto farRes = img_handle(farExit, false, turnOptions);
-            check(farRes.selectedSide == "GAP_BLIND" && !farRes.pursuit.valid &&
-                      farRes.wireObservation.element == vision_link::Element::Gap,
-                  "far exit road (>0.90 m, e.g. 0.3 m into gap) stays GAP_BLIND and never exits early");
+            check(farRes.selectedSide == "GAP_EXIT_REACQUIRE" && farRes.previewFound &&
+                      farRes.pursuit.valid && std::abs(farRes.pursuit.curvature) <= 1.85f &&
+                      (farRes.wireObservation.validMask & vision_link::CurvatureValid) != 0 &&
+                      (farRes.wireObservation.validMask & vision_link::EstimatedCurvature) == 0 &&
+                      farRes.wireObservation.element != vision_link::Element::Gap,
+                  "far exit corners inside 1.45 m window seed early measured exit correction");
             resetVisionState();
         }
         // 断路后半段双角点扫线（车离出口 ~0.50 m，左右两个出口角点均可见，下蓝上白横切端面）：
@@ -160,6 +164,43 @@ int main(int argc, char** argv) {
                       (gap1c.wireObservation.validMask & vision_link::CurvatureValid) != 0 &&
                       (gap1c.wireObservation.validMask & vision_link::EstimatedCurvature) == 0,
                   "blue gap rear half with single right exit corner seeds right edge cleanly without V-kink");
+            resetVisionState();
+        }
+        // 从弯道斜入断路：旧弯道 recentTurnSeconds 仍>0 时，连续 2 帧蓝底出口前景后
+        // 也必须启用出口角点（不能因计时冻结永远退化成 DRIFT_RECOVER/BLOCKED）。
+        {
+            resetVisionState();
+            (void)img_handle(turn, false, turnOptions);
+            const auto staleTurn1 = img_handle(exitRoad, false, turnOptions);
+            const auto staleTurn2 = img_handle(exitRoad, false, turnOptions);
+            (void)staleTurn1;
+            check(staleTurn2.selectedSide == "GAP_EXIT_REACQUIRE" && staleTurn2.previewFound &&
+                      staleTurn2.pursuit.valid &&
+                      (staleTurn2.wireObservation.validMask & vision_link::CurvatureValid) != 0 &&
+                      (staleTurn2.wireObservation.validMask & vision_link::EstimatedCurvature) == 0,
+                  "stale recentTurnSeconds does not block exit corners after entering blue gap");
+            resetVisionState();
+        }
+        // 出口横边倾斜（车头相对新路有偏角）：曲率必须显式包含航向纠偏并发布 HeadingValid，
+        // 不能只靠追出口中点的位置项在横向/航向误差抵消时给出近零曲率。
+        {
+            ProcessOptions exitPoseOpts = turnOptions;
+            exitPoseOpts.curvature.publishPose = true;
+            exitPoseOpts.curvature.publishTrackCurvature = true;
+            cv::Mat tilted;
+            cv::Mat rot = cv::getRotationMatrix2D(cv::Point2f(320.f, 120.f), -12.f, 1.0);
+            cv::warpAffine(exitRoad, tilted, rot, exitRoad.size(), cv::INTER_LINEAR,
+                           cv::BORDER_CONSTANT, cv::Scalar(180, 50, 20));
+            resetVisionState();
+            const auto tiltedRes = img_handle(tilted, false, exitPoseOpts);
+            check(tiltedRes.selectedSide == "GAP_EXIT_REACQUIRE" &&
+                      tiltedRes.pursuit.valid &&
+                      std::abs(tiltedRes.pursuit.curvature) > 1.2f &&
+                      (tiltedRes.wireObservation.validMask & vision_link::CurvatureValid) != 0 &&
+                      (tiltedRes.wireObservation.validMask & vision_link::HeadingValid) != 0 &&
+                      std::abs(tiltedRes.wireObservation.headingMrad) > 20 &&
+                      (tiltedRes.wireObservation.validMask & vision_link::EstimatedCurvature) == 0,
+                  "tilted gap exit cross-line adds explicit heading correction and publishes heading");
             resetVisionState();
         }
         // 参考点移到画面外仍可预瞄；主链路计算不得偷偷使用旧的固定坐标。

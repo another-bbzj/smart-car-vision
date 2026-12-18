@@ -356,6 +356,8 @@ static void test_decoupled_avg_speed_and_turn_pwm(void)
     assert(Car_SetPid(&c, 1U, 12.0f, 1.0f, 0.0f) == 0U);
     assert(fabsf(c.pid_avg.kp - 10.0f) < 1e-4f);
     assert(fabsf(c.pid_avg.ki - 0.8f) < 1e-4f);
+    assert(fabsf(c.pid_avg.integral_limit - TASK_AVG_PID_INTEGRAL_LIMIT_PWM) < 0.01f);
+    assert(fabsf(TASK_AVG_PID_INTEGRAL_LIMIT_PWM - 3000.0f) < 0.01f);
 
     /* 中速巡航 + 差速 PWM：输出严格满足 L = base - turn, R = base + turn。 */
     assert(Car_StartRace(&c));
@@ -390,15 +392,36 @@ static void test_decoupled_avg_speed_and_turn_pwm(void)
         }
     }
 
-    /* 高速外轮触顶：不削 pwm_base（去掉 9800-(k_out+k_in)*|turn| 削顶），
-     * 外轮直顶 10000 硬件限幅，内轮仅扣 k_in*|turn|=3000 保持 7000，不压死直道基础油门。 */
+    /* 高速外轮触顶：外轮削掉多少 excess，内轮同步再削多少，保持完整差速
+     * turn_out+turn_in=6000（pwm_base 本身仍是 PID 输出 10000 不改）。 */
     Car_Init(&c);
     assert(Car_StartRace(&c));
     Car_RaceDirect(&c, 800.0f, 3000.0f, ref_rpm);
-    Car_Tick(&c, 0, 0); /* pwm_base 顶到 10000 -> R=10000, L=10000-3000=7000 */
+    Car_Tick(&c, 0, 0); /* pwm_base 顶到 10000；外轮 raw=13000→10000 excess=3000 => 内轮=10000-3000-3000=4000 */
+    assert(fabsf(c.pwm_base - BOARD_PWM_LIMIT) < 1.0f);
     assert(fabsf(c.output[1] - BOARD_PWM_LIMIT) < 1.0f);
-    assert(fabsf(c.output[0] - (BOARD_PWM_LIMIT - 3000.0f)) < 1.0f);
+    assert(fabsf(c.output[0] - 4000.0f) < 1.0f);
+    assert(fabsf((c.output[1] - c.output[0]) - 6000.0f) < 1.0f);
     assert(c.output[0] >= 0.0f);
+
+    /* 非对称差速 0.70/1.30：外轮削顶后内轮同步扣 excess，差速仍为 (0.7+1.3)*2000=4000。 */
+    Car_Init(&c);
+    Car_SetDiffGains(&c, 0.70f, 1.30f);
+    assert(Car_StartRace(&c));
+    Car_RaceDirect(&c, 800.0f, 2000.0f, ref_rpm);
+    Car_Tick(&c, 0, 0);
+    /* raw out=10000+1400=11400 => excess=1400；raw in=10000-2600=7400 => in=6000 */
+    assert(fabsf(c.output[1] - BOARD_PWM_LIMIT) < 1.0f);
+    assert(fabsf(c.output[0] - 6000.0f) < 1.0f);
+    assert(fabsf((c.output[1] - c.output[0]) - 4000.0f) < 1.0f);
+
+    /* 内轮同步扣到 0 后钳住：差速到物理上限 10000，外轮不超 10000、内轮不反转。 */
+    Car_Init(&c);
+    assert(Car_StartRace(&c));
+    Car_RaceDirect(&c, 800.0f, 8000.0f, ref_rpm);
+    Car_Tick(&c, 0, 0);
+    assert(fabsf(c.output[1] - BOARD_PWM_LIMIT) < 1.0f);
+    assert(fabsf(c.output[0]) < 1e-4f);
 
     /* 低速轻度越零死区（<= 300 PWM）：内轮钳到 0，防止方向脚高频翻转抖动。 */
     Car_Init(&c);
@@ -457,6 +480,37 @@ static void test_decoupled_avg_speed_and_turn_pwm(void)
     assert(fabsf((c.output[0] - c.output[1]) - 2000.0f) < 1.0f);
     Car_SetDiffGains(&c, 0.0f, 0.0f); /* 不可同为 0：安全回退 1.0 / 1.0 */
     assert(fabsf(c.diff_out_gain - 1.0f) < 1e-4f && fabsf(c.diff_in_gain - 1.0f) < 1e-4f);
+
+    /* 平均速度环积分固定限幅 ±3000 PWM（30% 满量程）：即使速度误差长期存在也只积到 3000。 */
+    Car_Init(&c);
+    assert(Car_SetPid(&c, 0U, 0.0f, 1.0f, 0.0f) == 0U);
+    assert(Car_SetPid(&c, 1U, 0.0f, 1.0f, 0.0f) == 0U); /* 隔离前馈和比例，只看积分 */
+    assert(Car_StartRace(&c));
+    c.pid_avg.kv = c.pid_avg.ks = c.pid_avg.ka = 0.0f;
+    for (unsigned i = 0; i < 10U; ++i) {
+        Car_RaceDirect(&c, 800.0f, 0.0f, ref_rpm);
+        Car_Tick(&c, 0, 0);
+    }
+    assert(fabsf(c.pid_avg.integral - TASK_AVG_PID_INTEGRAL_LIMIT_PWM) < 0.1f);
+    assert(fabsf(c.pid_avg.integral - 3000.0f) < 0.1f);
+
+    /* 大 turn 时按有效 base 预算动态收紧正积分：k_out=1 turn=8000 => base_budget=2000，
+     * 积分止步于 2000 而不是 3000；turn 归零后预算恢复，积分才继续到 3000。 */
+    Car_Init(&c);
+    assert(Car_SetPid(&c, 0U, 0.0f, 1.0f, 0.0f) == 0U);
+    assert(Car_SetPid(&c, 1U, 0.0f, 1.0f, 0.0f) == 0U);
+    assert(Car_StartRace(&c));
+    c.pid_avg.kv = c.pid_avg.ks = c.pid_avg.ka = 0.0f;
+    for (unsigned i = 0; i < 8U; ++i) {
+        Car_RaceDirect(&c, 800.0f, 8000.0f, ref_rpm);
+        Car_Tick(&c, 0, 0);
+    }
+    assert(fabsf(c.pid_avg.integral - 2000.0f) < 0.1f);
+    for (unsigned i = 0; i < 6U; ++i) {
+        Car_RaceDirect(&c, 800.0f, 0.0f, ref_rpm);
+        Car_Tick(&c, 0, 0);
+    }
+    assert(fabsf(c.pid_avg.integral - 3000.0f) < 0.1f);
 
     /* 直道小差速（|turn|<=1500）下即使 k_in>k_out 也绝不泄放速度环积分；大急弯才按超额差速平滑泄放。 */
     Car_Init(&c);

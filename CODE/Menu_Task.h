@@ -113,6 +113,8 @@ enum {
     LAUNCH_ITEM_YELLOW_RPM,    /* 黄障轮速 (识别/绕障/回正缓冲) */
     LAUNCH_ITEM_YELLOW_OFFSET, /* 黄障右绕横向偏移 (15..35 cm, 步进1cm) */
     LAUNCH_ITEM_GAP_RPM,       /* 断路轮速 (0=随圈速, 20..900 rpm) */
+    LAUNCH_ITEM_GAP_OUT_ACCEL, /* 出断加速 (0.20..2.00 m/s², 步进0.10) */
+    LAUNCH_ITEM_RING_OUT_ACCEL, /* 出环加速 (0.20..2.00 m/s², 步进0.10) */
     LAUNCH_ITEM_DIFF_OUT,      /* 外轮增速系数 (0.00..2.00) */
     LAUNCH_ITEM_DIFF_IN,       /* 内轮减速系数 (0.00..2.00) */
     LAUNCH_ITEM_SAVE,          /* 保存参数到Flash */
@@ -153,6 +155,8 @@ enum {
     NORMAL_ITEM_YELLOW_RPM,    /* 黄障轮速 */
     NORMAL_ITEM_YELLOW_OFFSET, /* 黄障右绕横向偏移 (15..35 cm) */
     NORMAL_ITEM_GAP_RPM,       /* 断路轮速 (0=随圈速, 20..900 rpm) */
+    NORMAL_ITEM_GAP_OUT_ACCEL, /* 出断加速 (0.20..2.00 m/s², 步进0.10) */
+    NORMAL_ITEM_RING_OUT_ACCEL, /* 出环加速 (0.20..2.00 m/s², 步进0.10) */
     NORMAL_ITEM_DIFF_OUT,      /* 外轮增速系数 (0.00..2.00) */
     NORMAL_ITEM_DIFF_IN,       /* 内轮减速系数 (0.00..2.00) */
     NORMAL_ITEM_COUNT
@@ -210,8 +214,9 @@ enum {
 
 /* 数独区参数子页（调参页 -> 第二圈 -> 数独，第二圈识别到数独自动切换）。 */
 enum {
-    SUDOKU_ITEM_RPM = 0,       /* 数独轮速 (20..900 rpm) */
-    SUDOKU_ITEM_LOOKAHEAD,     /* 数独预瞄距离 (50..220 px) */
+    SUDOKU_ITEM_RPM = 0,       /* 数独轮速/后退限速 (20..900 rpm) */
+    SUDOKU_ITEM_LOOKAHEAD,     /* 数独预瞄距离 (1..500 px) */
+    SUDOKU_ITEM_ENTRY_BACK,    /* 数独初退距离 (0..100 cm, 步进 5) */
     SUDOKU_ITEM_SAVE,          /* 保存参数到Flash */
     SUDOKU_ITEM_COUNT
 };

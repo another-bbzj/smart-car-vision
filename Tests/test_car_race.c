@@ -459,6 +459,7 @@ static void lap2_switches_at_zebra_rear_edge_and_starts_5s_search(void)
     lp.lap1_rpm = 300U;
     lp.lap2_rpm = 260U;
     lp.sudoku_rpm = 130U; /* 验证低速可单独调 */
+    lp.sudoku_entry_back_cm = 0U; /* 本节只验证 5 s 寻板窗口，初始后退由独立用例覆盖 */
     Track_SetLapProfile(&r, &lp);
     r.v_meas_mps = 0.0f;
     r.zebra_cross_count = 1U;       /* 起跑线第 1 次过线已发生 */
@@ -688,6 +689,318 @@ static void edge_correction_curvature_not_braking(void)
         (void)Track_Step(&r, &o, 0.005f, 0.005f, 0.005f, 0.0f, 1U, 0U, t);
     }
     assert(r.speed_cmd > 0.66f && r.speed_cmd < 0.68f);
+}
+
+/* 斜入断路（偏角 >26°）：单帧高置信端面轴向不能再被旧 0.45rad 门限丢弃；
+ * GAP 首段直接航向回正角速度要足够，且出口角点发布的 HeadingValid 可实时刷新引导轴向；
+ * 大偏角时允许在更小断路里程就接回连续实测出口曲率，而不是等走完 0.55/0.75 m。 */
+static void gap_skewed_entry_axis_and_guide(void)
+{
+    TrackState r;
+    CarVisionObservation o = {0};
+    TrackDrive cmd;
+    uint32_t now = 0U;
+
+    Track_StartWithRpm(&r, 300.0f);
+    {   /* 复合导航开关固定关闭：GAP 入口/回正不得依赖 stanley_enable 分支。 */
+        TrackNavParams np;
+        Track_NavDefaults(&np);
+        np.stanley_enable = 0U;
+        np.pure_stanley_enable = 0U;
+        Track_SetNavParams(&r, &np);
+    }
+    o.confidence = 0.9f;
+    o.valid_mask = VISION_CURVATURE_VALID;
+    o.curvature_inv_m = 0.0f;
+    for (unsigned i = 1U; i <= 6U; ++i)
+    {
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.05f, 0.05f, 0.005f, 0.0f, 1, 0, now += 20U);
+    }
+    assert(r.straight_m >= TRACK_GAP_MIN_STRAIGHT_M);
+    o.element = VISION_ELEMENT_GAP;
+    o.valid_mask = 0U;
+    for (unsigned i = 1U; i <= 2U; ++i)
+    {
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.01f, 0.01f, 0.005f, 0.0f, 1, 0, now += 20U);
+    }
+    assert(r.phase == TRACK_SEGMENT_TRACK && r.gap_frames == 2U);
+    /* 单帧端面姿态：车头相对道路向左歪 0.70 rad (40°)，超过旧 0.45 门限。 */
+    o.valid_mask = VISION_HEADING_VALID | VISION_LATERAL_VALID | VISION_DISTANCE_VALID;
+    o.heading_rad = -0.70f;
+    o.lateral_m = 0.04f;
+    o.distance_m = 0.30f;
+    ++o.sequence;
+    cmd = Track_Step(&r, &o, 0.01f, 0.01f, 0.005f, 0.0f, 1, 0, now += 5U);
+    assert(r.phase == TRACK_SEGMENT_GAP);
+    assert(fabsf(r.entry_yaw - (r.yaw + 0.70f)) < 0.03f);
+    assert(r.omega_ref > 3.0f); /* 旧上限 2.8 rad/s 且轴被拒时为 0 */
+    assert(cmd.turn_pwm > 1000.0f);
+
+    /* 出口角点扫线帧：实测曲率 + 出口横边航向位，更新 GAP 引导轴（不依赖复合导航开关）。 */
+    o.element = VISION_ELEMENT_NONE;
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_HEADING_VALID;
+    o.curvature_inv_m = 0.0f;
+    o.heading_rad = 0.20f;
+    o.confidence = 0.95f;
+    o.processing_age_ms = 0U;
+    ++o.sequence;
+    (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, now += 5U);
+    assert(r.gap_guide_valid == 1U);
+    assert(fabsf(r.gap_guide_yaw - r.gap_axis_yaw) > 0.40f);
+
+    /* 大偏角下提前允许连续实测曲率：走 ~0.25 m（仍 < 旧 0.55 m 门槛）连续 2 帧即退出 GAP。 */
+    for (unsigned i = 0U; i < TRACK_GAP_EXIT_CONFIRM_FRAMES; ++i)
+    {
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, (i == 0U) ? 0.25f : 0.0f, (i == 0U) ? 0.25f : 0.0f,
+                         0.005f, 0.0f, 1, 0, now += 5U);
+        assert(r.phase == (i + 1U < TRACK_GAP_EXIT_CONFIRM_FRAMES ? TRACK_SEGMENT_GAP : TRACK_SEGMENT_TRACK));
+    }
+    assert(r.gap_edge_samples == 0U);
+
+    /* 第二段：复合导航关闭下，弯后斜短直道以 0.70 rad(40°) 车-路夹角发布 HeadingValid，
+     * F407 也必须建立 gap_road_yaw 并在进入 GAP 时直接使用该真实轴向回正。 */
+    {
+        TrackState r2;
+        CarVisionObservation o2 = {0};
+        TrackNavParams np;
+        Track_StartWithRpm(&r2, 300.0f);
+        Track_NavDefaults(&np);
+        np.stanley_enable = 0U;
+        np.pure_stanley_enable = 0U;
+        Track_SetNavParams(&r2, &np);
+        o2.confidence = 0.95f;
+        o2.valid_mask = VISION_CURVATURE_VALID | VISION_HEADING_VALID;
+        o2.curvature_inv_m = 0.0f;
+        o2.heading_rad = 0.70f;
+        for (unsigned i = 1U; i <= 6U; ++i)
+        {
+            ++o2.sequence;
+            (void)Track_Step(&r2, &o2, 0.05f, 0.05f, 0.005f, 0.0f, 1, 0, now += 20U);
+        }
+        assert(r2.gap_road_samples >= 2U);
+        o2.valid_mask = 0U;
+        o2.element = VISION_ELEMENT_GAP;
+        for (unsigned i = 1U; i <= 3U; ++i)
+        {
+            ++o2.sequence;
+            (void)Track_Step(&r2, &o2, 0.01f, 0.01f, 0.005f, 0.0f, 1, 0, now += 20U);
+        }
+        assert(r2.phase == TRACK_SEGMENT_GAP);
+        assert(fabsf(r2.entry_yaw - (r2.yaw - 0.70f)) < 0.03f);
+        assert(fabsf(r2.omega_ref) > 3.0f);
+    }
+}
+
+/* 出断加速参数：仅 GAP→TRACK 后的短保持段限制加速，首拍不跳变；进入黄障绕行立即清除；
+ * 普通加速/减速/黄障绕障使用原斜率不受该参数影响。 */
+static void gap_out_accel_limit_scoped_to_gap_exit(void)
+{
+    TrackState r;
+    CarVisionObservation o = {0};
+    TrackDrive cmd;
+    uint32_t now = 0U;
+    const float gap_v = TRACK_RPM_TO_MPS(120.0f);
+    const float target_v = TRACK_RPM_TO_MPS(500.0f);
+
+    Track_StartWithRpm(&r, 500.0f);
+    r.profile.gap_rpm = 120U;
+    r.profile.gap_out_accel_x100 = 30U; /* 0.30 m/s² */
+    assert(r.profile.gap_out_accel_x100 == 30U);
+
+    /* 先走一段直道建立 straight_m，再连续 3 帧 GAP 进入断路。 */
+    o.confidence = 0.9f;
+    o.valid_mask = VISION_CURVATURE_VALID;
+    o.curvature_inv_m = 0.0f;
+    o.sequence = 1U;
+    (void)Track_Step(&r, &o, 0.30f, 0.30f, 0.005f, 0.0f, 1, 0, now += 5U);
+    assert(r.straight_m >= TRACK_GAP_MIN_STRAIGHT_M);
+    o.element = VISION_ELEMENT_GAP;
+    o.valid_mask = 0U;
+    for (unsigned i = 0U; i < TRACK_GAP_CONFIRM_FRAMES; ++i)
+    {
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, now += 20U);
+    }
+    assert(r.phase == TRACK_SEGMENT_GAP);
+    cmd = Track_Step(&r, &o, 0.40f, 0.40f, 0.005f, 0.0f, 1, 0, now += 5U);
+    assert(r.phase == TRACK_SEGMENT_GAP);
+    assert(fabsf(cmd.target_rpm - 120.0f) < 1.5f);
+    assert(fabsf(r.speed_cmd - gap_v) < 0.02f);
+
+    o.element = VISION_ELEMENT_NONE;
+    o.valid_mask = VISION_CURVATURE_VALID;
+    o.curvature_inv_m = 0.0f;
+    /* 走满后半段保护里程，连续 2 帧实测道路退出 GAP。 */
+    for (unsigned i = 0U; i < 2U; ++i)
+    {
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.10f, 0.10f, 0.005f, 0.0f, 1, 0, now += 5U);
+    }
+    assert(r.phase == TRACK_SEGMENT_GAP && r.clear_frames == 1U);
+    ++o.sequence;
+    cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, now += 5U);
+    assert(r.phase == TRACK_SEGMENT_TRACK && r.gap_out_hold_active == 1U);
+    /* 出断首拍保持断路速度，不允许 speed_ramp_init=0 直接跳到目标车速。 */
+    assert(fabsf(cmd.target_rpm - 120.0f) < 1.5f);
+    assert(fabsf(r.speed_cmd - gap_v) < 0.02f);
+
+    /* 普通 TRACK 下按 0.30 m/s² 斜坡加速（dt=5 ms -> 每拍最多 +0.0015 m/s）。 */
+    {
+        float before = r.speed_cmd;
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, now += 5U);
+        float dv = r.speed_cmd - before;
+        assert(dv > 0.0f && dv <= 0.30f * 0.005f + 1e-4f);
+        assert(r.speed_cmd < target_v - 0.05f);
+    }
+
+    /* 过程中出现黄障：确认进入 BYPASS 时立即清除出断加速保持，不把该参数带入绕障。 */
+    {
+        CarVisionObservation y = {0};
+        y.valid_mask = VISION_DISTANCE_VALID;
+        y.element = VISION_ELEMENT_YELLOW;
+        y.confidence = 0.95f;
+        y.distance_m = 0.50f;
+        y.sequence = o.sequence + 1U;
+        for (unsigned i = 0U; i < TRACK_YELLOW_CONFIRM_FRAMES + 1U; ++i)
+        {
+            ++y.sequence;
+            y.curvature_inv_m = 0.0f;
+            y.valid_mask = VISION_DISTANCE_VALID | VISION_CURVATURE_VALID;
+            cmd = Track_Step(&r, &y, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, now += 20U);
+            if (r.phase == TRACK_SEGMENT_BYPASS) break;
+        }
+        assert(r.phase == TRACK_SEGMENT_BYPASS);
+        assert(r.gap_out_hold_active == 0U);
+    }
+
+    /* 参数越界/未按步进回退默认 0.60 m/s²；有效值被原样保存到 profile。 */
+    {
+        TrackState q;
+        TrackLapProfile lp;
+        Track_Start(&q);
+        Track_LapDefaults(&lp);
+        lp.gap_out_accel_x100 = 0U;
+        Track_SetLapProfile(&q, &lp);
+        assert(q.profile.gap_out_accel_x100 == TRACK_GAP_OUT_ACCEL_DEFAULT_X100);
+        lp.gap_out_accel_x100 = 15U;
+        Track_SetLapProfile(&q, &lp);
+        assert(q.profile.gap_out_accel_x100 == TRACK_GAP_OUT_ACCEL_DEFAULT_X100);
+        lp.gap_out_accel_x100 = 35U;
+        Track_SetLapProfile(&q, &lp);
+        assert(q.profile.gap_out_accel_x100 == TRACK_GAP_OUT_ACCEL_DEFAULT_X100);
+        lp.gap_out_accel_x100 = 130U;
+        Track_SetLapProfile(&q, &lp);
+        assert(q.profile.gap_out_accel_x100 == 130U);
+    }
+}
+
+/* 环岛出环加速参数：环内/普通巡线不生效，仅 ring_active 清除（出环）后 1 m/2 s 内限制加速；
+ * 重新进入环岛（收到 Element::Ring）立即清除；减速与复合导航关闭场景不受影响。 */
+static void ring_out_accel_limit_scoped_to_ring_exit(void)
+{
+    TrackState r;
+    CarVisionObservation o = {0};
+    TrackDrive cmd;
+    uint32_t now = 0U;
+    const float ring_v = TRACK_RPM_TO_MPS(120.0f);
+
+    Track_StartWithRpm(&r, 500.0f);
+    {
+        TrackNavParams np;
+        Track_NavDefaults(&np);
+        np.stanley_enable = 0U;
+        np.pure_stanley_enable = 0U;
+        Track_SetNavParams(&r, &np);
+    }
+    r.ring.rpm = 120U;
+    r.profile.ring_out_accel_x100 = 30U; /* 0.30 m/s² */
+
+    /* 进入环岛：环内目标速度降到 120 rpm，出环加速保持不生效。 */
+    o.confidence = 0.92f;
+    o.valid_mask = VISION_CURVATURE_VALID;
+    o.curvature_inv_m = 0.0f;
+    o.element = VISION_ELEMENT_NONE;
+    ++o.sequence;
+    (void)Track_Step(&r, &o, 0.05f, 0.05f, 0.005f, 0.0f, 1, 0, now += 5U);
+    assert(r.ring_out_hold_active == 0U);
+
+    o.element = VISION_ELEMENT_RING;
+    for (unsigned i = 0U; i < 300U; ++i)
+    {
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, now += 5U);
+        assert(r.ring_out_hold_active == 0U);
+        assert(r.ring_active == 1U);
+        if (fabsf(r.speed_cmd - ring_v) < 0.02f) break;
+    }
+    assert(fabsf(r.speed_cmd - ring_v) < 0.02f);
+
+    /* 出环：停止 Element::Ring，超过 220 ms 保持后 ring_active 清除并启动出环加速保持。 */
+    o.element = VISION_ELEMENT_NONE;
+    float before_exit = r.speed_cmd;
+    int exited = 0;
+    for (unsigned i = 0U; i < 60U && !exited; ++i)
+    {
+        ++o.sequence;
+        cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, now += 5U);
+        if (!r.ring_active)
+        {
+            exited = 1;
+            assert(r.ring_out_hold_active == 1U);
+            float dv = r.speed_cmd - before_exit;
+            assert(dv >= 0.0f && dv <= 0.30f * 0.005f + 1e-4f); /* 出环首拍不得跳速 */
+        }
+        before_exit = r.speed_cmd;
+    }
+    assert(exited);
+    (void)cmd;
+
+    /* 出环保持段内按 0.30 m/s² 缓慢恢复目标车速。 */
+    {
+        float before = r.speed_cmd;
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, now += 5U);
+        float dv = r.speed_cmd - before;
+        assert(r.ring_out_hold_active == 1U);
+        assert(dv >= 0.0f && dv <= 0.30f * 0.005f + 1e-4f);
+        assert(r.speed_cmd < TRACK_RPM_TO_MPS(500.0f) - 0.05f);
+    }
+
+    /* 出环恢复途中再次进入环岛/其它赛段：立即清除出环加速保持。 */
+    {
+        o.element = VISION_ELEMENT_RING;
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, now += 5U);
+        assert(r.ring_active == 1U && r.ring_out_hold_active == 0U);
+        o.element = VISION_ELEMENT_NONE;
+        ++o.sequence;
+        (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1, 0, now += 5U);
+        assert(r.ring_out_hold_active == 0U);
+    }
+
+    /* 参数越界/未按步进回退默认 0.60；有效值写入 profile。 */
+    {
+        TrackState q;
+        TrackLapProfile lp;
+        Track_Start(&q);
+        Track_LapDefaults(&lp);
+        lp.ring_out_accel_x100 = 0U;
+        Track_SetLapProfile(&q, &lp);
+        assert(q.profile.ring_out_accel_x100 == TRACK_RING_OUT_ACCEL_DEFAULT_X100);
+        lp.ring_out_accel_x100 = 15U;
+        Track_SetLapProfile(&q, &lp);
+        assert(q.profile.ring_out_accel_x100 == TRACK_RING_OUT_ACCEL_DEFAULT_X100);
+        lp.ring_out_accel_x100 = 35U;
+        Track_SetLapProfile(&q, &lp);
+        assert(q.profile.ring_out_accel_x100 == TRACK_RING_OUT_ACCEL_DEFAULT_X100);
+        lp.ring_out_accel_x100 = 130U;
+        Track_SetLapProfile(&q, &lp);
+        assert(q.profile.ring_out_accel_x100 == 130U);
+    }
 }
 
 /* 斜入断路：只收到一帧高置信端面姿态时，也要用它的轴向作为 GAP 参考航向，
@@ -1350,7 +1663,8 @@ static void stanley_feedforward_and_speed_synergy(void)
         assert((v_brake - v_after_down) > (r.speed_cmd - v_after_up));
     }
 
-    /* 4. 不削 pwm_base 混控：高速外轮直顶 10000，内轮仅扣 k_in*|turn|；急弯不对称 k_in>k_out 时平滑泄放多余积分。 */
+    /* 4. 高速外轮削顶后内轮同步扣 excess：k_out=0.5/k_in=1.5、turn=5000 期望差速 10000，
+     *    外轮10000+内轮0 正好打满物理差速上限；积分同时被动态预算压回。 */
     Car_Init(&car);
     Car_SetDiffGains(&car, 0.50f, 1.50f);
     assert(Car_StartRace(&car));
@@ -1359,7 +1673,8 @@ static void stanley_feedforward_and_speed_synergy(void)
     Car_Tick(&car, 0, 0);
     assert(car.pid_avg.integral < 4000.0f);
     assert(fabsf(car.output[1] - BOARD_PWM_LIMIT) < 1.0f);
-    assert(fabsf(car.output[0] - (BOARD_PWM_LIMIT - 7500.0f)) < 1.0f);
+    assert(fabsf(car.output[0]) < 1e-4f);
+    assert(fabsf((car.output[1] - car.output[0]) - 10000.0f) < 1.0f);
 }
 
 static void runtime_nav_params_override(void)
@@ -1623,6 +1938,7 @@ static void zebra_signal_deceleration_and_lap_count(void)
 
     Track_StartWithRpm(&r, 340.0f);
     Track_SetLapRpms(&r, 340.0f, 220.0f);
+    r.profile.sudoku_entry_back_cm = 0U; /* 本节只验证斑马线计圈/完赛，不插入首次进区后退 */
     o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
     o.confidence = 0.9f;
     o.element = VISION_ELEMENT_NONE;
@@ -2186,6 +2502,7 @@ static void sudoku_ordered_reverse_and_double_edge_centering(void)
     lp.lap1_rpm = 400U;
     lp.lap2_rpm = 320U;
     lp.sudoku_rpm = 110U;
+    lp.sudoku_entry_back_cm = 0U; /* 本节验证漏块/无解倒车；首次进区初始后退另测 */
     Track_SetLapProfile(&r, &lp);
     r.zebra_cross_count = 1U;
     r.zebra_cross_odom = -100.0f;
@@ -2282,8 +2599,8 @@ static void sudoku_ordered_reverse_and_double_edge_centering(void)
     assert(r.omega_ref > 0.05f);              /* 偏左 -> CCW(+) 纠偏把车尾拉向中线 */
     assert(cmd.turn_pwm > TRACK_GYRO_FF_PWM * r.omega_ref * 1.1f); /* 倒车时陀螺角速度闭环(P项)仍在线 */
 
-    /* 3. 倒车见到未确认的 Tile 0 (Tag id=1, 近端奇 Tag 距 0.45 m) -> 进入 0.6 s 短停零模糊抓帧；
-     *    若 0.6 s 还没确认，停满 600 ms 自动恢复倒车；若中途确认，立刻提前结束短停继续倒车找剩余漏块。 */
+    /* 3. 倒车见到未确认 Tag 时不再中途停顿/短停，必须继续按数独限速倒车（110 rpm），
+     *    直到看到斑马线为止才切回前进。 */
     o.element = VISION_ELEMENT_TAG;
     o.tag_id = 1U;
     o.lateral_m = 0.0f;
@@ -2296,15 +2613,9 @@ static void sudoku_ordered_reverse_and_double_edge_centering(void)
         o.received_ms = t;
         cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
     }
-    assert(r.sudoku_stage == TRACK_SUDOKU_DWELL);
-    assert(fabsf(cmd.target_rpm) < 1.0f);
-    /* 短停中确认 Tile 0 (0x0B) -> 提前结束短停回到 REVERSE 继续补齐最后一块 Tile 2 */
-    Track_SetSudokuTiles(&r, 0x0BU);
-    o.element = VISION_ELEMENT_NONE;
-    o.valid_mask &= ~VISION_DISTANCE_VALID;
-    ++o.sequence; t += 5U; o.received_ms = t;
-    (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
     assert(r.sudoku_stage == TRACK_SUDOKU_REVERSE);
+    assert(cmd.target_rpm < -45.0f);
+    assert(r.sudoku_retries == 1U);
 
     /* 若倒车时又扫到更靠前的物理第 1 块（例如第一遍漏掉的 Tile 2 在更小坐标），自动更新物理第 1 块坐标！ */
     r.distance = expected_first_odom - 0.60f;
@@ -2317,6 +2628,24 @@ static void sudoku_ordered_reverse_and_double_edge_centering(void)
     assert(r.sudoku_first_tile_id == 2U);
     assert(r.sudoku_first_board_odom < expected_first_odom - 0.20f);
     expected_first_odom = r.sudoku_first_board_odom;
+    assert(r.sudoku_stage == TRACK_SUDOKU_REVERSE);
+
+    /* 倒车期间看到斑马线（视觉原发 FinishCandidate/ZEBRA）：立即切回低速前进。 */
+    o.element = VISION_ELEMENT_ZEBRA;
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
+    o.distance_m = 0.60f;
+    ++o.sequence; t += 20U; o.received_ms = t;
+    (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.sudoku_stage == TRACK_SUDOKU_FWD && r.sudoku_zone_active == 1U);
+    /* 该斑马线属于倒车回头看到，绝不误计圈。 */
+    assert(r.zebra_cross_count == 2U && r.zebra_frames == 0U);
+    /* 倒车速度严格采用菜单数独限速 110 rpm，而非旧的 80 rpm 上限。 */
+    o.element = VISION_ELEMENT_NONE;
+    o.valid_mask = VISION_CURVATURE_VALID;
+    r.sudoku_stage = TRACK_SUDOKU_REVERSE;
+    ++o.sequence; t += 20U; o.received_ms = t;
+    cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(fabsf(cmd.target_rpm + 110.0f) < 6.0f);
 
     /* 4. 补齐全部 4 块（0x0F）但解算状态仍为 PENDING -> 刹稳待解算，绝不提前退出！ */
     Track_SetSudokuTiles(&r, 0x0FU);
@@ -2327,48 +2656,47 @@ static void sudoku_ordered_reverse_and_double_edge_centering(void)
     cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
     assert(r.sudoku_zone_active == 1U && r.sudoku_stage != TRACK_SUDOKU_DONE);
 
-    /* 5. 无解无限次清空并倒回物理第 1 块正前方从头重扫（连续验证 4 轮无上限！） */
+    /* 5. 无解无限次清空并按数独限速倒车（双边线摆正），直到看到斑马线再切回前进重扫（验证 4 轮无上限）。 */
     for (cycle = 0U; cycle < 4U; ++cycle)
     {
-        float expect_target;
         /* 把车放到物理第 1 块之后 1.20 m 处模拟刚扫完第 4 块 */
         r.distance = expected_first_odom + 1.20f;
         Track_SetSudokuTiles(&r, 0x0FU);
         Track_SetSudokuSolveState(&r, TRACK_SUDOKU_SOLVE_FAILED);
+        o.element = VISION_ELEMENT_NONE;
+        o.valid_mask = VISION_CURVATURE_VALID;
         ++o.sequence; t += 20U; o.received_ms = t;
         cmd = Track_Step(&r, &o, -0.001f, -0.001f, 0.005f, 0.0f, 1U, 0U, t);
         assert(r.sudoku_stage == TRACK_SUDOKU_REWIND && r.sudoku_zone_active == 1U);
         assert(r.sudoku_clear_req == 1U && r.sudoku_tile_mask == 0U);
-        expect_target = expected_first_odom - TRACK_SUDOKU_RESCAN_LEAD_M;
-        if (expect_target < r.sudoku_floor_odom) expect_target = r.sudoku_floor_odom;
-        assert(fabsf(r.sudoku_rewind_target_odom - expect_target) < 0.02f);
 
         /* 模拟 Platform_Main 消费 clear_req、清空 tile_mask 并把求解状态归回 PENDING */
         r.sudoku_clear_req = 0U;
         Track_SetSudokuTiles(&r, 0x00U);
         Track_SetSudokuSolveState(&r, TRACK_SUDOKU_SOLVE_PENDING);
 
-        /* 倒回途中保持低速倒车，且斑马线严禁误计圈！ */
-        o.element = VISION_ELEMENT_ZEBRA;
-        o.valid_mask |= VISION_DISTANCE_VALID;
-        o.distance_m = 0.40f;
-        for (i = 0U; i < 40U; ++i)
+        /* 未看到斑马线前一直按菜单数独限速 110 rpm 倒车，且斑马线计数不受影响。 */
+        for (i = 0U; i < 30U; ++i)
         {
             ++o.sequence; t += 5U; o.received_ms = t;
             cmd = Track_Step(&r, &o, -0.0015f, -0.0015f, 0.005f, 0.0f, 1U, 0U, t);
         }
         assert(r.sudoku_stage == TRACK_SUDOKU_REWIND && cmd.target_rpm < -45.0f);
+        assert(fabsf(cmd.target_rpm + 110.0f) < 6.0f);
         assert(r.zebra_frames == 0U && r.zebra_cross_count == 2U && r.phase == TRACK_SEGMENT_TRACK);
 
-        /* 退回到物理第 1 块起扫点 -> 自动发出二次清空请求并切回低速 FWD 从第 1 块重新顺扫！ */
-        o.element = VISION_ELEMENT_NONE;
-        o.valid_mask &= ~VISION_DISTANCE_VALID;
-        r.distance = r.sudoku_rewind_target_odom - 0.01f;
-        ++o.sequence; t += 20U; o.received_ms = t;
-        cmd = Track_Step(&r, &o, 0.001f, 0.001f, 0.005f, 0.0f, 1U, 0U, t);
+        /* 倒车看到斑马线 -> 立刻清空缓存并切回低速 FWD 重新顺扫，斑马线绝不误计圈！ */
+        o.element = VISION_ELEMENT_ZEBRA;
+        o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
+        o.distance_m = 0.40f;
+        ++o.sequence; t += 5U; o.received_ms = t;
+        cmd = Track_Step(&r, &o, -0.0015f, -0.0015f, 0.005f, 0.0f, 1U, 0U, t);
         assert(r.sudoku_stage == TRACK_SUDOKU_FWD && r.sudoku_zone_active == 1U);
         assert(r.sudoku_clear_req == 1U);
+        assert(r.zebra_frames == 0U && r.zebra_cross_count == 2U && r.phase == TRACK_SEGMENT_TRACK);
         r.sudoku_clear_req = 0U;
+        o.element = VISION_ELEMENT_NONE;
+        o.valid_mask = VISION_CURVATURE_VALID;
     }
     assert(r.sudoku_retries >= 5U); /* 1 次缺块倒车 + 4 次无解重扫，绝无次数上限锁死 */
 
@@ -2411,23 +2739,101 @@ static void sudoku_ordered_reverse_and_double_edge_centering(void)
     assert(r.phase == TRACK_SEGMENT_FINISHED && r.sudoku_stage == TRACK_SUDOKU_DONE &&
            r.sudoku_zone_active == 0U && cmd.target_rpm == 0.0f);
 
-    /* 8. 边界验证：无解触发时若车体已在物理第 1 块起扫点之前，跳过无效倒车直接切 FWD 从第 1 块顺扫！ */
+    /* 8. 无解触发统一进入 REWIND 按数独限速倒车，直到看到斑马线才切回 FWD 重扫（不再按里程目标提前结束）。 */
     Track_StartAtLap(&r, 300.0f, 2U);
     r.lap2_start_m = 10.0f;
     r.distance = 10.10f;
     o.element = VISION_ELEMENT_TAG;
     o.tag_id = 3U;
     o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
-    o.distance_m = 0.90f; /* first_board_odom = 11.00, target = 10.35 > distance(10.10) */
+    o.distance_m = 0.90f;
     t = 100U;
     ++o.sequence; o.received_ms = t;
     (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
     assert(r.sudoku_stage == TRACK_SUDOKU_FWD && r.sudoku_first_board_valid == 1U);
     Track_SetSudokuTiles(&r, 0x0FU);
     Track_SetSudokuSolveState(&r, TRACK_SUDOKU_SOLVE_FAILED);
+    o.element = VISION_ELEMENT_NONE;
+    o.valid_mask = VISION_CURVATURE_VALID;
     ++o.sequence; t += 20U; o.received_ms = t;
     (void)Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1U, 0U, t);
-    assert(r.sudoku_clear_req == 1U && r.sudoku_stage == TRACK_SUDOKU_FWD && r.sudoku_zone_active == 1U);
+    assert(r.sudoku_clear_req == 1U && r.sudoku_stage == TRACK_SUDOKU_REWIND && r.sudoku_zone_active == 1U);
+    o.element = VISION_ELEMENT_ZEBRA;
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
+    o.distance_m = 0.40f;
+    ++o.sequence; t += 20U; o.received_ms = t;
+    (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.sudoku_stage == TRACK_SUDOKU_FWD && r.sudoku_zone_active == 1U && r.sudoku_clear_req == 1U);
+}
+
+/* 首次数独区初始后退距离可调 + 后退采用菜单数独限速 + 双边线航向/横偏同时摆正车身。 */
+static void sudoku_entry_backoff_speed_and_both_edge_align(void)
+{
+    TrackState r;
+    TrackLapProfile lp;
+    CarVisionObservation o = {0};
+    TrackDrive cmd;
+    unsigned i;
+    uint32_t t = 0U;
+
+    Track_StartWithRpm(&r, 400.0f);
+    Track_LapDefaults(&lp);
+    lp.sudoku_rpm = 180U;
+    lp.sudoku_entry_back_cm = 40U;
+    Track_SetLapProfile(&r, &lp);
+
+    /* 过第 2 条斑马线进入二圈 -> 首次进入数独区域，先进入 ENTRY_BACK 且不启动 5 s 寻板计时。 */
+    r.zebra_cross_count = 1U;
+    r.zebra_cross_odom = -100.0f;
+    o.confidence = 0.95f;
+    o.element = VISION_ELEMENT_ZEBRA;
+    o.valid_mask = VISION_DISTANCE_VALID | VISION_CURVATURE_VALID;
+    o.distance_m = 0.80f;
+    o.processing_age_ms = 0U;
+    for (i = 0U; i < 2U; ++i)
+    {
+        ++o.sequence; t += 20U; o.received_ms = t;
+        (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
+    }
+    o.element = VISION_ELEMENT_NONE;
+    o.valid_mask = VISION_CURVATURE_VALID;
+    while (r.lap < 2U)
+    {
+        ++o.sequence; t += 20U; o.received_ms = t;
+        (void)Track_Step(&r, &o, 0.01f, 0.01f, 0.005f, 0.0f, 1U, 0U, t);
+    }
+    assert(r.sudoku_stage == TRACK_SUDOKU_ENTRY_BACK && r.sudoku_zone_active == 1U);
+
+    /* 两边线同时给航向误差（车头偏左 +0.20 rad）与横偏（偏左 0.05 m）：
+     * 倒车必须输出负角速度纠正航向、正向横偏项抵消后合力仍应为负。 */
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_HEADING_VALID | VISION_LATERAL_VALID |
+                   VISION_TRACK_CURVATURE_VALID;
+    o.heading_rad = 0.20f;
+    o.lateral_m = 0.05f;
+    o.curvature_inv_m = 0.0f;
+    o.track_curvature_inv_m = 0.0f;
+    o.processing_age_ms = 0U;
+    ++o.sequence; t += 20U; o.received_ms = t;
+    cmd = Track_Step(&r, &o, -0.001f, -0.001f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.est_pose_valid == 1U);
+    assert(fabsf(r.est_heading_rad - 0.20f) < 0.03f);
+    assert(r.omega_ref < -0.10f); /* 航向项 -0.20 压过横偏项 +1.2*0.05=+0.06 */
+    /* 初始后退速度按菜单数独限速 180 rpm（负方向）。 */
+    for (i = 0U; i < 80U; ++i)
+    {
+        ++o.sequence; t += 5U; o.received_ms = t;
+        cmd = Track_Step(&r, &o, -0.001f, -0.001f, 0.005f, 0.0f, 1U, 0U, t);
+    }
+    assert(r.sudoku_stage == TRACK_SUDOKU_ENTRY_BACK);
+    assert(fabsf(cmd.target_rpm + 180.0f) < 8.0f);
+
+    /* 后退满 40 cm 后自动切回 SEARCH 向前寻板。 */
+    for (i = 0U; i < 400U && r.sudoku_stage == TRACK_SUDOKU_ENTRY_BACK; ++i)
+    {
+        ++o.sequence; t += 5U; o.received_ms = t;
+        cmd = Track_Step(&r, &o, -0.001f, -0.001f, 0.005f, 0.0f, 1U, 0U, t);
+    }
+    assert(r.sudoku_stage == TRACK_SUDOKU_SEARCH && r.sudoku_zone_active == 1U);
 }
 
 static void lap_separated_ring_and_sudoku_speeds(void)
@@ -2445,6 +2851,7 @@ static void lap_separated_ring_and_sudoku_speeds(void)
     lp.lap2_rpm = 270U;
     lp.lap2_ring_rpm = 185U;
     lp.sudoku_rpm = 125U;
+    lp.ring_out_accel_x100 = TRACK_RING_OUT_ACCEL_MAX_X100; /* 本节只验证分圈轮速，关闭出环减速斜坡干扰 */
     Track_SetLapProfile(&r, &lp);
 
     o.valid_mask = VISION_CURVATURE_VALID;
@@ -3339,6 +3746,7 @@ int main(void)
     mpc_curvature_only_corner_slowdown();
     lap2_switches_at_zebra_rear_edge_and_starts_5s_search();
     sudoku_ordered_reverse_and_double_edge_centering();
+    sudoku_entry_backoff_speed_and_both_edge_align();
     curve_bands_thresholds_and_speeds();
     curve_thresholds_adjustable();
     error_slowdown_independent_of_curve_switch();
@@ -3354,6 +3762,9 @@ int main(void)
     zebra_signal_deceleration_and_lap_count();
     precise_yellow_and_red_obstacles();
     gap_requires_full_distance_and_consecutive_road_frames();
+    gap_out_accel_limit_scoped_to_gap_exit();
+    ring_out_accel_limit_scoped_to_ring_exit();
+    gap_skewed_entry_axis_and_guide();
     gap_keeps_measured_approach_heading();
     angled_gap_requires_two_consistent_edges();
     gap_single_edge_axis_straightens_diagonal_entry();

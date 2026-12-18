@@ -42,7 +42,7 @@ constexpr std::uint16_t kNoObservation = 0xffff;
 enum class F407State : std::uint8_t { Stop = 0, Run = 1, Fault = 2 };
 enum StatusFlag : std::uint8_t {
     AllowHello = 1, SessionValid = 2, FinishPending = 4, UartFault = 8,
-    ObsFresh = 16, Autonomous = 32, VisionLinkAlive = 64
+    ObsFresh = 16, Autonomous = 32, VisionLinkAlive = 64, VisionRequest = 128
 };
 enum StatusActiveFlag : std::uint8_t {
     ActiveSudokuZone = 1, ActiveRing = 2, ActiveSudokuPause = 1u << 7
@@ -179,7 +179,7 @@ inline bool decodeStatus(const std::uint8_t* data, std::size_t size, F407Status&
     else return false;
     if (size != frameSize || readU16(data + 4) != payloadSize ||
         crc16(data + 2, crcAt - 2) != readU16(data + crcAt) || data[8] > 2 || data[11] > 8 ||
-        (data[10] & 0x80u) || (!(data[10] & SessionValid) && readU32(data + 12) != 0)) return false;
+        (!(data[10] & SessionValid) && readU32(data + 12) != 0)) return false;
     const bool v2 = (size >= kStatusV2FrameSize && data[2] >= kStatusVersionV2);
     const bool v3 = (size >= kStatusV3FrameSize && data[2] >= kStatusVersionV3);
     const bool v4 = (size >= kStatusV4FrameSize && data[2] >= kStatusVersionV4);

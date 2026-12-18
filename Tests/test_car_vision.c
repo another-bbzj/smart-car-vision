@@ -312,6 +312,10 @@ static void test_status_golden(void)
         assert(out5[37] == 0x5AU);
         assert((out5[47] & 0x83U) == (VISION_STATUS_ACTIVE_SUDOKU | VISION_STATUS_ACTIVE_SUDOKU_PAUSE));
         assert(((out5[47] >> 2) & 1U) == 1U && ((out5[47] >> 6) & 1U) == 1U);
+        /* STATUS flags bit7：发车控制页/比赛请求香橙派开相机。 */
+        s.flags = (uint8_t)(VISION_STATUS_FLAG_ALLOW_HELLO | VISION_STATUS_FLAG_VISION_REQUEST);
+        assert(VisionStatus_EncodeV5(&s, out5) == VISION_STATUS_V5_FRAME_SIZE);
+        assert(out5[10] == (uint8_t)(VISION_STATUS_FLAG_ALLOW_HELLO | VISION_STATUS_FLAG_VISION_REQUEST));
         crc = 0xFFFFU;
         for (k = 2U; k < 60U; ++k) crc = CarVision_Crc16(crc, out5[k]);
         assert(crc == (uint16_t)(((uint16_t)out5[60] << 8) | out5[61]));

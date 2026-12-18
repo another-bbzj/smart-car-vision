@@ -159,7 +159,12 @@ HSV 普通巡线可短暂使用单侧边线，沿用最近一次双边测得的�
 | 末 2 字节 | CRC16 u16 | v1+ | CRC-16/CCITT-FALSE，覆盖偏移 2..CRC 前（v5 为 2..59） |
 
 FLAGS：bit0 `ALLOW_HELLO`、bit1 `SESSION_VALID`、bit2 `FINISH_PENDING`、
-bit3 `UART_FAULT`、bit4 `OBS_FRESH`、bit5 `AUTONOMOUS`、bit6 `LINK_ALIVE`。
+bit3 `UART_FAULT`、bit4 `OBS_FRESH`、bit5 `AUTONOMOUS`、bit6 `LINK_ALIVE`、bit7 `VISION_REQUEST`。
+`VISION_REQUEST=1` 仅在 F407 处于“发车页→发车控制”页面或比赛中置位：香橙派 `vision`
+保持 UART 监听，只有收到该位才打开/恢复相机并处理发帧；离开该页面、按停车（UP 急停/
+蓝牙 STOP/完赛停车）或尚未进入发车控制页时为 0，香橙派释放相机并暂停图像处理，只保留
+轻量 STATUS 监听。停车后仍留在发车控制页时，需重新进入该页面或按“发车启动”/蓝牙网页发车
+请求重新置 1。
 非比赛周期 100 ms；v5 比赛期间周期 20 ms（50 Hz）；state/flags/bound_session/预瞄变化立即发送，最小间隔 20 ms；发送走非阻塞中断发送，忙时丢帧并递增 `status_busy_drops`，不阻塞 5 ms 控制节拍。
 
 图像端自动握手完全由这些字段驱动：没有 STATUS 不自动 HELLO；只在

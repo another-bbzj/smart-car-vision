@@ -65,6 +65,12 @@
 #define TASK_BRAKE_INNER_FLOOR_PWM  (-1800.0f) /* 高速入弯时限制内轮电制动 */
 #define TASK_BRAKE_MIX_THRESH_PWM   2200.0f    /* 主动制动区保留外轮转向力矩 */
 
+/* 平均速度环积分限幅：满量程 30% = 3000 PWM（原 100% = 10000）。
+ * 前馈在 800rpm 已提供约 9000 PWM，积分只负责补负载/压降残差；
+ * 外轮削顶时还会按可用 base 预算进一步压低正积分，防止出弯窜车。 */
+#define TASK_AVG_PID_INTEGRAL_FRACTION  0.30f
+#define TASK_AVG_PID_INTEGRAL_LIMIT_PWM 3000.0f
+
 /* 整车状态，枚举值同时用于遥测，顺序不可改。 */
 enum
 {

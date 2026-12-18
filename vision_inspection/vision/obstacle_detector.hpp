@@ -167,12 +167,10 @@ inline Observation detect(const cv::Mat& bgr, const Config& c = {}, const cv::Ma
     if (!sharedHsv.empty() && sharedHsv.type() == CV_8UC3 &&
         sharedHsv.size() == bgr.size()) hsv = sharedHsv;
     else cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
-    // 单遍融合阈值：先用 S/V 快速过滤白路面与暗背景，再同步写三色掩膜并记录紧致外接框。
-    // 无目标颜色直接零开销跳过形态学与轮廓查找；有目标时仅在紧致 ROI 内运行，结果与整图逐比特一致。
+    // 第一遍只统计三色像素数与紧致外接框，不创建/清零整幅掩膜；
+    // 无目标颜色（障碍物 NONE 的常见帧）直接返回，避免 3×(640×480) 零掩膜分配与写入。
+    // 有目标颜色时才按需分配整幅掩膜，并只在对应外接框内回填像素（与整图结果逐像素一致）。
     const int rows = hsv.rows, cols = hsv.cols;
-    out.redMask = cv::Mat::zeros(rows, cols, CV_8UC1);
-    out.yellowMask = cv::Mat::zeros(rows, cols, CV_8UC1);
-    out.greenMask = cv::Mat::zeros(rows, cols, CV_8UC1);
     struct ColorBounds {
         int minX = std::numeric_limits<int>::max(), maxX = -1;
         int minY = std::numeric_limits<int>::max(), maxY = -1;
@@ -186,17 +184,49 @@ inline Observation detect(const cv::Mat& bgr, const Config& c = {}, const cv::Ma
         }
     } redB, yellowB, greenB;
     const int minAnyS = std::min(c.minS, c.yellowMinS);
+    auto classify = [&](const uchar* p, bool& isRed, bool& isYellow, bool& isGreen) {
+        isRed = isYellow = isGreen = false;
+        if (p[1] < minAnyS || p[2] < c.minV) return;
+        const int h = p[0], s = p[1];
+        if (s >= c.minS && (h <= c.redLowMaxH || h >= c.redHighMinH)) isRed = true;
+        if (s >= c.yellowMinS && h >= c.yellowMinH && h <= c.yellowMaxH) isYellow = true;
+        if (s >= c.minS && h >= c.greenMinH && h <= c.greenMaxH) isGreen = true;
+    };
     for (int y = 0; y < rows; ++y) {
         const uchar* p = hsv.ptr<uchar>(y);
-        uchar* rRow = out.redMask.ptr<uchar>(y);
-        uchar* yRow = out.yellowMask.ptr<uchar>(y);
-        uchar* gRow = out.greenMask.ptr<uchar>(y);
         for (int x = 0; x < cols; ++x, p += 3) {
-            if (p[1] < minAnyS || p[2] < c.minV) continue;
-            const int h = p[0], s = p[1];
-            if (s >= c.minS && (h <= c.redLowMaxH || h >= c.redHighMinH)) { rRow[x] = 255; redB.add(x, y); }
-            if (s >= c.yellowMinS && h >= c.yellowMinH && h <= c.yellowMaxH) { yRow[x] = 255; yellowB.add(x, y); }
-            if (s >= c.minS && h >= c.greenMinH && h <= c.greenMaxH) { gRow[x] = 255; greenB.add(x, y); }
+            bool isRed, isYellow, isGreen;
+            classify(p, isRed, isYellow, isGreen);
+            if (isRed) redB.add(x, y);
+            if (isYellow) yellowB.add(x, y);
+            if (isGreen) greenB.add(x, y);
+        }
+    }
+    if (redB.count + yellowB.count + greenB.count > 0) {
+        if (redB.count) out.redMask = cv::Mat::zeros(rows, cols, CV_8UC1);
+        if (yellowB.count) out.yellowMask = cv::Mat::zeros(rows, cols, CV_8UC1);
+        if (greenB.count) out.greenMask = cv::Mat::zeros(rows, cols, CV_8UC1);
+        int ux0 = cols, ux1 = -1, uy0 = rows, uy1 = -1;
+        auto include = [&](const ColorBounds& b) {
+            if (b.count == 0) return;
+            if (b.minX < ux0) ux0 = b.minX;
+            if (b.maxX > ux1) ux1 = b.maxX;
+            if (b.minY < uy0) uy0 = b.minY;
+            if (b.maxY > uy1) uy1 = b.maxY;
+        };
+        include(redB); include(yellowB); include(greenB);
+        for (int y = uy0; y <= uy1; ++y) {
+            const uchar* p = hsv.ptr<uchar>(y) + 3 * ux0;
+            uchar* rRow = redB.count ? out.redMask.ptr<uchar>(y) : nullptr;
+            uchar* yRow = yellowB.count ? out.yellowMask.ptr<uchar>(y) : nullptr;
+            uchar* gRow = greenB.count ? out.greenMask.ptr<uchar>(y) : nullptr;
+            for (int x = ux0; x <= ux1; ++x, p += 3) {
+                bool isRed, isYellow, isGreen;
+                classify(p, isRed, isYellow, isGreen);
+                if (isRed && rRow) rRow[x] = 255;
+                if (isYellow && yRow) yRow[x] = 255;
+                if (isGreen && gRow) gRow[x] = 255;
+            }
         }
     }
     auto processColor = [&](cv::Mat& mask, const ColorBounds& b, Color color) {

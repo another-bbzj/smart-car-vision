@@ -183,10 +183,10 @@ test('分片帧保留到下一个数据块', () => {
   assert.equal(h.S.rpm[1], 8);
 });
 
-test('参数编辑：77 项界面参数、缩放显示、越界钳制、节流下发', async () => {
+test('参数编辑：80 项界面参数、缩放显示、越界钳制、节流下发', async () => {
   const h = harness();
   const {run, S, sent, advance} = h;
-  assert.equal(run('Object.keys(paramUI).length'), 77);
+  assert.equal(run('Object.keys(paramUI).length'), 80);
   S.connected = true;
 
   assert.equal(run('scaledText(PARAM_META[11], 125)'), '1.25');
@@ -208,6 +208,24 @@ test('参数编辑：77 项界面参数、缩放显示、越界钳制、节流�
   assert.equal(S.params[88], 35);
   run(`paramUI[88].control.value='2'; paramUI[88].control.dispatchEvent(new Event('change'))`);
   assert.equal(S.params[88], 15);
+
+  // 出断加速上限 idx89：原始值 20..200（0.20..2.00 m/s²），步进 10
+  run(`paramUI[89].control.value='0.05'; paramUI[89].control.dispatchEvent(new Event('change'))`);
+  assert.equal(S.params[89], 20);
+  run(`paramUI[89].control.value='9'; paramUI[89].control.dispatchEvent(new Event('change'))`);
+  assert.equal(S.params[89], 200);
+
+  // 出环加速上限 idx90：原始值 20..200（0.20..2.00 m/s²），步进 10
+  run(`paramUI[90].control.value='0.05'; paramUI[90].control.dispatchEvent(new Event('change'))`);
+  assert.equal(S.params[90], 20);
+  run(`paramUI[90].control.value='9'; paramUI[90].control.dispatchEvent(new Event('change'))`);
+  assert.equal(S.params[90], 200);
+
+  // 数独初退距离 idx91：0..100 cm，步进 5
+  run(`paramUI[91].control.value='999'; paramUI[91].control.dispatchEvent(new Event('change'))`);
+  assert.equal(S.params[91], 100);
+  run(`paramUI[91].control.value='-5'; paramUI[91].control.dispatchEvent(new Event('change'))`);
+  assert.equal(S.params[91], 0);
 });
 
 test('台架启动自动 ARM 并下发速度/曲率，停止发送关闭帧', async () => {

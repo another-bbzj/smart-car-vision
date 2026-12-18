@@ -39,7 +39,13 @@
 #define TRACK_GAP_STRAIGHT_CURVE_MAX    0.85f    /* 判定为直道的最大实测曲率，1/m（弯道不累加直道里程） */
 #define TRACK_GAP_MAX_ENTRY_CURVE       0.90f    /* 触发断路时允许的最大当前曲率，1/m */
 #define TRACK_GAP_MAX_ENTRY_GYRO        0.85f    /* 触发断路时允许的最大陀螺角速度，rad/s */
-#define TRACK_GAP_ROAD_HEADING_MAX      0.45f    /* 直道帧可建立道路轴向的最大车-路夹角（斜入断路也能量到轴向），rad */
+#define TRACK_GAP_ROAD_HEADING_MAX      0.85f    /* 直道帧可建立道路轴向的最大车-路夹角（斜入断路也能量到轴向），rad（约49°） */
+#define TRACK_GAP_EDGE_AXIS_MAX_RAD     1.15f    /* 单帧高置信端面轴向可接受的最大车头偏角，rad（约66°）；斜入时不再丢弃真实轴向 */
+#define TRACK_GAP_HEADING_KP            4.8f     /* GAP 段/入口无路时的直接航向误差角速度增益，1/s */
+#define TRACK_GAP_AXIS_STIFFEN          3.0f     /* gap_line_drive 在几何路径项之外叠加的航向刚度，rad/s/rad */
+#define TRACK_GAP_OMEGA_MAX             4.0f     /* GAP 回正角速度上限，rad/s（高于原 2.8 保证带偏角进断路也能回正） */
+#define TRACK_GAP_EARLY_REJOIN_ERR_RAD  0.12f    /* 出断前引导航向误差超过该值时提前允许角点实测曲率参与 */
+#define TRACK_GAP_EARLY_REJOIN_MIN_M    0.20f    /* 大偏角时提前接回视觉的最小断路内里程，m */
 #define TRACK_GAP_AXIS_HOLD_MS          600U     /* 入断路口后道路轴向保持时间，毫秒 */
 #define TRACK_GAP_EDGE_AXIS_AGE_MS      350U     /* 单帧断路端面轴向可用于摆正进断路的最大年龄，毫秒 */
 #define TRACK_GAP_ALIGN_ENTER_RAD       0.10f    /* 认为已摆正的最大航向误差，rad（约 5.7°） */
@@ -47,6 +53,26 @@
 #define TRACK_GAP_SPEED_MPS             0.0f     /* 断路限速上限，m/s；0=不减速，按当前圈巡航转速直行 */
 #define TRACK_GAP_DEFAULT_RPM           0U       /* 断路目标转速，rpm；0=随当前圈巡航转速，20..900=按设定转速过断路（屏幕可调，Flash v7 保存） */
 #define TRACK_GAP_FIRST_STEP_RPM        200U     /* 菜单从 0(随圈速) 按 UP 首步起调转速，rpm */
+/* 断路出口后恢复目标车速的加速上限（仅 GAP→TRACK 后的短保持段生效，不影响其它赛段/黄障绕行/减速）：
+ * 参数 gap_out_accel（菜单“出断加速”）范围 0.20..2.00 m/s²，步进 0.10，默认 0.60；Flash v15 保存。
+ * 保持到出断后 1.00 m 或 2 s 先到者，期间只把加速斜率限制为 min(普通加速, 该参数)；进入 BYPASS/RED/GAP 立即清除。 */
+#define TRACK_GAP_OUT_ACCEL_DEFAULT_X100 60U     /* 默认出断加速上限 ×100，0.60 m/s² */
+#define TRACK_GAP_OUT_ACCEL_MIN_X100     20U     /* 下限 0.20 m/s² */
+#define TRACK_GAP_OUT_ACCEL_MAX_X100     200U    /* 上限 2.00 m/s² */
+#define TRACK_GAP_OUT_ACCEL_STEP_X100    10U     /* 单按步进 0.10 m/s² */
+#define TRACK_GAP_OUT_ACCEL_REPEAT_X100  50U     /* 长按连发步进 0.50 m/s² */
+#define TRACK_GAP_OUT_HOLD_M             1.00f   /* 出断后加速限制保持里程，m */
+#define TRACK_GAP_OUT_HOLD_MS            2000U   /* 出断后加速限制最长时间，ms */
+/* 环岛出环后恢复目标车速的加速上限（仅离开环岛/ring_active 清除后的短保持段生效，
+ * 不影响环岛内、黄障绕行、红障或普通巡线；进入其它赛段立即清除）。
+ * 参数 ring_out_accel（菜单“出环加速”）范围 0.20..2.00 m/s²，步进 0.10，默认 0.60；Flash v16 保存。 */
+#define TRACK_RING_OUT_ACCEL_DEFAULT_X100 60U    /* 默认出环加速上限 ×100，0.60 m/s² */
+#define TRACK_RING_OUT_ACCEL_MIN_X100     20U    /* 下限 0.20 m/s² */
+#define TRACK_RING_OUT_ACCEL_MAX_X100     200U   /* 上限 2.00 m/s² */
+#define TRACK_RING_OUT_ACCEL_STEP_X100    10U    /* 单按步进 0.10 m/s² */
+#define TRACK_RING_OUT_ACCEL_REPEAT_X100  50U    /* 长按连发步进 0.50 m/s² */
+#define TRACK_RING_OUT_HOLD_M             1.00f  /* 出环后加速限制保持里程，m */
+#define TRACK_RING_OUT_HOLD_MS            2000U  /* 出环后加速限制最长时间，ms */
 #define TRACK_RING_DEFAULT_RPM          450U     /* 第一圈环岛 RUNNING->OUT 默认目标转速，rpm */
 #define TRACK_RING_LAP2_DEFAULT_RPM     420U     /* 第二圈环岛 RUNNING->OUT 默认目标转速，rpm */
 #define TRACK_RING_HOLD_MS              220U     /* 环岛标志短时丢帧保持时间，毫秒 */
@@ -224,11 +250,16 @@
 #define TRACK_SUDOKU_HOLD_MS            6000U    /* 兼容保留宏 */
 #define TRACK_SUDOKU_DECEL_MPS2         4.0f     /* 数独区刹车减速度下限，m/s² */
 #define TRACK_SUDOKU_SEARCH_MS          5000U    /* 过第 2 条斑马线车尾入二圈后的低速寻数独窗口，毫秒 */
-#define TRACK_SUDOKU_REV_SPEED_MAX_RPM  80U      /* 数独漏块/回首块倒车最高转速上限，rpm */
-#define TRACK_SUDOKU_REV_SPEED_MIN_RPM  50U      /* 数独漏块/回首块倒车最低转速下限，rpm（克服静摩擦） */
 #define TRACK_SUDOKU_CREEP_SPEED_RPM    65U      /* 数独复扫慢速前进上限，rpm */
-#define TRACK_SUDOKU_DWELL_MS           600U     /* 倒车回扫见到未确认块最佳区时短停 0.6 s 零模糊抓帧时间，毫秒 */
-#define TRACK_SUDOKU_DWELL_COOLDOWN_MS  600U     /* 两次短停最小冷却间隔，毫秒 */
+/* 第一次进入数独区域时的初始后退距离（菜单「数独初退距离」可调，0=不后退；0..100 cm，步进 5 cm）。
+ * 后退速度与后述漏块/无解倒车一样采用菜单数独限速 sudoku_rpm。 */
+#define TRACK_SUDOKU_ENTRY_BACK_MIN_CM     0U
+#define TRACK_SUDOKU_ENTRY_BACK_MAX_CM     100U
+#define TRACK_SUDOKU_ENTRY_BACK_STEP_CM    5U
+#define TRACK_SUDOKU_ENTRY_BACK_REPEAT_CM  25U
+#define TRACK_SUDOKU_ENTRY_BACK_DEFAULT_CM 30U
+#define TRACK_SUDOKU_DWELL_MS           600U     /* 倒车回扫见到未确认块最佳区时短停 0.6 s 零模糊抓帧时间，毫秒（保留兼容） */
+#define TRACK_SUDOKU_DWELL_COOLDOWN_MS  600U     /* 两次短停最小冷却间隔，毫秒（保留兼容） */
 #define TRACK_SUDOKU_FAR_TAG_MIN_M      0.42f    /* 顶角偶数 Tag(0/2/4/6) 最佳停拍下限（保证底角奇数 Tag 在画内），米 */
 #define TRACK_SUDOKU_FAR_TAG_MAX_M      1.15f    /* 顶角偶数 Tag(0/2/4/6) 最佳停拍上限，米 */
 #define TRACK_SUDOKU_FAR_TAG_TOO_CLOSE_M 0.36f   /* 顶角偶数 Tag 近于该距说明底角已出画，需先倒退入画 */
@@ -243,8 +274,8 @@
 #define TRACK_SUDOKU_TAG_PASS_MS        400U     /* 保留兼容宏 */
 #define TRACK_SUDOKU_TAG_PASS_M         0.25f    /* 保留兼容宏 */
 #define TRACK_SUDOKU_NO_SEE_REVERSE_M   TRACK_SUDOKU_CLEAR_AHEAD_M /* 兼容宏映射到前方无板判距 */
-#define TRACK_SUDOKU_REV_MAX_M          3.00f    /* 单次倒车最大允许退回距离（可覆盖整段 4 块数独，到界转慢速前进复扫），米 */
-#define TRACK_SUDOKU_REV_MAX_MS         12000U   /* 单次倒车最长时间上限（到界转慢速前进复扫，绝不跳过），毫秒 */
+#define TRACK_SUDOKU_REV_MAX_M          6.00f    /* 漏块/无解倒车最大允许退回距离（视觉看到斑马线为主条件，此为防跑飞兜底），米 */
+#define TRACK_SUDOKU_REV_MAX_MS         20000U   /* 漏块/无解倒车最长时间上限（防跑飞兜底），毫秒 */
 #define TRACK_SUDOKU_FLOOR_MARGIN_M     0.85f    /* 允许倒车退回二圈起点后的余量（确保紧贴斑马线的第 1 块也能完整退回入画），米 */
 #define TRACK_SUDOKU_MAX_RETRIES        3U       /* 保留兼容宏（严格 4/4 模式下不跳过未识块） */
 #define TRACK_SUDOKU_TOTAL_TIMEOUT_MS   30000U   /* 保留兼容宏（严格 4/4 模式下未识完 4 块绝不退出数独状态） */
@@ -559,13 +590,16 @@ typedef struct {
     uint16_t lap2_lookahead_px;      /* 第二圈普通赛道预瞄点，px */
     uint16_t lap2_ring_rpm;          /* 第二圈环岛目标转速，rpm */
     uint16_t lap2_ring_lookahead_px; /* 第二圈环岛预瞄点，px */
-    uint16_t sudoku_rpm;             /* 第二圈数独区限速转速，rpm */
+    uint16_t sudoku_rpm;             /* 第二圈数独区限速转速（前进与后退倒车均采用），rpm */
     uint16_t sudoku_lookahead_px;    /* 第二圈数独区预瞄点，px */
     uint16_t yellow_rpm;             /* 黄障接近/绕障/回正缓冲目标转速，rpm（屏幕可调，Flash v6 保存） */
     uint16_t gap_rpm;                /* 断路处理目标转速，rpm（0=随当前圈巡航转速，20..900=屏幕设定固定转速，Flash v7 保存） */
     uint16_t diff_out_pct;           /* 转弯外轮增速差速系数 ×100（0..200 -> 0.00..2.00，默认 100） */
     uint16_t diff_in_pct;            /* 转弯内轮减速差速系数 ×100（0..200 -> 0.00..2.00，默认 100） */
     uint16_t yellow_offset_cm;       /* 黄障右绕横向偏移，cm（15..35，默认 23，菜单“黄障偏移”，Flash v14 保存） */
+    uint16_t gap_out_accel_x100;     /* 断路出口后恢复目标车速加速上限 ×100（20..200 步进10，默认60，菜单“出断加速”，Flash v15 保存） */
+    uint16_t ring_out_accel_x100;    /* 环岛出环后恢复目标车速加速上限 ×100（20..200 步进10，默认60，菜单“出环加速”，Flash v16 保存） */
+    uint16_t sudoku_entry_back_cm;   /* 首次进入数独区初始后退距离，cm（0..100 步进5，默认30，Flash v17 保存） */
 } TrackLapProfile;
 
 /* 四态独立参数槽：一圈常态 / 一圈环岛 / 二圈常态 / 二圈环岛（速度环/转向限幅按槽独立，掉电保存）。 */
@@ -619,9 +653,10 @@ typedef enum {
     TRACK_SUDOKU_SEARCH,        /* 1：过第 2 条斑马线车尾后的 5 s 低速寻数独窗口 */
     TRACK_SUDOKU_FWD,           /* 2：数独状态低速前进识别（无序入态，丢板走满 0.5 m 再倒退） */
     TRACK_SUDOKU_DWELL,         /* 3：倒车补漏块期间见清晰区短停 0.6 s 零模糊抓帧 */
-    TRACK_SUDOKU_REVERSE,       /* 4：数独状态按陀螺仪角度+双边线纠偏倒车找回漏块 */
-    TRACK_SUDOKU_REWIND,        /* 5：4 块无解清空后，低速倒回物理第 1 块正前方起扫点 */
-    TRACK_SUDOKU_DONE           /* 6：4 块已收齐且唯一解算成功，恢复二圈巡航 */
+    TRACK_SUDOKU_REVERSE,       /* 4：读完未满 4 块倒车（数独限速+双边线摆正，至看到斑马线转 FWD） */
+    TRACK_SUDOKU_REWIND,        /* 5：4 块无解清空后倒车（数独限速+双边线摆正，至看到斑马线转 FWD） */
+    TRACK_SUDOKU_DONE,          /* 6：4 块已收齐且唯一解算成功，恢复二圈巡航 */
+    TRACK_SUDOKU_ENTRY_BACK     /* 7：首次进入数独区先按可调距离后退，再前进搜索 */
 } TrackSudokuStage;
 
 typedef enum {
@@ -647,6 +682,8 @@ typedef struct {
     float gap_axis_yaw, gap_along_m, gap_left_m;
     uint32_t gap_edge_ms;
     uint8_t gap_edge_samples;
+    float gap_guide_yaw;      /* GAP 段当前引导轴向（可由出口横边法向实时刷新；与 gap_axis_yaw 坐标轴分离） */
+    uint8_t gap_guide_valid;  /* 1=gap_guide_yaw 有效 */
     float last_curve;           /* 最后一次接受的曲率，1/m（允许单边估计） */
     float last_measured_curve;  /* 最后一次实测曲率，1/m（不含单边估计） */
     float target_rpm;           /* 第一圈巡航转速，rpm；<=0 时回退到 0.55 m/s */
@@ -686,6 +723,7 @@ typedef struct {
     uint8_t sudoku_target_seen;      /* 1=当前目标块在前进中已见到对应 Tag */
     uint8_t sudoku_road_yaw_valid;   /* 1=已锁存数独区陀螺仪参考航向 */
     uint8_t sudoku_dwell_from_rev;   /* 1=本次短停由倒车触发 */
+    uint8_t sudoku_entry_back_done;  /* 1=本次发车首次进入数独区的初始后退已执行/无需执行 */
     float sudoku_zone_entry_odom;    /* 进入数独区时的里程，m */
     float sudoku_zone_until_odom;    /* 兼容保留里程字段，m */
     uint32_t sudoku_zone_entry_ms;   /* 进入数独状态的总起始时间，ms */
@@ -697,6 +735,7 @@ typedef struct {
     float sudoku_progress_odom;      /* 最近一次见到任意数独 Tag 或新确认块的里程，m（丢板走满 0.5 m 基准） */
     float sudoku_target_seen_odom;   /* 最近一次见到当前目标块 Tag 的里程，m */
     float sudoku_rev_start_odom;     /* 本次倒车开始时的里程，m */
+    float sudoku_entry_back_target_odom; /* 首次进入数独区初始后退的目标里程，m */
     uint8_t sudoku_solve_state;      /* TrackSudokuSolveState：唯一解算校验状态 */
     uint8_t sudoku_clear_req;        /* 1=请求平台层清空视觉 4 块缓存并递增 sudoku_epoch 通知香橙派重扫 */
     uint8_t sudoku_first_board_valid;/* 1=已锁定物理排最前的第 1 块数独地面坐标（与 Tag 0/1 编号无关） */
@@ -707,6 +746,14 @@ typedef struct {
     uint8_t yellow_post_active; /* 1=刚出黄障，保持黄障转速稳进后方急弯 */
     float yellow_post_until_odom; /* 缓冲结束里程，m */
     uint32_t yellow_post_entry_ms; /* 进入缓冲时刻，ms */
+    /* 断路出口后恢复目标车速的加速上限保持状态（仅 GAP→TRACK 生效，进入其它赛段立即清除）。 */
+    uint8_t gap_out_hold_active; /* 1=正在执行出断后的小加速度恢复 */
+    float gap_out_hold_until_odom; /* 出断加速限制结束里程，m */
+    uint32_t gap_out_hold_entry_ms; /* 出断加速限制起始时刻，ms */
+    /* 环岛出环后恢复目标车速的加速上限保持状态（仅 ring_active 清除后的短保持段生效）。 */
+    uint8_t ring_out_hold_active; /* 1=正在执行出环后的小加速度恢复 */
+    float ring_out_hold_until_odom; /* 出环加速限制结束里程，m */
+    uint32_t ring_out_hold_entry_ms; /* 出环加速限制起始时刻，ms */
     /* 黄障道路系 C2 S 曲线绕障状态（相对真实道路中线，左正）。 */
     float bypass_s_m;           /* 进入绕障后的行驶弧长，m */
     float bypass_lat_m;         /* 相对道路中线的横向偏移估计，m（左正，右绕为负） */
@@ -915,9 +962,12 @@ static inline void Track_LapDefaults(TrackLapProfile *p)
     p->lap2_ring_lookahead_px = TRACK_LAP2_RING_LOOKAHEAD_PX;
     p->sudoku_rpm = TRACK_SUDOKU_SPEED_RPM;
     p->sudoku_lookahead_px = TRACK_SUDOKU_LOOKAHEAD_PX;
+    p->sudoku_entry_back_cm = TRACK_SUDOKU_ENTRY_BACK_DEFAULT_CM;
     p->yellow_rpm = TRACK_YELLOW_DEFAULT_RPM;
     p->yellow_offset_cm = TRACK_YELLOW_OFFSET_DEFAULT_CM;
     p->gap_rpm = TRACK_GAP_DEFAULT_RPM;
+    p->gap_out_accel_x100 = TRACK_GAP_OUT_ACCEL_DEFAULT_X100;
+    p->ring_out_accel_x100 = TRACK_RING_OUT_ACCEL_DEFAULT_X100;
     p->diff_out_pct = TRACK_DIFF_DEFAULT_PCT;
     p->diff_in_pct = TRACK_DIFF_DEFAULT_PCT;
 }
@@ -928,6 +978,31 @@ static inline uint16_t Track_ClampYellowOffsetCm(uint16_t cm)
     if (cm < TRACK_YELLOW_OFFSET_MIN_CM || cm > TRACK_YELLOW_OFFSET_MAX_CM)
         return (uint16_t)TRACK_YELLOW_OFFSET_DEFAULT_CM;
     return cm;
+}
+
+/* 出断加速上限越界/未按 0.10 步进（含旧记录/未初始化 0）时回退默认 0.60 m/s²；菜单编辑另行夹紧。 */
+static inline uint16_t Track_ClampGapOutAccelX100(uint16_t acc)
+{
+    if (acc < TRACK_GAP_OUT_ACCEL_MIN_X100 || acc > TRACK_GAP_OUT_ACCEL_MAX_X100 ||
+        (acc % TRACK_GAP_OUT_ACCEL_STEP_X100) != 0U)
+        return (uint16_t)TRACK_GAP_OUT_ACCEL_DEFAULT_X100;
+    return acc;
+}
+
+/* 出环加速上限越界/未按 0.10 步进（含旧记录/未初始化 0）时回退默认 0.60 m/s²；菜单编辑另行夹紧。 */
+static inline uint16_t Track_ClampRingOutAccelX100(uint16_t acc)
+{
+    if (acc < TRACK_RING_OUT_ACCEL_MIN_X100 || acc > TRACK_RING_OUT_ACCEL_MAX_X100 ||
+        (acc % TRACK_RING_OUT_ACCEL_STEP_X100) != 0U)
+        return (uint16_t)TRACK_RING_OUT_ACCEL_DEFAULT_X100;
+    return acc;
+}
+
+/* 首次进入数独区初始后退距离夹紧到 0..100 cm、5 cm 步进（0 合法表示不后退）。 */
+static inline uint16_t Track_ClampSudokuEntryBackCm(uint16_t cm)
+{
+    if (cm > TRACK_SUDOKU_ENTRY_BACK_MAX_CM) cm = (uint16_t)TRACK_SUDOKU_ENTRY_BACK_MAX_CM;
+    return (uint16_t)((cm / TRACK_SUDOKU_ENTRY_BACK_STEP_CM) * TRACK_SUDOKU_ENTRY_BACK_STEP_CM);
 }
 
 void Track_SetRingParams(TrackState *r, const TrackRingParams *p);

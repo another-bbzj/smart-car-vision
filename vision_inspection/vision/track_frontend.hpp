@@ -528,30 +528,58 @@ inline Observation segment(const cv::Mat& bgr, const FrontendConfig& c) {
     cv::cvtColor(bgr, out.hsv, cv::COLOR_BGR2HSV);
     const cv::Mat& hsv = out.hsv;
     const int rows = hsv.rows, cols = hsv.cols;
-    out.whiteMask.create(rows, cols, CV_8UC1);
-    out.blueMask.create(rows, cols, CV_8UC1);
     const int wMaxS = c.whiteMaxS, wMinV = c.whiteMinV;
     const int bMinH = c.blueMinH, bMaxH = c.blueMaxH, bMinS = c.blueMinS, bMinV = c.blueMinV;
+    int whiteMinX = cols, whiteMaxX = -1, whiteMinY = rows, whiteMaxY = -1;
+    out.whiteMask.create(rows, cols, CV_8UC1);
+    out.blueMask.create(rows, cols, CV_8UC1);
     // 单遍融合扫描：一次读完 HSV 同步产出 whiteMask 与 blueMask，减少一半内存带宽。
     for (int y = 0; y < rows; ++y) {
         const uchar* p = hsv.ptr<uchar>(y);
         uchar* wRow = out.whiteMask.ptr<uchar>(y);
         uchar* bRow = out.blueMask.ptr<uchar>(y);
+        int rowMinX = cols, rowMaxX = -1;
         for (int x = 0; x < cols; ++x, p += 3) {
             const int h = p[0], s = p[1], v = p[2];
             const int chroma = (s * v) >> 8;
-            wRow[x] = (s <= wMaxS && v >= wMinV) ? 255 : 0;
+            const bool white = (s <= wMaxS && v >= wMinV);
+            wRow[x] = white ? 255 : 0;
+            if (white) {
+                if (x < rowMinX) rowMinX = x;
+                rowMaxX = x;
+            }
             // 实物冷色顶灯下，带反光的黑色斑马线胶带与数独黑墨呈 H≈95..106, S≈90..150, V≈34..72
             // （彩度 chroma 可达 26..32）；而真实蓝底 PVC 在阴影暗光下仍具高饱和（S>=158, chroma>=42）
             // 或较高亮度（V>=80, chroma>=30）。分档彩度门槛彻底阻止反光黑条被误判为蓝底！
             const int minBlueChroma = (v < 80 && s < 158) ? 36 : 30;
             bRow[x] = (h >= bMinH && h <= bMaxH && s >= bMinS && v >= bMinV && chroma >= minBlueChroma) ? 255 : 0;
         }
+        if (rowMaxX >= 0) {
+            if (whiteMaxX < 0) whiteMinY = y;
+            whiteMaxY = y;
+            if (rowMinX < whiteMinX) whiteMinX = rowMinX;
+            if (rowMaxX > whiteMaxX) whiteMaxX = rowMaxX;
+        }
     }
     // 形态学直接写到 roadMask，省掉 whiteMask 的整帧 clone。
+    // 只对白色像素外接框（外扩 >= 核半径）做闭运算，结果与整幅处理逐像素一致。
     if (c.closeKernel > 1) {
-        cv::morphologyEx(out.whiteMask, out.roadMask, cv::MORPH_CLOSE,
-            cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(c.closeKernel, c.closeKernel)));
+        const cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE,
+            cv::Size(c.closeKernel, c.closeKernel));
+        if (whiteMaxX < 0) {
+            out.roadMask = cv::Mat::zeros(rows, cols, CV_8UC1);
+        } else {
+            const int pad = c.closeKernel;
+            const int x0 = std::max(0, whiteMinX - pad);
+            const int y0 = std::max(0, whiteMinY - pad);
+            const int x1 = std::min(cols, whiteMaxX + pad + 1);
+            const int y1 = std::min(rows, whiteMaxY + pad + 1);
+            const cv::Rect roi(x0, y0, x1 - x0, y1 - y0);
+            cv::Mat closed;
+            cv::morphologyEx(out.whiteMask(roi), closed, cv::MORPH_CLOSE, kernel);
+            out.roadMask = cv::Mat::zeros(rows, cols, CV_8UC1);
+            closed.copyTo(out.roadMask(roi));
+        }
     } else {
         out.roadMask = out.whiteMask.clone();
     }
