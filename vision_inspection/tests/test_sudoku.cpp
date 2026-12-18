@@ -285,6 +285,44 @@ int main() {
             }
             check(up.latchedCells(2) == nearTrue, "latched cells stay upgraded after distant noisy frames");
         }
+        // 严格先后顺序确认回归（strictExpectedTile）：当目标仍为 Tile 0 时，即使画面里看到完整的 Tile 1 (Tag 2+3)，
+        // 也必须上报 lastIds=[2,3] 供 F407 立即倒车，同时严禁提前锁存 Tile 1；待目标推进到 1 后才正常确认 Tile 1！
+        {
+            cv::Mat scene(640, 640, CV_8UC3, cv::Scalar(220, 220, 220));
+            cv::Mat m2, m3;
+            cv::aruco::drawMarker(dict, 2, 80, m2, 1);
+            cv::aruco::drawMarker(dict, 3, 80, m3, 1);
+            cv::cvtColor(m2, m2, cv::COLOR_GRAY2BGR);
+            cv::cvtColor(m3, m3, cv::COLOR_GRAY2BGR);
+            m2.copyTo(scene(cv::Rect(60, 60, 80, 80)));
+            m3.copyTo(scene(cv::Rect(500, 500, 80, 80)));
+            const sudoku::Grid3 gt1 = {0,5,0, 1,0,3, 5,0,4};
+            const int g0 = 150, step = 110;
+            for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) {
+                const int x0 = g0 + c * step, y0 = g0 + r * step;
+                // 刻意画深灰 L 形卡纸拼缝，同步验证 L 形拼缝剔除！
+                cv::line(scene, {x0 + 4, y0 + 4}, {x0 + 4, y0 + step - 4}, cv::Scalar(65, 65, 65), 2);
+                cv::line(scene, {x0 + 4, y0 + step - 4}, {x0 + step - 4, y0 + step - 4}, cv::Scalar(65, 65, 65), 2);
+                if (gt1[r * 3 + c]) {
+                    const std::string text(1, static_cast<char>('0' + gt1[r * 3 + c]));
+                    int bl = 0;
+                    const auto sz = cv::getTextSize(text, cv::FONT_HERSHEY_SIMPLEX, 1.5, 4, &bl);
+                    cv::putText(scene, text, {x0 + (step - sz.width) / 2, y0 + (step + sz.height) / 2},
+                                cv::FONT_HERSHEY_SIMPLEX, 1.5, cv::Scalar(15, 15, 15), 4, cv::LINE_AA);
+                }
+            }
+            sudoku::TileReader ordered(2);
+            const auto b0 = ordered.readAll(scene, sudoku::Config{}, true, 0);
+            const auto b1 = ordered.readAll(scene, sudoku::Config{}, true, 0);
+            const bool sawTag2 = std::find(ordered.lastIds().begin(), ordered.lastIds().end(), 2) != ordered.lastIds().end();
+            const bool sawTag3 = std::find(ordered.lastIds().begin(), ordered.lastIds().end(), 3) != ordered.lastIds().end();
+            check(sawTag2 && sawTag3 && b0.empty() && b1.empty() && !ordered.tileLatched(1),
+                  "strictExpectedTile=0 reports future tags 2/3 for reverse trigger without prematurely latching tile 1");
+            const auto c0 = ordered.readAll(scene, sudoku::Config{}, true, 1);
+            const auto c1 = ordered.readAll(scene, sudoku::Config{}, true, 1);
+            check(c0.empty() && c1.size() == 1 && c1[0].index == 1 && c1[0].cells == gt1,
+                  "strictExpectedTile=1 cleanly confirms tile 1 with L-seam rejection after tile 0 completes");
+        }
         // solveUnique 回归：唯一解必须写回答案；多解（漏读一格）、冲突或越界格值必须返回 false 且不污染输入。
         {
             const sudoku::Grid6 uniquePuzzle = {
