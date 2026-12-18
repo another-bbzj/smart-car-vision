@@ -1663,7 +1663,8 @@ static void stanley_feedforward_and_speed_synergy(void)
         assert((v_brake - v_after_down) > (r.speed_cmd - v_after_up));
     }
 
-    /* 4. 不削 pwm_base 混控：高速外轮直顶 10000，内轮仅扣 k_in*|turn|；急弯不对称 k_in>k_out 时平滑泄放多余积分。 */
+    /* 4. 高速外轮削顶后内轮同步扣 excess：k_out=0.5/k_in=1.5、turn=5000 期望差速 10000，
+     *    外轮10000+内轮0 正好打满物理差速上限；积分同时被动态预算压回。 */
     Car_Init(&car);
     Car_SetDiffGains(&car, 0.50f, 1.50f);
     assert(Car_StartRace(&car));
@@ -1672,7 +1673,8 @@ static void stanley_feedforward_and_speed_synergy(void)
     Car_Tick(&car, 0, 0);
     assert(car.pid_avg.integral < 4000.0f);
     assert(fabsf(car.output[1] - BOARD_PWM_LIMIT) < 1.0f);
-    assert(fabsf(car.output[0] - (BOARD_PWM_LIMIT - 7500.0f)) < 1.0f);
+    assert(fabsf(car.output[0]) < 1e-4f);
+    assert(fabsf((car.output[1] - car.output[0]) - 10000.0f) < 1.0f);
 }
 
 static void runtime_nav_params_override(void)

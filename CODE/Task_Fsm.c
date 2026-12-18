@@ -61,10 +61,29 @@ static int sync_avg_pid(Car_Core *c)
            Car_PidInc_configure(&c->pid_avg,
                                 PID_SETPOINT_WEIGHT,
                                 PID_D_TAU_S,
-                                1.0f,
+                                TASK_AVG_PID_INTEGRAL_FRACTION,
                                 PID_FF_DEAD_RUN_AVG,
                                 PID_FF_GAIN_AVG,
                                 PID_FF_KA);
+}
+
+/* 差速系数统一清洗：非法/全零回退 1.0/1.0，混控与积分预算使用同一份结果。 */
+static void sanitized_diff_gains(const Car_Core *c, float *out_gain, float *in_gain)
+{
+    float k_out = c->diff_out_gain;
+    float k_in = c->diff_in_gain;
+
+    if (!(k_out >= 0.0f)) k_out = 0.0f;
+    if (k_out > 2.0f) k_out = 2.0f;
+    if (!(k_in >= 0.0f)) k_in = 0.0f;
+    if (k_in > 2.0f) k_in = 2.0f;
+    if (k_out <= 1e-4f && k_in <= 1e-4f)
+    {
+        k_out = 1.0f;
+        k_in = 1.0f;
+    }
+    *out_gain = k_out;
+    *in_gain = k_in;
 }
 
 static void speed_window_clear(Car_Core *c)
@@ -629,6 +648,7 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
         {
             float pwm_base = Car_PidInc_update_dt(&c->pid_avg, avg_ref, avg_speed, 0.0f, dt);
             float turn;
+            float k_out, k_in;
 
             if (c->pid_avg.fault)
             {
@@ -639,22 +659,36 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
                 return;
             }
 
+            sanitized_diff_gains(c, &k_out, &k_in);
+
+            /* 高速前进时，外轮削掉的 excess 会由内轮同步扣除（见下方混控），
+             * pwm_base 超过 10000 - turn_out 后对实际输出已无贡献；
+             * 这里把速度环积分向该可用预算回收，避免弯中积分白白顶高、出弯窜车。 */
+            if (avg_ref > TASK_INNER_REV_MAX_RPM)
+            {
+                float turn_abs = absolute(clamp(c->turn_pwm, TASK_TURN_PWM_LIMIT));
+                float turn_out_cap = turn_abs * k_out;
+                float base_budget, base_no_i, i_upper;
+
+                if (turn_out_cap > BOARD_PWM_LIMIT) turn_out_cap = BOARD_PWM_LIMIT;
+                if (!(turn_out_cap >= 0.0f)) turn_out_cap = 0.0f;
+                base_budget = BOARD_PWM_LIMIT - turn_out_cap;
+                if (!(base_budget >= 0.0f)) base_budget = 0.0f;
+                base_no_i = c->pid_avg.p_term + c->pid_avg.d_term + c->pid_avg.ff_term;
+                i_upper = base_budget - base_no_i;
+                if (!(i_upper >= 0.0f)) i_upper = 0.0f;
+                if (i_upper > TASK_AVG_PID_INTEGRAL_LIMIT_PWM)
+                    i_upper = TASK_AVG_PID_INTEGRAL_LIMIT_PWM;
+                if (c->pid_avg.integral > i_upper)
+                    c->pid_avg.integral = i_upper;
+                if (c->pid_avg.integral < -TASK_AVG_PID_INTEGRAL_LIMIT_PWM)
+                    c->pid_avg.integral = -TASK_AVG_PID_INTEGRAL_LIMIT_PWM;
+            }
+
             turn = clamp(c->turn_pwm, TASK_TURN_PWM_LIMIT);
             c->pwm_base = pwm_base;      /* 遥测：解耦混合前的纵向分量 */
             {
-                float k_out = c->diff_out_gain;
-                float k_in = c->diff_in_gain;
                 float abs_turn, turn_out, turn_in, turn_in_raw;
-
-                if (!(k_out >= 0.0f)) k_out = 0.0f;
-                if (k_out > 2.0f) k_out = 2.0f;
-                if (!(k_in >= 0.0f)) k_in = 0.0f;
-                if (k_in > 2.0f) k_in = 2.0f;
-                if (k_out <= 1e-4f && k_in <= 1e-4f)
-                {
-                    k_out = 1.0f;
-                    k_in = 1.0f;
-                }
 
                 abs_turn = absolute(turn);
                 turn_out = abs_turn * k_out;
@@ -690,9 +724,9 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
                     }
                 }
 
-                /* 不削 pwm_base（去掉 9800 - (k_out+k_in)*|turn| 平移削顶）：
-                 * 外轮独立按 pwm_base + turn_out 冲到满占空比 10000 硬件限幅；
-                 * 内轮独立按 pwm_base - turn_in 降速（绝不叠扣 turn_out 溢出项）。
+                /* 外轮按 pwm_base + turn_out 冲到 10000 上限时，被削掉的 excess
+                 * 继续从内轮扣掉（pwm_base 本身不改），使实际差速保持
+                 * turn_out + turn_in，直到内轮到 0 的物理下限。
                  * 仅真正大差速过弯（abs_turn > 1500 PWM 且 k_in > k_out）才平滑泄放多余积分。 */
                 if (abs_turn > 1500.0f && turn_in > turn_out && k_in > k_out &&
                     c->pid_avg.integral > 0.0f)
@@ -732,6 +766,17 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
                         if (out_pwm < in_floor) out_pwm = in_floor;
                         if (out_pwm > 2.0f * avg_cap - in_pwm)
                             out_pwm = 2.0f * avg_cap - in_pwm;
+                    }
+                    else if (avg_ref > TASK_INNER_REV_MAX_RPM &&
+                             pwm_base >= TASK_BRAKE_MIX_THRESH_PWM &&
+                             out_pwm > BOARD_PWM_LIMIT)
+                    {
+                        /* 高速前进外轮已削顶：内轮同步再削 excess，保完整差速；
+                         * 内轮最低到 0（高速禁止反转）。 */
+                        float excess = out_pwm - BOARD_PWM_LIMIT;
+                        out_pwm = BOARD_PWM_LIMIT;
+                        in_pwm -= excess;
+                        if (in_pwm < 0.0f) in_pwm = 0.0f;
                     }
                     in_pwm = clamp(in_pwm, BOARD_PWM_LIMIT);
                     out_pwm = clamp(out_pwm, BOARD_PWM_LIMIT);

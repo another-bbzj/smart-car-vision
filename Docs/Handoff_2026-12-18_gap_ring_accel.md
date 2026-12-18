@@ -109,6 +109,17 @@
 - 结果：标称 finish≈20.34 s、official_avg≈2.404 m/s、off=0、max_e≈0.102 m、slip≈16；50 次起点扰动（横偏±4 cm、航向±0.12 rad，50Hz/40ms）全部 off=0，official_avg 2.399~2.411，max_e≤0.1032；固定压力（延迟30/50ms、40/45/55Hz、抓地9.5/10.5、横偏±5cm、航向±0.15）全部 off=0，最差 max_e≈0.1098、最低 avg≈2.387；30 次混合随机（40~55Hz/延迟30~50ms/抓地9.5~10.5/起点扰动）全部 off=0，avg 2.361~2.418，max_e≤0.1242。35Hz 低帧率+低抓地组合会偶发压线/off，若实车镜头仅约35fps 需适当降低 `lat_accel`（约7.0~7.5）换取余量。
 - 关键提醒：当前板子 Flash 参数是 `lookahead=175`（已符合）、`ay_max=10.0`（建议降到8.0）、`heading_kp=0`（建议改14.0）、`yaw_kp=80/yaw_ki=11.2/gyro_kd=250`（严重偏大，建议恢复 `5.0/2.5/3.0` 或默认 `6.0/2.5/10.0`），差速 `diff_out=70/diff_in=130` 建议先回 `100/100`。当前分支视觉源码尚未包含 `feat/protocol-lap-sudoku` 上的内切赛车线（7b5af51 为 `d=clamp(0.060κ,±0.10m)`，0.20m 平滑），若保持纯中线，抓地10 下平均2.4 没有安全余量，需启用赛车线或降低目标均速。
 
+### 4.2 速度混控修正版（`Task_Fsm.c/.h`，对应提交“速度混控修正版”）
+
+- 背景：高速时外轮 `pwm_base + k_out*|turn|` 触顶 10000 被直接削掉，内轮仍按 `k_in*|turn|` 扣减，导致实际差速小于 `turn_out+turn_in`、平均 PWM 也被拉低；同时平均速度环积分限幅原为满量程 100%，容易在削顶时积分饱和。
+- 本次改动：
+  1. 平均速度环 `pid_avg` 积分限幅改为 **30% 满量程 = ±3000 PWM**（`TASK_AVG_PID_INTEGRAL_FRACTION=0.30f`，`TASK_AVG_PID_INTEGRAL_LIMIT_PWM=3000.0f`）。
+  2. 高速前进分支（`avg_ref > TASK_INNER_REV_MAX_RPM` 且 `pwm_base >= TASK_BRAKE_MIX_THRESH_PWM`）：外轮 raw 超过 10000 的 `excess` 从内轮再扣掉，内轮钳到 0（不反转）；`pwm_base` PID 输出本身不改，实际差速恢复为 `turn_out + turn_in`，直到内轮到 0 的物理上限。
+  3. 动态抗积分饱和：按当前 `turn_out_cap` 计算 `base_budget = 10000 - turn_out_cap`，再把 `pid_avg.integral` 限制到 `clamp(base_budget - (p_term+d_term+ff_term), 0, 3000)`（下限沿用 -3000），避免外轮削顶期间速度环积分继续顶高、出弯窜车。
+  4. 差速系数清洗抽成 `sanitized_diff_gains()`，混控与积分预算共用同一份 `k_out/k_in`。
+- 范围：仅改 `CODE/Task_Fsm.c/.h` 与 `Tests/test_car_core.c`、`Tests/test_car_race.c`；`Pid.c`、`Track_Fsm.c`、菜单/Flash/倒车/低速制动混控分支未改。
+- 测试：核心用例新增外轮削顶内轮补偿（对称/非对称/内轮钳0）、固定积分限幅±3000、大 turn 动态预算 2000→3000 恢复；全量 host C 测试（core/fault_log/pid/vision/sudoku/menu/params/race/startup 0/1）通过。
+
 ## 五、下一步建议（给下一窗口）
 
 1. 在 Keil 工程中编译当前未提交的 F407 改动（确认 0 Error/0 Warning），备份 S6/S7 参数区后只擦除固件扇区烧录；回读比对并确认参数区不变。
