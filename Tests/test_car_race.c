@@ -459,6 +459,7 @@ static void lap2_switches_at_zebra_rear_edge_and_starts_5s_search(void)
     lp.lap1_rpm = 300U;
     lp.lap2_rpm = 260U;
     lp.sudoku_rpm = 130U; /* 验证低速可单独调 */
+    lp.sudoku_entry_back_cm = 0U; /* 本节只验证 5 s 寻板窗口，初始后退由独立用例覆盖 */
     Track_SetLapProfile(&r, &lp);
     r.v_meas_mps = 0.0f;
     r.zebra_cross_count = 1U;       /* 起跑线第 1 次过线已发生 */
@@ -1935,6 +1936,7 @@ static void zebra_signal_deceleration_and_lap_count(void)
 
     Track_StartWithRpm(&r, 340.0f);
     Track_SetLapRpms(&r, 340.0f, 220.0f);
+    r.profile.sudoku_entry_back_cm = 0U; /* 本节只验证斑马线计圈/完赛，不插入首次进区后退 */
     o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
     o.confidence = 0.9f;
     o.element = VISION_ELEMENT_NONE;
@@ -2498,6 +2500,7 @@ static void sudoku_ordered_reverse_and_double_edge_centering(void)
     lp.lap1_rpm = 400U;
     lp.lap2_rpm = 320U;
     lp.sudoku_rpm = 110U;
+    lp.sudoku_entry_back_cm = 0U; /* 本节验证漏块/无解倒车；首次进区初始后退另测 */
     Track_SetLapProfile(&r, &lp);
     r.zebra_cross_count = 1U;
     r.zebra_cross_odom = -100.0f;
@@ -2594,8 +2597,8 @@ static void sudoku_ordered_reverse_and_double_edge_centering(void)
     assert(r.omega_ref > 0.05f);              /* 偏左 -> CCW(+) 纠偏把车尾拉向中线 */
     assert(cmd.turn_pwm > TRACK_GYRO_FF_PWM * r.omega_ref * 1.1f); /* 倒车时陀螺角速度闭环(P项)仍在线 */
 
-    /* 3. 倒车见到未确认的 Tile 0 (Tag id=1, 近端奇 Tag 距 0.45 m) -> 进入 0.6 s 短停零模糊抓帧；
-     *    若 0.6 s 还没确认，停满 600 ms 自动恢复倒车；若中途确认，立刻提前结束短停继续倒车找剩余漏块。 */
+    /* 3. 倒车见到未确认 Tag 时不再中途停顿/短停，必须继续按数独限速倒车（110 rpm），
+     *    直到看到斑马线为止才切回前进。 */
     o.element = VISION_ELEMENT_TAG;
     o.tag_id = 1U;
     o.lateral_m = 0.0f;
@@ -2608,15 +2611,9 @@ static void sudoku_ordered_reverse_and_double_edge_centering(void)
         o.received_ms = t;
         cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
     }
-    assert(r.sudoku_stage == TRACK_SUDOKU_DWELL);
-    assert(fabsf(cmd.target_rpm) < 1.0f);
-    /* 短停中确认 Tile 0 (0x0B) -> 提前结束短停回到 REVERSE 继续补齐最后一块 Tile 2 */
-    Track_SetSudokuTiles(&r, 0x0BU);
-    o.element = VISION_ELEMENT_NONE;
-    o.valid_mask &= ~VISION_DISTANCE_VALID;
-    ++o.sequence; t += 5U; o.received_ms = t;
-    (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
     assert(r.sudoku_stage == TRACK_SUDOKU_REVERSE);
+    assert(cmd.target_rpm < -45.0f);
+    assert(r.sudoku_retries == 1U);
 
     /* 若倒车时又扫到更靠前的物理第 1 块（例如第一遍漏掉的 Tile 2 在更小坐标），自动更新物理第 1 块坐标！ */
     r.distance = expected_first_odom - 0.60f;
@@ -2629,6 +2626,24 @@ static void sudoku_ordered_reverse_and_double_edge_centering(void)
     assert(r.sudoku_first_tile_id == 2U);
     assert(r.sudoku_first_board_odom < expected_first_odom - 0.20f);
     expected_first_odom = r.sudoku_first_board_odom;
+    assert(r.sudoku_stage == TRACK_SUDOKU_REVERSE);
+
+    /* 倒车期间看到斑马线（视觉原发 FinishCandidate/ZEBRA）：立即切回低速前进。 */
+    o.element = VISION_ELEMENT_ZEBRA;
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
+    o.distance_m = 0.60f;
+    ++o.sequence; t += 20U; o.received_ms = t;
+    (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.sudoku_stage == TRACK_SUDOKU_FWD && r.sudoku_zone_active == 1U);
+    /* 该斑马线属于倒车回头看到，绝不误计圈。 */
+    assert(r.zebra_cross_count == 2U && r.zebra_frames == 0U);
+    /* 倒车速度严格采用菜单数独限速 110 rpm，而非旧的 80 rpm 上限。 */
+    o.element = VISION_ELEMENT_NONE;
+    o.valid_mask = VISION_CURVATURE_VALID;
+    r.sudoku_stage = TRACK_SUDOKU_REVERSE;
+    ++o.sequence; t += 20U; o.received_ms = t;
+    cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(fabsf(cmd.target_rpm + 110.0f) < 6.0f);
 
     /* 4. 补齐全部 4 块（0x0F）但解算状态仍为 PENDING -> 刹稳待解算，绝不提前退出！ */
     Track_SetSudokuTiles(&r, 0x0FU);
@@ -2639,48 +2654,47 @@ static void sudoku_ordered_reverse_and_double_edge_centering(void)
     cmd = Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
     assert(r.sudoku_zone_active == 1U && r.sudoku_stage != TRACK_SUDOKU_DONE);
 
-    /* 5. 无解无限次清空并倒回物理第 1 块正前方从头重扫（连续验证 4 轮无上限！） */
+    /* 5. 无解无限次清空并按数独限速倒车（双边线摆正），直到看到斑马线再切回前进重扫（验证 4 轮无上限）。 */
     for (cycle = 0U; cycle < 4U; ++cycle)
     {
-        float expect_target;
         /* 把车放到物理第 1 块之后 1.20 m 处模拟刚扫完第 4 块 */
         r.distance = expected_first_odom + 1.20f;
         Track_SetSudokuTiles(&r, 0x0FU);
         Track_SetSudokuSolveState(&r, TRACK_SUDOKU_SOLVE_FAILED);
+        o.element = VISION_ELEMENT_NONE;
+        o.valid_mask = VISION_CURVATURE_VALID;
         ++o.sequence; t += 20U; o.received_ms = t;
         cmd = Track_Step(&r, &o, -0.001f, -0.001f, 0.005f, 0.0f, 1U, 0U, t);
         assert(r.sudoku_stage == TRACK_SUDOKU_REWIND && r.sudoku_zone_active == 1U);
         assert(r.sudoku_clear_req == 1U && r.sudoku_tile_mask == 0U);
-        expect_target = expected_first_odom - TRACK_SUDOKU_RESCAN_LEAD_M;
-        if (expect_target < r.sudoku_floor_odom) expect_target = r.sudoku_floor_odom;
-        assert(fabsf(r.sudoku_rewind_target_odom - expect_target) < 0.02f);
 
         /* 模拟 Platform_Main 消费 clear_req、清空 tile_mask 并把求解状态归回 PENDING */
         r.sudoku_clear_req = 0U;
         Track_SetSudokuTiles(&r, 0x00U);
         Track_SetSudokuSolveState(&r, TRACK_SUDOKU_SOLVE_PENDING);
 
-        /* 倒回途中保持低速倒车，且斑马线严禁误计圈！ */
-        o.element = VISION_ELEMENT_ZEBRA;
-        o.valid_mask |= VISION_DISTANCE_VALID;
-        o.distance_m = 0.40f;
-        for (i = 0U; i < 40U; ++i)
+        /* 未看到斑马线前一直按菜单数独限速 110 rpm 倒车，且斑马线计数不受影响。 */
+        for (i = 0U; i < 30U; ++i)
         {
             ++o.sequence; t += 5U; o.received_ms = t;
             cmd = Track_Step(&r, &o, -0.0015f, -0.0015f, 0.005f, 0.0f, 1U, 0U, t);
         }
         assert(r.sudoku_stage == TRACK_SUDOKU_REWIND && cmd.target_rpm < -45.0f);
+        assert(fabsf(cmd.target_rpm + 110.0f) < 6.0f);
         assert(r.zebra_frames == 0U && r.zebra_cross_count == 2U && r.phase == TRACK_SEGMENT_TRACK);
 
-        /* 退回到物理第 1 块起扫点 -> 自动发出二次清空请求并切回低速 FWD 从第 1 块重新顺扫！ */
-        o.element = VISION_ELEMENT_NONE;
-        o.valid_mask &= ~VISION_DISTANCE_VALID;
-        r.distance = r.sudoku_rewind_target_odom - 0.01f;
-        ++o.sequence; t += 20U; o.received_ms = t;
-        cmd = Track_Step(&r, &o, 0.001f, 0.001f, 0.005f, 0.0f, 1U, 0U, t);
+        /* 倒车看到斑马线 -> 立刻清空缓存并切回低速 FWD 重新顺扫，斑马线绝不误计圈！ */
+        o.element = VISION_ELEMENT_ZEBRA;
+        o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
+        o.distance_m = 0.40f;
+        ++o.sequence; t += 5U; o.received_ms = t;
+        cmd = Track_Step(&r, &o, -0.0015f, -0.0015f, 0.005f, 0.0f, 1U, 0U, t);
         assert(r.sudoku_stage == TRACK_SUDOKU_FWD && r.sudoku_zone_active == 1U);
         assert(r.sudoku_clear_req == 1U);
+        assert(r.zebra_frames == 0U && r.zebra_cross_count == 2U && r.phase == TRACK_SEGMENT_TRACK);
         r.sudoku_clear_req = 0U;
+        o.element = VISION_ELEMENT_NONE;
+        o.valid_mask = VISION_CURVATURE_VALID;
     }
     assert(r.sudoku_retries >= 5U); /* 1 次缺块倒车 + 4 次无解重扫，绝无次数上限锁死 */
 
@@ -2723,23 +2737,101 @@ static void sudoku_ordered_reverse_and_double_edge_centering(void)
     assert(r.phase == TRACK_SEGMENT_FINISHED && r.sudoku_stage == TRACK_SUDOKU_DONE &&
            r.sudoku_zone_active == 0U && cmd.target_rpm == 0.0f);
 
-    /* 8. 边界验证：无解触发时若车体已在物理第 1 块起扫点之前，跳过无效倒车直接切 FWD 从第 1 块顺扫！ */
+    /* 8. 无解触发统一进入 REWIND 按数独限速倒车，直到看到斑马线才切回 FWD 重扫（不再按里程目标提前结束）。 */
     Track_StartAtLap(&r, 300.0f, 2U);
     r.lap2_start_m = 10.0f;
     r.distance = 10.10f;
     o.element = VISION_ELEMENT_TAG;
     o.tag_id = 3U;
     o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
-    o.distance_m = 0.90f; /* first_board_odom = 11.00, target = 10.35 > distance(10.10) */
+    o.distance_m = 0.90f;
     t = 100U;
     ++o.sequence; o.received_ms = t;
     (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
     assert(r.sudoku_stage == TRACK_SUDOKU_FWD && r.sudoku_first_board_valid == 1U);
     Track_SetSudokuTiles(&r, 0x0FU);
     Track_SetSudokuSolveState(&r, TRACK_SUDOKU_SOLVE_FAILED);
+    o.element = VISION_ELEMENT_NONE;
+    o.valid_mask = VISION_CURVATURE_VALID;
     ++o.sequence; t += 20U; o.received_ms = t;
     (void)Track_Step(&r, &o, 0.002f, 0.002f, 0.005f, 0.0f, 1U, 0U, t);
-    assert(r.sudoku_clear_req == 1U && r.sudoku_stage == TRACK_SUDOKU_FWD && r.sudoku_zone_active == 1U);
+    assert(r.sudoku_clear_req == 1U && r.sudoku_stage == TRACK_SUDOKU_REWIND && r.sudoku_zone_active == 1U);
+    o.element = VISION_ELEMENT_ZEBRA;
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_DISTANCE_VALID;
+    o.distance_m = 0.40f;
+    ++o.sequence; t += 20U; o.received_ms = t;
+    (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.sudoku_stage == TRACK_SUDOKU_FWD && r.sudoku_zone_active == 1U && r.sudoku_clear_req == 1U);
+}
+
+/* 首次数独区初始后退距离可调 + 后退采用菜单数独限速 + 双边线航向/横偏同时摆正车身。 */
+static void sudoku_entry_backoff_speed_and_both_edge_align(void)
+{
+    TrackState r;
+    TrackLapProfile lp;
+    CarVisionObservation o = {0};
+    TrackDrive cmd;
+    unsigned i;
+    uint32_t t = 0U;
+
+    Track_StartWithRpm(&r, 400.0f);
+    Track_LapDefaults(&lp);
+    lp.sudoku_rpm = 180U;
+    lp.sudoku_entry_back_cm = 40U;
+    Track_SetLapProfile(&r, &lp);
+
+    /* 过第 2 条斑马线进入二圈 -> 首次进入数独区域，先进入 ENTRY_BACK 且不启动 5 s 寻板计时。 */
+    r.zebra_cross_count = 1U;
+    r.zebra_cross_odom = -100.0f;
+    o.confidence = 0.95f;
+    o.element = VISION_ELEMENT_ZEBRA;
+    o.valid_mask = VISION_DISTANCE_VALID | VISION_CURVATURE_VALID;
+    o.distance_m = 0.80f;
+    o.processing_age_ms = 0U;
+    for (i = 0U; i < 2U; ++i)
+    {
+        ++o.sequence; t += 20U; o.received_ms = t;
+        (void)Track_Step(&r, &o, 0.0f, 0.0f, 0.005f, 0.0f, 1U, 0U, t);
+    }
+    o.element = VISION_ELEMENT_NONE;
+    o.valid_mask = VISION_CURVATURE_VALID;
+    while (r.lap < 2U)
+    {
+        ++o.sequence; t += 20U; o.received_ms = t;
+        (void)Track_Step(&r, &o, 0.01f, 0.01f, 0.005f, 0.0f, 1U, 0U, t);
+    }
+    assert(r.sudoku_stage == TRACK_SUDOKU_ENTRY_BACK && r.sudoku_zone_active == 1U);
+
+    /* 两边线同时给航向误差（车头偏左 +0.20 rad）与横偏（偏左 0.05 m）：
+     * 倒车必须输出负角速度纠正航向、正向横偏项抵消后合力仍应为负。 */
+    o.valid_mask = VISION_CURVATURE_VALID | VISION_HEADING_VALID | VISION_LATERAL_VALID |
+                   VISION_TRACK_CURVATURE_VALID;
+    o.heading_rad = 0.20f;
+    o.lateral_m = 0.05f;
+    o.curvature_inv_m = 0.0f;
+    o.track_curvature_inv_m = 0.0f;
+    o.processing_age_ms = 0U;
+    ++o.sequence; t += 20U; o.received_ms = t;
+    cmd = Track_Step(&r, &o, -0.001f, -0.001f, 0.005f, 0.0f, 1U, 0U, t);
+    assert(r.est_pose_valid == 1U);
+    assert(fabsf(r.est_heading_rad - 0.20f) < 0.03f);
+    assert(r.omega_ref < -0.10f); /* 航向项 -0.20 压过横偏项 +1.2*0.05=+0.06 */
+    /* 初始后退速度按菜单数独限速 180 rpm（负方向）。 */
+    for (i = 0U; i < 80U; ++i)
+    {
+        ++o.sequence; t += 5U; o.received_ms = t;
+        cmd = Track_Step(&r, &o, -0.001f, -0.001f, 0.005f, 0.0f, 1U, 0U, t);
+    }
+    assert(r.sudoku_stage == TRACK_SUDOKU_ENTRY_BACK);
+    assert(fabsf(cmd.target_rpm + 180.0f) < 8.0f);
+
+    /* 后退满 40 cm 后自动切回 SEARCH 向前寻板。 */
+    for (i = 0U; i < 400U && r.sudoku_stage == TRACK_SUDOKU_ENTRY_BACK; ++i)
+    {
+        ++o.sequence; t += 5U; o.received_ms = t;
+        cmd = Track_Step(&r, &o, -0.001f, -0.001f, 0.005f, 0.0f, 1U, 0U, t);
+    }
+    assert(r.sudoku_stage == TRACK_SUDOKU_SEARCH && r.sudoku_zone_active == 1U);
 }
 
 static void lap_separated_ring_and_sudoku_speeds(void)
@@ -3652,6 +3744,7 @@ int main(void)
     mpc_curvature_only_corner_slowdown();
     lap2_switches_at_zebra_rear_edge_and_starts_5s_search();
     sudoku_ordered_reverse_and_double_edge_centering();
+    sudoku_entry_backoff_speed_and_both_edge_align();
     curve_bands_thresholds_and_speeds();
     curve_thresholds_adjustable();
     error_slowdown_independent_of_curve_switch();

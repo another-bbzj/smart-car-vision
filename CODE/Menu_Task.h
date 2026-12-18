@@ -214,8 +214,9 @@ enum {
 
 /* 数独区参数子页（调参页 -> 第二圈 -> 数独，第二圈识别到数独自动切换）。 */
 enum {
-    SUDOKU_ITEM_RPM = 0,       /* 数独轮速 (20..900 rpm) */
-    SUDOKU_ITEM_LOOKAHEAD,     /* 数独预瞄距离 (50..220 px) */
+    SUDOKU_ITEM_RPM = 0,       /* 数独轮速/后退限速 (20..900 rpm) */
+    SUDOKU_ITEM_LOOKAHEAD,     /* 数独预瞄距离 (1..500 px) */
+    SUDOKU_ITEM_ENTRY_BACK,    /* 数独初退距离 (0..100 cm, 步进 5) */
     SUDOKU_ITEM_SAVE,          /* 保存参数到Flash */
     SUDOKU_ITEM_COUNT
 };

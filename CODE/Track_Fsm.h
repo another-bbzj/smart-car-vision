@@ -250,11 +250,16 @@
 #define TRACK_SUDOKU_HOLD_MS            6000U    /* 兼容保留宏 */
 #define TRACK_SUDOKU_DECEL_MPS2         4.0f     /* 数独区刹车减速度下限，m/s² */
 #define TRACK_SUDOKU_SEARCH_MS          5000U    /* 过第 2 条斑马线车尾入二圈后的低速寻数独窗口，毫秒 */
-#define TRACK_SUDOKU_REV_SPEED_MAX_RPM  80U      /* 数独漏块/回首块倒车最高转速上限，rpm */
-#define TRACK_SUDOKU_REV_SPEED_MIN_RPM  50U      /* 数独漏块/回首块倒车最低转速下限，rpm（克服静摩擦） */
 #define TRACK_SUDOKU_CREEP_SPEED_RPM    65U      /* 数独复扫慢速前进上限，rpm */
-#define TRACK_SUDOKU_DWELL_MS           600U     /* 倒车回扫见到未确认块最佳区时短停 0.6 s 零模糊抓帧时间，毫秒 */
-#define TRACK_SUDOKU_DWELL_COOLDOWN_MS  600U     /* 两次短停最小冷却间隔，毫秒 */
+/* 第一次进入数独区域时的初始后退距离（菜单「数独初退距离」可调，0=不后退；0..100 cm，步进 5 cm）。
+ * 后退速度与后述漏块/无解倒车一样采用菜单数独限速 sudoku_rpm。 */
+#define TRACK_SUDOKU_ENTRY_BACK_MIN_CM     0U
+#define TRACK_SUDOKU_ENTRY_BACK_MAX_CM     100U
+#define TRACK_SUDOKU_ENTRY_BACK_STEP_CM    5U
+#define TRACK_SUDOKU_ENTRY_BACK_REPEAT_CM  25U
+#define TRACK_SUDOKU_ENTRY_BACK_DEFAULT_CM 30U
+#define TRACK_SUDOKU_DWELL_MS           600U     /* 倒车回扫见到未确认块最佳区时短停 0.6 s 零模糊抓帧时间，毫秒（保留兼容） */
+#define TRACK_SUDOKU_DWELL_COOLDOWN_MS  600U     /* 两次短停最小冷却间隔，毫秒（保留兼容） */
 #define TRACK_SUDOKU_FAR_TAG_MIN_M      0.42f    /* 顶角偶数 Tag(0/2/4/6) 最佳停拍下限（保证底角奇数 Tag 在画内），米 */
 #define TRACK_SUDOKU_FAR_TAG_MAX_M      1.15f    /* 顶角偶数 Tag(0/2/4/6) 最佳停拍上限，米 */
 #define TRACK_SUDOKU_FAR_TAG_TOO_CLOSE_M 0.36f   /* 顶角偶数 Tag 近于该距说明底角已出画，需先倒退入画 */
@@ -269,8 +274,8 @@
 #define TRACK_SUDOKU_TAG_PASS_MS        400U     /* 保留兼容宏 */
 #define TRACK_SUDOKU_TAG_PASS_M         0.25f    /* 保留兼容宏 */
 #define TRACK_SUDOKU_NO_SEE_REVERSE_M   TRACK_SUDOKU_CLEAR_AHEAD_M /* 兼容宏映射到前方无板判距 */
-#define TRACK_SUDOKU_REV_MAX_M          3.00f    /* 单次倒车最大允许退回距离（可覆盖整段 4 块数独，到界转慢速前进复扫），米 */
-#define TRACK_SUDOKU_REV_MAX_MS         12000U   /* 单次倒车最长时间上限（到界转慢速前进复扫，绝不跳过），毫秒 */
+#define TRACK_SUDOKU_REV_MAX_M          6.00f    /* 漏块/无解倒车最大允许退回距离（视觉看到斑马线为主条件，此为防跑飞兜底），米 */
+#define TRACK_SUDOKU_REV_MAX_MS         20000U   /* 漏块/无解倒车最长时间上限（防跑飞兜底），毫秒 */
 #define TRACK_SUDOKU_FLOOR_MARGIN_M     0.85f    /* 允许倒车退回二圈起点后的余量（确保紧贴斑马线的第 1 块也能完整退回入画），米 */
 #define TRACK_SUDOKU_MAX_RETRIES        3U       /* 保留兼容宏（严格 4/4 模式下不跳过未识块） */
 #define TRACK_SUDOKU_TOTAL_TIMEOUT_MS   30000U   /* 保留兼容宏（严格 4/4 模式下未识完 4 块绝不退出数独状态） */
@@ -585,7 +590,7 @@ typedef struct {
     uint16_t lap2_lookahead_px;      /* 第二圈普通赛道预瞄点，px */
     uint16_t lap2_ring_rpm;          /* 第二圈环岛目标转速，rpm */
     uint16_t lap2_ring_lookahead_px; /* 第二圈环岛预瞄点，px */
-    uint16_t sudoku_rpm;             /* 第二圈数独区限速转速，rpm */
+    uint16_t sudoku_rpm;             /* 第二圈数独区限速转速（前进与后退倒车均采用），rpm */
     uint16_t sudoku_lookahead_px;    /* 第二圈数独区预瞄点，px */
     uint16_t yellow_rpm;             /* 黄障接近/绕障/回正缓冲目标转速，rpm（屏幕可调，Flash v6 保存） */
     uint16_t gap_rpm;                /* 断路处理目标转速，rpm（0=随当前圈巡航转速，20..900=屏幕设定固定转速，Flash v7 保存） */
@@ -594,6 +599,7 @@ typedef struct {
     uint16_t yellow_offset_cm;       /* 黄障右绕横向偏移，cm（15..35，默认 23，菜单“黄障偏移”，Flash v14 保存） */
     uint16_t gap_out_accel_x100;     /* 断路出口后恢复目标车速加速上限 ×100（20..200 步进10，默认60，菜单“出断加速”，Flash v15 保存） */
     uint16_t ring_out_accel_x100;    /* 环岛出环后恢复目标车速加速上限 ×100（20..200 步进10，默认60，菜单“出环加速”，Flash v16 保存） */
+    uint16_t sudoku_entry_back_cm;   /* 首次进入数独区初始后退距离，cm（0..100 步进5，默认30，Flash v17 保存） */
 } TrackLapProfile;
 
 /* 四态独立参数槽：一圈常态 / 一圈环岛 / 二圈常态 / 二圈环岛（速度环/转向限幅按槽独立，掉电保存）。 */
@@ -647,9 +653,10 @@ typedef enum {
     TRACK_SUDOKU_SEARCH,        /* 1：过第 2 条斑马线车尾后的 5 s 低速寻数独窗口 */
     TRACK_SUDOKU_FWD,           /* 2：数独状态低速前进识别（无序入态，丢板走满 0.5 m 再倒退） */
     TRACK_SUDOKU_DWELL,         /* 3：倒车补漏块期间见清晰区短停 0.6 s 零模糊抓帧 */
-    TRACK_SUDOKU_REVERSE,       /* 4：数独状态按陀螺仪角度+双边线纠偏倒车找回漏块 */
-    TRACK_SUDOKU_REWIND,        /* 5：4 块无解清空后，低速倒回物理第 1 块正前方起扫点 */
-    TRACK_SUDOKU_DONE           /* 6：4 块已收齐且唯一解算成功，恢复二圈巡航 */
+    TRACK_SUDOKU_REVERSE,       /* 4：读完未满 4 块倒车（数独限速+双边线摆正，至看到斑马线转 FWD） */
+    TRACK_SUDOKU_REWIND,        /* 5：4 块无解清空后倒车（数独限速+双边线摆正，至看到斑马线转 FWD） */
+    TRACK_SUDOKU_DONE,          /* 6：4 块已收齐且唯一解算成功，恢复二圈巡航 */
+    TRACK_SUDOKU_ENTRY_BACK     /* 7：首次进入数独区先按可调距离后退，再前进搜索 */
 } TrackSudokuStage;
 
 typedef enum {
@@ -716,6 +723,7 @@ typedef struct {
     uint8_t sudoku_target_seen;      /* 1=当前目标块在前进中已见到对应 Tag */
     uint8_t sudoku_road_yaw_valid;   /* 1=已锁存数独区陀螺仪参考航向 */
     uint8_t sudoku_dwell_from_rev;   /* 1=本次短停由倒车触发 */
+    uint8_t sudoku_entry_back_done;  /* 1=本次发车首次进入数独区的初始后退已执行/无需执行 */
     float sudoku_zone_entry_odom;    /* 进入数独区时的里程，m */
     float sudoku_zone_until_odom;    /* 兼容保留里程字段，m */
     uint32_t sudoku_zone_entry_ms;   /* 进入数独状态的总起始时间，ms */
@@ -727,6 +735,7 @@ typedef struct {
     float sudoku_progress_odom;      /* 最近一次见到任意数独 Tag 或新确认块的里程，m（丢板走满 0.5 m 基准） */
     float sudoku_target_seen_odom;   /* 最近一次见到当前目标块 Tag 的里程，m */
     float sudoku_rev_start_odom;     /* 本次倒车开始时的里程，m */
+    float sudoku_entry_back_target_odom; /* 首次进入数独区初始后退的目标里程，m */
     uint8_t sudoku_solve_state;      /* TrackSudokuSolveState：唯一解算校验状态 */
     uint8_t sudoku_clear_req;        /* 1=请求平台层清空视觉 4 块缓存并递增 sudoku_epoch 通知香橙派重扫 */
     uint8_t sudoku_first_board_valid;/* 1=已锁定物理排最前的第 1 块数独地面坐标（与 Tag 0/1 编号无关） */
@@ -953,6 +962,7 @@ static inline void Track_LapDefaults(TrackLapProfile *p)
     p->lap2_ring_lookahead_px = TRACK_LAP2_RING_LOOKAHEAD_PX;
     p->sudoku_rpm = TRACK_SUDOKU_SPEED_RPM;
     p->sudoku_lookahead_px = TRACK_SUDOKU_LOOKAHEAD_PX;
+    p->sudoku_entry_back_cm = TRACK_SUDOKU_ENTRY_BACK_DEFAULT_CM;
     p->yellow_rpm = TRACK_YELLOW_DEFAULT_RPM;
     p->yellow_offset_cm = TRACK_YELLOW_OFFSET_DEFAULT_CM;
     p->gap_rpm = TRACK_GAP_DEFAULT_RPM;
@@ -986,6 +996,13 @@ static inline uint16_t Track_ClampRingOutAccelX100(uint16_t acc)
         (acc % TRACK_RING_OUT_ACCEL_STEP_X100) != 0U)
         return (uint16_t)TRACK_RING_OUT_ACCEL_DEFAULT_X100;
     return acc;
+}
+
+/* 首次进入数独区初始后退距离夹紧到 0..100 cm、5 cm 步进（0 合法表示不后退）。 */
+static inline uint16_t Track_ClampSudokuEntryBackCm(uint16_t cm)
+{
+    if (cm > TRACK_SUDOKU_ENTRY_BACK_MAX_CM) cm = (uint16_t)TRACK_SUDOKU_ENTRY_BACK_MAX_CM;
+    return (uint16_t)((cm / TRACK_SUDOKU_ENTRY_BACK_STEP_CM) * TRACK_SUDOKU_ENTRY_BACK_STEP_CM);
 }
 
 void Track_SetRingParams(TrackState *r, const TrackRingParams *p);

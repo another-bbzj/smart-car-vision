@@ -319,6 +319,18 @@ int main(void)
         assert(lp.sudoku_lookahead_px <= TRACK_LOOKAHEAD_MAX_PX);
     }
     press(&menu,&car,KEY_BACK,START_READY);
+    press(&menu,&car,KEY_DOWN,START_READY);        /* 数独后退距离 */
+    press(&menu,&car,KEY_OK,START_READY);
+    assert(menu.candidate == TRACK_SUDOKU_ENTRY_BACK_DEFAULT_CM);
+    press(&menu,&car,KEY_UP,START_READY);
+    assert(menu.candidate == TRACK_SUDOKU_ENTRY_BACK_DEFAULT_CM + TRACK_SUDOKU_ENTRY_BACK_STEP_CM);
+    press(&menu,&car,KEY_OK,START_READY);
+    {
+        TrackLapProfile lp;
+        Menu_GetLapProfile(&menu, &lp);
+        assert(lp.sudoku_entry_back_cm == TRACK_SUDOKU_ENTRY_BACK_DEFAULT_CM + TRACK_SUDOKU_ENTRY_BACK_STEP_CM);
+    }
+    press(&menu,&car,KEY_BACK,START_READY);
     press(&menu,&car,KEY_BACK,START_READY);        /* 返回第二圈 */
     assert(menu.group == MENU_TUNE_LAP2 && menu.item[MENU_TUNE_LAP2] == TUNE_LAP2_ITEM_SUDOKU);
     press(&menu,&car,KEY_UP,START_READY);          /* 第二圈 -> 环岛 */

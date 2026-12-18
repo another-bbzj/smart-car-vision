@@ -183,10 +183,10 @@ test('分片帧保留到下一个数据块', () => {
   assert.equal(h.S.rpm[1], 8);
 });
 
-test('参数编辑：79 项界面参数、缩放显示、越界钳制、节流下发', async () => {
+test('参数编辑：80 项界面参数、缩放显示、越界钳制、节流下发', async () => {
   const h = harness();
   const {run, S, sent, advance} = h;
-  assert.equal(run('Object.keys(paramUI).length'), 79);
+  assert.equal(run('Object.keys(paramUI).length'), 80);
   S.connected = true;
 
   assert.equal(run('scaledText(PARAM_META[11], 125)'), '1.25');
@@ -220,6 +220,12 @@ test('参数编辑：79 项界面参数、缩放显示、越界钳制、节流�
   assert.equal(S.params[90], 20);
   run(`paramUI[90].control.value='9'; paramUI[90].control.dispatchEvent(new Event('change'))`);
   assert.equal(S.params[90], 200);
+
+  // 数独初退距离 idx91：0..100 cm，步进 5
+  run(`paramUI[91].control.value='999'; paramUI[91].control.dispatchEvent(new Event('change'))`);
+  assert.equal(S.params[91], 100);
+  run(`paramUI[91].control.value='-5'; paramUI[91].control.dispatchEvent(new Event('change'))`);
+  assert.equal(S.params[91], 0);
 });
 
 test('台架启动自动 ARM 并下发速度/曲率，停止发送关闭帧', async () => {

@@ -404,7 +404,10 @@ static void vision_status_tick(uint32_t now)
     {
         active_flags |= VISION_STATUS_ACTIVE_SUDOKU;
     }
-    if (car.motion == CAR_MOTION_RACE && track.sudoku_stage == TRACK_SUDOKU_REWIND)
+    if (car.motion == CAR_MOTION_RACE &&
+        (track.sudoku_stage == TRACK_SUDOKU_REWIND ||
+         track.sudoku_stage == TRACK_SUDOKU_REVERSE ||
+         track.sudoku_stage == TRACK_SUDOKU_ENTRY_BACK))
     {
         active_flags |= VISION_STATUS_ACTIVE_SUDOKU_PAUSE;
     }

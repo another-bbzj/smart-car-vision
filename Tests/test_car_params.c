@@ -58,17 +58,17 @@ int main(void) {
             assert(CarParams_WriteIndex(&b, 38U, first));
             assert(CarParams_WriteIndex(&b, 53U, second));
             assert(CarParams_Save(&io, &b) == PARAMS_SAVED);
-            assert(f.mem[0][1] == 16U);
-            assert(((f.mem[0][2] >> 16) & 0x3FU) == TRACK_YELLOW_OFFSET_DEFAULT_CM);
-            assert(((f.mem[0][2] >> 24) & 0x1FU) == (TRACK_GAP_OUT_ACCEL_DEFAULT_X100 / TRACK_GAP_OUT_ACCEL_STEP_X100));
-            assert((((f.mem[0][2] >> 22) & 0x03U) | (((f.mem[0][2] >> 29) & 0x07U) << 2)) ==
-                   (TRACK_RING_OUT_ACCEL_DEFAULT_X100 / TRACK_RING_OUT_ACCEL_STEP_X100));
+            assert(f.mem[0][1] == 17U);
             assert((f.mem[0][2] & 0xFFFFU) == 1U);
             assert(((f.mem[0][12] >> 12) & 63U) == (unsigned)first / 50U);
             assert(((f.mem[0][21] >> 12) & 63U) == (unsigned)second / 50U);
             assert(CarParams_Load(&io, &got) == 1);
             assert(CarParams_ReadIndex(&got, 38U) == first);
             assert(CarParams_ReadIndex(&got, 53U) == second);
+            assert(got.lap.yellow_offset_cm == TRACK_YELLOW_OFFSET_DEFAULT_CM);
+            assert(got.lap.gap_out_accel_x100 == TRACK_GAP_OUT_ACCEL_DEFAULT_X100);
+            assert(got.lap.ring_out_accel_x100 == TRACK_RING_OUT_ACCEL_DEFAULT_X100);
+            assert(got.lap.sudoku_entry_back_cm == TRACK_SUDOKU_ENTRY_BACK_DEFAULT_CM);
             assert(CarParams_Equal(&got, &b));
         }
     }
@@ -183,6 +183,8 @@ int main(void) {
         bad=a; bad.lap.lap1_lookahead_px=0U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
         bad=a; bad.lap.lap1_lookahead_px=TRACK_LOOKAHEAD_MAX_PX + 1U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
         bad=a; bad.lap.sudoku_rpm=10U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
+        bad=a; bad.lap.sudoku_entry_back_cm=3U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
+        bad=a; bad.lap.sudoku_entry_back_cm=105U; assert(CarParams_Save(&io,&bad)==PARAMS_INVALID);
     }
     /* 去限幅后的宽范围预瞄（1..500 px）、无上限速度环/角度环/角速度环 Kp 以及
      * v7 全四态独立速度环/转向限幅、一二圈独立常态 PID/导航、一二圈独立环岛 PID 完整往返。 */
@@ -242,10 +244,12 @@ int main(void) {
         wide.lap.yellow_offset_cm=31U;
         wide.lap.gap_out_accel_x100=120U;
         wide.lap.ring_out_accel_x100=150U;
+        wide.lap.sudoku_entry_back_cm=75U;
         assert(CarParams_Save(&io,&wide)==PARAMS_SAVED);
         assert(CarParams_Save(&io,&wide)==PARAMS_UNCHANGED);
         assert(CarParams_Load(&io,&got)==1 && CarParams_Equal(&got,&wide));
         assert(got.lap.yellow_rpm==145U && got.lap.yellow_offset_cm==31U && got.lap.gap_out_accel_x100==120U && got.lap.ring_out_accel_x100==150U);
+        assert(got.lap.sudoku_entry_back_cm==75U);
         assert(fabsf(got.gain[0][0]-1200.5f)<0.15f && fabsf(got.gain[1][0]-1200.5f)<0.15f);
         assert(fabsf(got.speed_pid[1][0]-320.25f)<0.02f && fabsf(got.speed_pid[1][1]-1.40f)<0.01f && fabsf(got.speed_pid[1][2]-0.15f)<0.01f);
         assert(fabsf(got.speed_pid[2][0]-450.5f)<0.15f && fabsf(got.speed_pid[2][1]-1.10f)<0.01f && fabsf(got.speed_pid[2][2]-0.20f)<0.01f);
@@ -297,6 +301,7 @@ int main(void) {
         assert(got.lap.yellow_offset_cm == TRACK_YELLOW_OFFSET_DEFAULT_CM);
         assert(got.lap.gap_out_accel_x100 == TRACK_GAP_OUT_ACCEL_DEFAULT_X100);
         assert(got.lap.ring_out_accel_x100 == TRACK_RING_OUT_ACCEL_DEFAULT_X100);
+        assert(got.lap.sudoku_entry_back_cm == TRACK_SUDOKU_ENTRY_BACK_DEFAULT_CM);
         assert(fabsf(got.gain[0][0] - 15.0f) < 0.01f && fabsf(got.speed_pid[2][0] - 15.0f) < 0.01f);
         assert(fabsf(got.yaw_kp - 14.0f) < 0.01f && fabsf(got.yaw_kp_lap2 - 14.0f) < 0.01f);
         assert(got.curve_slot[3].curve_limit_milli == 14000U && got.curve_slot[3].omega_limit_milli == 7500U);
@@ -405,6 +410,7 @@ int main(void) {
         assert(CarParams_ReadIndex(&idx, 81U) == (int32_t)idx.lap.diff_in_pct);
         assert(CarParams_ReadIndex(&idx, 89U) == (int32_t)TRACK_GAP_OUT_ACCEL_DEFAULT_X100);
         assert(CarParams_ReadIndex(&idx, 90U) == (int32_t)TRACK_RING_OUT_ACCEL_DEFAULT_X100);
+        assert(CarParams_ReadIndex(&idx, 91U) == (int32_t)TRACK_SUDOKU_ENTRY_BACK_DEFAULT_CM);
 
         /* 速度 PID 槽0 写入同步 legacy gain；槽1 不影响 legacy。 */
         assert(CarParams_WriteIndex(&idx, 11U, 125));
@@ -483,6 +489,14 @@ int main(void) {
         assert(!CarParams_WriteIndex(&idx, 90U, 205));
         assert(!CarParams_WriteIndex(&idx, 90U, 65));
         assert(!CarParams_WriteIndex(&idx, 90U, 0));
+        /* 数独初退距离索引 91：0..100 cm 步进 5，0 合法表示不后退。 */
+        assert(CarParams_WriteIndex(&idx, 91U, 0));
+        assert(idx.lap.sudoku_entry_back_cm == 0U && CarParams_ReadIndex(&idx, 91U) == 0);
+        assert(CarParams_WriteIndex(&idx, 91U, 100));
+        assert(idx.lap.sudoku_entry_back_cm == 100U);
+        assert(!CarParams_WriteIndex(&idx, 91U, 105));
+        assert(!CarParams_WriteIndex(&idx, 91U, 3));
+        assert(!CarParams_WriteIndex(&idx, 91U, -5));
     }
 
     puts("PASS PID reboot, both wheels, switches/limits, unchanged, corrupt records, interrupted writes/erase, rollover, v1/v2/v3 records and BT index read/write");

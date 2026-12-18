@@ -292,6 +292,8 @@ static int valid_lap(const TrackLapProfile *l) {
            l->lap2_ring_lookahead_px >= TRACK_LOOKAHEAD_MIN_PX && l->lap2_ring_lookahead_px <= TRACK_RING_LOOKAHEAD_MAX_PX &&
            l->sudoku_rpm >= TRACK_MIN_RPM && l->sudoku_rpm <= TRACK_MAX_RPM &&
            l->sudoku_lookahead_px >= TRACK_LOOKAHEAD_MIN_PX && l->sudoku_lookahead_px <= TRACK_LOOKAHEAD_MAX_PX &&
+           l->sudoku_entry_back_cm <= TRACK_SUDOKU_ENTRY_BACK_MAX_CM &&
+           (l->sudoku_entry_back_cm % TRACK_SUDOKU_ENTRY_BACK_STEP_CM) == 0U &&
            l->yellow_rpm >= TRACK_MIN_RPM && l->yellow_rpm <= TRACK_MAX_RPM &&
            l->yellow_offset_cm >= TRACK_YELLOW_OFFSET_MIN_CM &&
            l->yellow_offset_cm <= TRACK_YELLOW_OFFSET_MAX_CM &&
@@ -480,6 +482,8 @@ int CarParams_Equal(const CarParams *a,const CarParams *b) {
            a->lap.lap2_ring_lookahead_px==b->lap.lap2_ring_lookahead_px &&
            rpm_encode_step5(a->lap.sudoku_rpm)==rpm_encode_step5(b->lap.sudoku_rpm) &&
            a->lap.sudoku_lookahead_px==b->lap.sudoku_lookahead_px &&
+           Track_ClampSudokuEntryBackCm(a->lap.sudoku_entry_back_cm) ==
+               Track_ClampSudokuEntryBackCm(b->lap.sudoku_entry_back_cm) &&
            rpm_encode_step5(a->lap.yellow_rpm)==rpm_encode_step5(b->lap.yellow_rpm) &&
            a->lap.yellow_offset_cm == b->lap.yellow_offset_cm &&
            Track_ClampGapOutAccelX100(a->lap.gap_out_accel_x100) ==
@@ -575,7 +579,7 @@ static void decode_v6_core_words(const uint32_t *r, CarParams *p) {
     /* v13 起该 6 位改存 a_lat_limit（步进 0.5 m/s²）；旧记录在 decode_v7 用默认 10 m/s²。 */
     p->nav.k_y_x100=(uint16_t)(((r[12]>>18)&0xFFU)*10U);
     p->nav.curve_slow_enable=((r[12]>>26)&1U) ? 0U : 1U;
-    p->nav.curve_min_outer_rpm=(r[1]>=10U && r[1]<=16U)?(uint16_t)(100U+(((r[12]>>27)&0x0FU)*50U)):(uint16_t)TRACK_CORNER_MIN_OUTER_RPM;
+    p->nav.curve_min_outer_rpm=(r[1]>=10U && r[1]<=17U)?(uint16_t)(100U+(((r[12]>>27)&0x0FU)*50U)):(uint16_t)TRACK_CORNER_MIN_OUTER_RPM;
     p->nav.pure_stanley_enable=(uint8_t)((r[12]>>31)&1U);
 
     p->curve.curve_limit_milli=(uint16_t)((r[13]&0xFFU)*100U);
@@ -682,7 +686,7 @@ static int decode(const uint32_t *r,CarParams *p) {
         p->nav.ay_max_x100=(uint16_t)(((r[12]>>12)&0x3FU)*10U);
         p->nav.heading_kp_x100=(uint16_t)(((r[12]>>18)&0xFFU)*10U);
         p->nav.curve_slow_enable=((r[12]>>26)&1U) ? 0U : 1U;
-        p->nav.curve_min_outer_rpm=(r[1]>=10U && r[1]<=16U)?(uint16_t)(100U+(((r[12]>>27)&0x0FU)*50U)):(uint16_t)TRACK_CORNER_MIN_OUTER_RPM;
+        p->nav.curve_min_outer_rpm=(r[1]>=10U && r[1]<=17U)?(uint16_t)(100U+(((r[12]>>27)&0x0FU)*50U)):(uint16_t)TRACK_CORNER_MIN_OUTER_RPM;
         p->nav.pure_stanley_enable=(uint8_t)((r[12]>>31)&1U);
 
         p->curve.curve_limit_milli=(uint16_t)((r[13]&0xFFU)*100U);
@@ -705,7 +709,7 @@ static int decode(const uint32_t *r,CarParams *p) {
 static int decode_v7(const uint32_t r[32], CarParams *p) {
     unsigned s;
     if (r[0] != PID_PARAM_MAGIC ||
-        r[1] < 7U || r[1] > 16U ||
+        r[1] < 7U || r[1] > 17U ||
         (r[3] & 0xFFU) != 32U ||
         (r[1] < 9U && (r[3] >> 16) != 0U) ||
         (r[1] >= 9U &&
@@ -757,7 +761,7 @@ static int decode_v7(const uint32_t r[32], CarParams *p) {
     p->nav_lap2.v0_x100             = (uint16_t)(((r[21] >> 7) & 0x1FU) * 5U);
     p->nav_lap2.k_y_x100            = (uint16_t)(((r[21] >> 18) & 0xFFU) * 10U);
     p->nav_lap2.curve_slow_enable   = ((r[21] >> 26) & 1U) ? 0U : 1U;
-    p->nav_lap2.curve_min_outer_rpm    = (r[1]>=10U && r[1]<=16U) ? (uint16_t)(100U + (((r[21] >> 27) & 0x0FU) * 50U)) : (uint16_t)TRACK_CORNER_MIN_OUTER_RPM;
+    p->nav_lap2.curve_min_outer_rpm    = (r[1]>=10U && r[1]<=17U) ? (uint16_t)(100U + (((r[21] >> 27) & 0x0FU) * 50U)) : (uint16_t)TRACK_CORNER_MIN_OUTER_RPM;
     p->nav_lap2.pure_stanley_enable = (uint8_t)((r[21] >> 31) & 1U);
 
     p->curve_slot[2].curve_limit_milli = (uint16_t)((r[22] & 0xFFU) * 100U);
@@ -824,30 +828,56 @@ static int decode_v7(const uint32_t r[32], CarParams *p) {
         p->nav.ay_max_x100 = (uint16_t)(((r[12] >> 12) & 0x3FU) * 50U);
         p->nav_lap2.ay_max_x100 = (uint16_t)(((r[21] >> 12) & 0x3FU) * 50U);
     }
-    /* v14+：r[2] bits[21:16] 存黄障右偏 cm（6 位足够 15..35；v15 之前高 2 位为 0，旧记录回退默认 23 cm）。 */
+    /* 黄障右偏 / 出断加速 / 出环加速：默认值先填好，再按版本解码。 */
     p->lap.yellow_offset_cm = (uint16_t)TRACK_YELLOW_OFFSET_DEFAULT_CM;
-    if (r[1] >= 14U) {
-        uint32_t off_cm = (r[2] >> 16) & 0x3FU;
-        if (off_cm >= TRACK_YELLOW_OFFSET_MIN_CM && off_cm <= TRACK_YELLOW_OFFSET_MAX_CM) {
-            p->lap.yellow_offset_cm = (uint16_t)off_cm;
-        }
-    }
-    /* v15+：r[2] bits[28:24] 存出断加速上限（code=x100/10，2..20 -> 0.20..2.00 m/s²）；旧记录默认 0.60。 */
     p->lap.gap_out_accel_x100 = (uint16_t)TRACK_GAP_OUT_ACCEL_DEFAULT_X100;
-    if (r[1] >= 15U) {
-        uint32_t acc_code = (r[2] >> 24) & 0x1FU;
-        if (acc_code >= (TRACK_GAP_OUT_ACCEL_MIN_X100 / TRACK_GAP_OUT_ACCEL_STEP_X100) &&
-            acc_code <= (TRACK_GAP_OUT_ACCEL_MAX_X100 / TRACK_GAP_OUT_ACCEL_STEP_X100)) {
-            p->lap.gap_out_accel_x100 = (uint16_t)(acc_code * TRACK_GAP_OUT_ACCEL_STEP_X100);
-        }
-    }
-    /* v16：出环加速上限 5 位 code 拆存 r[2] bits[23:22] + bits[31:29]（code=x100/10，2..20）；旧记录默认 0.60。 */
     p->lap.ring_out_accel_x100 = (uint16_t)TRACK_RING_OUT_ACCEL_DEFAULT_X100;
-    if (r[1] >= 16U) {
-        uint32_t ring_code = ((r[2] >> 22) & 0x03U) | (((r[2] >> 29) & 0x07U) << 2);
-        if (ring_code >= (TRACK_RING_OUT_ACCEL_MIN_X100 / TRACK_RING_OUT_ACCEL_STEP_X100) &&
-            ring_code <= (TRACK_RING_OUT_ACCEL_MAX_X100 / TRACK_RING_OUT_ACCEL_STEP_X100)) {
-            p->lap.ring_out_accel_x100 = (uint16_t)(ring_code * TRACK_RING_OUT_ACCEL_STEP_X100);
+    p->lap.sudoku_entry_back_cm = (uint16_t)TRACK_SUDOKU_ENTRY_BACK_DEFAULT_CM;
+    if (r[1] >= 17U) {
+        /* v17：r[2] bits[16..28] 压缩打包 yoff(15..35)/gap_acc(2..20)/ring_acc(2..20) 混合进制；
+         * r[2] bits[29..31] + r[20] bit29 + r[23] bit15 拼成 5 位 sudoku_entry_back_cm/5（0..20）。 */
+        uint32_t comb = (r[2] >> 16) & 0x1FFFU;
+        if (comb < 21U * 19U * 19U) {
+            uint32_t ring_idx = comb % 19U; comb /= 19U;
+            uint32_t gap_idx = comb % 19U; comb /= 19U;
+            uint32_t yoff_idx = comb;
+            if (yoff_idx <= 20U && gap_idx <= 18U) {
+                p->lap.yellow_offset_cm = (uint16_t)(TRACK_YELLOW_OFFSET_MIN_CM + yoff_idx);
+                p->lap.gap_out_accel_x100 = (uint16_t)((gap_idx + 2U) * TRACK_GAP_OUT_ACCEL_STEP_X100);
+                p->lap.ring_out_accel_x100 = (uint16_t)((ring_idx + 2U) * TRACK_RING_OUT_ACCEL_STEP_X100);
+            }
+        }
+        {
+            uint32_t back_code = ((r[2] >> 29) & 0x07U) |
+                                 (((r[20] >> 29) & 0x01U) << 3) |
+                                 (((r[23] >> 15) & 0x01U) << 4);
+            if (back_code <= (uint32_t)(TRACK_SUDOKU_ENTRY_BACK_MAX_CM / TRACK_SUDOKU_ENTRY_BACK_STEP_CM)) {
+                p->lap.sudoku_entry_back_cm = (uint16_t)(back_code * TRACK_SUDOKU_ENTRY_BACK_STEP_CM);
+            }
+        }
+    } else {
+        /* v14+：r[2] bits[21:16] 存黄障右偏 cm（6 位足够 15..35；v15 之前高 2 位为 0，旧记录回退默认 23 cm）。 */
+        if (r[1] >= 14U) {
+            uint32_t off_cm = (r[2] >> 16) & 0x3FU;
+            if (off_cm >= TRACK_YELLOW_OFFSET_MIN_CM && off_cm <= TRACK_YELLOW_OFFSET_MAX_CM) {
+                p->lap.yellow_offset_cm = (uint16_t)off_cm;
+            }
+        }
+        /* v15+：r[2] bits[28:24] 存出断加速上限（code=x100/10，2..20 -> 0.20..2.00 m/s²）；旧记录默认 0.60。 */
+        if (r[1] >= 15U) {
+            uint32_t acc_code = (r[2] >> 24) & 0x1FU;
+            if (acc_code >= (TRACK_GAP_OUT_ACCEL_MIN_X100 / TRACK_GAP_OUT_ACCEL_STEP_X100) &&
+                acc_code <= (TRACK_GAP_OUT_ACCEL_MAX_X100 / TRACK_GAP_OUT_ACCEL_STEP_X100)) {
+                p->lap.gap_out_accel_x100 = (uint16_t)(acc_code * TRACK_GAP_OUT_ACCEL_STEP_X100);
+            }
+        }
+        /* v16：出环加速上限 5 位 code 拆存 r[2] bits[23:22] + bits[31:29]（code=x100/10，2..20）；旧记录默认 0.60。 */
+        if (r[1] >= 16U) {
+            uint32_t ring_code = ((r[2] >> 22) & 0x03U) | (((r[2] >> 29) & 0x07U) << 2);
+            if (ring_code >= (TRACK_RING_OUT_ACCEL_MIN_X100 / TRACK_RING_OUT_ACCEL_STEP_X100) &&
+                ring_code <= (TRACK_RING_OUT_ACCEL_MAX_X100 / TRACK_RING_OUT_ACCEL_STEP_X100)) {
+                p->lap.ring_out_accel_x100 = (uint16_t)(ring_code * TRACK_RING_OUT_ACCEL_STEP_X100);
+            }
         }
     }
     if (r[1] >= 12U) {
@@ -891,7 +921,7 @@ static int scan(const CarParamsIO *io,Scan *s) {
         for(off=0;off<io->sector_bytes;off+=64) {
             if(!io->read(io->ctx,bank,off,r)) return 0;
             if(chunk_not_erased(r)) s->used[bank]=off+64;
-            if(r[0]==PID_PARAM_MAGIC && r[1]>=7U && r[1]<=16U && off+128<=io->sector_bytes) {
+            if(r[0]==PID_PARAM_MAGIC && r[1]>=7U && r[1]<=17U && off+128<=io->sector_bytes) {
                 if(!io->read(io->ctx,bank,off+64,r+16)) return 0;
                 if(chunk_not_erased(r+16)) s->used[bank]=off+128;
                 if(decode_v7(r,&p)) {
@@ -942,6 +972,7 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
     Scan s;
     uint32_t r[32],check[32],off;
     uint32_t th_pair1, th_pair2;
+    uint32_t sudoku_back_code;
     unsigned bank,i;
     if(!valid(p)) return PARAMS_INVALID;
     if(!scan(io,&s) || !io->program || !io->erase || io->sector_bytes < 128U) return PARAMS_ERROR;
@@ -955,12 +986,15 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
     memset(r,0xff,sizeof r);
     th_pair1 = thresh_pair_encode(p->nav.gentle_thresh_x100, p->nav.sharp_thresh_x100);
     th_pair2 = thresh_pair_encode(p->nav_lap2.gentle_thresh_x100, p->nav_lap2.sharp_thresh_x100);
-    /* v16 128 字节双块记录：r[2] 打包
+    /* v17 128 字节双块记录：r[2] 打包
      *   bits[15:0]  seq16（递增序号）
-     *   bits[21:16] 黄障右偏 cm（15..35，6 位）
-     *   bits[23:22] ring_out_accel code 低 2 位
-     *   bits[28:24] gap_out_accel code（2..20，5 位）
-     *   bits[31:29] ring_out_accel code 高 3 位（总 5 位，2..20）
+     *   bits[28:16] 混合进制组合码（13 位）：
+     *               comb = (yoff_idx*19 + gap_idx)*19 + ring_idx
+     *               yoff_idx=yellow_offset_cm-15(0..20), gap_idx=gap_code-2(0..18),
+     *               ring_idx=ring_code-2(0..18)，gap/ring code=x100/10(2..20)
+     *   bits[31:29] sudoku_entry_back_cm/5 低 3 位
+     * 另有 2 位放在 r[20] bit29 与 r[23] bit15（旧解析均未使用该位），
+     * 与 bits[31:29] 拼成 5 位 code(0..20 -> 0..100 cm)。
      */
     {
         uint32_t seq16 = ((s.found ? s.sequence : 0U) + 1U) & 0xFFFFU;
@@ -969,10 +1003,15 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
                                        TRACK_GAP_OUT_ACCEL_STEP_X100);
         uint32_t ring_code = (uint32_t)(Track_ClampRingOutAccelX100(p->lap.ring_out_accel_x100) /
                                         TRACK_RING_OUT_ACCEL_STEP_X100);
+        uint32_t yoff_idx = (yoff >= TRACK_YELLOW_OFFSET_MIN_CM) ? (yoff - TRACK_YELLOW_OFFSET_MIN_CM) : 0U;
+        uint32_t gap_idx = (gap_code >= 2U) ? (gap_code - 2U) : 0U;
+        uint32_t ring_idx = (ring_code >= 2U) ? (ring_code - 2U) : 0U;
+        uint32_t comb = ((yoff_idx * 19U) + gap_idx) * 19U + ring_idx;
+        sudoku_back_code = (uint32_t)Track_ClampSudokuEntryBackCm(p->lap.sudoku_entry_back_cm) /
+                           TRACK_SUDOKU_ENTRY_BACK_STEP_CM;
         if (seq16 == 0U) seq16 = 1U;
-        r[0]=PID_PARAM_MAGIC; r[1]=16U;
-        r[2]=seq16 | ((yoff & 0x3FU) << 16) | ((ring_code & 0x03U) << 22) |
-             ((gap_code & 0x1FU) << 24) | (((ring_code >> 2) & 0x07U) << 29);
+        r[0]=PID_PARAM_MAGIC; r[1]=17U;
+        r[2]=seq16 | ((comb & 0x1FFFU) << 16) | ((sudoku_back_code & 0x07U) << 29);
     }
     r[3]=32U | (((uint32_t)rpm_encode_step5(p->lap.yellow_rpm) + 1U) << 8) |
          (((uint32_t)quantize_step((uint16_t)(p->nav.curve_max_outer_rpm - 100U), 5U) & 0xFFU) << 16) |
@@ -1037,6 +1076,7 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
     r[20]=((uint32_t)gain11_encode_x100(p->nav_lap2.k_psi_x100) & 0x7FFU) |
           (((uint32_t)gain11_encode_x100(p->nav_lap2.heading_kp_x100) & 0x7FFU) << 11) |
           (((uint32_t)kd11_encode_x100(p->nav_lap2.gyro_kd_x100) & 0x7FU) << 22) |
+          (((sudoku_back_code >> 3) & 0x01U) << 29) |
           ((uint32_t)(p->yaw_enable_lap2?1U:0U) << 30) |
           ((uint32_t)(p->nav_lap2.stanley_enable?1U:0U) << 31);
     {
@@ -1057,6 +1097,7 @@ CarParamsStatus CarParams_Save(const CarParamsIO *io,const CarParams *p) {
               (((uint32_t)quantize_step(p->nav_lap2.ff_gain_x100, 5U) & 0x3FU) << 5) |
               (((th_pair1 >> 9) & 3U) << 11) |
               (((th_pair2 >> 9) & 3U) << 13) |
+              (((sudoku_back_code >> 4) & 0x01U) << 15) |
               (((uint32_t)quantize_step(p->curve_slot[3].curve_limit_milli, 100U) & 0xFFU) << 16) |
               (((uint32_t)quantize_step(p->curve_slot[3].omega_limit_milli, 100U) & 0xFFU) << 24);
     }
@@ -1180,7 +1221,7 @@ CarParamsStatus CarParams_FlashSave(const CarParams *params) {
 #endif /* PID_STORAGE_WITH_FLASH */
 
 /* ========================================================================== */
-/*          蓝牙参数索引 (CMD 11/12): 逐项读写 CarParams 全部 89 个字段         */
+/*          蓝牙参数索引 (CMD 11/12): 逐项读写 CarParams 全部 92 个字段         */
 /* ========================================================================== */
 
 /* 辅助：float 读取为放大 100 倍的 int32（四舍五入）。 */
@@ -1319,6 +1360,9 @@ int32_t CarParams_ReadIndex(const CarParams *p, uint8_t index)
 
     /* 90: 环岛出环后恢复目标车速加速上限（m/s² ×100，20..200，步进10）。 */
     if (index == 90U) return (int32_t)p->lap.ring_out_accel_x100;
+
+    /* 91: 数独首次进入区域初始后退距离（cm，0..100，步进5）。 */
+    if (index == 91U) return (int32_t)p->lap.sudoku_entry_back_cm;
 
     /* 11-22: 四槽速度 PID（float ×100）。 */
     if (index <= 22U)
@@ -1495,6 +1539,17 @@ int CarParams_WriteIndex(CarParams *p, uint8_t index, int32_t value)
             (value % (int32_t)TRACK_RING_OUT_ACCEL_STEP_X100) != 0)
             return 0;
         p->lap.ring_out_accel_x100 = (uint16_t)value;
+        return 1;
+    }
+
+    /* 91: 数独首次进入区域初始后退距离（cm，0..100，步进 5）。 */
+    if (index == 91U)
+    {
+        if (value < (int32_t)TRACK_SUDOKU_ENTRY_BACK_MIN_CM ||
+            value > (int32_t)TRACK_SUDOKU_ENTRY_BACK_MAX_CM ||
+            (value % (int32_t)TRACK_SUDOKU_ENTRY_BACK_STEP_CM) != 0)
+            return 0;
+        p->lap.sudoku_entry_back_cm = (uint16_t)value;
         return 1;
     }
 
