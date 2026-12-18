@@ -66,10 +66,20 @@
 #define TASK_BRAKE_MIX_THRESH_PWM   2200.0f    /* 主动制动区保留外轮转向力矩 */
 
 /* 平均速度环积分限幅：满量程 30% = 3000 PWM（原 100% = 10000）。
- * 前馈在 800rpm 已提供约 9000 PWM，积分只负责补负载/压降残差；
- * 外轮削顶时还会按可用 base 预算进一步压低正积分，防止出弯窜车。 */
+ * 前馈在 800rpm 已提供约 9000 PWM，积分负责补地面负载与电池压降残差；
+ * 外轮削顶时按可用 base 预算动态抗饱和，同时在欠速带载区保护负载积分不被空载前馈清零。 */
 #define TASK_AVG_PID_INTEGRAL_FRACTION  0.30f
 #define TASK_AVG_PID_INTEGRAL_LIMIT_PWM 3000.0f
+#define TASK_AVG_PID_LOAD_RESERVE_PWM   1800.0f /* 启用前馈且欠速时的带载/压降积分保底上限 */
+
+/* 快速加速动态响应：目标加速度惯量前馈 + 中高速欠速瞬态弹射补偿 */
+#define TASK_AVG_PID_FF_KA              1.25f   /* 平均速度环目标加速度前馈，PWM/(rpm/s) */
+#define TASK_AVG_PID_ACCEL_TAU_S        0.015f  /* 目标加速度低通时间常数，秒 */
+#define TASK_AVG_PID_ACCEL_LIMIT_RPM_S  2600.0f /* 目标加速度前馈输入限幅，rpm/s */
+#define TASK_SPEED_SURGE_MIN_REF_RPM    320.0f  /* 启用欠速瞬态弹射推力的目标转速门槛，rpm */
+#define TASK_SPEED_SURGE_ERR_START_RPM  55.0f   /* 触发瞬态弹射推力的欠速误差死区，rpm */
+#define TASK_SPEED_SURGE_GAIN_PWM_RPM   12.5f   /* 欠速弹射推力增益，PWM/rpm */
+#define TASK_SPEED_SURGE_MAX_PWM        2600.0f /* 欠速弹射推力幅值上限，PWM */
 
 /* 整车状态，枚举值同时用于遥测，顺序不可改。 */
 enum
@@ -126,7 +136,10 @@ typedef struct
 
     /* ---------- 巡线/台架解耦模式（平均速度 PI + 陀螺差速直出 PWM） ---------- */
     uint8_t direct_mix;             /* 1=本拍采用平均速度 PI + 陀螺差速 PWM 解耦输出 */
+    uint8_t avg_ref_init;           /* 1=已有上一拍平均速度目标，用于计算平滑目标加速度前馈 */
     float target_avg_rpm;           /* 平均速度环目标转速，rpm */
+    float prev_avg_ref;             /* 上一拍故障缩放后的平均速度目标，rpm */
+    float avg_ref_accel;            /* 一阶低通后的目标角加速度，rpm/s */
     float turn_pwm;                 /* 陀螺角速度环直出差速 PWM（左减右加） */
     float pwm_base;                 /* 平均速度 PI 输出（解耦混合前的纵向分量，遥测用） */
     float diff_out_gain;            /* 转弯外轮增速差速系数（默认 1.00，范围 0.00..2.00） */

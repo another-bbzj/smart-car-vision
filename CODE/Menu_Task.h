@@ -217,6 +217,9 @@ enum {
     SUDOKU_ITEM_RPM = 0,       /* 数独轮速/后退限速 (20..900 rpm) */
     SUDOKU_ITEM_LOOKAHEAD,     /* 数独预瞄距离 (1..500 px) */
     SUDOKU_ITEM_ENTRY_BACK,    /* 数独初退距离 (0..100 cm, 步进 5) */
+    SUDOKU_ITEM_YAW_KP,        /* 数独区独立角速度环 Kp (不限上限，>=0) */
+    SUDOKU_ITEM_YAW_KI,        /* 数独区独立角速度环 Ki (0.00..500.00) */
+    SUDOKU_ITEM_YAW_KD,        /* 数独区独立角速度环 Kd (0.00..10000.00) */
     SUDOKU_ITEM_SAVE,          /* 保存参数到Flash */
     SUDOKU_ITEM_COUNT
 };
@@ -308,6 +311,9 @@ typedef struct {
     float yaw_kp_lap2, yaw_ki_lap2;                    /* 二圈常态独立角速度环 Kp/Ki */
     uint8_t yaw_enable_lap2;                           /* 二圈常态独立角速度环开关 */
     uint8_t yaw_lap2_configured;                       /* 1=二圈常态角速度环已配置 */
+    uint32_t sudoku_yaw_kp_x100;                       /* 数独区独立角速度环 Kp ×100 */
+    uint16_t sudoku_yaw_ki_x100;                       /* 数独区独立角速度环 Ki ×100 */
+    uint32_t sudoku_gyro_kd_x100;                      /* 数独区独立角速度环 Kd ×100 */
 } MenuState;
 
 /* 一屏数据快照：平台层在临界区一次性填好，主循环逐行渲染。 */
@@ -409,6 +415,7 @@ void Menu_GetNavForLap(const MenuState *m, uint8_t lap2, TrackNavParams *out);
 void Menu_GetRingForLap(const MenuState *m, uint8_t lap2, TrackRingParams *out);
 void Menu_GetYawForLap(const MenuState *m, const Car_Core *car, uint8_t lap2,
                        uint8_t *enable, float *kp, float *ki);
+void Menu_GetSudokuPid(const MenuState *m, uint32_t *kp_x100, uint16_t *ki_x100, uint32_t *kd_x100);
 void Menu_Disarm(MenuState *m);
 
 /*

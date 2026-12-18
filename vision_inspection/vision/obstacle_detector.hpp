@@ -1,6 +1,7 @@
 #pragma once
 
 #include <opencv2/opencv.hpp>
+#include <opencv2/core/hal/intrin.hpp>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -194,12 +195,31 @@ inline Observation detect(const cv::Mat& bgr, const Config& c = {}, const cv::Ma
     };
     for (int y = 0; y < rows; ++y) {
         const uchar* p = hsv.ptr<uchar>(y);
-        for (int x = 0; x < cols; ++x, p += 3) {
-            bool isRed, isYellow, isGreen;
-            classify(p, isRed, isYellow, isGreen);
-            if (isRed) redB.add(x, y);
-            if (isYellow) yellowB.add(x, y);
-            if (isGreen) greenB.add(x, y);
+        for (int x = 0; x < cols;) {
+            int end = cols;
+#if CV_SIMD128
+            // 蓝底、白路占多数。只跳过绝无红黄绿候选的块，混色块仍逐像素分类。
+            if (x + 16 <= cols) {
+                cv::v_uint8x16 h, s, v;
+                cv::v_load_deinterleave(p, h, s, v);
+                const auto possible = (s >= cv::v_setall_u8(minAnyS)) & (v >= cv::v_setall_u8(c.minV)) &
+                    ((h <= cv::v_setall_u8(std::max(c.redLowMaxH, c.greenMaxH))) |
+                     (h >= cv::v_setall_u8(c.redHighMinH)));
+                end = x + 16;
+                if (!cv::v_check_any(possible)) {
+                    x = end;
+                    p += 48;
+                    continue;
+                }
+            }
+#endif
+            for (; x < end; ++x, p += 3) {
+                bool isRed, isYellow, isGreen;
+                classify(p, isRed, isYellow, isGreen);
+                if (isRed) redB.add(x, y);
+                if (isYellow) yellowB.add(x, y);
+                if (isGreen) greenB.add(x, y);
+            }
         }
     }
     if (redB.count + yellowB.count + greenB.count > 0) {

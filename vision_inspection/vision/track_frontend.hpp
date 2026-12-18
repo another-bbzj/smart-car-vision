@@ -1,6 +1,7 @@
 #pragma once
 
 #include <opencv2/opencv.hpp>
+#include <opencv2/core/hal/intrin.hpp>
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -353,6 +354,12 @@ inline void bridgeOnTrackBlackInk(cv::Mat& mask, const cv::Mat& blue, const cv::
         int leftEdgeStart = -1, leftEdgeEnd = -1;
         int rightEdgeStart = -1, rightEdgeEnd = -1;
         for (int x = 0; x < cols;) {
+#if CV_SIMD128
+            // 整块均为路面或蓝底时，没有待桥接的黑墨。跨块的黑条仍由下方完整扫描。
+            while (x + 16 <= cols &&
+                   cv::v_check_all(cv::v_load(mRow + x) | cv::v_load(bRow + x))) x += 16;
+            if (x == cols) break;
+#endif
             if (mRow[x] || bRow[x]) { ++x; continue; }
             const int x0 = x;
             int highChromaPx = 0;
@@ -539,7 +546,29 @@ inline Observation segment(const cv::Mat& bgr, const FrontendConfig& c) {
         uchar* wRow = out.whiteMask.ptr<uchar>(y);
         uchar* bRow = out.blueMask.ptr<uchar>(y);
         int rowMinX = cols, rowMaxX = -1;
-        for (int x = 0; x < cols; ++x, p += 3) {
+        int x = 0;
+#if CV_SIMD128
+        // ARM64 NEON / x86 SSE：与下方标量路径共用整数阈值，不降低图像分辨率。
+        const auto u8 = [](int n) { return cv::v_setall_u8(static_cast<uchar>(n)); };
+        for (; x + 16 <= cols; x += 16, p += 48) {
+            cv::v_uint8x16 h, s, v;
+            cv::v_load_deinterleave(p, h, s, v);
+            const auto white = (s <= u8(wMaxS)) & (v >= u8(wMinV));
+            cv::v_store(wRow + x, white);
+            if (cv::v_check_any(white)) {
+                // 外接框向两侧最多多取 15 像素，只影响闭运算的工作区。
+                if (x < rowMinX) rowMinX = x;
+                rowMaxX = x + 15;
+            }
+            cv::v_uint16x8 lo, hi;
+            cv::v_mul_expand(s, v, lo, hi);
+            const auto chroma = cv::v_pack(cv::v_shr<8>(lo), cv::v_shr<8>(hi));
+            const auto threshold = cv::v_select((v < u8(80)) & (s < u8(158)), u8(36), u8(30));
+            cv::v_store(bRow + x, (h >= u8(bMinH)) & (h <= u8(bMaxH)) &
+                        (s >= u8(bMinS)) & (v >= u8(bMinV)) & (chroma >= threshold));
+        }
+#endif
+        for (; x < cols; ++x, p += 3) {
             const int h = p[0], s = p[1], v = p[2];
             const int chroma = (s * v) >> 8;
             const bool white = (s <= wMaxS && v >= wMinV);

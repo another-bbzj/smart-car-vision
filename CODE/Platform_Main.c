@@ -958,6 +958,8 @@ static void sync_track_all_slots(void)
     TrackLapProfile lp;
     uint8_t y1_en, y2_en;
     float y1_kp, y1_ki, y2_kp, y2_ki;
+    uint32_t su_kp_x100, su_kd_x100;
+    uint16_t su_ki_x100;
 
     Menu_GetCurveSlots(&menu, curve_slots);
     Menu_GetNavForLap(&menu, 0U, &nav1);
@@ -967,6 +969,7 @@ static void sync_track_all_slots(void)
     Menu_GetLapProfile(&menu, &lp);
     Menu_GetYawForLap(&menu, &car, 0U, &y1_en, &y1_kp, &y1_ki);
     Menu_GetYawForLap(&menu, &car, 1U, &y2_en, &y2_kp, &y2_ki);
+    Menu_GetSudokuPid(&menu, &su_kp_x100, &su_ki_x100, &su_kd_x100);
 
     Track_SetCurveSlots(&track, curve_slots);
     Track_SetNavParams(&track, &nav1);
@@ -979,6 +982,7 @@ static void sync_track_all_slots(void)
     track.yaw_kp = y1_kp;
     track.yaw_ki = y1_ki;
     Track_SetYawLap2(&track, y2_en, y2_kp, y2_ki);
+    Track_SetSudokuPid(&track, su_kp_x100, su_ki_x100, su_kd_x100);
 }
 
 static void apply_active_speed_slot(uint8_t slot)

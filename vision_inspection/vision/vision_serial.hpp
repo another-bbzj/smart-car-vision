@@ -2,6 +2,7 @@
 
 #include "vision_link.hpp"
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -210,23 +211,22 @@ private:
 
     void writeAll(const std::vector<std::uint8_t>& bytes) {
         std::size_t offset = 0;
-        int eagainRetries = 0;
+        // 整包共享等待预算，分段写入成功不重置，避免串口反压拖住下一次巡线。
+        using Clock = std::chrono::steady_clock;
+        const auto deadline = Clock::now() + std::chrono::milliseconds(2);
         while (offset < bytes.size()) {
             const ssize_t n = ::write(fd_, bytes.data() + offset, bytes.size() - offset);
             if (n > 0) {
                 offset += static_cast<std::size_t>(n);
-                eagainRetries = 0;
                 continue;
             }
-            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && errno == EINTR && Clock::now() < deadline) continue;
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                /* 串口 FIFO 瞬时满：已发出半帧时短等 2 ms 补完防截断，首字节忙时最多短等 1 次后优雅丢帧。 */
-                const int maxRetries = (offset > 0) ? 6 : 1;
-                if (eagainRetries++ < maxRetries) {
+                if (Clock::now() < deadline) {
                     pollfd pfd{};
                     pfd.fd = fd_;
                     pfd.events = POLLOUT;
-                    (void)::poll(&pfd, 1, 2);
+                    (void)::poll(&pfd, 1, 1);
                     continue;
                 }
                 throw std::runtime_error("Vision UART would block; drop frame rather than queue stale data");

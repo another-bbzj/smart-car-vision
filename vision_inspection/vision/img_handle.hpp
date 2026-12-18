@@ -1618,6 +1618,7 @@ struct ProcessOptions {
     std::uint32_t obstacleAckEventId = 0; // 控制层正在确认的路障事件编号。
     obstacle_task::Ack obstacleAck = obstacle_task::Ack::None; // 控制层对事件的接收/完成/拒绝反馈。
     bool obstacleTaskInputProvided = false; // 收到有效圈数和确认数据后设为 true。
+    bool tcpPreviewDue = true;
 };
 // 每帧结果包：保存巡线/场景/预瞄输出和可视化中间图，供回放日志使用。
 struct FrameResult {
@@ -1719,11 +1720,11 @@ inline void resetVisionState() {
 inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
                               const ProcessOptions& options = ProcessOptions{}){
     FrameResult result;
-    const bool wantDash = remote.wants("maze") || remote.wants("dashboard") ||
-                          remote.wants("hud") || remote.wants("sim");
-    const bool renderMaze = options.renderDiagnostics || wantDash || remote.wants("pov");
-    const bool renderBird = options.renderDiagnostics || saveBirdImage || wantDash || remote.wants("bird");
-    const bool renderObstacles = options.renderDiagnostics || remote.wants("obstacles");
+    const auto wants = [&](const char* name) { return options.tcpPreviewDue && remote.wants(name); };
+    const bool wantDash = wants("maze") || wants("dashboard") || wants("hud") || wants("sim");
+    const bool renderMaze = options.renderDiagnostics || wantDash || wants("pov");
+    const bool renderBird = options.renderDiagnostics || saveBirdImage || wantDash || wants("bird");
+    const bool renderObstacles = options.renderDiagnostics || wants("obstacles");
 
     leftLine.clear();
     rightLine.clear();
@@ -5084,10 +5085,10 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
     // 只向当前有订阅的调试窗口发送图像；没有请求时不编码 JPEG。
     // 注：主复合仿真仪表盘由 main.cpp 在叠加 F407 遥测与 6×6 数独后推送到 "maze" / "dashboard" / "hud" / "sim"；
     // 纯 640×480 原视角叠加图仍在 "pov" 窗口可用。
-    if (renderMaze && remote.wants("pov")) remote.imshow("pov", vis);
-    if (renderBird && remote.wants("bird")) remote.imshow("bird", birdView);
-    if (remote.wants("mask") && !result.mask.empty()) remote.imshow("mask", result.mask);
-    if (remote.wants("blue") && !result.blueMask.empty()) remote.imshow("blue", result.blueMask);
+    if (renderMaze && wants("pov")) remote.imshow("pov", vis);
+    if (renderBird && wants("bird")) remote.imshow("bird", birdView);
+    if (wants("mask") && !result.mask.empty()) remote.imshow("mask", result.mask);
+    if (wants("blue") && !result.blueMask.empty()) remote.imshow("blue", result.blueMask);
     if (saveBirdImage && renderBird) {
         static thread_local bool birdSaveDisabled = false;
         if (!birdSaveDisabled) {
@@ -5241,7 +5242,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
             std::chrono::duration<double, std::milli>(now - ringExitMemory.measuredAt).count());
     }
     result.overlay = vis; result.birdImage = birdView;
-    if (!result.obstacles.overlay.empty()) remote.imshow("obstacles", result.obstacles.overlay);
+    if (options.tcpPreviewDue && !result.obstacles.overlay.empty()) remote.imshow("obstacles", result.obstacles.overlay);
     return result;
 }
 //
