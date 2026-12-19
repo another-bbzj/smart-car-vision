@@ -191,29 +191,6 @@ static void sudoku_start_reverse(TrackState *r, uint32_t now)
     r->sudoku_zone_active = 1U;
 }
 
-static void sudoku_start_rewind(TrackState *r, uint32_t now)
-{
-    /* 4 块数独无解/冲突/多解：双端清空并按菜单数独限速倒车 + 双边线摆正，
-     * 直至视觉看到斑马线，再从头向前扫描，不设次数上限直至唯一解算成功。 */
-    if (r->sudoku_retries < 0xFFU) r->sudoku_retries++;
-    r->sudoku_clear_req = 1U;
-    r->sudoku_tile_mask = 0U;
-    r->sudoku_prev_tile_mask = 0U;
-    r->sudoku_solve_state = (uint8_t)TRACK_SUDOKU_SOLVE_PENDING;
-    r->sudoku_target_tile = 0U;
-    r->sudoku_dwell_end_ms = 0U;
-    r->sudoku_target_seen = 0U;
-    r->sudoku_zone_active = 1U;
-    if (!r->sudoku_road_yaw_valid)
-    {
-        r->sudoku_road_yaw = r->yaw;
-        r->sudoku_road_yaw_valid = 1U;
-    }
-    r->sudoku_rev_start_odom = r->distance;
-    r->sudoku_stage = TRACK_SUDOKU_REWIND;
-    r->sudoku_stage_ms = now;
-}
-
 void Track_SetSudokuTiles(TrackState *r, uint8_t tile_mask)
 {
     if (!r) return;
@@ -1324,7 +1301,8 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
 #if TRACK_LAP_EVENT_ENABLE
             if (!r->orbit.enabled && r->zebra_cross_count >= TRACK_ZEBRA_FINISH_COUNT &&
                 r->sudoku_stage == TRACK_SUDOKU_DONE && r->sudoku_tile_mask == 15U &&
-                r->sudoku_solve_state == TRACK_SUDOKU_SOLVE_OK)
+                (r->sudoku_solve_state == TRACK_SUDOKU_SOLVE_OK ||
+                 r->sudoku_solve_state == TRACK_SUDOKU_SOLVE_FAILED))
             {
                 /* 第 3 次车尾越过斑马线最前端：正式完赛，立即停车。 */
                 r->phase = TRACK_SEGMENT_FINISHED;
@@ -2084,8 +2062,8 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                 }
             }
 
-            /* 严格完成门禁：必须 4 块全部收齐且唯一解算通过，才允许保持/进入 DONE！ */
-            if (r->sudoku_stage == TRACK_SUDOKU_DONE && !(all_tiles && solve_ok))
+            /* 4 块收齐门禁：若尚未收齐 4 块则回退搜索；4 块已齐且已出求解结果（成功或失败）直接保持 DONE！ */
+            if (r->sudoku_stage == TRACK_SUDOKU_DONE && !all_tiles)
             {
                 r->sudoku_stage = TRACK_SUDOKU_SEARCH;
                 r->sudoku_zone_active = 1U;
@@ -2093,26 +2071,15 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                 r->sudoku_progress_odom = r->distance;
             }
 
-            if (solve_failed)
+            if (all_tiles && r->sudoku_stage != TRACK_SUDOKU_REWIND)
             {
-                /* 4 块已收齐但无解/冲突/多解：双端清空 + 低速倒回物理第 1 块正前方从头重扫！ */
-                if (r->sudoku_stage == TRACK_SUDOKU_OFF)
-                {
-                    r->sudoku_zone_entry_odom = r->distance;
-                    r->sudoku_zone_entry_ms = now;
-                    r->sudoku_floor_odom = fminf(r->lap2_start_m - TRACK_SUDOKU_FLOOR_MARGIN_M,
-                                                 r->distance - TRACK_SUDOKU_FLOOR_MARGIN_M);
-                }
-                sudoku_start_rewind(r, now);
-                tile_mask = 0U;
-                newly_confirmed = 0U;
-                pending = 0U;
-                all_tiles = 0;
-            }
-            else if (all_tiles && r->sudoku_stage != TRACK_SUDOKU_REWIND)
-            {
-                r->sudoku_stage = solve_ok ? TRACK_SUDOKU_DONE : TRACK_SUDOKU_DWELL;
-                r->sudoku_zone_active = solve_ok ? 0U : 1U;
+                /* 4 块数独均已识别完成：
+                 *   - 解算成功（SOLVE_OK）或未解出（SOLVE_FAILED）：均不再清空倒回重扫，
+                 *     直接结束数独区并继续前进执行软件盲盒；
+                 *   - 主循环尚未返回求解结果（PENDING）：短暂保持 DWELL 等待。 */
+                const int solve_done = solve_ok || solve_failed;
+                r->sudoku_stage = solve_done ? TRACK_SUDOKU_DONE : TRACK_SUDOKU_DWELL;
+                r->sudoku_zone_active = solve_done ? 0U : 1U;
                 r->sudoku_target_tile = r->sudoku_hold_tile = 4U;
             }
             else if (r->sudoku_stage != TRACK_SUDOKU_OFF && r->sudoku_stage != TRACK_SUDOKU_DONE &&
@@ -2316,16 +2283,18 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
         r->zebra_active = 0U;
     }
 
-    /* 终版赛道：解题后沿引导线通过掉头弯，再锁定本车道第一根桩。
+    /* 终版赛道：4 块数独识别完毕（无论是否解出）后沿引导线通过掉头弯，再锁定本车道第一根桩。
      * 盲盒未锁定也不能按第一圈的黄障/绿障逻辑冲过去。 */
     if (r->orbit.enabled && r->lap >= 2U && r->sudoku_stage == TRACK_SUDOKU_DONE &&
-        r->sudoku_solve_state == TRACK_SUDOKU_SOLVE_OK && r->sudoku_tile_mask == 15U)
+        r->sudoku_tile_mask == 15U &&
+        (r->sudoku_solve_state == TRACK_SUDOKU_SOLVE_OK ||
+         r->sudoku_solve_state == TRACK_SUDOKU_SOLVE_FAILED))
     {
         OrbitState *b = &r->orbit;
         if (!b->searching) {
             b->searching = 1;
             b->search_odom = r->distance;
-            b->search_yaw = r->yaw;
+            b->search_yaw = r->sudoku_road_yaw_valid ? r->sudoku_road_yaw : r->yaw;
         }
         if (r->phase == TRACK_SEGMENT_TRACK && new_frame && !r->ring_active &&
             fabsf(r->yaw - b->search_yaw) > 2.0f) {

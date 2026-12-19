@@ -386,6 +386,44 @@ int main() {
             check(!sudoku::solveUnique(dirty) && dirty == dirtyOrig,
                   "solveUnique rejects out-of-range digit (>6)");
         }
+        // 贴歪数字（±18° 旋转）与低对比度/细笔画数字识别回归测试。
+        {
+            const sudoku::Grid3 want = {1,2,3, 4,5,6, 0,1,0};
+            cv::Mat tiltedTile(300, 300, CV_8UC3, cv::Scalar(225, 225, 225));
+            const double angles[9] = {18.0, -18.0, 20.0, -20.0, 16.0, -16.0, 0.0, -22.0, 0.0};
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    const int idx = r * 3 + c;
+                    if (!want[idx]) continue;
+                    cv::Mat cell(100, 100, CV_8UC3, cv::Scalar(225, 225, 225));
+                    const std::string text(1, static_cast<char>('0' + want[idx]));
+                    int baseline = 0;
+                    const auto sz = cv::getTextSize(text, cv::FONT_HERSHEY_SIMPLEX, 1.35, 2, &baseline);
+                    // 模拟轻反光/低对比度墨迹（灰度 145 对 225 背景）
+                    const cv::Scalar inkColor = (idx == 7) ? cv::Scalar(145, 145, 145) : cv::Scalar(55, 55, 55);
+                    cv::putText(cell, text, {(100 - sz.width) / 2, (100 + sz.height) / 2},
+                                cv::FONT_HERSHEY_SIMPLEX, 1.35, inkColor, 2, cv::LINE_AA);
+                    const cv::Mat rot = cv::getRotationMatrix2D(cv::Point2f(50.f, 50.f), angles[idx], 1.0);
+                    cv::Mat warped;
+                    cv::warpAffine(cell, warped, rot, cell.size(), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+                    warped.copyTo(tiltedTile(cv::Rect(c * 100, r * 100, 100, 100)));
+                }
+            }
+            sudoku::TileObservation tiltedObs;
+            tiltedObs.tileIndex = 0;
+            tiltedObs.rectified = tiltedTile;
+            tiltedObs.localized = true;
+            const bool ok = sudoku::recognizeGrid(tiltedObs);
+            if (!ok || tiltedObs.cells != want) {
+                std::cerr << "tilted got:";
+                for (auto v : tiltedObs.cells) std::cerr << ' ' << int(v);
+                std::cerr << " rec:";
+                for (auto b : tiltedObs.recognized) std::cerr << ' ' << int(b);
+                std::cerr << '\n';
+            }
+            check(ok && tiltedObs.cells == want,
+                  "multi-angle deskew recognizes +-16..22 deg tilted and low-contrast digits 1..6");
+        }
         std::cout << "All Sudoku tests passed. AprilTag and real-font OCR still need fixture/field calibration.\n";
         return 0;
     } catch (const std::exception& e) { std::cerr << "FAIL: " << e.what() << '\n'; return 1; }

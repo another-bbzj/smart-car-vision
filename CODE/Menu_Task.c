@@ -221,6 +221,7 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"盲盒停稳时间",     MENU_SUDOKU_CFG, SUDOKU_ITEM_ORBIT_STILL, 0, 0, 0, 0},
     {"盲盒绕行限速",     MENU_SUDOKU_CFG, SUDOKU_ITEM_ORBIT_CIRCLE_V, 0, 0, 0, 0},
     {"盲盒圆心右移",     MENU_SUDOKU_CFG, SUDOKU_ITEM_ORBIT_CENTER_RIGHT, 0, 0, 0, 0},
+    {"盲盒圆心前移",     MENU_SUDOKU_CFG, SUDOKU_ITEM_ORBIT_CENTER_FWD,   0, 0, 0, 0},
     {"保存参数到Flash",  MENU_SUDOKU_CFG, SUDOKU_ITEM_SAVE,      0, 0, 0, 0},
 
     /* 双轮速度环 (MENU_LEFT_PID) 项 */
@@ -320,14 +321,15 @@ static const struct {
 } orbit_tune_cfg[ORBIT_TUNE_COUNT] = {
     { 75U,  1U,   5U},  /* TRIGGER_DIST cm */
     { 39U,  1U,   5U},  /* LOCK cm */
-    {318U,  5U,  20U},  /* STOP 0.1cm（31.8 cm） */
+    {305U,  5U,  20U},  /* STOP 0.1cm（30.5 cm，车尾完全入 90 cm 圈且不碰桩） */
     {320U, 10U,  50U},  /* PIVOT 0.1deg（32.0°） */
     {430U, 10U,  50U},  /* VMAX 0.1cm/s（43.0 cm/s） */
     {340U, 10U,  50U},  /* STEER 增益 x100（3.40） */
     {155U,  5U,  25U},  /* BRAKE 增益 x100（1.55） */
     {ORBIT_STILL_MS_DEFAULT, 50U, 200U}, /* STILL ms */
     {255U, 10U,  50U},  /* CIRCLE_V 0.1cm/s（25.5 cm/s） */
-    {ORBIT_CENTER_RIGHT_SHIFT_CM_DEFAULT, 1U, 5U} /* CENTER_RIGHT cm */
+    {ORBIT_CENTER_RIGHT_SHIFT_CM_DEFAULT, 1U, 5U}, /* CENTER_RIGHT cm */
+    {ORBIT_CENTER_FWD_SHIFT_CM_DEFAULT,   1U, 5U}  /* CENTER_FWD cm */
 };
 /* 故障记录页的简称，下标与 CAR_*_FAULT 一致。 */
 static const char *const fault_names[CAR_FAULT_CODES] = {
@@ -615,7 +617,7 @@ void Menu_Init(MenuState *m)
     m->yaw_ki_lap2 = TRACK_YAW_KI;
     m->yaw_lap2_configured = 1U;
     m->sudoku_stop_cm = 35U;
-    m->orbit_radius_cm = 24U;
+    m->orbit_radius_cm = 21U;
     m->orbit_enable = 1U;
     for (i = 0U; i < 3U; ++i) m->orbit_pid_x100[i] = orbit_pid_cfg[i].initial;
     for (i = 0U; i < ORBIT_TUNE_COUNT; ++i) m->orbit_tune[i] = orbit_tune_cfg[i].initial;
@@ -890,16 +892,28 @@ void Menu_GetSudokuPid(const MenuState *m, uint32_t *kp_x100, uint16_t *ki_x100,
     if (kd_x100) *kd_x100 = m ? m->sudoku_gyro_kd_x100 : TRACK_SUDOKU_GYRO_KD_DEFAULT_X100;
 }
 
+static int orbit_tune_initialized(const MenuState *m)
+{
+    return m != NULL &&
+           (m->orbit_tune[ORBIT_TUNE_TRIGGER_DIST] != 0U ||
+            m->orbit_tune[ORBIT_TUNE_LOCK] != 0U ||
+            m->orbit_tune[ORBIT_TUNE_STOP] != 0U ||
+            m->orbit_tune[ORBIT_TUNE_VMAX] != 0U);
+}
+
 void Menu_GetOrbitParams(const MenuState *m, OrbitParams *out)
 {
     uint16_t v[ORBIT_TUNE_COUNT];
     unsigned i;
     const float deg01_to_rad = 3.14159265f / 1800.0f;
+    const int init_ok = orbit_tune_initialized(m);
 
     if (!out) return;
     Orbit_ParamsDefaults(out);
     for (i = 0U; i < ORBIT_TUNE_COUNT; ++i)
-        v[i] = (m && m->orbit_tune[i]) ? m->orbit_tune[i] : orbit_tune_cfg[i].initial;
+        v[i] = (init_ok && (m->orbit_tune[i] || i == ORBIT_TUNE_CENTER_RIGHT ||
+                            i == ORBIT_TUNE_CENTER_FWD || i == ORBIT_TUNE_STILL))
+             ? m->orbit_tune[i] : orbit_tune_cfg[i].initial;
     out->trigger_dist_m = (float)v[ORBIT_TUNE_TRIGGER_DIST] * 0.01f;
     out->lock_m = (float)v[ORBIT_TUNE_LOCK] * 0.01f;
     out->stop_m = (float)v[ORBIT_TUNE_STOP] * 0.001f;
@@ -910,6 +924,7 @@ void Menu_GetOrbitParams(const MenuState *m, OrbitParams *out)
     out->still_ms = v[ORBIT_TUNE_STILL];
     out->circle_vmax = (float)v[ORBIT_TUNE_CIRCLE_V] * 0.001f;
     out->center_right_shift_m = (float)v[ORBIT_TUNE_CENTER_RIGHT] * 0.01f;
+    out->center_fwd_shift_m = (float)v[ORBIT_TUNE_CENTER_FWD] * 0.01f;
 }
 
 static TrackNavParams nav_effective_lap(const MenuState *m, uint8_t lap2)
@@ -1199,14 +1214,14 @@ static uint8_t ring_apply(MenuState *m, Car_Core *car, unsigned item, unsigned c
 
 static int orbit_tune_index(unsigned item)
 {
-    if (item < SUDOKU_ITEM_ORBIT_TRIGGER_DIST || item > SUDOKU_ITEM_ORBIT_CENTER_RIGHT) return -1;
+    if (item < SUDOKU_ITEM_ORBIT_TRIGGER_DIST || item > SUDOKU_ITEM_ORBIT_CENTER_FWD) return -1;
     return (int)(item - SUDOKU_ITEM_ORBIT_TRIGGER_DIST);
 }
 
 static int sudoku_runtime_item(unsigned group, unsigned item)
 {
     return group == MENU_SUDOKU_CFG && item >= SUDOKU_ITEM_YAW_KP &&
-           item <= SUDOKU_ITEM_ORBIT_CENTER_RIGHT;
+           item <= SUDOKU_ITEM_ORBIT_CENTER_FWD;
 }
 
 static int orbit_pid_item(unsigned item)
@@ -1219,10 +1234,14 @@ static unsigned sudoku_runtime_value(const MenuState *m, unsigned item)
     int ti = orbit_tune_index(item);
     if (ti >= 0) {
         unsigned k = (unsigned)ti;
-        return (m && m->orbit_tune[k]) ? m->orbit_tune[k] : orbit_tune_cfg[k].initial;
+        if (orbit_tune_initialized(m) &&
+            (m->orbit_tune[k] || k == ORBIT_TUNE_CENTER_RIGHT ||
+             k == ORBIT_TUNE_CENTER_FWD || k == ORBIT_TUNE_STILL))
+            return m->orbit_tune[k];
+        return orbit_tune_cfg[k].initial;
     }
     if (item == SUDOKU_ITEM_STOP_CM) return m ? m->sudoku_stop_cm : 35U;
-    if (item == SUDOKU_ITEM_ORBIT_RADIUS) return m ? m->orbit_radius_cm : 24U;
+    if (item == SUDOKU_ITEM_ORBIT_RADIUS) return m ? m->orbit_radius_cm : 21U;
     if (item == SUDOKU_ITEM_ORBIT_ENABLE) return m ? m->orbit_enable : 1U;
     if (orbit_pid_item(item)) {
         unsigned i = item - SUDOKU_ITEM_ORBIT_KP;
@@ -2930,6 +2949,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                 case ORBIT_TUNE_STILL:
                     snprintf(s,sizeof s,"%s %u ms",label,value); break;
                 case ORBIT_TUNE_CENTER_RIGHT:
+                case ORBIT_TUNE_CENTER_FWD:
                     snprintf(s,sizeof s,"%s %u cm",label,value); break;
                 default: /* STEER / BRAKE 增益 ×100 */
                     snprintf(s,sizeof s,"%s %.2f",label,value / 100.0); break;

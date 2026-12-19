@@ -650,22 +650,22 @@ inline cv::Mat extractCellInkFromGray(const cv::Mat& cellGray, const cv::Mat& pr
         if (acc > inkIdx) { coreInk = v; break; }
     }
     const double coreDrop = static_cast<double>(cellBg - coreInk);
-    // 严格判空门控：实测卡纸空位内芯跌落 5..24，真印刷数字（含远距/5px 运动模糊）内芯跌落 50..135
-    const double minCoreDrop = std::max(36.0, 0.30 * tileDynRange);
-    if (coreDrop < minCoreDrop || coreInk * 100 > cellBg * 74) {
+    // 严格判空门控：实测卡纸空位内芯跌落 5..24，真印刷数字（含远距/反光/细笔画 1）内芯跌落 >= 28
+    const double minCoreDrop = std::max(28.0, 0.22 * tileDynRange);
+    if (coreDrop < minCoreDrop || coreInk * 100 > cellBg * 82) {
         return cv::Mat::zeros(cellGray.size(), CV_8UC1);
     }
 
-    // 2. 对确认非空的格子，按本格自身纸白与墨心动态设阈值（兼顾防灰影下限 38 与连续笔画完整性，
+    // 2. 对确认非空的格子，按本格自身纸白与墨心动态设阈值（兼顾防灰影下限 30 与连续笔画完整性，
     //    避免 100..135 灰度的立体卡纸拼缝连成 L/U 边框污染数字字形）
-    const double localDrop = std::max(38.0, std::min(0.50 * coreDrop, 0.48 * std::max(tileDynRange, coreDrop)));
+    const double localDrop = std::max(30.0, std::min(0.48 * coreDrop, 0.44 * std::max(tileDynRange, coreDrop)));
     const int thresh = static_cast<int>(std::lround(static_cast<double>(cellBg) - localDrop));
     cv::Mat out = cv::Mat::zeros(cellGray.size(), CV_8UC1);
     for (int y = 0; y < H; ++y) {
         const uchar* gRow = cellGray.ptr<uchar>(y);
         uchar* oRow = out.ptr<uchar>(y);
         for (int x = 0; x < W; ++x) {
-            if (gRow[x] <= thresh && gRow[x] * 100 <= cellBg * 72) oRow[x] = 255;
+            if (gRow[x] <= thresh && gRow[x] * 100 <= cellBg * 80) oRow[x] = 255;
         }
     }
     if (hasLines && !preMask.empty() && preMask.size() == out.size()) {
@@ -703,7 +703,7 @@ inline cv::Mat normalizeGlyphFromMask(const cv::Mat& binary,
     if (n <= 1) return cv::Mat::zeros(32, 24, CV_8UC1);
 
     const int W = binary.cols, H = binary.rows;
-    const int minCompArea = std::max(16, (W * H) / 260);
+    const int minCompArea = std::max(12, (W * H) / 340);
     // 单遍统计每个连通域落在中心 64% 核心区 [0.18..0.82] 的像素数：
     // 真实印刷数字 65%..100% 的墨迹都在核心区内，而立体卡纸块的直边/L形/U形/口形拼缝及
     // 贴角渗入的 Tag 黑角有 75%..100% 像素紧贴外圈 18% 边缘带，一次彻底清零绝不误伤任何数字！
@@ -724,8 +724,8 @@ inline cv::Mat normalizeGlyphFromMask(const cv::Mat& binary,
         const int h = stats.at<int>(i, cv::CC_STAT_HEIGHT);
         const int area = stats.at<int>(i, cv::CC_STAT_AREA);
         const int core = coreCount[static_cast<std::size_t>(i)];
-        const bool touchesEdge = (x <= 5 || y <= 5 || x + w >= W - 5 || y + h >= H - 5);
-        if (touchesEdge && ((w <= 12 && h >= 14) || (h <= 12 && w >= 14))) return true;
+        const bool touchesEdge = (x <= 2 || y <= 2 || x + w >= W - 2 || y + h >= H - 2);
+        if (touchesEdge && core * 100 < area * 35 && ((w <= 8 && h >= 14) || (h <= 8 && w >= 14))) return true;
         if ((w <= 3 && h >= 16) || (h <= 3 && w >= 16)) return true;
         // 拦截贴边直缝、L形/U形/口形卡纸框与切角渗入的 Tag 残角：核心区墨迹不足 28% 或空心稀疏大框
         if (touchesEdge && core * 100 < area * 28) return true;
@@ -775,12 +775,12 @@ inline cv::Mat normalizeGlyphFromMask(const cv::Mat& binary,
     cv::findNonZero(clean, points);
     if (points.empty()) return cv::Mat::zeros(32, 24, CV_8UC1);
     const cv::Rect box = cv::boundingRect(points);
-    // 缩放前物理几何门槛：真数字必须具备合理高度与笔画占比，拦住微小斑点与扁平/细缝伪影。
-    const int minDigitH = std::max(14, H / 4);
-    const std::size_t minInkPx = static_cast<std::size_t>(std::max(30, (W * H) / 160));
+    // 缩放前物理几何门槛：真数字必须具备合理高度与笔画占比，拦住微小斑点与扁平/细缝伪影，同时不误杀细笔画 1。
+    const int minDigitH = std::max(12, H / 5);
+    const std::size_t minInkPx = static_cast<std::size_t>(std::max(22, (W * H) / 240));
     if (box.height < minDigitH || points.size() < minInkPx) return cv::Mat::zeros(32, 24, CV_8UC1);
     if (box.width > static_cast<int>(box.height * 2.2)) return cv::Mat::zeros(32, 24, CV_8UC1);
-    if (box.width <= 5 && box.height > box.width * 7) return cv::Mat::zeros(32, 24, CV_8UC1);
+    if (box.width <= 3 && box.height > box.width * 9) return cv::Mat::zeros(32, 24, CV_8UC1);
 
     // 原始灰度墨迹对比度核验：空白格的卡纸灰影即使侥幸过阈值，也会在这里被 100% 拦下判空。
     if (!cellGray.empty() && cellGray.type() == CV_8UC1 && cellGray.size() == binary.size()) {
@@ -814,8 +814,8 @@ inline cv::Mat normalizeGlyphFromMask(const cv::Mat& binary,
         const double meanInk = inkSum / static_cast<double>(inkCount);
         const double meanDrop = static_cast<double>(cellBg) - meanInk;
         const double peakDrop = static_cast<double>(cellBg) - static_cast<double>(inkMin);
-        const double reqMeanDrop = std::max(34.0, 0.25 * tileDynRange);
-        const double reqPeakDrop = std::max(46.0, 0.36 * tileDynRange);
+        const double reqMeanDrop = std::max(26.0, 0.20 * tileDynRange);
+        const double reqPeakDrop = std::max(36.0, 0.28 * tileDynRange);
         if (meanDrop < reqMeanDrop || peakDrop < reqPeakDrop) {
             return cv::Mat::zeros(32, 24, CV_8UC1);
         }
@@ -873,9 +873,58 @@ inline std::array<std::vector<cv::Mat>, 7> makeDigitTemplates(const Config& c = 
     return templates;
 }
 
+// 将 24×32 归一化字形绕中心旋转 angleDeg 度并重新紧贴外接框归一化，
+// 专用于挽救手工贴歪或轻微透视残余倾斜（±5°..±24°）的数独数字。
+inline cv::Mat rotateAndNormalizeGlyph(const cv::Mat& glyph, double angleDeg) {
+    if (glyph.empty() || glyph.size() != cv::Size(24, 32)) return cv::Mat();
+    cv::Mat padded = cv::Mat::zeros(44, 44, CV_8UC1);
+    glyph.copyTo(padded(cv::Rect(10, 6, 24, 32)));
+    const cv::Mat rotMat = cv::getRotationMatrix2D(cv::Point2f(22.f, 22.f), angleDeg, 1.0);
+    cv::Mat rotated;
+    cv::warpAffine(padded, rotated, rotMat, padded.size(), cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar(0));
+    cv::Mat bin;
+    cv::threshold(rotated, bin, 96, 255, cv::THRESH_BINARY);
+    std::vector<cv::Point> pts;
+    cv::findNonZero(bin, pts);
+    if (pts.size() < 12) return cv::Mat();
+    const cv::Rect box = cv::boundingRect(pts);
+    if (box.width < 2 || box.height < 6) return cv::Mat();
+    cv::Mat tight = bin(box);
+    const double scale = std::min(20.0 / static_cast<double>(tight.cols),
+                                  28.0 / static_cast<double>(tight.rows));
+    cv::Mat resized;
+    cv::resize(tight, resized,
+               cv::Size(std::max(1, cvRound(tight.cols * scale)),
+                        std::max(1, cvRound(tight.rows * scale))),
+               0, 0, cv::INTER_AREA);
+    cv::threshold(resized, resized, 80, 255, cv::THRESH_BINARY);
+    cv::Mat canvas = cv::Mat::zeros(32, 24, CV_8UC1);
+    resized.copyTo(canvas(cv::Rect((24 - resized.cols) / 2, (32 - resized.rows) / 2,
+                                   resized.cols, resized.rows)));
+    return canvas;
+}
+
+// 独立 8×8 密度复核器：仅在主 MLP 不够确定（<0.92）且两者强烈冲突（>+4.0）时否决。
+inline bool verifierVetoed(const cv::Mat& glyph, std::uint8_t bestDigit, double bestProb) {
+    if (bestProb >= 0.92 || glyph.size() != cv::Size(24, 32) || bestDigit < 1 || bestDigit > 6)
+        return false;
+    float logits[6];
+    for (int d = 0; d < 6; ++d) logits[d] = sudoku_model::verifier[d][64];
+    for (int y = 0; y < 8; ++y) for (int x = 0; x < 8; ++x) {
+        int sum = 0;
+        for (int dy = 0; dy < 4; ++dy) {
+            const auto* p = glyph.ptr<uchar>(4 * y + dy) + 3 * x;
+            sum += p[0] + p[1] + p[2];
+        }
+        for (int d = 0; d < 6; ++d)
+            logits[d] += sudoku_model::verifier[d][8 * y + x] * (sum / 3060.f);
+    }
+    return *std::max_element(logits, logits + 6) > logits[bestDigit - 1] + 4.f;
+}
+
 // 用特化训练的多字体 HOG+密度神经网络分类器做空白判断和 1..6 识别，低置信度返回 255。
 // 覆盖 18 种真实印刷字体（Times New Roman / Arial / Calibri / SimSun / SimHei / YaHei / Liberation / Ubuntu / Hershey）
-// 及 120° 透视倾斜、运动模糊与光照反光，单格推理耗时 < 0.05 ms。
+// 及 120° 透视倾斜、运动模糊与光照反光，并在置信度不足时自动做 ±24° 多角度纠偏搜索（防数字贴歪漏识）。
 inline std::uint8_t classifyGlyph(const cv::Mat& glyph, const Config& c,
                                   const std::array<std::vector<cv::Mat>,7>& templates, double& confidence,
                                   std::uint8_t* softDigit = nullptr, double* softConf = nullptr) {
@@ -894,26 +943,57 @@ inline std::uint8_t classifyGlyph(const cv::Mat& glyph, const Config& c,
     std::uint8_t bestDigit = 0;
     double bestProb = 0.0, secondProb = 0.0;
     sudoku_model::predictDigit(glyph, bestDigit, bestProb, secondProb);
-    // 独立训练的 8x8 密度分类器只否决冲突样本，不把未知格强行改成数字。
-    if (bestProb < 0.995 && glyph.size() == cv::Size(24, 32) && bestDigit >= 1 && bestDigit <= 6) {
-        float logits[6];
-        for (int d = 0; d < 6; ++d) logits[d] = sudoku_model::verifier[d][64];
-        for (int y = 0; y < 8; ++y) for (int x = 0; x < 8; ++x) {
-            int sum = 0;
-            for (int dy = 0; dy < 4; ++dy) {
-                const auto* p = glyph.ptr<uchar>(4*y+dy) + 3*x;
-                sum += p[0] + p[1] + p[2];
+    bool bestVetoed = verifierVetoed(glyph, bestDigit, bestProb);
+
+    // 原始 0° 置信度不够高或复核冲突时，尝试 ±5°..±24° 多角度纠偏（专治贴歪的数字贴纸）。
+    if (glyph.size() == cv::Size(24, 32) &&
+        (bestVetoed || bestProb < 0.94 || (bestProb - secondProb) < 0.35)) {
+        double bestScore = bestVetoed ? -1.0 : bestProb;
+        static constexpr double kDeskewAngles[] = {-24.0, -16.0, -10.0, -5.0, 5.0, 10.0, 16.0, 24.0};
+        for (const double deg : kDeskewAngles) {
+            const cv::Mat rot = rotateAndNormalizeGlyph(glyph, deg);
+            if (rot.empty()) continue;
+            std::uint8_t d = 0;
+            double p = 0.0, p2 = 0.0;
+            sudoku_model::predictDigit(rot, d, p, p2);
+            if (verifierVetoed(rot, d, p)) continue;
+            const double score = p - 0.0012 * std::abs(deg);
+            if (score > bestScore) {
+                bestScore = score;
+                bestDigit = d;
+                bestProb = p;
+                secondProb = p2;
+                bestVetoed = false;
             }
-            for (int d = 0; d < 6; ++d)
-                logits[d] += sudoku_model::verifier[d][8*y+x] * (sum / 3060.f);
         }
-        if (*std::max_element(logits, logits+6) > logits[bestDigit-1] + 3.f) return 255;
     }
+
+    // 极细或略糊的笔画（inkRatio 偏低/偏高）若仍低于门限，做一次轻度形态学补救。
+    const double minProb = std::max(0.55, c.minTemplateScore);
+    const double minGap = std::max(0.10, c.minScoreMargin);
+    if (glyph.size() == cv::Size(24, 32) &&
+        (bestVetoed || bestProb < minProb || (bestProb - secondProb) < minGap)) {
+        cv::Mat morph;
+        const auto k2 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(2, 2));
+        if (inkRatio < 0.16) cv::dilate(glyph, morph, k2);
+        else if (inkRatio > 0.44) cv::erode(glyph, morph, k2);
+        if (!morph.empty() && cv::countNonZero(morph) >= 12) {
+            std::uint8_t d = 0;
+            double p = 0.0, p2 = 0.0;
+            sudoku_model::predictDigit(morph, d, p, p2);
+            if (!verifierVetoed(morph, d, p) && (bestVetoed || p > bestProb + 0.05)) {
+                bestDigit = d;
+                bestProb = p;
+                secondProb = p2;
+                bestVetoed = false;
+            }
+        }
+    }
+
     confidence = std::clamp(bestProb, 0.0, 1.0);
     if (softDigit) *softDigit = bestDigit;
     if (softConf) *softConf = confidence;
-    const double minProb = std::max(0.55, c.minTemplateScore);
-    const double minGap = std::max(0.10, c.minScoreMargin);
+    if (bestVetoed) return 255;
     if (bestProb < minProb || (bestProb - secondProb) < minGap) return 255;
     return bestDigit;
 }

@@ -238,6 +238,7 @@ enum {
     SUDOKU_ITEM_ORBIT_STILL,      /* 停稳判定时间 ms */
     SUDOKU_ITEM_ORBIT_CIRCLE_V,   /* 绕行限速 0.1cm/s */
     SUDOKU_ITEM_ORBIT_CENTER_RIGHT, /* 冻结圆心向右推偏移 cm */
+    SUDOKU_ITEM_ORBIT_CENTER_FWD,   /* 冻结圆心向前推偏移 cm */
     SUDOKU_ITEM_SAVE,          /* 保存参数到Flash */
     SUDOKU_ITEM_COUNT
 };

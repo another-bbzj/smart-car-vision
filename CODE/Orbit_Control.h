@@ -37,7 +37,7 @@ static int orbit_sample(TrackState *r, const CarVisionObservation *o, uint32_t n
         o->tag_id != 7U || !(o->valid_mask & VISION_DISTANCE_VALID) ||
         (o->valid_mask & VISION_LATERAL_VALID) || !(o->confidence >= TRACK_OBS_MIN_CONF) ||
         !isfinite(o->distance_m) || !isfinite(o->lateral_m) ||
-        o->distance_m < 0.10f || o->distance_m > 1.05f || fabsf(o->lateral_m) > 0.145f) return 0;
+        o->distance_m < 0.10f || o->distance_m > 1.05f || fabsf(o->lateral_m) > 0.18f) return 0;
     age = o->received_ms ? now - o->received_ms : 0U;
     /* 低速绕桩对单帧延迟不如赛道敏感，给处理抖动留余量；位置仍按总延迟补偿。 */
     if (age > 120U || o->processing_age_ms > 120U || age + o->processing_age_ms > 180U) return 0;
@@ -56,7 +56,7 @@ static int orbit_sample(TrackState *r, const CarVisionObservation *o, uint32_t n
         b->x = x;
         b->y = y;
         if (++b->hits >= 2U) {
-            b->radius = (b->radius_cm > 0U) ? .01f * (float)b->radius_cm : .24f;
+            b->radius = (b->radius_cm > 0U) ? .01f * (float)b->radius_cm : .21f;
             b->v = fmaxf(0, r->v_meas_mps);
             orbit_enter(b, ORBIT_APPROACH, now);
             reset_gyro_loop(r);
@@ -67,16 +67,13 @@ static int orbit_sample(TrackState *r, const CarVisionObservation *o, uint32_t n
     return 1;
 }
 
-/* 入弯/接圆曲率分母保护：目标圆半径可能接近当前桩距，避免除零或极端曲率。 */
-static float orbit_dock_k(const OrbitState *b, float d)
+/* 直线切圆目标方位角：从当前距离 d 原地右转到 sin(beta)=R/d，
+ * 随后沿切线直行贴到半径 R 的圆周切点 (x=0, y=R)，彻底消除 d<=R 时 d^2-R^2<=0
+ * 导致的 -8.0 猛右打与左右抽搐，且对任意首停距离（15..45 cm）都能精准收紧到设定半径 R。 */
+static float orbit_tangent_beta(const OrbitState *b, float d)
 {
-    const float denom = d*d - b->radius*b->radius;
-    float k;
-
-    if (!(denom > .002f)) return -8.0f;
-    k = -2.f * (b->radius - b->y) / denom;
-    if (!isfinite(k)) return -8.0f;
-    return limit(k, 8.0f);
+    if (!(d > b->radius + .005f)) return .25f * ORBIT_TAU;
+    return asinf(limit(b->radius / d, 1.0f));
 }
 
 /* 盲盒阶段推进：所有环节只做控制与正常阶段切换，不因超时、偏差或边界条件异常停车。 */
@@ -115,8 +112,13 @@ static TrackDrive orbit_step(TrackState *r, const CarVisionObservation *o, float
     if (b->stage == ORBIT_APPROACH) {
         if (!b->docking && d <= b->params.lock_m) {
             b->docking = 1;
-            /* 盲盒独测：冻结圆心时把之前估计出的桩位坐标直接向右推。 */
-            if (b->test) b->y -= b->params.center_right_shift_m;
+            /* 冻结圆心时按实车视觉偏置修正桩心（x 前正、y 左正），并立即重算 d/beta
+             * 使车辆继续按编码器前推到真实障碍正前方再停稳。 */
+            b->x += b->params.center_fwd_shift_m;
+            b->y -= b->params.center_right_shift_m;
+            d = sqrtf(b->x*b->x + b->y*b->y);
+            beta = isfinite(d) ? atan2f(b->y, b->x) : 0.0f;
+            if (!isfinite(d)) d = 0.0f;
         }
         if (d <= b->params.stop_m) {
             /* 到达首停距离立即撤驱动进入停稳，之后按仍为零轮速等待静止。 */
@@ -142,12 +144,13 @@ static TrackDrive orbit_step(TrackState *r, const CarVisionObservation *o, float
         return orbit_wheels(r,0,0);
     }
     if (b->stage == ORBIT_ALIGN) {
-        err = beta - b->params.pivot_rad;
+        const float target_beta = orbit_tangent_beta(b, d);
+        err = beta - target_beta;
         if (fabsf(err) < .025f) {
             if (!still || fabsf(gyro) > .07f) b->still_ms = 0;
             else if (!b->still_ms) b->still_ms = now;
             else if (now - b->still_ms >= 60U) {
-                b->dock_k = orbit_dock_k(b, d);
+                b->dock_k = 0.0f;
                 b->initial_yaw = r->yaw;
                 b->initial_beta = beta;
                 orbit_enter(b, ORBIT_ENTRY, now);
@@ -160,11 +163,13 @@ static TrackDrive orbit_step(TrackState *r, const CarVisionObservation *o, float
         return orbit_wheels(r,0,w);
     }
     if (b->stage == ORBIT_ENTRY) {
-        /* 右弧与绕行圆外切。轴开始平移就累计公转，不能到切点才清零重算。 */
+        /* 沿切线直行贴到圆周切点 (x=0, y=R)，只做温和的横向半径闭环，
+         * 不再右打猛拐或与后续左转绕圈反向打架；到切点立即平滑转入左转绕桩。 */
         if (b->x > .018f) {
-            if (d > b->radius + .035f) b->dock_k = orbit_dock_k(b, d);
-            v = fminf(b->v + dt*.65f, fminf(.17f, fmaxf(.085f, 1.5f*b->x)));
-            return orbit_wheels(r,v,v*b->dock_k);
+            v = fminf(b->v + dt*.65f, fminf(.18f, fmaxf(.10f, 1.5f*b->x)));
+            w = limit(3.5f * (b->y - b->radius), 1.2f);
+            w = b->w + limit(w - b->w, 5.5f * dt);
+            return orbit_wheels(r, v, w);
         }
         orbit_enter(b, ORBIT_CIRCLE, now);
     }
@@ -175,8 +180,14 @@ static TrackDrive orbit_step(TrackState *r, const CarVisionObservation *o, float
     }
     v = fminf(b->params.circle_vmax, fmaxf(.10f, (ORBIT_TAU - b->angle) * .60f));
     v = fminf(v,b->v + dt*.85f);
-    /* 朝内偏转以缩短过大的半径。角速度前馈按实测半径，避免末段减速时内切。 */
-    w = v*cosf(err)/fmaxf(d, .05f) + 4.2f*(err + limit(4.2f*(d-b->radius),.24f));
-    return orbit_wheels(r,v,limit(w,2.1f));
+    /* 朝内偏转以缩短过大的半径：向外偏离（d > radius）时允许更大内收角（0.32 rad）
+     * 防止车头/车尾外飘出 90 cm 圈；向内靠近桩时限制外推角（0.24 rad）保持贴桩平滑。 */
+    {
+        float rad_err = 3.8f * (d - b->radius);
+        float rad_corr = (rad_err > 0.0f) ? fminf(rad_err, .32f) : fmaxf(rad_err, -.24f);
+        w = limit(v*cosf(err)/fmaxf(d, .05f) + 3.8f*(err + rad_corr), 2.1f);
+    }
+    w = b->w + limit(w - b->w, 5.5f * dt);
+    return orbit_wheels(r, v, w);
 }
 #endif

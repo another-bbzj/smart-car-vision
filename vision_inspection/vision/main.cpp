@@ -1731,17 +1731,18 @@ int main(int argc, char** argv) {
              * - F407 无解倒回物理第 1 块期间（ActiveSudokuPause）暂停识别与发包，保持双边视觉居中倒车；
              * - 本场已唯一解算成功且 F407 已 ACK(0x0F) 后直接锁定停止扫描，
              *   避免过第 3 条斑马线再次看到数独板时重复识别或覆盖已有答案。 */
-            const bool sudokuSolvedAndAcked = handshake && dashHasUniqueSolution &&
-                !f407SudokuPause && (!f407HasV3 || ackedMask == 0x0FU);
+            const auto statusAge = linkMs() - lastSpeedAtMs;
+            const bool findPost = f407HasStatus && final_task::findingPost(*handshake->status(), statusAge);
+            const int captureTile = f407HasStatus ? final_task::captureTile(*handshake->status(), statusAge) : -1;
+            const bool sudokuSolvedAndAcked = handshake &&
+                !f407SudokuPause &&
+                (findPost || (dashHasUniqueSolution && (!f407HasV3 || ackedMask == 0x0FU)));
             const bool sudokuLapOk = !handshake ||
                 (f407HasStatus &&
                  !f407SudokuPause &&
                  !sudokuSolvedAndAcked &&
                  (!f407HasV3 || (f407Autonomous && options.lap >= 2)));
             sudokuMsLast = 0.0;
-            const auto statusAge = linkMs() - lastSpeedAtMs;
-            const bool findPost = f407HasStatus && final_task::findingPost(*handshake->status(), statusAge);
-            const int captureTile = f407HasStatus ? final_task::captureTile(*handshake->status(), statusAge) : -1;
             // 数独直道只找 Tag，省掉颜色全图扫描。解题后找桩必须使用本帧距离。
             options.enableObstacle = args.enableObstacle && (!f407SudokuActive || findPost);
             options.obstacleEvery = findPost ? 1 : args.obstacleEvery;
@@ -1760,8 +1761,18 @@ int main(int argc, char** argv) {
             }
             if (findPost && !result.obstaclesStale && result.obstacles.hasPrimary) {
                 const auto& post = result.obstacles.primary;
-                if (post.onTrack && post.stable && post.distanceValid)
+                if (post.onTrack && post.stable && post.distanceValid) {
+                    if (post.color == obstacle::Color::Yellow) {
+                        result.wireObservation.element = vision_link::Element::YellowObstacle;
+                        if (result.wireObservation.confidence == 0)
+                            result.wireObservation.confidence = vision_link::confidencePermille(post.confidence);
+                    } else if (post.color == obstacle::Color::Green) {
+                        result.wireObservation.element = vision_link::Element::GreenObstacle;
+                        if (result.wireObservation.confidence == 0)
+                            result.wireObservation.confidence = vision_link::confidencePermille(post.confidence);
+                    }
                     final_task::postPosition(result.wireObservation, post.forwardDistanceMm, post.lateralOffsetMm);
+                }
             }
             // 第二圈数独区：4 块物理摆放顺序任意（严禁硬编码 Tag 0/1 优先或按编号阻塞），
             // 上报 Tag 优先级：1) 任意未确认块中距离车体最近（画面底端 y 最大、同块优先近端奇数 Tag）的 Tag；

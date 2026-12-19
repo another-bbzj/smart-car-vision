@@ -577,7 +577,7 @@ static void vision_status_tick(uint32_t now)
             (uint32_t)(now - sudoku_last_motion_ms) >= 90U) {
             motion_flags |= (uint8_t)(VISION_STATUS_READ_TILE | (track.sudoku_hold_tile << 4));
         } else if (track.orbit.enabled && track.sudoku_stage == TRACK_SUDOKU_DONE &&
-                   result_status == SUDOKU_SOLVED) {
+                   track.sudoku_tile_mask == 15U) {
             motion_flags |= VISION_STATUS_FIND_POST;
         }
     }
@@ -697,7 +697,12 @@ static void poll_menu(void)
         cur_finish_pending = finish_pending;
         cur_rewinding = (uint8_t)(car.motion == CAR_MOTION_RACE &&
                                   track.sudoku_stage == TRACK_SUDOKU_REWIND);
-        cur_locked = (uint8_t)(track.orbit.test || result_status == SUDOKU_SOLVED ||
+        cur_locked = (uint8_t)(track.orbit.test ||
+                               result_status == SUDOKU_SOLVED ||
+                               (car.motion == CAR_MOTION_RACE &&
+                                (result_status == SUDOKU_INVALID ||
+                                 result_status == SUDOKU_AMBIGUOUS ||
+                                 result_status == SUDOKU_LIMIT)) ||
                                (track.phase == TRACK_SEGMENT_FINISHED &&
                                 car.motion != CAR_MOTION_RACE));
         if (!cur_finish_pending && !cur_locked && !cur_rewinding)
@@ -740,9 +745,9 @@ static void poll_menu(void)
                     }
                     else if (car.motion == CAR_MOTION_RACE)
                     {
-                        /* 比赛中 4 块收齐但无解/冲突/多解：请求控制环清空并低速倒回物理第 1 块重扫！ */
+                        /* 比赛中 4 块收齐但未解出：保留已识别 4 块与状态，不清空重扫，直接放行做软件盲盒！ */
                         sudoku_solve_failed_req = 1U;
-                        finish_tile_mask = 0U;
+                        finish_tile_mask = 15U;
                     }
                     else
                     {
@@ -1397,14 +1402,17 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         Track_SetSudokuTiles(&track, copy_tiles(NULL, now));
         {
             uint8_t solve_st = (uint8_t)TRACK_SUDOKU_SOLVE_PENDING;
-            if (sudoku_solve_failed_req)
+            if (result_status == SUDOKU_SOLVED)
+            {
+                solve_st = (uint8_t)TRACK_SUDOKU_SOLVE_OK;
+            }
+            else if (sudoku_solve_failed_req ||
+                     result_status == SUDOKU_INVALID ||
+                     result_status == SUDOKU_AMBIGUOUS ||
+                     result_status == SUDOKU_LIMIT)
             {
                 sudoku_solve_failed_req = 0U;
                 solve_st = (uint8_t)TRACK_SUDOKU_SOLVE_FAILED;
-            }
-            else if (result_status == SUDOKU_SOLVED)
-            {
-                solve_st = (uint8_t)TRACK_SUDOKU_SOLVE_OK;
             }
             Track_SetSudokuSolveState(&track, solve_st);
         }
@@ -1444,7 +1452,10 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
             finish_pending = 1;
             finish_ready = finish_timing = 0;
             finish_started_ms = now;
-            if (result_status != SUDOKU_SOLVED)
+            if (result_status != SUDOKU_SOLVED &&
+                result_status != SUDOKU_INVALID &&
+                result_status != SUDOKU_AMBIGUOUS &&
+                result_status != SUDOKU_LIMIT)
             {
                 result_status = SUDOKU_WAITING;
             }

@@ -268,7 +268,7 @@ static void approach_tunables(void)
     armed(&r);
     r.orbit.stage = ORBIT_APPROACH;
     r.orbit.stage_ms = now;
-    r.orbit.x = .315f;
+    r.orbit.x = .290f;
     r.orbit.y = .04f;
     r.orbit.docking = 1U;
     r.v_meas_mps = .20f;
@@ -317,7 +317,7 @@ static void approach_tunables(void)
     cmd = Track_Step(&r, NULL, 0, 0, .005f, 0, 1, 1, 5010);
     assert(r.orbit.stage == ORBIT_HOLD && !cmd.rpm[0] && !cmd.rpm[1]);
 
-    /* 盲盒独测锁桩冻结圆心时，把之前估计出的桩位坐标直接向右推 5 cm
+    /* 盲盒独测与正式赛锁桩冻结圆心时，均把之前估计出的桩位坐标直接向右推 5 cm
      * （y 左正，所以 y 减 0.05）。 */
     Track_StartOrbitTest(&r, 24, 6000);
     r.orbit.test_active = 1U;
@@ -331,6 +331,64 @@ static void approach_tunables(void)
     Track_SetOrbitParams(&r, &p);
     cmd = Track_Step(&r, NULL, 0, 0, .005f, 0, 1, 1, 6005);
     assert(r.orbit.docking == 1U && fabsf(r.orbit.y + .05f) < 1e-4f);
+
+    armed(&r);
+    r.orbit.stage = ORBIT_APPROACH;
+    r.orbit.stage_ms = 7000;
+    r.orbit.x = .388f;
+    r.orbit.y = 0.0f;
+    r.orbit.docking = 0U;
+    p.center_fwd_shift_m = .18f;
+    Track_SetOrbitParams(&r, &p);
+    cmd = Track_Step(&r, NULL, 0, 0, .005f, 0, 1, 1, 7005);
+    assert(r.orbit.docking == 1U && fabsf(r.orbit.x - .568f) < 1e-4f && fabsf(r.orbit.y + .05f) < 1e-4f);
+    assert(r.orbit.stage == ORBIT_APPROACH && (cmd.rpm[0] > 0.f || cmd.rpm[1] > 0.f));
+
+    /* 4 块数独收齐但未解出（SOLVE_FAILED）：直接退出数独区并进入软件盲盒找桩！ */
+    Track_StartAtLap(&r, 160, 2);
+    r.orbit.enabled = 1U;
+    r.orbit.radius_cm = 24U;
+    r.sudoku_stage = TRACK_SUDOKU_DWELL;
+    r.sudoku_zone_active = 1U;
+    Track_SetSudokuTiles(&r, 15U);
+    Track_SetSudokuSolveState(&r, TRACK_SUDOKU_SOLVE_FAILED);
+    cmd = Track_Step(&r, NULL, 0, 0, .005f, 0, 1, 1, 8000);
+    assert(r.sudoku_stage == TRACK_SUDOKU_DONE && !r.sudoku_zone_active &&
+           r.orbit.searching == 1U && r.sudoku_clear_req == 0U);
+
+    /* 首停距离小于绕桩半径（stop_m=18cm < R=21cm）时，切圆段不再出现 d^2-R^2<=0 的猛右打左右抽搐！ */
+    armed(&r);
+    Orbit_ParamsDefaults(&p);
+    p.stop_m = .18f;
+    Track_SetOrbitParams(&r, &p);
+    r.orbit.radius_cm = 21U;
+    r.orbit.radius = .21f;
+    r.orbit.stage = ORBIT_ALIGN;
+    r.orbit.x = .18f;
+    r.orbit.y = 0.0f;
+    r.orbit.stage_ms = 9000U;
+    {
+        unsigned t = 9000U;
+        float v = 0.f, w = 0.f;
+        int entered_entry = 0, entered_circle = 0;
+        for (int k = 0; k < 400; ++k) {
+            t += 5U;
+            const float dt = .005f, ds = v * dt;
+            const int st = fabsf(v) < .006f && fabsf(w) < .03f;
+            cmd = Track_Step(&r, NULL, ds - .5f*TRACK_WIDTH_M*w*dt, ds + .5f*TRACK_WIDTH_M*w*dt,
+                             dt, w, 1, st, t);
+            if (r.orbit.stage == ORBIT_ENTRY) entered_entry = 1;
+            if (r.orbit.stage == ORBIT_CIRCLE) {
+                entered_circle = 1;
+                assert(r.orbit.w >= -.25f); /* 绝不出现 -8.0 猛右打 */
+                break;
+            }
+            const float vl = TRACK_RPM_TO_MPS(cmd.rpm[0]), vr = TRACK_RPM_TO_MPS(cmd.rpm[1]);
+            v += (.5f*(vl + vr) - v) * dt / .03f;
+            w += ((vr - vl)/TRACK_WIDTH_M - w) * dt / .03f;
+        }
+        assert(entered_entry && entered_circle);
+    }
 }
 
 static float worst_outer, min_inner = 1.f, closest_approach=1.f;
@@ -376,7 +434,7 @@ static void run(int color, int radius, int frame_ticks, float lateral, float tau
         if (r.orbit.stage == ORBIT_APPROACH)
             closest_approach=fminf(closest_approach,inner);
         if (r.orbit.stage==ORBIT_HOLD) {
-            assert(!cmd.rpm[0] && !cmd.rpm[1] && u > .29f && fabsf(z)<.04f);
+            assert(!cmd.rpm[0] && !cmd.rpm[1] && u > .268f && fabsf(z)<.04f);
             if (isStill) ++stop_ticks; else stop_ticks = 0;
         }
         if (r.orbit.stage==ORBIT_ALIGN) {

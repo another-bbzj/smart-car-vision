@@ -208,16 +208,30 @@ static void test_orbit_pid(MenuState m, Car_Core car)
         tm.depth = 1; tm.group = MENU_SUDOKU_CFG;
         tm.item[MENU_SUDOKU_CFG] = SUDOKU_ITEM_ORBIT_STOP;
         press(&tm,&tc,KEY_OK,START_READY);
-        assert(tm.depth == 2 && tm.candidate == 318);
+        assert(tm.depth == 2 && tm.candidate == 305);
         press(&tm,&tc,KEY_UP,START_READY);          /* +0.5 cm */
         Menu_GetOrbitParams(&tm, &op);
         assert(fabsf(op.stop_m - def.stop_m) < 1e-6f); /* 未按 OK 不生效 */
         press(&tm,&tc,KEY_OK,START_READY);
-        assert(tm.orbit_tune[ORBIT_TUNE_STOP] == 323);
+        assert(tm.orbit_tune[ORBIT_TUNE_STOP] == 310);
         Menu_GetOrbitParams(&tm, &op);
-        assert(fabsf(op.stop_m - 0.323f) < 1e-6f);
+        assert(fabsf(op.stop_m - 0.310f) < 1e-6f);
         Menu_Init(&tm);
-        assert(tm.orbit_tune[ORBIT_TUNE_STOP] == 318);
+        assert(tm.orbit_tune[ORBIT_TUNE_STOP] == 305);
+        /* 圆心右移允许改到 0 cm 且按 OK 后不会回弹回默认值 5 cm。 */
+        tm.depth = 1; tm.group = MENU_SUDOKU_CFG;
+        tm.item[MENU_SUDOKU_CFG] = SUDOKU_ITEM_ORBIT_CENTER_RIGHT;
+        press(&tm,&tc,KEY_OK,START_READY);
+        assert(tm.depth == 2 && tm.candidate == ORBIT_CENTER_RIGHT_SHIFT_CM_DEFAULT);
+        for (int k = 0; k < 5; ++k) press(&tm,&tc,KEY_DOWN,START_READY);
+        assert(tm.candidate == 0);
+        press(&tm,&tc,KEY_OK,START_READY);
+        assert(tm.orbit_tune[ORBIT_TUNE_CENTER_RIGHT] == 0);
+        Menu_GetOrbitParams(&tm, &op);
+        assert(fabsf(op.center_right_shift_m) < 1e-6f);
+        press(&tm,&tc,KEY_OK,START_READY);
+        assert(tm.candidate == 0);
+        press(&tm,&tc,KEY_BACK,START_READY);
         tm.depth = 1; tm.group = MENU_SUDOKU_CFG;
         tm.item[MENU_SUDOKU_CFG] = SUDOKU_ITEM_ORBIT_STILL;
         press(&tm,&tc,KEY_OK,START_READY);
@@ -238,7 +252,7 @@ static void test_orbit_pid(MenuState m, Car_Core car)
         press(&tm,&tc,KEY_OK,START_READY);
         for (unsigned n = 0; n < 100; ++n) Menu_Key(&tm,up,&tc,START_READY);
         press(&tm,&tc,KEY_OK,START_READY);
-        assert(tm.orbit_tune[ORBIT_TUNE_STOP] == 318U + 100U * 20U);
+        assert(tm.orbit_tune[ORBIT_TUNE_STOP] == 305U + 100U * 20U);
         tm.depth = 1; tm.group = MENU_SUDOKU_CFG;
         tm.item[MENU_SUDOKU_CFG] = SUDOKU_ITEM_ORBIT_KP;
         press(&tm,&tc,KEY_OK,START_READY);
@@ -578,7 +592,7 @@ int main(void)
         assert(kd_x100 == TRACK_SUDOKU_GYRO_KD_DEFAULT_X100 + 100U);
     }
     press(&menu,&car,KEY_BACK,START_READY);
-    assert(menu.sudoku_stop_cm == 35 && menu.orbit_radius_cm == 24 && menu.orbit_enable == 1);
+    assert(menu.sudoku_stop_cm == 35 && menu.orbit_radius_cm == 21 && menu.orbit_enable == 1);
     press(&menu,&car,KEY_DOWN,START_READY);
     press(&menu,&car,KEY_OK,START_READY);
     assert(menu.candidate == 35);
@@ -592,14 +606,14 @@ int main(void)
     press(&menu,&car,KEY_BACK,START_READY);
     press(&menu,&car,KEY_DOWN,START_READY);
     press(&menu,&car,KEY_OK,START_READY);
-    assert(menu.candidate == 24);
+    assert(menu.candidate == 21);
     for (int i=0; i<12; ++i) press(&menu,&car,KEY_UP,START_READY);
-    assert(menu.candidate == 36);                  /* 绕桩半径不再限制在 21..25 */
+    assert(menu.candidate == 33);                  /* 绕桩半径不再限制在 21..25 */
     for (int i=0; i<12; ++i) press(&menu,&car,KEY_DOWN,START_READY);
-    assert(menu.candidate == 24);
+    assert(menu.candidate == 21);
     press(&menu,&car,KEY_UP,START_READY);
     press(&menu,&car,KEY_OK,START_READY);
-    assert(menu.orbit_radius_cm == 25);
+    assert(menu.orbit_radius_cm == 22);
     press(&menu,&car,KEY_BACK,START_READY);
     press(&menu,&car,KEY_DOWN,START_READY);
     press(&menu,&car,KEY_OK,START_READY);
