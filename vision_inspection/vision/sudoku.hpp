@@ -154,9 +154,15 @@ inline DetectedMarkers detectTags(const cv::Mat& bgr, bool enableZeroTagRescue =
     }
     const float invBaseScale = 1.0f / baseScale;
     // 复用字典与检测器参数，避免每帧重新分配 36h11 字典。
+    // OpenCV 4.7 起字典工厂返回对象；兼容 detectMarkers 的 Ptr 接口。
+#if CV_VERSION_MAJOR > 4 || (CV_VERSION_MAJOR == 4 && CV_VERSION_MINOR >= 7)
+    static const auto dictionary = cv::makePtr<cv::aruco::Dictionary>(
+        cv::aruco::getPredefinedDictionary(cv::aruco::DICT_APRILTAG_36h11));
+#else
     static const auto dictionary = cv::aruco::getPredefinedDictionary(cv::aruco::DICT_APRILTAG_36h11);
+#endif
     static const auto params = [] {
-        auto p = cv::aruco::DetectorParameters::create();
+        auto p = cv::makePtr<cv::aruco::DetectorParameters>();
         // 3 档自适应窗口 (7, 15, 23)，minMarkerPerimeterRate=0.016 覆盖远距透视压扁的 Tag36h11（边长 >=10px）。
         p->adaptiveThreshWinSizeMin = 7;
         p->adaptiveThreshWinSizeMax = 23;
@@ -235,7 +241,7 @@ inline DetectedMarkers detectTags(const cv::Mat& bgr, bool enableZeroTagRescue =
             // 仍有落单 Tag 时升级到 AprilTag 梯度线段检测器（支持破损/折痕/撕裂黑边与极小透视 Tag）
             if (hasUnpairedTag(found.ids)) {
                 static const auto aprilParams = [] {
-                    auto p = cv::aruco::DetectorParameters::create();
+                    auto p = cv::makePtr<cv::aruco::DetectorParameters>();
                     p->adaptiveThreshWinSizeMin = 5;
                     p->adaptiveThreshWinSizeMax = 25;
                     p->adaptiveThreshWinSizeStep = 10;

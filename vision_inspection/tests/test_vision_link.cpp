@@ -178,6 +178,26 @@ int main() {
             check(!decodeStatus(badFlags.data(), badFlags.size(), s) && s.seq == 0xFFFF,
                   "STATUS v5 nonzero reserved motion_flags rejected");
             check(!decodeStatus(statusV5_1.data(), 61, s), "STATUS v5 truncated to 61 bytes rejected");
+            {
+                auto f = statusV5_1;
+                f[8] = 1; f[10] |= Autonomous; f[36] = 2; f[37] = 0; f[54] = 0x5f;
+                const auto crc = crc16(f.data()+2,58);
+                f[60] = crc >> 8; f[61] = crc & 255;
+                F407Status a;
+                check(decodeStatus(f.data(),f.size(),a) && a.motionFlags == 0x5f && !a.tileMask &&
+                      final_task::debugPostRequested(a,160) && !final_task::debugPostRequested(a,161) &&
+                      !final_task::findingPost(a,10) && final_task::captureTile(a,10) == -1,
+                      "debug post request preserves motion bits and requires no fake solved board");
+                a.motionFlags = 0x47;
+                check(!final_task::debugPostRequested(a,0) && !final_task::findingPost(a,0),
+                      "race post request still requires all tiles");
+                a.motionFlags = 0x50; a.lap = 1;
+                check(!final_task::debugPostRequested(a,0), "lap one rejects debug request");
+                a.lap = 2; a.flags &= ~Autonomous;
+                check(!final_task::debugPostRequested(a,0), "manual mode rejects debug request");
+                a.flags |= Autonomous; a.state = F407State::Stop;
+                check(!final_task::debugPostRequested(a,0), "STOP rejects debug request");
+            }
             for (int tile=0;tile<4;++tile) {
                 auto f = statusV5_1;
                 f[8]=1; f[10]|=Autonomous; f[36]=2; f[37]=0; f[47]|=ActiveSudokuZone;

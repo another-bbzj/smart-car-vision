@@ -51,7 +51,8 @@ enum StatusMotionFlag : std::uint8_t {
     MotionYawValid = 1u << 0,
     MotionGyroFresh = 1u << 1,
     MotionOdomValid = 1u << 2,
-    MotionPwmSat = 1u << 3
+    MotionPwmSat = 1u << 3,
+    MotionDebugPost = 0x50  // 高半字节任务码，低半字节仍为运动标志
 };
 enum class Reject : std::uint8_t {
     None = 0, VersionOrSession = 1, HelloDenied = 2, SessionMismatch = 3,
@@ -184,9 +185,9 @@ inline bool decodeStatus(const std::uint8_t* data, std::size_t size, F407Status&
     const bool v3 = (size >= kStatusV3FrameSize && data[2] >= kStatusVersionV3);
     const bool v4 = (size >= kStatusV4FrameSize && data[2] >= kStatusVersionV4);
     const bool v5 = (size >= kStatusV5FrameSize && data[2] >= kStatusVersionV5);
-    // v5 高半字节只接受普通、终点找桩和四个停拍请求。
+    // v5 高半字节只接受普通、正式/空场找桩和四个停拍请求。
     if (v5 && (data[54] & 0xF0u) != 0u && (data[54] & 0xF0u) != 0x40u &&
-        (data[54] & 0xC0u) != 0x80u) return false;
+        (data[54] & 0xF0u) != MotionDebugPost && (data[54] & 0xC0u) != 0x80u) return false;
     F407Status parsed{};
     parsed.seq = readU16(data + 6);
     parsed.state = static_cast<F407State>(data[8]);

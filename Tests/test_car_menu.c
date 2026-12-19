@@ -43,6 +43,226 @@ static MenuAction press(MenuState *m, Car_Core *c, unsigned key, StartCondition 
     return Menu_Key(m,event,c,ready);
 }
 
+static void test_orbit_launch(void)
+{
+    Car_Core car;
+    MenuState m;
+    MenuView v = {0};
+    uint8_t board[36] = {0};
+    Key_Event_Struct repeat = {KEY_OK,KEY_EVENT_REPEAT};
+    Car_Init(&car);
+    Menu_Init(&m);
+    assert(press(&m,&car,KEY_OK,START_READY) == MENU_IDLE);
+    assert(press(&m,&car,KEY_OK,START_READY) == MENU_IDLE);
+    assert(m.group == MENU_LAUNCH_CTRL && m.item[m.group] == LAUNCH_ITEM_START);
+    assert(press(&m,&car,KEY_UP,START_READY) == MENU_IDLE);
+    assert(m.item[m.group] == LAUNCH_ITEM_ORBIT_TEST);
+    assert(press(&m,&car,KEY_OK,START_READY) == MENU_IDLE && m.depth == 2U);
+    assert(Menu_Key(&m,repeat,&car,START_READY) == MENU_IDLE);
+    assert(press(&m,&car,KEY_DOWN,START_READY) == MENU_IDLE);
+    assert(Menu_GetRaceRpm(&m) == TRACK_DEFAULT_RPM);
+    v.menu = m;
+    v.vision_enabled = BOARD_VISION_ENABLE;
+    v.vision_phase = VISION_HS_BOUND;
+    for (unsigned i=0; i<LCD_ROWS; ++i) Menu_DrawRow(&v,i,board,0);
+    assert(strstr(rows[1],"盲盒调试") && strstr(rows[2],"独立绕桩"));
+    assert(strstr(rows[7],"Kp10.00 Ki0.80 Kd0.00"));
+#if BOARD_VISION_ENABLE
+    assert(strstr(rows[5],"启动盲盒调试"));
+    assert(press(&m,&car,KEY_OK,START_MOVING) == MENU_IDLE && !m.race_armed);
+    assert(press(&m,&car,KEY_OK,START_NO_SESSION) == MENU_IDLE);
+    assert(Menu_PollArmed(&m,START_NO_FRAME) == MENU_IDLE && m.race_armed == MENU_ARM_ORBIT_TEST);
+    v.menu = m;
+    Menu_DrawRow(&v,8,board,0);
+    assert(strstr(rows[8],"等待视觉握手"));
+    /* 等待时取消优先于本拍就绪；取消和切页都不允许串发。 */
+    assert(press(&m,&car,KEY_OK,START_READY) == MENU_IDLE && !m.race_armed);
+    assert(press(&m,&car,KEY_OK,START_NO_SESSION) == MENU_IDLE);
+    assert(press(&m,&car,KEY_BACK,START_NO_SESSION) == MENU_IDLE && m.depth == 2U && !m.race_armed);
+    assert(press(&m,&car,KEY_OK,START_NO_SESSION) == MENU_IDLE);
+    assert(press(&m,&car,KEY_UP,START_NO_SESSION) == MENU_IDLE && !m.race_armed);
+    assert(press(&m,&car,KEY_OK,START_NO_SESSION) == MENU_IDLE);
+    m.item[m.group] = LAUNCH_ITEM_START;
+    assert(Menu_PollArmed(&m,START_READY) == MENU_IDLE && !m.race_armed);
+    assert(press(&m,&car,KEY_OK,START_NO_SESSION) == MENU_IDLE);
+    m.item[m.group] = LAUNCH_ITEM_ORBIT_TEST;
+    assert(Menu_PollArmed(&m,START_READY) == MENU_IDLE && !m.race_armed);
+    assert(press(&m,&car,KEY_OK,START_NO_SESSION) == MENU_IDLE);
+    assert(Menu_PollArmed(&m,START_VISION_ERROR) == MENU_IDLE && !m.race_armed);
+    assert(press(&m,&car,KEY_OK,START_NO_FRAME) == MENU_IDLE);
+    assert(Menu_PollArmed(&m,START_READY) == MENU_LAUNCH_ORBIT_TEST);
+    assert(m.item[m.group] == LAUNCH_ITEM_STATUS && !m.race_armed);
+    assert(Menu_PollArmed(&m,START_READY) == MENU_IDLE);
+    m.item[m.group] = LAUNCH_ITEM_ORBIT_TEST;
+    assert(press(&m,&car,KEY_OK,START_READY) == MENU_LAUNCH_ORBIT_TEST);
+    assert(m.item[m.group] == LAUNCH_ITEM_STATUS && !m.race_armed);
+    assert(press(&m,&car,KEY_OK,START_READY) == MENU_IDLE && car.state == CAR_STOP);
+    m.item[m.group] = LAUNCH_ITEM_START;
+    assert(press(&m,&car,KEY_OK,START_READY) == MENU_LAUNCH);
+#else
+    assert(press(&m,&car,KEY_OK,START_NO_SESSION) == MENU_IDLE && !m.race_armed);
+    assert(press(&m,&car,KEY_OK,START_READY) == MENU_IDLE && !m.race_armed);
+#endif
+    v.menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_STATUS;
+    v.menu.race_armed = 0;
+    v.orbit_test = v.launch_calibrating = 1;
+    Menu_DrawRow(&v,0,board,0);
+    Menu_DrawRow(&v,2,board,0);
+    assert(strstr(rows[0],"盲盒调试") && strstr(rows[2],"校零"));
+    v.launch_calibrating = 0;
+    v.state = CAR_RUN;
+    v.fresh = v.gyro_ok = 1;
+    v.obs.element = VISION_ELEMENT_GREEN;
+    v.obs.tag_id = 7U;
+    v.obs.valid_mask = VISION_DISTANCE_VALID;
+    v.obs.distance_m = 0.62f;
+    v.obs.lateral_m = -0.03f;
+    for (unsigned i=0; i<LCD_ROWS; ++i) Menu_DrawRow(&v,i,board,0);
+    assert(strstr(rows[2],"62.0cm") && strstr(rows[2],"-3.0cm"));
+    assert(strstr(rows[6],"等待寻桩") && !strstr(rows[5],"数独"));
+    v.orbit_wait_yellow = 1;
+    Menu_DrawRow(&v,6,board,0);
+    assert(strstr(rows[6],"等待路障"));
+    v.orbit_wait_yellow = 0;
+    v.fresh = 0;
+    v.state = CAR_STOP;
+    v.orbit_stage = ORBIT_DONE;
+    Menu_DrawRow(&v,2,board,0);
+    Menu_DrawRow(&v,6,board,0);
+    assert(!strstr(rows[2],"62.0cm") && strstr(rows[6],"完成"));
+    v.orbit_stage = ORBIT_ABORT;
+    v.fault = CAR_RACE_FAULT;
+    v.race_fault_reason = TRACK_FAULT_ORBIT;
+    Menu_DrawRow(&v,6,board,0);
+    Menu_DrawRow(&v,8,board,0);
+    assert(strstr(rows[6],"失败") && strstr(rows[8],"盲盒失败"));
+}
+
+/* 从已导航到的“盲盒开关”继续，验证盲盒速度环只修改本次通电的独立参数。 */
+static void test_orbit_pid(MenuState m, Car_Core car)
+{
+    const unsigned initial[] = {1000U,80U,0U};
+    const unsigned fine[] = {10U,1U,1U}, coarse[] = {50U,10U,10U};
+    const char *const high_text[] = {"60.50","10.90","10.10"};
+    const Key_Event_Struct up = {KEY_UP,KEY_EVENT_REPEAT}, down = {KEY_DOWN,KEY_EVENT_REPEAT};
+    MenuView v = {0};
+    uint8_t board[36] = {0};
+    CarParams before, after;
+    Menu_FillParams(&m,&car,&before);
+    for (unsigned i=0; i<3; ++i) {
+        press(&m,&car,KEY_DOWN,START_READY);
+        assert(m.item[m.group] == SUDOKU_ITEM_ORBIT_KP + i);
+        press(&m,&car,KEY_OK,START_READY);
+        assert(m.depth == 2 && m.candidate == initial[i]);
+        for (unsigned n=0; n<101; ++n) Menu_Key(&m,up,&car,START_READY);
+        assert(m.candidate == initial[i] + 101U * coarse[i]);  /* 无上限 */
+        v.menu = m;
+        for (unsigned r=0; r<LCD_ROWS; ++r) Menu_DrawRow(&v,r,board,0);
+        assert(strstr(rows[3],high_text[i]) && !strstr(rows[3],"cm"));
+        assert(strstr(rows[4],"双轮速度环") && strstr(rows[5],"长按") && strstr(rows[7],"仅本次通电有效"));
+        for (unsigned n=0; n<101; ++n) Menu_Key(&m,down,&car,START_READY);
+        assert(m.candidate == initial[i]);
+        press(&m,&car,KEY_UP,START_READY);
+        press(&m,&car,KEY_BACK,START_READY);
+        press(&m,&car,KEY_OK,START_READY);
+        assert(m.candidate == initial[i]);
+        press(&m,&car,KEY_UP,START_READY);
+        assert(m.candidate == initial[i] + fine[i]);
+        Menu_Key(&m,up,&car,START_READY);
+        assert(m.candidate == initial[i] + fine[i] + coarse[i]);
+        car.state = CAR_RUN;
+        press(&m,&car,KEY_OK,START_READY);
+        assert(m.orbit_pid_x100[i] == initial[i]);
+        car.state = CAR_STOP;
+        car.speed[1] = -2.0f;
+        press(&m,&car,KEY_OK,START_MOVING);
+        assert(m.orbit_pid_x100[i] == initial[i]);
+        car.speed[1] = 0.0f;
+        m.race_armed = MENU_ARM_ORBIT_TEST;
+        press(&m,&car,KEY_OK,START_READY);
+        assert(m.orbit_pid_x100[i] == initial[i]);
+        m.race_armed = 0;
+        assert(press(&m,&car,KEY_OK,START_READY) == MENU_IDLE);
+        assert(m.orbit_pid_x100[i] == initial[i] + fine[i] + coarse[i]);
+        press(&m,&car,KEY_BACK,START_READY);
+    }
+    /* 盲盒可调运行参数：可编辑并应用到菜单快照，仅本次通电有效。 */
+    {
+        MenuState tm;
+        Car_Core tc;
+        OrbitParams op, def;
+        Menu_Init(&tm);
+        Car_Init(&tc);
+        Orbit_ParamsDefaults(&def);
+        Menu_GetOrbitParams(&tm, &op);
+        assert(fabsf(op.trigger_dist_m - def.trigger_dist_m) < 1e-4f &&
+               fabsf(op.lock_m - def.lock_m) < 1e-4f &&
+               fabsf(op.stop_m - def.stop_m) < 1e-4f &&
+               fabsf(op.pivot_rad - def.pivot_rad) < 1e-4f &&
+               fabsf(op.approach_vmax - def.approach_vmax) < 1e-4f &&
+               fabsf(op.approach_steer_gain - def.approach_steer_gain) < 1e-4f &&
+               fabsf(op.approach_brake_gain - def.approach_brake_gain) < 1e-4f &&
+               fabsf(op.circle_vmax - def.circle_vmax) < 1e-4f &&
+               fabsf(op.center_right_shift_m - 0.05f) < 1e-4f &&
+               op.still_ms == ORBIT_STILL_MS_DEFAULT);
+        tm.depth = 1; tm.group = MENU_SUDOKU_CFG;
+        tm.item[MENU_SUDOKU_CFG] = SUDOKU_ITEM_ORBIT_STOP;
+        press(&tm,&tc,KEY_OK,START_READY);
+        assert(tm.depth == 2 && tm.candidate == 318);
+        press(&tm,&tc,KEY_UP,START_READY);          /* +0.5 cm */
+        Menu_GetOrbitParams(&tm, &op);
+        assert(fabsf(op.stop_m - def.stop_m) < 1e-6f); /* 未按 OK 不生效 */
+        press(&tm,&tc,KEY_OK,START_READY);
+        assert(tm.orbit_tune[ORBIT_TUNE_STOP] == 323);
+        Menu_GetOrbitParams(&tm, &op);
+        assert(fabsf(op.stop_m - 0.323f) < 1e-6f);
+        Menu_Init(&tm);
+        assert(tm.orbit_tune[ORBIT_TUNE_STOP] == 318);
+        tm.depth = 1; tm.group = MENU_SUDOKU_CFG;
+        tm.item[MENU_SUDOKU_CFG] = SUDOKU_ITEM_ORBIT_STILL;
+        press(&tm,&tc,KEY_OK,START_READY);
+        press(&tm,&tc,KEY_UP,START_READY);
+        tc.state = CAR_RUN;
+        press(&tm,&tc,KEY_OK,START_READY);
+        assert(tm.orbit_tune[ORBIT_TUNE_STILL] == ORBIT_STILL_MS_DEFAULT);
+        tc.state = CAR_STOP;
+        tm.race_armed = MENU_ARM_ORBIT_TEST;
+        press(&tm,&tc,KEY_OK,START_READY);
+        assert(tm.orbit_tune[ORBIT_TUNE_STILL] == ORBIT_STILL_MS_DEFAULT);
+        tm.race_armed = 0;
+        press(&tm,&tc,KEY_OK,START_READY);
+        assert(tm.orbit_tune[ORBIT_TUNE_STILL] == ORBIT_STILL_MS_DEFAULT + 50U);
+        /* 菜单值不再受旧范围限制（超出原 25..45 cm、0..50 均可应用）。 */
+        tm.depth = 1; tm.group = MENU_SUDOKU_CFG;
+        tm.item[MENU_SUDOKU_CFG] = SUDOKU_ITEM_ORBIT_STOP;
+        press(&tm,&tc,KEY_OK,START_READY);
+        for (unsigned n = 0; n < 100; ++n) Menu_Key(&tm,up,&tc,START_READY);
+        press(&tm,&tc,KEY_OK,START_READY);
+        assert(tm.orbit_tune[ORBIT_TUNE_STOP] == 318U + 100U * 20U);
+        tm.depth = 1; tm.group = MENU_SUDOKU_CFG;
+        tm.item[MENU_SUDOKU_CFG] = SUDOKU_ITEM_ORBIT_KP;
+        press(&tm,&tc,KEY_OK,START_READY);
+        for (unsigned n = 0; n < 100; ++n) Menu_Key(&tm,up,&tc,START_READY);
+        press(&tm,&tc,KEY_OK,START_READY);
+        assert(tm.orbit_pid_x100[0] == 1000U + 100U * 50U);
+    }
+    for (unsigned n = 0; n < ORBIT_TUNE_COUNT; ++n) {
+        press(&m,&car,KEY_DOWN,START_READY);
+        assert(m.item[m.group] == SUDOKU_ITEM_ORBIT_TRIGGER_DIST + n);
+    }
+    press(&m,&car,KEY_DOWN,START_READY);
+    assert(m.item[m.group] == SUDOKU_ITEM_SAVE);
+    Menu_FillParams(&m,&car,&after);
+    assert(CarParams_Equal(&before,&after));
+    assert(m.sudoku_yaw_kp_x100 == TRACK_SUDOKU_YAW_KP_DEFAULT_X100 + 10U);
+    assert(m.sudoku_yaw_ki_x100 == TRACK_SUDOKU_YAW_KI_DEFAULT_X100 + 1U);
+    assert(m.sudoku_gyro_kd_x100 == TRACK_SUDOKU_GYRO_KD_DEFAULT_X100 + 100U);
+    Menu_LoadParams(&m,&before);
+    for (unsigned i=0; i<3; ++i) assert(m.orbit_pid_x100[i] == initial[i] + fine[i] + coarse[i]);
+    Menu_Init(&m);
+    for (unsigned i=0; i<3; ++i) assert(m.orbit_pid_x100[i] == initial[i]);
+}
+
 int main(void)
 {
     Car_Core car;
@@ -54,6 +274,7 @@ int main(void)
     uint8_t board[36] = {0};
     unsigned row, group, item;
     float before;
+    test_orbit_launch();
     Car_Init(&car);
     /* PID submenu must offer a fourth entry for explicit persistent saving. */
     menu.depth = 1;
@@ -226,7 +447,7 @@ int main(void)
     press(&menu,&car,KEY_BACK,START_READY);
     {
         CarParams saved;
-        assert(LAUNCH_ITEM_COUNT == 17);
+        assert(LAUNCH_ITEM_SAVE == 16 && LAUNCH_ITEM_COUNT == 18);
         press(&menu,&car,KEY_DOWN,START_READY);
         assert(menu.item[MENU_LAUNCH_CTRL] == LAUNCH_ITEM_LAP1_RING_RPM);
         press(&menu,&car,KEY_OK,START_READY);
@@ -373,12 +594,12 @@ int main(void)
     press(&menu,&car,KEY_OK,START_READY);
     assert(menu.candidate == 24);
     for (int i=0; i<12; ++i) press(&menu,&car,KEY_UP,START_READY);
-    assert(menu.candidate == 28);
+    assert(menu.candidate == 36);                  /* 绕桩半径不再限制在 21..25 */
     for (int i=0; i<12; ++i) press(&menu,&car,KEY_DOWN,START_READY);
-    assert(menu.candidate == 21);
+    assert(menu.candidate == 24);
     press(&menu,&car,KEY_UP,START_READY);
     press(&menu,&car,KEY_OK,START_READY);
-    assert(menu.orbit_radius_cm == 22);
+    assert(menu.orbit_radius_cm == 25);
     press(&menu,&car,KEY_BACK,START_READY);
     press(&menu,&car,KEY_DOWN,START_READY);
     press(&menu,&car,KEY_OK,START_READY);
@@ -388,6 +609,7 @@ int main(void)
     press(&menu,&car,KEY_UP,START_READY);
     press(&menu,&car,KEY_BACK,START_READY);
     assert(menu.orbit_enable == 0);
+    test_orbit_pid(menu,car);
     press(&menu,&car,KEY_BACK,START_READY);        /* 返回第二圈 */
     assert(menu.group == MENU_TUNE_LAP2 && menu.item[MENU_TUNE_LAP2] == TUNE_LAP2_ITEM_SUDOKU);
     press(&menu,&car,KEY_UP,START_READY);          /* 第二圈 -> 环岛 */

@@ -1,5 +1,6 @@
 #include "obstacle_detector.hpp"
 #include "img_handle.hpp"
+#include "post_debug.hpp"
 #include <iostream>
 #include <stdexcept>
 
@@ -23,6 +24,67 @@ int main() {
     try {
         obstacle::Config c;
         check(c.valid(), "default obstacle configuration is valid");
+        {
+            using namespace vision_link;
+            final_task::DebugPostDetector detector;
+            F407Status status;
+            status.hasV5 = true; status.lap = 2; status.state = F407State::Run;
+            status.flags = Autonomous | SessionValid; status.boundSession = 73;
+            status.motionFlags = 0x57;
+            std::uint64_t now = 0;
+            const auto frame = [&](const cv::Mat& bgr, unsigned ageMs = 12) {
+                now += 67; // 15 fps
+                return detector.process(bgr, {315.f,510.f}, false, status, ageMs, now);
+            };
+            cv::Mat floor(480,640,CV_8UC3,cv::Scalar::all(155));
+            const auto disc = [&](cv::Scalar color, int x) {
+                auto bgr = floor.clone();
+                cv::ellipse(bgr,{x,160},{33,16},0,0,360,color,cv::FILLED);
+                return bgr;
+            };
+            const auto yellow = disc({0,220,220},320);
+            const auto green = disc({0,220,0},250);
+            check(!frame(yellow).wireObservation.validMask && !frame(yellow).wireObservation.validMask,
+                  "blank floor needs three confirmed images, not one detection");
+            const auto y = frame(yellow);
+            const auto& p = y.wireObservation;
+            const auto bytes = encodeTrack(5,status.boundSession,10,p);
+            check(!y.seedFound && !y.pursuit.valid && p.validMask == DistanceValid &&
+                  p.element == Element::YellowObstacle && p.tagId == 7 &&
+                  p.distanceMm >= 540 && p.distanceMm <= 555 && p.lateralMm < -40 && p.lateralMm > -55 &&
+                  bytes[24] == 5 && bytes[25] == 7 && readU16(bytes.data()+14) == DistanceValid,
+                  "yellow disc alone yields measured TYPE1 coordinates, no road command");
+            check(!frame(floor).wireObservation.validMask && !frame(yellow).wireObservation.validMask,
+                  "no extrapolation or stale reacquisition after a blank frame");
+            (void)frame(yellow);
+            check(!frame(yellow,161).wireObservation.validMask && !frame(yellow).wireObservation.validMask,
+                  "expired request resets confirmation");
+            (void)frame(yellow);
+            ++status.motionEpoch;
+            check(!frame(yellow).wireObservation.validMask, "new motion epoch cannot reuse earlier sightings");
+            (void)frame(green); (void)frame(green);
+            const auto g = frame(green).wireObservation;
+            check(g.validMask == DistanceValid && g.element == Element::GreenObstacle &&
+                  g.tagId == 7 && g.lateralMm > 0, "green disc uses positive left offset");
+            const auto redDisc = disc({0,0,220},320);
+            (void)frame(redDisc); (void)frame(redDisc);
+            const auto r = frame(redDisc).wireObservation;
+            check(r.validMask == DistanceValid && r.element == Element::RedObstacle &&
+                  r.tagId == 7 && r.lateralMm < 0, "red disc also yields a blind-box post");
+            now += 300;
+            check(!frame(green).wireObservation.validMask, "camera stall clears old track");
+            auto multiple = yellow.clone();
+            cv::circle(multiple,{220,160},30,{0,220,0},cv::FILLED);
+            bool rejectedAll = true;
+            for (const auto& bad : {multiple,disc({0,220,0},100),
+                    cv::Mat(480,640,CV_8UC3,cv::Scalar(0,220,220)),floor}) {
+                for (int i=0;i<4;i++) {
+                    const auto w = frame(bad).wireObservation;
+                    rejectedAll &= !w.validMask && w.element == Element::None && w.tagId == 255;
+                }
+            }
+            check(rejectedAll,"ambiguous, off-axis, solid yellow and empty floor never create posts");
+        }
         auto image = scene();
         cv::circle(image, {150, 350}, 24, cv::Scalar(0, 0, 255), cv::FILLED);
         cv::circle(image, {320, 300}, 24, cv::Scalar(0, 220, 220), cv::FILLED);
@@ -38,6 +100,18 @@ int main() {
         check(obstacle::detect(blank, c).candidates.empty(), "white road and blue background produce no obstacle");
         auto line = scene(); cv::rectangle(line, {300, 200}, {520, 230}, cv::Scalar(0, 220, 220), cv::FILLED);
         check(obstacle::detect(line, c).candidates.empty(), "long non-round color blob is rejected");
+        /* 顶灯反光/运动模糊下的低饱和绿色扁椭圆（H=60 S=55 V=200，aspect≈2.9）仍应识别。 */
+        {
+            cv::Mat one(1, 1, CV_8UC3, cv::Scalar(60, 55, 200)), bgr;
+            cv::cvtColor(one, bgr, cv::COLOR_HSV2BGR);
+            const auto col = bgr.at<cv::Vec3b>(0, 0);
+            auto lowGreen = scene();
+            cv::ellipse(lowGreen, {320, 300}, {44, 15}, 0, 0, 360,
+                        cv::Scalar(col[0], col[1], col[2]), cv::FILLED);
+            const auto lg = obstacle::detect(lowGreen, c, {}, false);
+            check(lg.hasPrimary && lg.primary.color == obstacle::Color::Green,
+                  "low-saturation flat green ellipse is detected");
+        }
         auto edge = scene(); cv::circle(edge, {15, 300}, 24, cv::Scalar(0, 0, 255), cv::FILLED);
         check(obstacle::detect(edge, c).candidates.empty(), "frame-edge target is rejected");
         auto small = scene(); cv::circle(small, {320, 300}, 2, cv::Scalar(0, 220, 0), cv::FILLED);

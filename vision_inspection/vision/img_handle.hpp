@@ -4233,7 +4233,9 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
             float wireDistMm = target.forwardDistanceMm;
             // 黄障仍在弯道侧方（相对车头中轴横向偏离 > 170 mm，尚未转正进黄障直道）时，
             // 上报远距预减速距离 (>= 850 mm) 让 F407 提前压稳速度转正，待车头对准黄障直道后再上报真实近距触发定角度右绕！
-            if (target.color == obstacle::Color::Yellow &&
+            // 第二圈及以后按正常红障口径直接回传实测前向距离，不再抬高到 850 mm，
+            // 避免盲盒调试在黄障尚未靠近时就被误判进入状态而提前停车。
+            if (options.lap < 2 && target.color == obstacle::Color::Yellow &&
                 std::abs(target.lateralOffsetMm) > 170.f) {
                 wireDistMm = std::max(wireDistMm, 850.f);
             }
@@ -4247,7 +4249,7 @@ inline FrameResult img_handle(const cv::Mat& img, bool saveBirdImage = false,
         // 黄色路障：构造三阶贝塞尔绕障车道；默认只叠加显示并保持直道航向供 F407 按距离绕障，
         // 若显式启用 --yellow-bezier-steer 则提交到赛道 Frenet (s, l(s)) 虚拟绕障车道，
         // 实时贴合当帧可见真实赛道法向，无陀螺也零航向漂移、黄障滚出底部视野也不消失！
-        if (target.color == obstacle::Color::Yellow &&
+        if (options.lap < 2 && target.color == obstacle::Color::Yellow &&
             ringState == bird::RingState::None && state == bird::CrossState::None && gapFree) {
             obstacle_nav::YellowBypassConfig yCfg;
             if (options.ringSpeedMps > 1.0f) {

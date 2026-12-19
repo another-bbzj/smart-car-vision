@@ -3733,8 +3733,72 @@ static void precorner_600rpm(void)
     assert(fabsf(r.speed_cmd - TRACK_RPM_TO_MPS(414.0f)) < .02f);
 }
 
+/* A running lap can hand off to the post without a zero-speed tick. Compare
+ * against a fresh low-speed loop with the same encoder history on both wheels. */
+static void orbit_pid_handoff(void)
+{
+    const uint16_t gains[] = {ORBIT_KP_DEFAULT_X100, ORBIT_KI_DEFAULT_X100, ORBIT_KD_DEFAULT_X100};
+    const uint16_t tuned[] = {1250, 65, 1};
+    const float target[] = {48.f, 102.f}, stop[] = {0.f, 0.f};
+    Car_Core car, reference;
+    TrackState t;
+    Car_Init(&car);
+    Car_Init(&reference);
+    assert(Car_StartRace(&car) && Car_StartRace(&reference));
+    Track_StartAtLap(&t, 160.f, 2);
+    t.orbit.enabled = t.orbit.searching = 1;
+    assert(!Orbit_ControlsWheels(&t.orbit));
+    Car_ApplySpeedPidLive(&car, 50.f, 5.f, 0.f);
+    Car_RaceWheels(&car, target);
+    Car_RaceWheels(&reference, target);
+    for (int i=0; i<4; ++i) {
+        Car_Tick(&car, 2, 3);
+        Car_Tick(&reference, 2, 3);
+    }
+    assert(fabsf(car.pid_speed[0].integral) > 1.f);
+    for (int i=0; i<2; ++i) Car_PidInc_reset(&reference.pid_speed[i]);
+    Car_ApplySpeedPidLive(&reference, 10.f, .8f, 0.f);
+    t.orbit.stage = ORBIT_APPROACH;
+    assert(Orbit_ControlsWheels(&t.orbit));
+    for (int i=0; i<40; ++i) {
+        /* Per-tick lap gain selection and even a live update must not affect the orbit. */
+        Car_ApplySpeedPidLive(&car, i < 20 ? 50.f : 35.f, 5.f, 0.f);
+        Car_RaceOrbitWheels(&car, target, gains);
+        Car_RaceWheels(&reference, target);
+        Car_Tick(&car, 1+i%2, 3+i%2);
+        Car_Tick(&reference, 1+i%2, 3+i%2);
+        for (int j=0; j<2; ++j)
+            assert(fabsf(car.output[j]-reference.output[j]) < .01f);
+    }
+    assert(car.orbit_wheels && car.pid_avg.kp == 35.f && car.pid_speed[1].ki == 5.f);
+    assert(car.pid_orbit[0].integral != car.pid_orbit[1].integral);
+    Car_RaceOrbitWheels(&car, stop, gains);
+    assert(car.orbit_wheels && !car.pid_orbit[0].integral && !car.pid_orbit[1].integral);
+    Car_RaceOrbitWheels(&car, target, gains);
+    Car_Tick(&car, 1, 3);
+    assert(car.pid_orbit[0].started && car.pid_orbit[1].started);
+    Car_LocalStop(&car);
+    assert(!car.orbit_wheels && !car.output[0] && !car.output[1]);
+    assert(Car_StartRace(&car));
+    Track_StartOrbitTest(&t, 24, 100);
+    assert(!Orbit_ControlsWheels(&t.orbit));      /* 等待黄障前由第二圈正常巡线控制 */
+    t.orbit.test_active = 1U;                     /* 看到黄障进入盲盒状态后接管 */
+    assert(Orbit_ControlsWheels(&t.orbit));
+    Car_RaceOrbitWheels(&car, stop, tuned);
+    Car_RaceOrbitWheels(&car, target, tuned);
+    assert(car.pid_orbit[0].kp == 12.5f && car.pid_orbit[1].ki == .65f && car.pid_orbit[0].kd == .01f);
+    t.orbit.stage = ORBIT_ABORT;
+    assert(!Orbit_ControlsWheels(&t.orbit));
+    Car_RaceDirect(&car, 0, 0, stop);
+    assert(!car.orbit_wheels && !car.output[0] && !car.output[1]);
+    Car_RaceWheels(&car, target);
+    Car_Tick(&car, 1, 3);
+    assert(car.pid_speed[0].started && !car.pid_orbit[0].started && car.pid_speed[0].kp == 35.f);
+}
+
 int main(void)
 {
+    orbit_pid_handoff();
     ring_entry_speed(550U);
     ring_entry_speed(350U);
     precorner_600rpm();

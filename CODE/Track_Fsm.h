@@ -923,6 +923,8 @@ typedef struct {
 void Track_Start(TrackState *r);
 void Track_StartWithRpm(TrackState *r, float target_rpm);
 void Track_StartAtLap(TrackState *r, float target_rpm, uint8_t start_lap);
+void Track_StartOrbitTest(TrackState *r, uint16_t radius_cm, uint32_t now);
+void Track_SetOrbitParams(TrackState *r, const OrbitParams *p);
 void Track_SetLapRpms(TrackState *r, float lap1_rpm, float lap2_rpm);
 
 static inline void Track_CurveDefaults(TrackCurveParams *p)
