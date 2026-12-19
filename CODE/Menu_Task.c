@@ -139,6 +139,7 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"外轮增速系数",     MENU_LAUNCH_CTRL, LAUNCH_ITEM_DIFF_OUT,   0, 0, 0, 0},
     {"内轮减速系数",     MENU_LAUNCH_CTRL, LAUNCH_ITEM_DIFF_IN,    0, 0, 0, 0},
     {"保存参数到Flash",  MENU_LAUNCH_CTRL, LAUNCH_ITEM_SAVE,       0, 0, 0, 0},
+    {"盲盒调试",         MENU_LAUNCH_CTRL, LAUNCH_ITEM_ORBIT_TEST, 0, 0, 0, 0},
 
     /* 调参页 -> 第一圈 (MENU_TUNE_LAP1) 项 */
     {"常态",             MENU_TUNE_LAP1, TUNE_LAP1_ITEM_NORMAL, 0, 0, 0, 0},
@@ -197,7 +198,7 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"二圈环限幅",       MENU_LAP2_RING, RING_CFG_ITEM_CURVE,     0, 0, 0, 0},
     {"保存参数到Flash",  MENU_LAP2_RING, RING_CFG_ITEM_SAVE,      0, 0, 0, 0},
 
-    /* 第二圈 -> 数独 (MENU_SUDOKU_CFG) 项：数独轮速 + 预瞄距离 + 初退距离 + 独立PID + 保存 */
+    /* 第二圈 -> 数独：数独参数、盲盒设置与独立双轮速度环、保存。 */
     {"数独轮速",         MENU_SUDOKU_CFG, SUDOKU_ITEM_RPM,       0, 0, 0, 0},
     {"数独预瞄距离",     MENU_SUDOKU_CFG, SUDOKU_ITEM_LOOKAHEAD, 0, 0, 0, 0},
     {"数独后退距离",     MENU_SUDOKU_CFG, SUDOKU_ITEM_ENTRY_BACK, 0, 0, 0, 0},
@@ -207,6 +208,19 @@ static MenuNode s_nodes[MENU_NODE_COUNT] = {
     {"数独停车距离",     MENU_SUDOKU_CFG, SUDOKU_ITEM_STOP_CM,     0, 0, 0, 0},
     {"绕桩半径",         MENU_SUDOKU_CFG, SUDOKU_ITEM_ORBIT_RADIUS,0, 0, 0, 0},
     {"盲盒开关",         MENU_SUDOKU_CFG, SUDOKU_ITEM_ORBIT_ENABLE,0, 0, 0, 0},
+    {"盲盒速度 Kp",      MENU_SUDOKU_CFG, SUDOKU_ITEM_ORBIT_KP,   0, 0, 0, 0},
+    {"盲盒速度 Ki",      MENU_SUDOKU_CFG, SUDOKU_ITEM_ORBIT_KI,   0, 0, 0, 0},
+    {"盲盒速度 Kd",      MENU_SUDOKU_CFG, SUDOKU_ITEM_ORBIT_KD,   0, 0, 0, 0},
+    {"盲盒触发距离",     MENU_SUDOKU_CFG, SUDOKU_ITEM_ORBIT_TRIGGER_DIST, 0, 0, 0, 0},
+    {"盲盒锁桩距离",     MENU_SUDOKU_CFG, SUDOKU_ITEM_ORBIT_LOCK, 0, 0, 0, 0},
+    {"盲盒首停距离",     MENU_SUDOKU_CFG, SUDOKU_ITEM_ORBIT_STOP, 0, 0, 0, 0},
+    {"盲盒转向角",       MENU_SUDOKU_CFG, SUDOKU_ITEM_ORBIT_PIVOT, 0, 0, 0, 0},
+    {"盲盒接近限速",     MENU_SUDOKU_CFG, SUDOKU_ITEM_ORBIT_VMAX,  0, 0, 0, 0},
+    {"盲盒接近转向",     MENU_SUDOKU_CFG, SUDOKU_ITEM_ORBIT_STEER, 0, 0, 0, 0},
+    {"盲盒接近减速",     MENU_SUDOKU_CFG, SUDOKU_ITEM_ORBIT_BRAKE, 0, 0, 0, 0},
+    {"盲盒停稳时间",     MENU_SUDOKU_CFG, SUDOKU_ITEM_ORBIT_STILL, 0, 0, 0, 0},
+    {"盲盒绕行限速",     MENU_SUDOKU_CFG, SUDOKU_ITEM_ORBIT_CIRCLE_V, 0, 0, 0, 0},
+    {"盲盒圆心右移",     MENU_SUDOKU_CFG, SUDOKU_ITEM_ORBIT_CENTER_RIGHT, 0, 0, 0, 0},
     {"保存参数到Flash",  MENU_SUDOKU_CFG, SUDOKU_ITEM_SAVE,      0, 0, 0, 0},
 
     /* 双轮速度环 (MENU_LEFT_PID) 项 */
@@ -289,6 +303,32 @@ static const char *const conditions[] = {
     "等待视觉新会话"       /* START_NEW_SESSION */
 };
 static const char *const phases[] = {"巡线","断路","绕障","红障停","完赛","故障"};
+static const char *const orbit_stages[] = {"等待寻桩", "接近", "停稳", "转向", "绕桩", "停车", "完成", "失败", "入弯"};
+/* 盲盒低速环不占用四个赛道调参槽。数值和步长都以 0.01 为单位。 */
+/* 盲盒菜单参数不设范围限制，上下键只受 uint16 存储上限约束。 */
+static const struct {
+    uint16_t initial, step, repeat;
+} orbit_pid_cfg[3] = {
+    {ORBIT_KP_DEFAULT_X100, 10U, 50U},
+    {ORBIT_KI_DEFAULT_X100,  1U, 10U},
+    {ORBIT_KD_DEFAULT_X100,  1U, 10U}
+};
+/* 盲盒运行参数表：下标与 Orbit.h 的 ORBIT_TUNE_* 一一对应，单位见注释。
+ * 仅本次通电有效，不写 Flash；不设范围限制。 */
+static const struct {
+    uint16_t initial, step, repeat;
+} orbit_tune_cfg[ORBIT_TUNE_COUNT] = {
+    { 75U,  1U,   5U},  /* TRIGGER_DIST cm */
+    { 39U,  1U,   5U},  /* LOCK cm */
+    {318U,  5U,  20U},  /* STOP 0.1cm（31.8 cm） */
+    {320U, 10U,  50U},  /* PIVOT 0.1deg（32.0°） */
+    {430U, 10U,  50U},  /* VMAX 0.1cm/s（43.0 cm/s） */
+    {340U, 10U,  50U},  /* STEER 增益 x100（3.40） */
+    {155U,  5U,  25U},  /* BRAKE 增益 x100（1.55） */
+    {ORBIT_STILL_MS_DEFAULT, 50U, 200U}, /* STILL ms */
+    {255U, 10U,  50U},  /* CIRCLE_V 0.1cm/s（25.5 cm/s） */
+    {ORBIT_CENTER_RIGHT_SHIFT_CM_DEFAULT, 1U, 5U} /* CENTER_RIGHT cm */
+};
 /* 故障记录页的简称，下标与 CAR_*_FAULT 一致。 */
 static const char *const fault_names[CAR_FAULT_CODES] = {
     "无故障", "通信超时", "堵转", "方向异常", "接收异常",
@@ -577,6 +617,8 @@ void Menu_Init(MenuState *m)
     m->sudoku_stop_cm = 35U;
     m->orbit_radius_cm = 24U;
     m->orbit_enable = 1U;
+    for (i = 0U; i < 3U; ++i) m->orbit_pid_x100[i] = orbit_pid_cfg[i].initial;
+    for (i = 0U; i < ORBIT_TUNE_COUNT; ++i) m->orbit_tune[i] = orbit_tune_cfg[i].initial;
     m->sudoku_yaw_kp_x100 = TRACK_SUDOKU_YAW_KP_DEFAULT_X100;
     m->sudoku_yaw_ki_x100 = TRACK_SUDOKU_YAW_KI_DEFAULT_X100;
     m->sudoku_gyro_kd_x100 = TRACK_SUDOKU_GYRO_KD_DEFAULT_X100;
@@ -846,6 +888,28 @@ void Menu_GetSudokuPid(const MenuState *m, uint32_t *kp_x100, uint16_t *ki_x100,
     if (kp_x100) *kp_x100 = m ? m->sudoku_yaw_kp_x100 : TRACK_SUDOKU_YAW_KP_DEFAULT_X100;
     if (ki_x100) *ki_x100 = m ? m->sudoku_yaw_ki_x100 : TRACK_SUDOKU_YAW_KI_DEFAULT_X100;
     if (kd_x100) *kd_x100 = m ? m->sudoku_gyro_kd_x100 : TRACK_SUDOKU_GYRO_KD_DEFAULT_X100;
+}
+
+void Menu_GetOrbitParams(const MenuState *m, OrbitParams *out)
+{
+    uint16_t v[ORBIT_TUNE_COUNT];
+    unsigned i;
+    const float deg01_to_rad = 3.14159265f / 1800.0f;
+
+    if (!out) return;
+    Orbit_ParamsDefaults(out);
+    for (i = 0U; i < ORBIT_TUNE_COUNT; ++i)
+        v[i] = (m && m->orbit_tune[i]) ? m->orbit_tune[i] : orbit_tune_cfg[i].initial;
+    out->trigger_dist_m = (float)v[ORBIT_TUNE_TRIGGER_DIST] * 0.01f;
+    out->lock_m = (float)v[ORBIT_TUNE_LOCK] * 0.01f;
+    out->stop_m = (float)v[ORBIT_TUNE_STOP] * 0.001f;
+    out->pivot_rad = (float)v[ORBIT_TUNE_PIVOT] * deg01_to_rad;
+    out->approach_vmax = (float)v[ORBIT_TUNE_VMAX] * 0.001f;
+    out->approach_steer_gain = (float)v[ORBIT_TUNE_STEER] * 0.01f;
+    out->approach_brake_gain = (float)v[ORBIT_TUNE_BRAKE] * 0.01f;
+    out->still_ms = v[ORBIT_TUNE_STILL];
+    out->circle_vmax = (float)v[ORBIT_TUNE_CIRCLE_V] * 0.001f;
+    out->center_right_shift_m = (float)v[ORBIT_TUNE_CENTER_RIGHT] * 0.01f;
 }
 
 static TrackNavParams nav_effective_lap(const MenuState *m, uint8_t lap2)
@@ -1133,16 +1197,37 @@ static uint8_t ring_apply(MenuState *m, Car_Core *car, unsigned item, unsigned c
     }
 }
 
+static int orbit_tune_index(unsigned item)
+{
+    if (item < SUDOKU_ITEM_ORBIT_TRIGGER_DIST || item > SUDOKU_ITEM_ORBIT_CENTER_RIGHT) return -1;
+    return (int)(item - SUDOKU_ITEM_ORBIT_TRIGGER_DIST);
+}
+
 static int sudoku_runtime_item(unsigned group, unsigned item)
 {
-    return group == MENU_SUDOKU_CFG && item >= SUDOKU_ITEM_YAW_KP && item <= SUDOKU_ITEM_ORBIT_ENABLE;
+    return group == MENU_SUDOKU_CFG && item >= SUDOKU_ITEM_YAW_KP &&
+           item <= SUDOKU_ITEM_ORBIT_CENTER_RIGHT;
+}
+
+static int orbit_pid_item(unsigned item)
+{
+    return item >= SUDOKU_ITEM_ORBIT_KP && item <= SUDOKU_ITEM_ORBIT_KD;
 }
 
 static unsigned sudoku_runtime_value(const MenuState *m, unsigned item)
 {
+    int ti = orbit_tune_index(item);
+    if (ti >= 0) {
+        unsigned k = (unsigned)ti;
+        return (m && m->orbit_tune[k]) ? m->orbit_tune[k] : orbit_tune_cfg[k].initial;
+    }
     if (item == SUDOKU_ITEM_STOP_CM) return m ? m->sudoku_stop_cm : 35U;
     if (item == SUDOKU_ITEM_ORBIT_RADIUS) return m ? m->orbit_radius_cm : 24U;
     if (item == SUDOKU_ITEM_ORBIT_ENABLE) return m ? m->orbit_enable : 1U;
+    if (orbit_pid_item(item)) {
+        unsigned i = item - SUDOKU_ITEM_ORBIT_KP;
+        return m ? m->orbit_pid_x100[i] : orbit_pid_cfg[i].initial;
+    }
     if (item == SUDOKU_ITEM_YAW_KP) return m ? m->sudoku_yaw_kp_x100 : TRACK_SUDOKU_YAW_KP_DEFAULT_X100;
     if (item == SUDOKU_ITEM_YAW_KI) return m ? m->sudoku_yaw_ki_x100 : TRACK_SUDOKU_YAW_KI_DEFAULT_X100;
     return m ? m->sudoku_gyro_kd_x100 : TRACK_SUDOKU_GYRO_KD_DEFAULT_X100;
@@ -1151,11 +1236,20 @@ static unsigned sudoku_runtime_value(const MenuState *m, unsigned item)
 static unsigned sudoku_runtime_step(unsigned item, unsigned current, uint8_t key_id, uint8_t key_type)
 {
     unsigned max, step, min = 0U;
+    int ti = orbit_tune_index(item);
     if (item == SUDOKU_ITEM_ORBIT_ENABLE) return key_id == KEY_UP ? 1U : 0U;
-    if (item == SUDOKU_ITEM_STOP_CM) {
+    if (ti >= 0) {
+        unsigned k = (unsigned)ti;
+        max = 0xFFFFU;
+        step = key_type == KEY_EVENT_REPEAT ? orbit_tune_cfg[k].repeat : orbit_tune_cfg[k].step;
+    } else if (item == SUDOKU_ITEM_STOP_CM) {
         min = 15U; max = 65U; step = 5U;
     } else if (item == SUDOKU_ITEM_ORBIT_RADIUS) {
-        min = 21U; max = 28U; step = 1U;
+        max = 0xFFFFU; step = 1U;
+    } else if (orbit_pid_item(item)) {
+        unsigned i = item - SUDOKU_ITEM_ORBIT_KP;
+        max = 0xFFFFU;
+        step = key_type == KEY_EVENT_REPEAT ? orbit_pid_cfg[i].repeat : orbit_pid_cfg[i].step;
     } else if (item == SUDOKU_ITEM_YAW_KP) {
         max = ~0U;
         step = kp_step_amount(current, key_type);
@@ -1172,8 +1266,14 @@ static unsigned sudoku_runtime_step(unsigned item, unsigned current, uint8_t key
 
 static uint8_t sudoku_runtime_apply(MenuState *m, Car_Core *car, unsigned item, unsigned candidate)
 {
+    int ti = orbit_tune_index(item);
     if (car->state != CAR_STOP) return FB_STOP;
-    if (item == SUDOKU_ITEM_YAW_KP) {
+    if (ti >= 0) {
+        unsigned k = (unsigned)ti;
+        if (m->race_armed || !(fabsf(car->speed[0]) < 2.f && fabsf(car->speed[1]) < 2.f)) return FB_STOP;
+        if (candidate > 0xFFFFU) return FB_INVALID;
+        m->orbit_tune[k] = (uint16_t)candidate;
+    } else if (item == SUDOKU_ITEM_YAW_KP) {
         m->sudoku_yaw_kp_x100 = candidate;
     } else if (item == SUDOKU_ITEM_YAW_KI) {
         if (candidate > 50000U) return FB_INVALID;
@@ -1183,10 +1283,15 @@ static uint8_t sudoku_runtime_apply(MenuState *m, Car_Core *car, unsigned item, 
         m->sudoku_gyro_kd_x100 = candidate;
     } else if (item == SUDOKU_ITEM_STOP_CM && candidate >= 15U && candidate <= 65U && candidate % 5U == 0U) {
         m->sudoku_stop_cm = (uint16_t)candidate;
-    } else if (item == SUDOKU_ITEM_ORBIT_RADIUS && candidate >= 21U && candidate <= 28U) {
+    } else if (item == SUDOKU_ITEM_ORBIT_RADIUS && candidate <= 0xFFFFU) {
         m->orbit_radius_cm = (uint16_t)candidate;
     } else if (item == SUDOKU_ITEM_ORBIT_ENABLE && candidate <= 1U) {
         m->orbit_enable = (uint8_t)candidate;
+    } else if (orbit_pid_item(item)) {
+        unsigned i = item - SUDOKU_ITEM_ORBIT_KP;
+        if (m->race_armed || !(fabsf(car->speed[0]) < 2.f && fabsf(car->speed[1]) < 2.f)) return FB_STOP;
+        if (candidate > 0xFFFFU) return FB_INVALID;
+        m->orbit_pid_x100[i] = (uint16_t)candidate;
     } else {
         return FB_INVALID;
     }
@@ -1953,12 +2058,27 @@ void Menu_Disarm(MenuState *m)
     if (m != NULL) m->race_armed = 0U;
 }
 
+static uint8_t launch_arm_for_item(unsigned item)
+{
+    if (item == LAUNCH_ITEM_START) return MENU_ARM_RACE;
+    if (item == LAUNCH_ITEM_ORBIT_TEST) return MENU_ARM_ORBIT_TEST;
+    return 0U;
+}
+
+static MenuAction launch_ready(MenuState *m)
+{
+    uint8_t item = m->item[MENU_LAUNCH_CTRL];
+    Menu_Disarm(m);
+    m->item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_STATUS;
+    return item == LAUNCH_ITEM_ORBIT_TEST ? MENU_LAUNCH_ORBIT_TEST : MENU_LAUNCH;
+}
+
 /*
  * 函数名称：Menu_PollArmed
- * 函数功能：检查“预备发车”状态；视觉就绪时返回 MENU_LAUNCH。
+ * 函数功能：检查“预备发车”状态；视觉就绪时返回对应的发车动作。
  * 参数说明：m     —— 菜单状态；
  *           start —— 当前发车条件。
- * 返回参数：MENU_IDLE / MENU_LAUNCH。
+ * 返回参数：MENU_IDLE / MENU_LAUNCH / MENU_LAUNCH_ORBIT_TEST。
  * 备注信息：车动、故障、离开发车页或正在收尾时自动取消预备；
  *           真正发车仍由平台层调用 Car_StartRace() 执行。
  */
@@ -1966,17 +2086,16 @@ MenuAction Menu_PollArmed(MenuState *m, StartCondition start)
 {
     if (m == NULL || !m->race_armed) return MENU_IDLE;
     if (!vision_compiled() || m->depth != 2U || m->group != MENU_LAUNCH_CTRL ||
-        m->item[MENU_LAUNCH_CTRL] != LAUNCH_ITEM_START || start == START_STOP_FIRST ||
+        m->race_armed != launch_arm_for_item(m->item[MENU_LAUNCH_CTRL]) ||
+        start == START_STOP_FIRST ||
         start == START_MOVING || start == START_RESULT ||
         start == START_VISION_ERROR) {
         m->race_armed = 0U;
         return MENU_IDLE;
     }
     if (start == START_READY) {
-        m->race_rpm = Menu_GetRaceRpm(m);
-        m->race_armed = 0U;
-        m->item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_STATUS;
-        return MENU_LAUNCH;
+        if (m->race_armed == MENU_ARM_RACE) m->race_rpm = Menu_GetRaceRpm(m);
+        return launch_ready(m);
     }
     return MENU_IDLE;
 }
@@ -1988,7 +2107,7 @@ MenuAction Menu_PollArmed(MenuState *m, StartCondition start)
  *           key   —— 按键事件（键号 + 按下/连发）；
  *           car   —— 控制对象，应用增益与判断状态时读写；
  *           start —— 当前发车条件，只有 READY 才允许发车。
- * 返回参数：MENU_IDLE 什么也不做；MENU_LAUNCH 请求平台发车；
+ * 返回参数：MENU_IDLE 什么也不做；MENU_LAUNCH 比赛发车；MENU_LAUNCH_ORBIT_TEST 盲盒调试；
  *           MENU_SAVE_PARAMS 请求平台写 Flash 保存参数。
  * 备注信息：导航深度 0/1/2：
  *           第 0 级选顶层组（沿可见组链表循环）；第 1 级选组内项；
@@ -2052,7 +2171,7 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
     ring_page = (uint8_t)is_ring_group(m->group);
     guide_page = (uint8_t)(m->group == MENU_GUIDE);
     is_lap_param = (uint8_t)(lap_param_for(m->group, item) != LAP_PARAM_NONE);
-    start_page = (m->group == MENU_LAUNCH_CTRL && item == LAUNCH_ITEM_START);
+    start_page = (m->group == MENU_LAUNCH_CTRL && launch_arm_for_item(item) != 0U);
     curve_page = (m->group == MENU_CURVE);
 
     /* 车动、故障或正在收尾时一律取消预备，避免误自动发车。 */
@@ -2090,7 +2209,7 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
             /* 发车启动页可直接微调第一圈速；已预备时 UP 先取消等待，避免误改。 */
             if (m->race_armed) {
                 if (key.id == KEY_UP) m->race_armed = 0U;
-            } else if (car->state == CAR_STOP) {
+            } else if (item == LAUNCH_ITEM_START && car->state == CAR_STOP) {
                 m->race_rpm = step_rpm(Menu_GetRaceRpm(m), key.id, key.type);
                 m->lap.lap1_rpm = m->race_rpm;
             }
@@ -2214,7 +2333,7 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
             /* 环岛闭环 PID 子页：按一/二圈独立应用到内存，BACK 丢弃。 */
             m->feedback = ring_apply(m, car, item, m->candidate);
         } else if (sudoku_runtime_item(m->group, item)) {
-            /* 数独区独立角速度环 PID：停车时应用到菜单状态，发车/比赛中同步到 Track_Fsm。 */
+            /* 数独和盲盒的临时设置只写菜单快照，不改常态 PID 或保存区。 */
             m->feedback = sudoku_runtime_apply(m, car, item, m->candidate);
         } else if (is_lap_param) {
             /* 轮速 / 预瞄参数：停车时按 OK 应用到内存并经 STATUS v4 实时同步视觉端。 */
@@ -2227,19 +2346,25 @@ MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCond
             }
         } else if (start_page) {
             /* 发车启动页：就绪立即发车；视觉未就绪则切换“预备”，就绪后自动开跑。 */
-            m->race_rpm = Menu_GetRaceRpm(m);
-            m->race_rpm_lap2 = Menu_GetRaceRpmLap2(m);
+            if (item == LAUNCH_ITEM_START) {
+                m->race_rpm = Menu_GetRaceRpm(m);
+                m->race_rpm_lap2 = Menu_GetRaceRpmLap2(m);
+            }
             if (!vision_compiled()) {
                 m->race_armed = 0U;
                 m->feedback = FB_INVALID;
+            } else if (car->state != CAR_STOP) {
+                Menu_Disarm(m);
+                m->feedback = FB_STOP;
+            } else if (item == LAUNCH_ITEM_ORBIT_TEST && m->race_armed) {
+                /* 就绪与取消同拍时，优先执行屏幕提示的 OK 取消。 */
+                Menu_Disarm(m);
             } else if (start == START_READY) {
-                m->race_armed = 0U;
-                m->item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_STATUS;
-                return MENU_LAUNCH;
+                return launch_ready(m);
             } else if (start == START_NO_VISION || start == START_NO_SESSION ||
                        start == START_NO_FRAME || start == START_NO_ROAD ||
                        start == START_NEW_SESSION) {
-                m->race_armed = (uint8_t)!m->race_armed;
+                m->race_armed = m->race_armed ? 0U : launch_arm_for_item(item);
             } else if (start == START_VISION_ERROR) {
                 m->race_armed = 0U;
                 m->feedback = FB_VISION;
@@ -2307,6 +2432,7 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
     UI_Style_Enum style = UI_STYLE_NORMAL;
     char s[LCD_LINE_BYTES] = "";
     unsigned group, item, count, depth, start, status, phase_count, rpm, rpm2, hs_phase;
+    int test_start, test_status;
 
     if (v == NULL || row >= LCD_ROWS) {
         return;
@@ -2325,6 +2451,8 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
     if (depth > 2U) {
         depth = 0U;
     }
+    test_start = depth == 2U && group == MENU_LAUNCH_CTRL && item == LAUNCH_ITEM_ORBIT_TEST;
+    test_status = depth == 2U && group == MENU_LAUNCH_CTRL && item == LAUNCH_ITEM_STATUS && v->orbit_test;
     start = (unsigned)v->start;
     if (start >= (unsigned)START_COUNT) {
         start = (unsigned)START_NO_ROAD;
@@ -2351,7 +2479,9 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             title = title_buf;
         }
         style = UI_STYLE_TITLE;
-        if (v->lap > 0U || v->zebra_cross_count > 0U) {
+        if (test_status) {
+            snprintf(s,sizeof s,"盲盒调试  T%07lus",(unsigned long)v->uptime_s);
+        } else if (v->lap > 0U || v->zebra_cross_count > 0U) {
             snprintf(s,sizeof s,"%s L%u/2 过%u",title,(unsigned)v->lap,(unsigned)v->zebra_cross_count);
         } else {
             snprintf(s,sizeof s,"%s  T%07lus",title,(unsigned long)v->uptime_s);
@@ -2368,6 +2498,8 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             snprintf(s,sizeof s,"OK清空 上下翻页  返回");
         } else if (group == MENU_LAUNCH_CTRL && item == LAUNCH_ITEM_START) {
             snprintf(s,sizeof s,"上下调1圈RPM OK发车 返回");
+        } else if (test_start) {
+            snprintf(s,sizeof s,"OK: 调试发车  PE9: 返回");
         } else if (group == MENU_GUIDE) {
             snprintf(s,sizeof s,"上下翻条  OK直达调参  返回");
         } else if (lap_param_for(group, item) != LAP_PARAM_NONE ||
@@ -2392,11 +2524,17 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             style = UI_STYLE_WARN;
             snprintf(s,sizeof s,"故障 5  dt=%luus%s",(unsigned long)v->timing_fault_us,lim);
         } else if (v->fault == CAR_RACE_FAULT) {
-            static const char *const reasons[] = {"", "PIT dt", "视觉丢失", "断路超限", "绕障超限", "红障超时", "入环未响应"};
+            static const char *const reasons[] = {"", "PIT dt", "视觉丢失", "断路超限", "绕障超限", "红障超时", "入环未响应", "盲盒失败"};
             unsigned why = (unsigned)v->race_fault_reason;
             style = UI_STYLE_WARN;
             snprintf(s,sizeof s,"故障 7  %s%s",
                      why < sizeof reasons / sizeof reasons[0] ? reasons[why] : "",lim);
+        } else if (test_start && m->race_armed == MENU_ARM_ORBIT_TEST) {
+            style = UI_STYLE_WARN;
+            snprintf(s,sizeof s,"盲盒调试: 等待视觉握手");
+        } else if (test_status && v->state == CAR_RUN) {
+            style = UI_STYLE_EDIT;
+            snprintf(s,sizeof s,"盲盒调试  故障%u",(unsigned)v->fault);
         } else if (v->state == CAR_STOP && m->race_armed) {
             style = UI_STYLE_WARN;
             snprintf(s,sizeof s,"待视觉握手 %3uRPM 故障%u",rpm,(unsigned)v->fault);
@@ -2527,7 +2665,9 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             snprintf(s,sizeof s,"蓝牙上位机: %s", v->bt_connected ? "已连接" : "未连接");
         }
     } else if (row == 1) {
-        if (group == MENU_SENSORS && item == 3U) {
+        if (test_status) {
+            snprintf(s,sizeof s,"调试状态");
+        } else if (group == MENU_SENSORS && item == 3U) {
             unsigned page = m->fault_page ? 1U : 0U;
             snprintf(s,sizeof s,"故障记录 P%u/2",page + 1U);
         } else if (group == MENU_RACE && item == RACE_ITEM_SUDOKU) {
@@ -2544,10 +2684,13 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
         } else {
             snprintf(s,sizeof s,"%s",node_name((uint8_t)(s_nodes[group].first + item)));
         }
-    } else if (group == MENU_LAUNCH_CTRL && item == LAUNCH_ITEM_START) {
+    } else if (group == MENU_LAUNCH_CTRL && (item == LAUNCH_ITEM_START || test_start)) {
         TrackLapProfile lp_view;
         Menu_GetLapProfile(m, &lp_view);
-        if (row == 2) {
+        if (row == 2 && test_start) {
+            style = UI_STYLE_EDIT;
+            snprintf(s,sizeof s,"独立绕桩  半径%ucm",(unsigned)m->orbit_radius_cm);
+        } else if (row == 2) {
             style = (!m->race_armed && v->state == CAR_STOP) ? UI_STYLE_EDIT : UI_STYLE_NORMAL;
             snprintf(s,sizeof s,"1圈%3u/%upx 2圈%3u/%upx",
                      rpm,(unsigned)lp_view.lap1_lookahead_px,
@@ -2600,7 +2743,8 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                 snprintf(s,sizeof s,"OK/返回: 取消等待发车");
             } else if (v->vision_enabled && start == (unsigned)START_READY) {
                 style = UI_STYLE_EDIT;
-                snprintf(s,sizeof s,"OK: 立即发车 (%u/%u rpm)",rpm,rpm2);
+                if (test_start) snprintf(s,sizeof s,"OK: 启动盲盒调试");
+                else snprintf(s,sizeof s,"OK: 立即发车 (%u/%u rpm)",rpm,rpm2);
             } else if (v->vision_enabled && hs_phase != (unsigned)VISION_HS_OFF &&
                        (start == (unsigned)START_NO_VISION ||
                         start == (unsigned)START_NO_SESSION ||
@@ -2625,11 +2769,15 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
                 snprintf(s,sizeof s,"电机已锁停,视觉就绪即跑");
             } else if (v->state == CAR_STOP) {
                 style = UI_STYLE_HINT;
-                snprintf(s,sizeof s,"上下键: +-5 rpm(长按+-20)");
+                if (test_start) snprintf(s,sizeof s,"不跑数独,直接寻桩");
+                else snprintf(s,sizeof s,"上下键: +-5 rpm(长按+-20)");
             }
         } else if (row == 7) {
             style = UI_STYLE_HINT;
-            snprintf(s,sizeof s,"上下调1圈RPM,返回调2圈预瞄");
+            if (test_start) snprintf(s,sizeof s,"速度 Kp%.2f Ki%.2f Kd%.2f",
+                                     m->orbit_pid_x100[0] / 100.0, m->orbit_pid_x100[1] / 100.0,
+                                     m->orbit_pid_x100[2] / 100.0);
+            else snprintf(s,sizeof s,"上下调1圈RPM,返回调2圈预瞄");
         }
     } else if (group == MENU_LAUNCH_CTRL && item == LAUNCH_ITEM_STATUS) {
         TrackLapProfile lp_st;
@@ -2639,31 +2787,54 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             if (row == 2) { style = UI_STYLE_EDIT; snprintf(s,sizeof s,"发车校零中: 请保持静止"); }
             if (row == 3) snprintf(s,sizeof s,"零偏采样 %u/%u",(unsigned)v->samples,target);
             if (row == 4) { style = UI_STYLE_GOOD; snprintf(s,sizeof s,"校零完成自动发车"); }
-            if (row == 5) snprintf(s,sizeof s,"1圈%3u/%upx 2圈%3u/%upx",
+            if (row == 5 && test_status) snprintf(s,sizeof s,"独立绕桩  半径%ucm",(unsigned)m->orbit_radius_cm);
+            else if (row == 5) snprintf(s,sizeof s,"1圈%3u/%upx 2圈%3u/%upx",
                                    rpm,(unsigned)lp_st.lap1_lookahead_px,
                                    rpm2,(unsigned)lp_st.lap2_lookahead_px);
             if (row == 6) { style = UI_STYLE_HINT; snprintf(s,sizeof s,"电机已锁停,请保持静止"); }
             if (row == 7) { style = UI_STYLE_WARN; snprintf(s,sizeof s,"按返回键或UP取消发车"); }
         } else {
         phase_count = (unsigned)(sizeof phases / sizeof phases[0]);
-        if (row == 2) {
+        if (row == 2 && test_status) {
+            if (v->fresh && v->obs.tag_id == 7U && (v->obs.valid_mask & VISION_DISTANCE_VALID) &&
+                !(v->obs.valid_mask & VISION_LATERAL_VALID) &&
+                (v->obs.element == VISION_ELEMENT_YELLOW || v->obs.element == VISION_ELEMENT_GREEN ||
+                 v->obs.element == VISION_ELEMENT_RED)) {
+                snprintf(s,sizeof s,"桩距 %.1fcm 左偏 %+.1fcm",
+                         (double)clamp_display(v->obs.distance_m,9.99f) * 100.0,
+                         (double)clamp_display(v->obs.lateral_m,9.99f) * 100.0);
+            } else {
+                style = UI_STYLE_HINT;
+                snprintf(s,sizeof s,"桩距 --  左偏 --");
+            }
+        } else if (row == 2) {
             unsigned phase = v->phase;
             if (phase >= phase_count) phase = phase_count - 1U;
             snprintf(s,sizeof s,"第%u/2圈 过线%u %s",
                      (unsigned)v->lap,(unsigned)v->zebra_cross_count,
                      v->lap ? phases[phase] : "空闲");
         }
-        if (row == 3) snprintf(s,sizeof s,"里程%.2fm CMD%.0f",v->distance,(double)v->race_cmd_rpm);
+        if (row == 3 && test_status)
+            snprintf(s,sizeof s,"目标 L%4.0f R%4.0f rpm",
+                     (double)clamp_display(v->reference[0],999.f),
+                     (double)clamp_display(v->reference[1],999.f));
+        else if (row == 3) snprintf(s,sizeof s,"里程%.2fm CMD%.0f",v->distance,(double)v->race_cmd_rpm);
         if (row == 4) snprintf(s,sizeof s,"航向%.0f PWM%+.0f/%+.0f",v->yaw_deg,
                                (double)v->pwm[0],(double)v->pwm[1]);
-        if (row == 5) snprintf(s,sizeof s,"数独子块 %u/4",
+        if (row == 5 && test_status) {
+            if (v->gyro_ok) snprintf(s,sizeof s,"陀螺 %+.1f deg/s",(double)clamp_display(v->gyro_dps,9999.f));
+            else { style = UI_STYLE_WARN; snprintf(s,sizeof s,"陀螺无有效数据"); }
+        } else if (row == 5) snprintf(s,sizeof s,"数独子块 %u/4",
             (unsigned)((v->tile_mask&1)+((v->tile_mask>>1)&1)+((v->tile_mask>>2)&1)+((v->tile_mask>>3)&1)));
         if (row == 6) {
-            if (v->orbit_stage) {
-                static const char *const stages[] = {"", "接近", "停稳", "调头", "绕桩", "停车", "完成", "异常"};
-                unsigned st = v->orbit_stage <= 7U ? v->orbit_stage : 7U;
-                style = st == 7U ? UI_STYLE_WARN : UI_STYLE_EDIT;
-                snprintf(s,sizeof s,"盲盒:%s R%ucm",stages[st],(unsigned)m->orbit_radius_cm);
+            if (v->orbit_wait_yellow) {
+                style = UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"盲盒:等待路障 R%ucm",(unsigned)m->orbit_radius_cm);
+            } else if (v->orbit_stage || test_status) {
+                unsigned st = v->orbit_stage < sizeof orbit_stages / sizeof orbit_stages[0] ?
+                              v->orbit_stage : ORBIT_ABORT;
+                style = st == ORBIT_ABORT ? UI_STYLE_WARN : st == ORBIT_DONE ? UI_STYLE_GOOD : UI_STYLE_EDIT;
+                snprintf(s,sizeof s,"盲盒:%s R%ucm",orbit_stages[st],(unsigned)m->orbit_radius_cm);
             } else if (v->phase == TRACK_SEGMENT_GAP) {
                 style = UI_STYLE_EDIT;
                 if (lp_st.gap_rpm >= TRACK_MIN_RPM) {
@@ -2732,27 +2903,70 @@ void Menu_DrawRow(const MenuView *v, unsigned row, const uint8_t board[36], uint
             float spd1 = isfinite(v->speed[1]) ? v->speed[1] : 0.0f;
             spd0 = fmaxf(-999.0f, fminf(999.0f, spd0));
             spd1 = fmaxf(-999.0f, fminf(999.0f, spd1));
-            snprintf(s,sizeof s,"设%3u/%upx L%4.0f R%4.0f",cur_rpm,cur_la,(double)spd0,(double)spd1);
+            if (test_status) snprintf(s,sizeof s,"轮速 L%4.0f R%4.0f rpm",(double)spd0,(double)spd1);
+            else snprintf(s,sizeof s,"设%3u/%upx L%4.0f R%4.0f",cur_rpm,cur_la,(double)spd0,(double)spd1);
         }
         }
     } else if (sudoku_runtime_item(group, item)) {
         unsigned cur = sudoku_runtime_value(m, item);
         unsigned edit = m->candidate;
+        int ti = orbit_tune_index(item);
         if (row == 2 || row == 3) {
             unsigned value = row == 2 ? cur : edit;
             const char *label = row == 2 ? "当前" : "编辑";
             if (row == 3) style = UI_STYLE_EDIT;
-            if (item == SUDOKU_ITEM_ORBIT_ENABLE) snprintf(s,sizeof s,"%s %s",label,value ? "开" : "关");
-            else if (item >= SUDOKU_ITEM_STOP_CM) snprintf(s,sizeof s,"%s %u cm",label,value);
+            if (ti >= 0) {
+                switch (ti) {
+                case ORBIT_TUNE_TRIGGER_DIST:
+                case ORBIT_TUNE_LOCK:
+                    snprintf(s,sizeof s,"%s %u cm",label,value); break;
+                case ORBIT_TUNE_STOP:
+                    snprintf(s,sizeof s,"%s %u.%u cm",label,value/10U,value%10U); break;
+                case ORBIT_TUNE_PIVOT:
+                    snprintf(s,sizeof s,"%s %u.%u deg",label,value/10U,value%10U); break;
+                case ORBIT_TUNE_VMAX:
+                case ORBIT_TUNE_CIRCLE_V:
+                    snprintf(s,sizeof s,"%s %u.%u cm/s",label,value/10U,value%10U); break;
+                case ORBIT_TUNE_STILL:
+                    snprintf(s,sizeof s,"%s %u ms",label,value); break;
+                case ORBIT_TUNE_CENTER_RIGHT:
+                    snprintf(s,sizeof s,"%s %u cm",label,value); break;
+                default: /* STEER / BRAKE 增益 ×100 */
+                    snprintf(s,sizeof s,"%s %.2f",label,value / 100.0); break;
+                }
+            } else if (item == SUDOKU_ITEM_ORBIT_ENABLE) snprintf(s,sizeof s,"%s %s",label,value ? "开" : "关");
+            else if (item == SUDOKU_ITEM_STOP_CM || item == SUDOKU_ITEM_ORBIT_RADIUS)
+                snprintf(s,sizeof s,"%s %u cm",label,value);
             else snprintf(s,sizeof s,"%s %.2f",label,value / 100.0);
         }
-        if (row == 4 || row == 5) {
+        if ((row == 4 || row == 5) && orbit_pid_item(item)) {
+            unsigned i = item - SUDOKU_ITEM_ORBIT_KP;
+            style = UI_STYLE_HINT;
+            if (row == 4) snprintf(s,sizeof s,"盲盒双轮速度环");
+            else snprintf(s,sizeof s,"步长 %.2f  长按 %.2f",
+                          orbit_pid_cfg[i].step / 100.0, orbit_pid_cfg[i].repeat / 100.0);
+        } else if ((row == 4 || row == 5) && ti >= 0) {
+            static const char *const tune_hints[ORBIT_TUNE_COUNT][2] = {
+                {"路障降到此距进入盲盒",    "上增下减"},
+                {"小于此距冻结视觉用里程",  "上增下减"},
+                {"首次发停车指令的轴心距",  "上增下减"},
+                {"首停后原地右转目标角",    "上增下减"},
+                {"接近段最大线速度",       "上增下减"},
+                {"接近横偏比例转向增益",    "上增下减"},
+                {"接近减速 v=k(d-stop)",   "上增下减"},
+                {"判停连续静止时间",       "上增下减"},
+                {"稳定绕行最大线速度",     "上增下减"},
+                {"冻结圆心时向右推偏移",   "上增下减"}
+            };
+            style = UI_STYLE_HINT;
+            snprintf(s,sizeof s,"%s",tune_hints[ti][row-4]);
+        } else if (row == 4 || row == 5) {
             static const char *const hints[][2] = {
                 {"数独角速度比例 | 肉增抖降", "范围 >=0"},
                 {"数独角速度积分 | 消跑偏", "范围 0.00..500.00"},
                 {"数独陀螺阻尼 | 抑甩尾过冲", "范围 0.00..10000.00"},
                 {"距数独板近边停车", "15..65 cm  步长5"},
-                {"车轴中心到桩中心", "21..28 cm  步长1"},
+                {"车轴中心到桩中心", "上增下减"},
                 {"数独完成后绕桩一周", "上键开  下键关"}
             };
             style = UI_STYLE_HINT;

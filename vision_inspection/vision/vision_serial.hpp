@@ -25,6 +25,8 @@ public:
     bool lowLatency() const { return canTrack() && low_; }
     bool legacy() const { return legacy_; }
     const std::optional<F407Status>& status() const { return last_; }
+    // 只按实际采纳的 STATUS 计时，重复包和乱序包不能延长任务指令寿命。
+    std::uint64_t statusAgeMs(std::uint64_t now) const { return last_ ? now - seenAt_ : UINT64_MAX; }
     const char* phase(std::uint64_t now) const {
         if (!online(now)) return "OFFLINE";
         if (protocolError_) return "PROTOCOL_ERROR";

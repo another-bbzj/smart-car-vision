@@ -128,6 +128,7 @@ typedef struct
     /* ---------- 速度控制状态 ---------- */
     Car_PidInc_Struct pid_speed[2]; /* 手动双轮速度环 PI，下标 0 左、1 右 */
     Car_PidInc_Struct pid_avg;      /* 巡线/台架平均速度环 PI（与 pid_speed 增益同步） */
+    Car_PidInc_Struct pid_orbit[2]; /* 盲盒低速环：左右轮各自积分，不写巡线参数槽 */
     float position[2];              /* 累计位置，输出轴圈数（rev），仅 A6 遥测用 */
     float target[2];                /* 左右轮目标转速，rpm */
     float reference[2];             /* 左右轮参考转速，rpm */
@@ -136,6 +137,7 @@ typedef struct
 
     /* ---------- 巡线/台架解耦模式（平均速度 PI + 陀螺差速直出 PWM） ---------- */
     uint8_t direct_mix;             /* 1=本拍采用平均速度 PI + 陀螺差速 PWM 解耦输出 */
+    uint8_t orbit_wheels;           /* 1=本拍双轮闭环采用 pid_orbit */
     uint8_t avg_ref_init;           /* 1=已有上一拍平均速度目标，用于计算平滑目标加速度前馈 */
     float target_avg_rpm;           /* 平均速度环目标转速，rpm */
     float prev_avg_ref;             /* 上一拍故障缩放后的平均速度目标，rpm */
@@ -234,6 +236,7 @@ void Car_BenchDirect(Car_Core *c, float avg_rpm, float turn_pwm, const float ref
 uint8_t Car_SetOpenLoop(Car_Core *c, unsigned wheel, float pwm);
 void Car_LocalStop(Car_Core *c);
 void Car_RaceWheels(Car_Core *c, const float rpm[2]);
+void Car_RaceOrbitWheels(Car_Core *c, const float rpm[2], const uint16_t gains_x100[3]);
 void Car_RaceDirect(Car_Core *c, float avg_rpm, float turn_pwm, const float ref_rpm[2]);
 void Car_SetDiffGains(Car_Core *c, float out_gain, float in_gain);
 void Car_Tick(Car_Core *c, int32_t left_count, int32_t right_count);

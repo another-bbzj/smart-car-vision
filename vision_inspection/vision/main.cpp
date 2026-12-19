@@ -18,6 +18,7 @@
 #include "sudoku_reader.hpp"
 #include "frame_freshness.hpp"
 #include "final_task.hpp"
+#include "post_debug.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
@@ -713,6 +714,8 @@ void printVisionStatus(int frame, const FrameResult& result, const ProcessOption
         std::cout << " wire_track_k_milli=" << wire.trackCurvatureMilli;
     if (wire.validMask & vision_link::DistanceValid)
         std::cout << " wire_dist_mm=" << wire.distanceMm;
+    if (result.selectedSide == "POST_DEBUG" && wire.tagId == 7)
+        std::cout << " post_left_mm=" << wire.lateralMm;
     std::cout << std::endl;
 }
 
@@ -1112,6 +1115,8 @@ int main(int argc, char** argv) {
         };
         std::uint64_t lastCameraStatusMs = 0;
         std::uint64_t lastSpeedAtMs = 0;
+        final_task::DebugPostDetector debugPost;
+        bool debugPostMode = false;
         std::atomic<bool> cameraStreaming{false};
         std::atomic<std::uint64_t> lastDecodedMs{0};
         std::atomic<bool> cameraEnabled{!visionGateActive};
@@ -1458,6 +1463,14 @@ int main(int argc, char** argv) {
                         });
                     });
                     visionSender->setSession(handshake->session());
+                    const bool debugSelected = handshake->status() &&
+                        final_task::debugPostMode(*handshake->status());
+                    if (debugSelected != debugPostMode) {
+                        debugPostMode = debugSelected;
+                        debugPost.reset();
+                        resetVisionState();
+                        if (debugSelected) resetSudokuState();
+                    }
                     if (visionGateActive) {
                         const bool req = handshake->status().has_value() &&
                             ((handshake->status()->flags & vision_link::VisionRequest) != 0);
@@ -1554,6 +1567,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (visionGateActive && !cameraEnabled.load(std::memory_order_relaxed)) {
+                debugPost.reset();
                 lastTrackSent.reset();
                 prevFrameStamp.reset();
                 hasPrevExposureUs = false;
@@ -1612,7 +1626,7 @@ int main(int argc, char** argv) {
             // 传入实车真实帧间隔（秒），确保 30fps / 60fps 下环岛/十字/绕障状态机时间尺度完全一致。
             if (args.source == "--camera" && prevFrameStamp) {
                 const float realDt = static_cast<float>(std::chrono::duration<double>(captureStart - *prevFrameStamp).count());
-                if (realDt > 0.030f) {
+                if (!debugPostMode && realDt > 0.030f) {
                     options.tcpPreviewDue = false;
                     previewResume = frameReceived + std::chrono::milliseconds(500);
                 }
@@ -1706,6 +1720,8 @@ int main(int argc, char** argv) {
             }
             options.lookaheadPx = activeLookahead;
             options.ringLookaheadPx = activeRingLookahead;
+            // 空场不接收/发送 Tag、数字块或旧会话重发，保留真实 tileMask。
+            if (debugPostMode) f407SudokuPause = true;
             /* 数独门控：
              * - 没有 --vision-uart（离线回放）：允许，便于台架测试；
              * - 接了 UART 但 F407 还没发 STATUS：不跑。Zero 3 上 ArUco+MLP 很吃 CPU，
@@ -1729,7 +1745,19 @@ int main(int argc, char** argv) {
             // 数独直道只找 Tag，省掉颜色全图扫描。解题后找桩必须使用本帧距离。
             options.enableObstacle = args.enableObstacle && (!f407SudokuActive || findPost);
             options.obstacleEvery = findPost ? 1 : args.obstacleEvery;
-            auto result = img_handle(current, false, options);
+            FrameResult result;
+            if (debugPostMode) {
+                const auto now = linkMs();
+                if (vision_link::maySendBusiness(*handshake)) {
+                    result = debugPost.process(current, options.vehiclePoint,
+                        options.renderDiagnostics || options.tcpPreviewDue, *handshake->status(),
+                        handshake->statusAgeMs(now), now);
+                } else {
+                    debugPost.reset();
+                }
+            } else {
+                result = img_handle(current, false, options);
+            }
             if (findPost && !result.obstaclesStale && result.obstacles.hasPrimary) {
                 const auto& post = result.obstacles.primary;
                 if (post.onTrack && post.stable && post.distanceValid)
@@ -1829,7 +1857,13 @@ int main(int argc, char** argv) {
                 const auto freshness = vision_link::checkFreshness(imageAgeMs);
                 // 只有已绑定（或显式 legacy 兜底）才发 TYPE=1；
                 // 注意 STATUS 断流时仍保持已绑定会话继续发送，不中断比赛。
-                if (freshness.send && vision_link::maySendBusiness(*handshake)) {
+                const bool staleDebug = debugPostMode && (!freshness.send || freshness.ageMs > 100 ||
+                    !final_task::debugPostRequested(*handshake->status(), handshake->statusAgeMs(linkMs())));
+                if (staleDebug) {
+                    debugPost.reset();
+                    result.wireObservation = {};
+                    ++uartStale;
+                } else if (freshness.send && vision_link::maySendBusiness(*handshake)) {
                     if (safeUartCall([&] { visionSender->sendTrack(freshness.ageMs, result.wireObservation); })) {
                         ++uartSent;
                         const auto sentAt = Clock::now();
@@ -2080,7 +2114,13 @@ int main(int argc, char** argv) {
             reportValid += result.pursuit.valid;
             reportCaptureMs += std::chrono::duration<double, std::milli>(frameReceived - waitStart).count();
             reportProcessingMs += ms;
-            if (options.tcpPreviewDue) remote.imshow("Camera", current);
+            if (options.tcpPreviewDue) {
+                remote.imshow("Camera", current);
+                if (debugPostMode && !result.overlay.empty()) {
+                    remote.imshow("pov", result.overlay);
+                    remote.imshow("obstacles", result.overlay);
+                }
+            }
             // 仅当上位机 TCP 订阅了 maze/dashboard/hud/sim 或本地开启 --show 时，合成 1000x528 仿真级复合仪表盘；
             // 无客户端连接且无本地显示时零拷贝、零绘制开销，不影响正式 60fps 跑图。
             const bool wantTcpDash = options.tcpPreviewDue && (remote.wants("maze") || remote.wants("dashboard") ||
@@ -2118,7 +2158,7 @@ int main(int argc, char** argv) {
                     dt.obsStable = result.obstacles.primary.stable;
                     dt.obsDistMm = result.obstacles.primary.forwardDistanceMm;
                 }
-                dt.sudokuEnabled = tileReader.has_value();
+                dt.sudokuEnabled = tileReader.has_value() && !debugPostMode;
                 dt.tileLatched = tileLatchedFlag;
                 dt.tileLocalized = tileLocalizedFlag;
                 dt.puzzle = dashPuzzle;
@@ -2237,7 +2277,9 @@ int main(int argc, char** argv) {
             // 阶段 4：可选的交互预览。离线视频可暂停逐帧检查，ESC/q 结束。
             if (args.show) {
                 if (!dash.empty()) cv::imshow("Dashboard", dash);
-                cv::imshow("Camera", current); cv::imshow("edges", result.overlay); cv::imshow("bird", result.birdImage);
+                cv::imshow("Camera", current);
+                if (!result.overlay.empty()) cv::imshow("edges", result.overlay);
+                if (!result.birdImage.empty()) cv::imshow("bird", result.birdImage);
                 if (!result.mask.empty()) cv::imshow("mask", result.mask);
                 if (!result.blueMask.empty()) cv::imshow("blue", result.blueMask);
                 int delay = args.source == "--image" ? 0 : 1;

@@ -158,6 +158,7 @@ static void reset_motion(Car_Core *c)
     speed_window_clear(c);
     open_loop_clear(c);
     c->direct_mix = 0U;
+    c->orbit_wheels = 0U;
     c->avg_ref_init = 0U;
     c->target_avg_rpm = 0.0f;
     c->prev_avg_ref = 0.0f;
@@ -176,6 +177,7 @@ static void reset_motion(Car_Core *c)
         c->direction_us[i] = 0U;
         c->slow_speed[i] = absolute(c->speed[i]);
         Car_PidInc_reset(&c->pid_speed[i]);
+        Car_PidInc_reset(&c->pid_orbit[i]);
     }
 }
 
@@ -501,14 +503,40 @@ uint8_t Car_SetOpenLoop(Car_Core *c, unsigned wheel, float pwm)
     return 0U;
 }
 
-void Car_RaceWheels(Car_Core *c, const float rpm[2])
+static void race_wheels(Car_Core *c, const float rpm[2], const uint16_t *orbit_gains)
 {
+    unsigned i;
     if (c->motion != CAR_MOTION_RACE || c->state != CAR_RUN) return;
+    if (orbit_gains && !c->orbit_wheels)
+    {
+        /* 只在接管时取一次增益。保留左右轮各自的前馈、限幅和测速窗口，
+         * 不带入此前巡线的积分、微分或历史输出。 */
+        for (i = 0U; i < 2U; ++i)
+        {
+            Car_PidInc_Struct *p = &c->pid_orbit[i];
+            *p = c->pid_speed[i];
+            Car_PidInc_reset(p);
+            p->kp = orbit_gains[0] / 100.0f;
+            p->ki = orbit_gains[1] / 100.0f;
+            p->kd = orbit_gains[2] / 100.0f;
+        }
+    }
     c->direct_mix = 0U;
     c->target[0] = clamp(rpm[0], BOARD_RPM_LIMIT);
     c->target[1] = clamp(rpm[1], BOARD_RPM_LIMIT);
     if (rpm[0] == 0.0f && rpm[1] == 0.0f) reset_motion(c);
+    c->orbit_wheels = (uint8_t)(orbit_gains != NULL);
     c->link_us = 0U;
+}
+
+void Car_RaceWheels(Car_Core *c, const float rpm[2])
+{
+    race_wheels(c, rpm, NULL);
+}
+
+void Car_RaceOrbitWheels(Car_Core *c, const float rpm[2], const uint16_t gains_x100[3])
+{
+    race_wheels(c, rpm, gains_x100);
 }
 
 void Car_SetDiffGains(Car_Core *c, float out_gain, float in_gain)
@@ -533,6 +561,7 @@ void Car_SetDiffGains(Car_Core *c, float out_gain, float in_gain)
 void Car_RaceDirect(Car_Core *c, float avg_rpm, float turn_pwm, const float ref_rpm[2])
 {
     if (c->motion != CAR_MOTION_RACE || c->state != CAR_RUN) return;
+    c->orbit_wheels = 0U;
     if (avg_rpm == 0.0f && turn_pwm == 0.0f)
     {
         reset_motion(c);
@@ -843,9 +872,10 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
     else
     {
         c->pwm_base = 0.0f;
-        /* 蓝牙手动调速 / 开环 PWM 测试：左右轮独立通路。 */
+        /* 盲盒独立使用低速 PID；手动调速、巡线旁路使用常规双轮 PID。 */
         for (i = 0U; i < 2U; i++)
         {
+            Car_PidInc_Struct *pid = c->orbit_wheels ? &c->pid_orbit[i] : &c->pid_speed[i];
             c->reference[i] = c->target[i] * fault_scale;
 
             if (c->open_loop[i])
@@ -856,27 +886,27 @@ void Car_TickDt(Car_Core *c, int32_t left_count, int32_t right_count, uint32_t d
                     c->open_loop[i] = 0U;
                     c->open_loop_pwm[i] = 0.0f;
                     c->output[i] = 0.0f;
-                    Car_PidInc_reset(&c->pid_speed[i]);
+                    Car_PidInc_reset(pid);
                 }
                 else
                 {
-                    Car_PidInc_reset(&c->pid_speed[i]);
+                    Car_PidInc_reset(pid);
                     c->output[i] = c->open_loop_pwm[i];
                 }
             }
             else if (c->reference[i] == 0.0f && c->target[i] == 0.0f)
             {
                 c->output[i] = 0.0f;
-                Car_PidInc_reset(&c->pid_speed[i]);
+                Car_PidInc_reset(pid);
             }
             else
             {
-                c->output[i] = Car_PidInc_update_dt(&c->pid_speed[i],
+                c->output[i] = Car_PidInc_update_dt(pid,
                                                     c->reference[i],
                                                     c->speed[i],
                                                     0.0f,
                                                     dt);
-                if (c->pid_speed[i].fault)
+                if (pid->fault)
                 {
                     c->output[i] = 0.0f;
                     Car_Fault(c, CAR_CONTROLLER_FAULT);

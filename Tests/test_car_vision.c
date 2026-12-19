@@ -306,6 +306,10 @@ static void test_status_golden(void)
         }
         s.motion_flags=VISION_STATUS_FIND_POST;
         assert(VisionStatus_EncodeV5(&s,out5)==62 && out5[54]==0x40);
+        s.motion_flags = VISION_STATUS_ORBIT_TEST | VISION_STATUS_MOTION_GYRO_FRESH |
+                         VISION_STATUS_MOTION_YAW_VALID | VISION_STATUS_MOTION_ODOM_VALID;
+        s.tile_mask = 0U;
+        assert(VisionStatus_EncodeV5(&s,out5)==62 && out5[54]==0x57 && out5[37]==0);
         assert(VisionStatus_EncodeV5(NULL, out5) == 0U);
         assert(VisionStatus_EncodeV5(&s, NULL) == 0U);
 

@@ -52,8 +52,9 @@
 #define VISION_STATUS_RACE_PERIOD_MS    20U   /* 比赛期间 STATUS v5 发送周期，毫秒（50 Hz） */
 #define VISION_STATUS_MIN_GAP_MS        20U   /* 变化立即发送的最小间隔，毫秒 */
 
-/* v5 motion_flags 高半字节：0普通，4找桩，8..11停稳读指定块。 */
+/* v5 motion_flags 高半字节：0普通，4正式找桩，5空场调试，8..11停稳读指定块。 */
 #define VISION_STATUS_FIND_POST 0x40U
+#define VISION_STATUS_ORBIT_TEST 0x50U
 #define VISION_STATUS_READ_TILE 0x80U
 #define VISION_STATUS_MOTION_YAW_VALID  (1U << 0) /* 累计航向有效（陀螺融合或轮差降级） */
 #define VISION_STATUS_MOTION_GYRO_FRESH (1U << 1) /* 陀螺仪本拍新鲜有效（否则 gyro_mrad_s=0 且视为降级） */

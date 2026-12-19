@@ -299,7 +299,12 @@ inline cv::Mat composeSimDashboard(const cv::Mat& povFrame,
     const std::string sudShort = !t.sudokuEnabled ? "OFF"
         : (t.hasSolution ? "4/4 SOLVED!"
            : cv::format("%d/4 (ack=0x%X)", confirmedTiles, static_cast<unsigned>(t.f407TileMask)));
-    const std::string txShort = (t.wire.validMask & vision_link::CurvatureValid)
+    const bool debugPost = t.pathName == "POST_DEBUG";
+    const bool postValid = debugPost && t.wire.tagId == 7 && (t.wire.validMask & vision_link::DistanceValid);
+    const std::string txShort = debugPost
+        ? (postValid ? cv::format("POST F%umm L%+dmm", static_cast<unsigned>(t.wire.distanceMm),
+                                   static_cast<int>(t.wire.lateralMm)) : "WAIT POST")
+        : (t.wire.validMask & vision_link::CurvatureValid)
         ? cv::format("k=%+.2f mask=%u", static_cast<double>(t.wire.curvatureMilli) * 0.001,
                      static_cast<unsigned>(t.wire.validMask))
         : cv::format("BLOCKED(m=%u)", static_cast<unsigned>(t.wire.validMask));
@@ -469,7 +474,7 @@ inline cv::Mat composeSimDashboard(const cv::Mat& povFrame,
         else cv::rectangle(gRoi, cv::Rect(mid + len, by + 1, std::max(1, -len), bh - 2), col, cv::FILLED);
     };
     const float kShow = t.ppValid ? t.ppCurvature : 0.f;
-    const float latCm = (t.wire.validMask & vision_link::LateralValid)
+    const float latCm = (postValid || (t.wire.validMask & vision_link::LateralValid))
         ? (static_cast<float>(t.wire.lateralMm) * 0.1f) : 0.f;
     const float hdgDeg = (t.wire.validMask & vision_link::HeadingValid)
         ? (static_cast<float>(t.wire.headingMrad) * 0.0572958f) : 0.f;
@@ -491,8 +496,8 @@ inline cv::Mat composeSimDashboard(const cv::Mat& povFrame,
     infoRow(cv::format("Zebra: #%d %.0fmm", t.zebraLaps, t.zebraFarMm),
             t.zebraConfirmed ? cv::Scalar(0, 255, 255) : cv::Scalar(185, 195, 208));
     infoRow(cv::format("Sud: %.1f ms", t.sudokuAsyncMs), cv::Scalar(180, 230, 190));
-    const bool txOk = (t.wire.validMask & vision_link::CurvatureValid) != 0;
-    infoRow(cv::format("TX: %s (m=%u)", txOk ? "VALID" : "BLOCK", static_cast<unsigned>(t.wire.validMask)),
+    const bool txOk = postValid || (t.wire.validMask & vision_link::CurvatureValid) != 0;
+    infoRow(cv::format("TX: %s (m=%u)", txOk ? "VALID" : (debugPost ? "WAIT" : "BLOCK"), static_cast<unsigned>(t.wire.validMask)),
             txOk ? cv::Scalar(90, 255, 120) : cv::Scalar(70, 90, 255));
     infoRow(cv::format("Link: %s", t.linkPhase.c_str()),
             t.linkPhase == "BOUND" ? cv::Scalar(90, 255, 140) : cv::Scalar(80, 200, 255));

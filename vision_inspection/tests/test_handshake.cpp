@@ -188,6 +188,7 @@ int main() {
                                  Reject::None, bound, 20, 980), 230, nextSession);
             check(h.canTrack() && h.session() == bound && h.status()->uptimeMs == 1000,
                   "minor out-of-order STATUS ignored without false reboot");
+            check(h.statusAgeMs(370) == 170, "duplicate and out-of-order status cannot revive a task request");
             // seq 正常 0xFFFF -> 0x0000 回绕
             h.observe(makeStatus(0xFFFF, F407State::Run, static_cast<std::uint8_t>(SessionValid | Autonomous),
                                  Reject::None, bound, 20, 1020), 240, nextSession);

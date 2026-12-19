@@ -11,13 +11,13 @@
  *
  *   运行视角
  *     控制中断每拍把按键事件交给 Menu_Key()，它只返回“要做什么”
- *     （MENU_LAUNCH / MENU_SAVE_PARAMS），真正的发车、写 Flash 由平台层执行；
+ *     （比赛发车 / 盲盒调试 / 保存参数），真正的发车、写 Flash 由平台层执行；
  *     主循环每 MENU_REFRESH_MS 取一次快照并开始刷屏，10 行在随后几轮
  *     主循环里连续画完。
  *
  *   菜单结构（按“发车 / 调参 / 监控”清晰分层）
  *     发车页 (MENU_RACE)
- *       ├── 发车控制 (MENU_LAUNCH_CTRL)：发车启动 / 比赛状态 / 一圈轮速 / 一圈预瞄距离 / 二圈轮速 / 二圈预瞄距离 / 保存参数到Flash
+ *       ├── 发车控制 (MENU_LAUNCH_CTRL)：发车启动 / 比赛状态 / 轮速与预瞄 / 保存参数到Flash / 盲盒调试
  *       └── 数独显示 (采集页)          ：实时采集进度与 6x6 棋盘求解结果
  *     调参页 (MENU_TUNE)
  *       ├── 第一圈 (MENU_TUNE_LAP1)
@@ -26,7 +26,7 @@
  *       └── 第二圈 (MENU_TUNE_LAP2)
  *             ├── 常态 (MENU_LAP2_NORMAL)：二圈常态轮速 / 二圈预瞄距离 / 双轮速度环 / 角速度环 / 航向与横向环 / 转向限幅 / 排错速查
  *             ├── 环岛 (MENU_LAP2_RING)  ：二圈环岛轮速 / 二圈环岛预瞄 / 环岛闭环PID / 双轮速度环 / 转向限幅 / 保存参数到Flash
- *             └── 数独 (MENU_SUDOKU_CFG) ：数独轮速 / 数独预瞄距离 / 保存参数到Flash
+ *             └── 数独 (MENU_SUDOKU_CFG) ：数独参数 / 盲盒设置与独立速度环 / 保存参数到Flash
  *     传感器监控 (MENU_SENSORS)         ：左右轮转速 / 陀螺仪 MPU6050 / 视觉数据 / 故障记录
  *
  *   导航结构
@@ -118,6 +118,7 @@ enum {
     LAUNCH_ITEM_DIFF_OUT,      /* 外轮增速系数 (0.00..2.00) */
     LAUNCH_ITEM_DIFF_IN,       /* 内轮减速系数 (0.00..2.00) */
     LAUNCH_ITEM_SAVE,          /* 保存参数到Flash */
+    LAUNCH_ITEM_ORBIT_TEST,    /* 独立盲盒调试：从首项按上键可到达 */
     LAUNCH_ITEM_COUNT
 };
 
@@ -223,6 +224,20 @@ enum {
     SUDOKU_ITEM_STOP_CM,       /* 板近缘停车距离 cm */
     SUDOKU_ITEM_ORBIT_RADIUS,  /* 绕桩半径 cm */
     SUDOKU_ITEM_ORBIT_ENABLE,  /* 盲盒开关 */
+    SUDOKU_ITEM_ORBIT_KP,      /* 盲盒双轮速度环 Kp */
+    SUDOKU_ITEM_ORBIT_KI,      /* 盲盒双轮速度环 Ki */
+    SUDOKU_ITEM_ORBIT_KD,      /* 盲盒双轮速度环 Kd */
+    /* 盲盒运行参数（仅本次通电有效，无范围限制），顺序与 Orbit.h 的 ORBIT_TUNE_* 一致 */
+    SUDOKU_ITEM_ORBIT_TRIGGER_DIST, /* 路障切入盲盒触发距离 cm */
+    SUDOKU_ITEM_ORBIT_LOCK,       /* 视觉冻结(锁桩)距离 cm */
+    SUDOKU_ITEM_ORBIT_STOP,       /* 首次停车距离 0.1cm */
+    SUDOKU_ITEM_ORBIT_PIVOT,      /* 原地右转角 0.1deg */
+    SUDOKU_ITEM_ORBIT_VMAX,       /* 接近限速 0.1cm/s */
+    SUDOKU_ITEM_ORBIT_STEER,      /* 接近转向增益 x100 */
+    SUDOKU_ITEM_ORBIT_BRAKE,      /* 接近减速增益 x100 */
+    SUDOKU_ITEM_ORBIT_STILL,      /* 停稳判定时间 ms */
+    SUDOKU_ITEM_ORBIT_CIRCLE_V,   /* 绕行限速 0.1cm/s */
+    SUDOKU_ITEM_ORBIT_CENTER_RIGHT, /* 冻结圆心向右推偏移 cm */
     SUDOKU_ITEM_SAVE,          /* 保存参数到Flash */
     SUDOKU_ITEM_COUNT
 };
@@ -275,7 +290,10 @@ typedef enum { START_READY, START_STOP_FIRST, START_MOVING, START_RESULT,
                START_COUNT } StartCondition;
 
 /* 菜单动作：返回给平台层执行。 */
-typedef enum { MENU_IDLE, MENU_LAUNCH, MENU_SAVE_PARAMS } MenuAction;
+typedef enum { MENU_IDLE, MENU_LAUNCH, MENU_SAVE_PARAMS, MENU_LAUNCH_ORBIT_TEST } MenuAction;
+
+/* 等待视觉时锁定发车类型；页面切换后不得用另一种方式发车。 */
+enum { MENU_ARM_RACE = 1, MENU_ARM_ORBIT_TEST = 2 };
 
 /* 发车确认：连续收到 3 个同一会话、序号递增、未过期的有效赛道帧才 READY。 */
 typedef struct {
@@ -293,7 +311,7 @@ typedef struct {
     uint8_t nav_stack[MENU_NAV_STACK_MAX];             /* 多级菜单返回栈 */
     uint8_t nav_sp;                                    /* 返回栈深度 (0..MENU_NAV_STACK_MAX) */
     uint8_t node;                                      /* 当前链表节点（组节点或项节点） */
-    uint8_t race_armed;                                /* 1=已预备，视觉就绪后自动发车 */
+    uint8_t race_armed;                                /* 0=未预备，非零为 MENU_ARM_* */
     uint8_t fault_page;                                /* 故障记录页：0=0..5，1=6..8 */
     unsigned candidate;                                /* 正在编辑的增益(×100)/转速/曲率参数 */
     uint16_t race_rpm;                                 /* 菜单设定的第一圈比赛转速，rpm */
@@ -318,6 +336,8 @@ typedef struct {
     uint16_t sudoku_yaw_ki_x100;                       /* 数独区独立角速度环 Ki ×100 */
     uint32_t sudoku_gyro_kd_x100;                      /* 数独区独立角速度环 Kd ×100 */
     uint16_t sudoku_stop_cm, orbit_radius_cm;            /* 仅本次通电有效 */
+    uint16_t orbit_pid_x100[3];                         /* 盲盒速度 Kp/Ki/Kd ×100，仅本次通电有效 */
+    uint16_t orbit_tune[ORBIT_TUNE_COUNT];              /* 盲盒运行参数，单位见 Orbit.h，仅本次通电有效 */
     uint8_t orbit_enable;
 } MenuState;
 
@@ -329,7 +349,9 @@ typedef struct {
     uint8_t vis_pred_active, ring_failsafe;                    /* 陀螺前瞻预测续行 / 环岛保护状态 */
     uint8_t zebra_cross_count;                                 /* 斑马线完全过线计数 */
     uint8_t zebra_active, sudoku_zone_active, ring_active, obs_approach, bypass_stage; /* 斑马线/数独区限速/环岛中/路障预减速/绕障子阶段 */
-    uint8_t orbit_stage;                                      /* 盲盒阶段 0..7 */
+    uint8_t orbit_stage;                                      /* 盲盒阶段，见 Orbit.h */
+    uint8_t orbit_wait_yellow;                                /* 独测仍在第二圈正常巡线，等待黄障 */
+    uint8_t orbit_test;                                       /* 独立盲盒调试，含校零和结果显示 */
     uint8_t sudoku_stage, sudoku_target_tile;                  /* 数独子状态(TrackSudokuStage)与当前目标块(0..3) */
     uint8_t fault_derate;                                      /* 1=当前处于故障降额（参考轮速 90%） */
     uint8_t imu_present, gyro_ok;                              /* 陀螺在位/数据新鲜 */
@@ -422,14 +444,15 @@ void Menu_GetRingForLap(const MenuState *m, uint8_t lap2, TrackRingParams *out);
 void Menu_GetYawForLap(const MenuState *m, const Car_Core *car, uint8_t lap2,
                        uint8_t *enable, float *kp, float *ki);
 void Menu_GetSudokuPid(const MenuState *m, uint32_t *kp_x100, uint16_t *ki_x100, uint32_t *kd_x100);
+void Menu_GetOrbitParams(const MenuState *m, OrbitParams *out);
 void Menu_Disarm(MenuState *m);
 
 /*
  * 函数名称：Menu_PollArmed
- * 函数功能：检查“预备发车”状态；视觉就绪时返回 MENU_LAUNCH。
+ * 函数功能：检查“预备发车”状态；视觉就绪时返回对应的发车动作。
  * 参数说明：m     —— 菜单状态；
  *           start —— 当前发车条件。
- * 返回参数：MENU_IDLE / MENU_LAUNCH。
+ * 返回参数：MENU_IDLE / MENU_LAUNCH / MENU_LAUNCH_ORBIT_TEST。
  * 备注信息：车动、故障、离开发车页或正在收尾时会自动取消预备。
  */
 MenuAction Menu_PollArmed(MenuState *m, StartCondition start);
@@ -439,7 +462,7 @@ MenuAction Menu_PollArmed(MenuState *m, StartCondition start);
  * 函数功能：处理一个按键事件，推进光标或修改/应用增益，返回要执行的动作。
  * 参数说明：m —— 菜单状态；key —— 按键事件；car —— 控制对象；
  *           start —— 当前发车条件。
- * 返回参数：MENU_IDLE / MENU_LAUNCH / MENU_SAVE_PARAMS。
+ * 返回参数：MENU_IDLE / MENU_LAUNCH / MENU_LAUNCH_ORBIT_TEST / MENU_SAVE_PARAMS。
  * 备注信息：增益修改只在 STOP 生效；保存请求由平台层确认静止后执行。
  */
 MenuAction Menu_Key(MenuState *m, Key_Event_Struct key, Car_Core *car, StartCondition start);

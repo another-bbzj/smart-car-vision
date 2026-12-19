@@ -22,6 +22,15 @@ inline bool findingPost(const vision_link::F407Status& s, std::uint64_t ageMs) {
         (s.motionFlags & 0xf0U) == 0x40U;
 }
 
+// 0x50 独立于正式赛的 0x40。即使请求过期，也不回退到道路/数独处理。
+inline bool debugPostMode(const vision_link::F407Status& s) {
+    return s.hasV5 && (s.motionFlags & 0xf0U) == vision_link::MotionDebugPost;
+}
+inline bool debugPostRequested(const vision_link::F407Status& s, std::uint64_t ageMs) {
+    return debugPostMode(s) && ageMs <= 160 && s.lap == 2 &&
+        s.state == vision_link::F407State::Run && (s.flags & vision_link::Autonomous);
+}
+
 // 只在新底盘明确请求找桩时使用，保留巡线曲率。右正图像坐标转为车体左正。
 inline void postPosition(vision_link::TrackObservation& o, float forwardMm, float rightMm) {
     using namespace vision_link;

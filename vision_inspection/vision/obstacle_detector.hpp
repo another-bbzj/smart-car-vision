@@ -25,13 +25,14 @@ struct Config {
     int greenMaxH = 90;
     int minS = 80;
     int yellowMinS = 36; // 顶灯强反光/高速运动模糊下黄盘饱和度易跌到 40~65，放宽至 36 防漏检碾压（白路 S<30 不误触发）
+    int greenMinS = 36;  // 绿盘在顶灯反光/运动模糊下同样会掉到 40~65，放宽至 36（白路 S<30 不误触发）
+    double maxAspectRatio = 4.0; // 平贴圆盘远处透视投影为扁椭圆，与 POST_DEBUG 保持一致；长条色块仍由圆形度/长宽比拒绝
     int minV = 60;
     int morphKernel = 3;
     int minAreaPx = 25;
     int maxAreaPx = 20000;
     double minCircularity = 0.20;
     double minExtent = 0.20;
-    double maxAspectRatio = 2.8; // allow perspective ellipses, reject long strips
     double maxCenterXRatio = 0.45; // reserve a margin for frame-edge false positives
     double minCenterYRatio = 0.08;
     int confirmationFrames = 3;
@@ -46,7 +47,8 @@ struct Config {
         return redLowMaxH >= 0 && redLowMaxH < 30 && redHighMinH > 150 && redHighMinH <= 179 &&
             yellowMinH >= 0 && yellowMaxH <= 179 && yellowMinH < yellowMaxH &&
             greenMinH >= 0 && greenMaxH <= 179 && greenMinH < greenMaxH && yellowMaxH < greenMinH &&
-            minS >= 0 && minS <= 255 && yellowMinS >= 0 && yellowMinS <= 255 && minV >= 0 && minV <= 255 &&
+            minS >= 0 && minS <= 255 && yellowMinS >= 0 && yellowMinS <= 255 &&
+            greenMinS >= 0 && greenMinS <= 255 && minV >= 0 && minV <= 255 &&
             morphKernel >= 1 && morphKernel <= 11 && morphKernel % 2 == 1 &&
             minAreaPx > 0 && maxAreaPx >= minAreaPx && maxAreaPx <= 1000000 &&
             std::isfinite(minCircularity) && minCircularity > 0 && minCircularity <= 1 &&
@@ -184,14 +186,14 @@ inline Observation detect(const cv::Mat& bgr, const Config& c = {}, const cv::Ma
             ++count;
         }
     } redB, yellowB, greenB;
-    const int minAnyS = std::min(c.minS, c.yellowMinS);
+    const int minAnyS = std::min(std::min(c.minS, c.yellowMinS), c.greenMinS);
     auto classify = [&](const uchar* p, bool& isRed, bool& isYellow, bool& isGreen) {
         isRed = isYellow = isGreen = false;
         if (p[1] < minAnyS || p[2] < c.minV) return;
         const int h = p[0], s = p[1];
         if (s >= c.minS && (h <= c.redLowMaxH || h >= c.redHighMinH)) isRed = true;
         if (s >= c.yellowMinS && h >= c.yellowMinH && h <= c.yellowMaxH) isYellow = true;
-        if (s >= c.minS && h >= c.greenMinH && h <= c.greenMaxH) isGreen = true;
+        if (s >= c.greenMinS && h >= c.greenMinH && h <= c.greenMaxH) isGreen = true;
     };
     for (int y = 0; y < rows; ++y) {
         const uchar* p = hsv.ptr<uchar>(y);

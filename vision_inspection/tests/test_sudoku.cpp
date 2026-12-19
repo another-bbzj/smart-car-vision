@@ -53,9 +53,16 @@ int main() {
         check(noisyOk && noisy.cells == templateCells, "template matcher tolerates small glyph scale and stroke changes");
         cv::Mat tagScene(500, 500, CV_8UC3, cv::Scalar(255,255,255));
         const auto dict = cv::aruco::getPredefinedDictionary(cv::aruco::DICT_APRILTAG_36h11);
+        const auto drawTag = [&](int id, int px, cv::Mat& image) {
+#if CV_VERSION_MAJOR > 4 || (CV_VERSION_MAJOR == 4 && CV_VERSION_MINOR >= 7)
+            cv::aruco::generateImageMarker(dict, id, px, image, 1);
+#else
+            cv::aruco::drawMarker(dict, id, px, image, 1);
+#endif
+        };
         cv::Mat tag0, tag1;
-        cv::aruco::drawMarker(dict, 0, 80, tag0, 1);
-        cv::aruco::drawMarker(dict, 1, 80, tag1, 1);
+        drawTag(0, 80, tag0);
+        drawTag(1, 80, tag1);
         cv::cvtColor(tag0, tag0, cv::COLOR_GRAY2BGR); cv::cvtColor(tag1, tag1, cv::COLOR_GRAY2BGR);
         tag0.copyTo(tagScene(cv::Rect(40,40,80,80))); tag1.copyTo(tagScene(cv::Rect(380,380,80,80)));
         sudoku::TileObservation located;
@@ -87,8 +94,8 @@ int main() {
         {
             cv::Mat board(860, 860, CV_8UC3, cv::Scalar(255, 255, 255));
             cv::Mat m4, m5;
-            cv::aruco::drawMarker(dict, 4, 100, m4, 1);
-            cv::aruco::drawMarker(dict, 5, 100, m5, 1);
+            drawTag(4, 100, m4);
+            drawTag(5, 100, m5);
             cv::cvtColor(m4, m4, cv::COLOR_GRAY2BGR);
             cv::cvtColor(m5, m5, cv::COLOR_GRAY2BGR);
             m4.copyTo(board(cv::Rect(40, 40, 100, 100)));
@@ -290,8 +297,8 @@ int main() {
         {
             cv::Mat scene(640, 640, CV_8UC3, cv::Scalar(220, 220, 220));
             cv::Mat m2, m3;
-            cv::aruco::drawMarker(dict, 2, 80, m2, 1);
-            cv::aruco::drawMarker(dict, 3, 80, m3, 1);
+            drawTag(2, 80, m2);
+            drawTag(3, 80, m3);
             cv::cvtColor(m2, m2, cv::COLOR_GRAY2BGR);
             cv::cvtColor(m3, m3, cv::COLOR_GRAY2BGR);
             m2.copyTo(scene(cv::Rect(60, 60, 80, 80)));

@@ -448,6 +448,7 @@ void Track_Start(TrackState *r)
     Track_RingDefaults(&r->ring);
     Track_RingDefaults(&r->ring_lap2);
     Track_LapDefaults(&r->profile);
+    Orbit_ParamsDefaults(&r->orbit.params);
     r->yaw_kp = TRACK_YAW_KP;
     r->yaw_ki = TRACK_YAW_KI;
     r->yaw_enable = 1U;
@@ -725,6 +726,27 @@ void Track_StartAtLap(TrackState *r, float target_rpm, uint8_t start_lap)
     r->lap = (start_lap >= 2U) ? 2U : 1U;
     r->zebra_cross_count = (r->lap >= 2U) ? (uint8_t)TRACK_ZEBRA_LAP2_COUNT : 0U;
     r->lap2_start_m = 0.0f;
+}
+
+void Track_StartOrbitTest(TrackState *r, uint16_t radius_cm, uint32_t now)
+{
+    Track_Start(r);
+    /* 独测先在第二圈正常巡线状态行驶，看到黄障后再切入盲盒状态。 */
+    r->lap = 2U;
+    r->zebra_cross_count = TRACK_ZEBRA_LAP2_COUNT;
+    r->lap2_start_m = 0.0f;
+    r->orbit.enabled = 1U;
+    r->orbit.test = 1U;
+    r->orbit.test_active = 0U;
+    r->orbit.searching = 0U;
+    r->orbit.radius_cm = radius_cm;
+    r->orbit.stage_ms = r->orbit.still_ms = now;
+}
+
+void Track_SetOrbitParams(TrackState *r, const OrbitParams *p)
+{
+    if (!r || !p) return;
+    r->orbit.params = *p;
 }
 
 static void enter(TrackState *r, TrackPhase phase, uint32_t now)
@@ -1194,6 +1216,8 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     int pure_stanley;
     int curve_lost = 0;
     int gap_align = 0;
+    /* 停车时不能让两轮反向慢转被平均里程抵消。单脉冲约 0.464 mm。 */
+    const uint8_t wheels_still = (uint8_t)(stationary && fabsf(dl) < 1e-6f && fabsf(dr) < 1e-6f);
 
     if (r->phase == TRACK_SEGMENT_FINISHED || r->phase == TRACK_SEGMENT_FAULT)
     {
@@ -1214,6 +1238,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     ensure_nav_init(r);
     ensure_ring_init(r);
     ensure_profile_init(r);
+    if (!(r->orbit.params.stop_m > 0.0f)) Orbit_ParamsDefaults(&r->orbit.params);
     pure_stanley = active_nav_params(r)->pure_stanley_enable ? 1 : 0;
 
     /* 惯导航向解耦：陀螺在线时 100% 采用 200 Hz 纯陀螺角速度积分，
@@ -1223,7 +1248,30 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     r->yaw += dyaw;
     r->distance += ds;
     if (r->orbit.stage != ORBIT_IDLE)
-        return orbit_step(r, o, ds, dyaw, dt, gyro, gyro_ok, stationary, now);
+    {
+        return orbit_step(r, o, ds, dyaw, dt, gyro, gyro_ok, wheels_still, now);
+    }
+    if (r->orbit.test && r->orbit.test_active)
+    {
+        /* 已见黄障进入盲盒状态：原地等待 POST_DEBUG 帧锁定桩位，
+         * 禁止落入常规巡线、数独、丢线恢复等分支。 */
+        if (!gyro_ok || !isfinite(gyro)) gyro = 0.0f;
+        /* 车被推过或转动后，扰动前收到的帧不能再拿来凑两帧确认。 */
+        if (!wheels_still || fabsf(gyro) > .055f)
+            r->orbit.still_ms = now;
+        if (!o || o->valid_mask != VISION_DISTANCE_VALID ||
+            now - o->received_ms >= now - r->orbit.still_ms ||
+            (o->element != VISION_ELEMENT_YELLOW && o->element != VISION_ELEMENT_GREEN &&
+             o->element != VISION_ELEMENT_RED) ||
+            o->tag_id != 7U)
+        {
+            r->orbit.hits = 0U;
+            return stop;
+        }
+        if (orbit_sample(r, o, now) && r->orbit.stage == ORBIT_APPROACH)
+            return orbit_step(r, NULL, 0, 0, dt, gyro, gyro_ok, stationary, now);
+        return stop;
+    }
     {
         float ds_fwd = fmaxf(0.0f, ds);
         float k_cmd_prev = (r->have_curve && isfinite(r->curve_cmd))
@@ -2279,17 +2327,10 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             b->search_odom = r->distance;
             b->search_yaw = r->yaw;
         }
-        if (r->distance - b->search_odom > 6.20f ||
-            (b->hits && b->candidate_odom - r->distance < .385f))
-            return orbit_abort(r);
         if (r->phase == TRACK_SEGMENT_TRACK && new_frame && !r->ring_active &&
             fabsf(r->yaw - b->search_yaw) > 2.0f) {
             if (orbit_sample(r,o,now) && b->stage == ORBIT_APPROACH)
                 return orbit_step(r, NULL, 0, 0, dt, gyro, gyro_ok, stationary, now);
-            if (o && (o->element == VISION_ELEMENT_YELLOW || o->element == VISION_ELEMENT_GREEN) &&
-                (o->valid_mask & VISION_DISTANCE_VALID) && o->distance_m < .37f &&
-                o->confidence >= TRACK_OBS_MIN_CONF)
-                return orbit_abort(r);
         }
     }
 
@@ -2298,6 +2339,8 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     {
         along = (r->lap >= 2U) ? (r->distance - r->lap2_start_m) : r->distance;
         in_window = TRACK_GAP_ENTRY_M <= 0.0f || fabsf(along - TRACK_GAP_ENTRY_M) < 1.0f;
+        /* 独测刚发车先在第二圈正常巡线，看到黄障前不接管车轮。 */
+        const int test_wait = r->orbit.test && !r->orbit.test_active;
 
         /* 仅在超窗时清理路障确认计数，不在 5 ms 轮询空拍或单拍无帧时误清零。 */
         if ((r->yellow_frames > 0U || r->yellow_approach_frames > 0U) &&
@@ -2327,7 +2370,11 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             int has_dist = (o->valid_mask & VISION_DISTANCE_VALID) != 0U;
             int obs_conf_ok = has_dist ? (o->confidence >= TRACK_OBS_MIN_CONF)
                                        : (o->confidence >= TRACK_OBS_NODIST_MIN_CONF);
-            int yellow_seen = !(r->orbit.enabled && r->lap >= 2U) && (o->element == VISION_ELEMENT_YELLOW) &&
+            /* 盲盒独测等待阶段：第二圈第一个颜色路障（黄/绿/红）都作为切入触发源。 */
+            int test_obstacle = test_wait && (o->element == VISION_ELEMENT_GREEN ||
+                                              o->element == VISION_ELEMENT_RED);
+            int yellow_seen = (!(r->orbit.enabled && r->lap >= 2U) || test_wait) &&
+                              (o->element == VISION_ELEMENT_YELLOW || test_obstacle) &&
                               (o->element != r->held_element) && obs_conf_ok &&
                               (!has_dist || o->distance_m <= TRACK_YELLOW_APPROACH_DIST_M);
             int red_seen = !r->orbit.enabled && (r->lap >= 2U) && (o->element == VISION_ELEMENT_RED) &&
@@ -2355,7 +2402,7 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
                     r->yellow_dist_m = TRACK_YELLOW_DEFAULT_DIST_M;
                 }
                 if (r->yellow_approach_frames < 0xFFU) r->yellow_approach_frames++;
-                if (!has_dist || r->yellow_dist_m <= TRACK_YELLOW_TRIGGER_DIST_M)
+                if (!has_dist || r->yellow_dist_m <= TRACK_YELLOW_TRIGGER_DIST_M || test_wait)
                 {
                     if (r->yellow_frames < 0xFFU) r->yellow_frames++;
                 }
@@ -2493,8 +2540,32 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
             r->gap_road_samples = 0U;
             r->last_gap = r->distance;
         }
+        else if (test_wait && r->yellow_frames >= TRACK_YELLOW_CONFIRM_FRAMES &&
+                 r->yellow_dist_m <= r->orbit.params.trigger_dist_m)
+        {
+            /* 独测在第二圈正常巡线中看到黄障：参考红障处理，先按视觉距离+编码器
+             * 递推逼近并预减速，距离降到“盲盒触发距离”后再切入盲盒状态。
+             * 原地等待 POST_DEBUG 桩坐标帧后执行接近、停稳、转向与绕行。 */
+            r->orbit.test_active = 1U;
+            r->orbit.searching = 1U;
+            r->orbit.stage = ORBIT_IDLE;
+            r->orbit.hits = 0U;
+            r->orbit.docking = 0U;
+            r->orbit.color = 0U;
+            r->orbit.seq = 0U;
+            r->orbit.x = r->orbit.y = 0.0f;
+            r->orbit.radius = 0.0f;
+            r->orbit.angle = r->orbit.travel = r->orbit.progress = 0.0f;
+            r->orbit.stage_ms = r->orbit.still_ms = now;
+            r->orbit.seen_ms = 0U;
+            r->yellow_frames = 0U;
+            r->yellow_approach_frames = 0U;
+            r->held_element = VISION_ELEMENT_YELLOW;
+            r->obs_approach = TRACK_APPROACH_NONE;
+            return stop;
+        }
 #if TRACK_YELLOW_BYPASS_ENABLE
-        else if (!sudoku_is_capturing(r) &&
+        else if (!test_wait && !sudoku_is_capturing(r) &&
                  r->yellow_frames >= TRACK_YELLOW_CONFIRM_FRAMES)
         {
             float obs_d = fmaxf(0.25f, fminf(r->yellow_dist_m, 1.00f));
@@ -3432,6 +3503,10 @@ TrackDrive Track_Step(TrackState *r, const CarVisionObservation *o,
     else if (r->yellow_approach_frames >= TRACK_OBS_APPROACH_FRAMES || r->yellow_post_active)
     {
         float v_yellow = active_yellow_speed_mps(r);
+        /* 盲盒独测等待黄障阶段与正常红障一样先降到接近速度，保证测距与停点精度。 */
+        if (r->orbit.test && !r->orbit.test_active &&
+            TRACK_RED_APPROACH_SPEED_MPS < v_yellow)
+            v_yellow = TRACK_RED_APPROACH_SPEED_MPS;
         r->obs_approach = TRACK_APPROACH_YELLOW;
         if (v_yellow < base_v)
         {

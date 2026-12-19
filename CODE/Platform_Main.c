@@ -171,6 +171,7 @@ typedef enum {
     LAUNCH_CALIB_WAIT = 2U  /* 主循环已完成硬件重初始化，1 kHz 静止校零中，完成后自动发车 */
 } LaunchCalibState;
 static volatile uint8_t launch_calib;
+static uint8_t launch_orbit_test; /* 发车请求经过异步校零后仍保持原来的类型 */
 static uint32_t launch_calib_start_ms;
 static uint32_t launch_calib_session;
 
@@ -250,6 +251,7 @@ static uint8_t copy_tiles(uint8_t tiles[4][9], uint32_t now)
     unsigned i;
     uint8_t mask = 0;
 
+    if (track.orbit.test) return 0U;
     for (i = 0; i < 4; ++i)
     {
         CarVisionTile tile;
@@ -567,7 +569,9 @@ static void vision_status_tick(uint32_t now)
         (void)pack_i16_scaled(track.speed_cmd, 1000.0f, &speed_cmd_mmps);
     }
     if (car.motion == CAR_MOTION_RACE && status_lap >= 2U) {
-        if (track.sudoku_stage == TRACK_SUDOKU_DWELL && track.sudoku_hold_tile < 4U &&
+        if (track.orbit.test && track.orbit.test_active) {
+            motion_flags |= VISION_STATUS_ORBIT_TEST;
+        } else if (track.sudoku_stage == TRACK_SUDOKU_DWELL && track.sudoku_hold_tile < 4U &&
             speed_cmd_mmps == 0 && fabsf(car.speed[0]) < 2.f && fabsf(car.speed[1]) < 2.f &&
             (uint32_t)(now - track.sudoku_stage_ms) >= 120U &&
             (uint32_t)(now - sudoku_last_motion_ms) >= 90U) {
@@ -693,7 +697,7 @@ static void poll_menu(void)
         cur_finish_pending = finish_pending;
         cur_rewinding = (uint8_t)(car.motion == CAR_MOTION_RACE &&
                                   track.sudoku_stage == TRACK_SUDOKU_REWIND);
-        cur_locked = (uint8_t)(result_status == SUDOKU_SOLVED ||
+        cur_locked = (uint8_t)(track.orbit.test || result_status == SUDOKU_SOLVED ||
                                (track.phase == TRACK_SEGMENT_FINISHED &&
                                 car.motion != CAR_MOTION_RACE));
         if (!cur_finish_pending && !cur_locked && !cur_rewinding)
@@ -724,7 +728,7 @@ static void poll_menu(void)
                 }
                 mask = __get_PRIMASK();
                 __disable_irq();
-                if (!finish_pending && result_status != SUDOKU_SOLVED &&
+                if (!track.orbit.test && !finish_pending && result_status != SUDOKU_SOLVED &&
                     !(car.motion == CAR_MOTION_RACE && track.sudoku_stage == TRACK_SUDOKU_REWIND) &&
                     !(track.phase == TRACK_SEGMENT_FINISHED && car.motion != CAR_MOTION_RACE))
                 {
@@ -754,7 +758,7 @@ static void poll_menu(void)
                 merge_tiles_to_board((const uint8_t (*)[9])cur_tiles, cur_mask, partial_board);
                 mask = __get_PRIMASK();
                 __disable_irq();
-                if (!finish_pending && result_status != SUDOKU_SOLVED &&
+                if (!track.orbit.test && !finish_pending && result_status != SUDOKU_SOLVED &&
                     !(car.motion == CAR_MOTION_RACE && track.sudoku_stage == TRACK_SUDOKU_REWIND) &&
                     !(track.phase == TRACK_SEGMENT_FINISHED && car.motion != CAR_MOTION_RACE))
                 {
@@ -858,6 +862,8 @@ static void poll_menu(void)
         view.sudoku_zone_active = (car.motion == CAR_MOTION_RACE) ? track.sudoku_zone_active : 0;
         view.sudoku_stage = (car.motion == CAR_MOTION_RACE) ? track.sudoku_stage : 0;
         view.orbit_stage = track.orbit.stage;
+        view.orbit_wait_yellow = (uint8_t)(track.orbit.test && !track.orbit.test_active);
+        view.orbit_test = launch_calib != LAUNCH_CALIB_IDLE ? launch_orbit_test : track.orbit.test;
         view.sudoku_target_tile = (car.motion == CAR_MOTION_RACE) ? track.sudoku_target_tile : 0;
         view.ring_active = (car.motion == CAR_MOTION_RACE) ? track.ring_active : 0;
         view.obs_approach = (car.motion == CAR_MOTION_RACE) ? track.obs_approach : 0;
@@ -872,7 +878,7 @@ static void poll_menu(void)
             view.reference[i] = car.reference[i];
             view.pwm[i] = car.output[i] / 100.0f;
         }
-        pid = &car.pid_speed[0]; /* 左右轮速度环 PID 已合并同步，取统一增益 */
+        pid = car.orbit_wheels ? &car.pid_orbit[0] : &car.pid_speed[0];
         view.gains[0] = pid->kp;
         view.gains[1] = pid->ki;
         view.gains[2] = pid->kd;
@@ -968,6 +974,7 @@ static void sync_track_all_slots(void)
     TrackNavParams nav1, nav2;
     TrackRingParams ring1, ring2;
     TrackLapProfile lp;
+    OrbitParams orbit_p;
     uint8_t y1_en, y2_en;
     float y1_kp, y1_ki, y2_kp, y2_ki;
     uint32_t su_kp_x100, su_kd_x100;
@@ -989,6 +996,8 @@ static void sync_track_all_slots(void)
     Track_SetRingParams(&track, &ring1);
     Track_SetRingParamsLap2(&track, &ring2);
     Track_SetLapProfile(&track, &lp);
+    Menu_GetOrbitParams(&menu, &orbit_p);
+    Track_SetOrbitParams(&track, &orbit_p);
     Car_SetDiffGains(&car, (float)lp.diff_out_pct * 0.01f, (float)lp.diff_in_pct * 0.01f);
     track.yaw_enable = y1_en;
     track.yaw_kp = y1_kp;
@@ -1004,6 +1013,14 @@ static void apply_active_speed_slot(uint8_t slot)
     Car_ApplySpeedPidLive(&car, pid_g[0], pid_g[1], pid_g[2]);
 }
 
+static void cancel_launch_calib(void)
+{
+    if (launch_calib != LAUNCH_CALIB_IDLE && menu.group == MENU_LAUNCH_CTRL &&
+        menu.item[MENU_LAUNCH_CTRL] == LAUNCH_ITEM_STATUS)
+        menu.item[MENU_LAUNCH_CTRL] = launch_orbit_test ? LAUNCH_ITEM_ORBIT_TEST : LAUNCH_ITEM_START;
+    launch_calib = LAUNCH_CALIB_IDLE;
+}
+
 /*
  * 函数名称：track_tick
  * 函数功能：每拍处理按键/发车，并在自动模式下推进巡线状态机写目标转速。
@@ -1017,12 +1034,13 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
 {
     static unsigned scan_ms, stop_release_ms;
     Key_Event_Struct key;
-    CarVisionObservation o;
+    CarVisionObservation o = {0};
     VisionHandshake hs;
     uint32_t now = HAL_GetTick();
     uint8_t fresh = CarVision_GetObservation(&vision, now, &o);
     uint8_t still = (fabsf(car.speed[0]) < 2 && fabsf(car.speed[1]) < 2);
-    uint8_t up, launch = 0, start_race_now = 0;
+    uint8_t up, start_race_now = 0;
+    MenuAction launch = MENU_IDLE;
 
     chassis_still = still && car.state == CAR_STOP;
     up = (NEUQ_GPIO_read(KEY_UP_PIN) == GPIO_Low) ? 1U : 0U;
@@ -1036,19 +1054,13 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
     }
 
     /* 停车优先于排队的 OK，也优先于本拍收到的蓝牙 ARM 与发车前校零；整段按住都算停车/取消。 */
-    if (up && (car.state != CAR_STOP || stop_release_ms || launch_calib != LAUNCH_CALIB_IDLE))
+    if (up && (car.state != CAR_STOP || stop_release_ms || launch_calib != LAUNCH_CALIB_IDLE ||
+               menu.race_armed == MENU_ARM_ORBIT_TEST))
     {
         vision_stop_event = 1U;
         Car_LocalStop(&car);
         Menu_Disarm(&menu);
-        if (launch_calib != LAUNCH_CALIB_IDLE)
-        {
-            launch_calib = LAUNCH_CALIB_IDLE;
-            if (menu.group == MENU_LAUNCH_CTRL && menu.item[MENU_LAUNCH_CTRL] == LAUNCH_ITEM_STATUS)
-            {
-                menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_START;
-            }
-        }
+        cancel_launch_calib();
         stop_release_ms = KEY_DEBOUNCE_COUNT * KEY_SCAN_PERIOD_MS;
     }
     else if (stop_release_ms)
@@ -1065,7 +1077,8 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         vision_stop_event = 1U;
         Car_LocalStop(&car);
         Menu_Disarm(&menu);
-        launch_calib = LAUNCH_CALIB_IDLE;
+        cancel_launch_calib();
+        stop_release_ms = KEY_DEBOUNCE_COUNT * KEY_SCAN_PERIOD_MS;
     }
 
     if (finish_pending)
@@ -1108,21 +1121,27 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
             continue;
         }
 
+        if (key.type == KEY_EVENT_PRESS && key.id == KEY_BACK &&
+            car.motion == CAR_MOTION_RACE && track.orbit.test)
+        {
+            /* 空场等待时退出状态页也必须取消，防止之后看到圆盘自行起步。 */
+            vision_stop_event = 1U;
+            Car_LocalStop(&car);
+            Menu_Disarm(&menu);
+            break;
+        }
         if (key.type == KEY_EVENT_PRESS && key.id == KEY_BACK && launch_calib != LAUNCH_CALIB_IDLE)
         {
-            launch_calib = LAUNCH_CALIB_IDLE;
-            if (menu.group == MENU_LAUNCH_CTRL && menu.item[MENU_LAUNCH_CTRL] == LAUNCH_ITEM_STATUS)
-            {
-                menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_START;
-                continue;
-            }
+            cancel_launch_calib();
+            continue;
         }
         if (launch_calib != LAUNCH_CALIB_IDLE)
         {
             continue;
         }
         if (key.type == KEY_EVENT_PRESS && key.id == KEY_OK && car.state == CAR_STOP &&
-            menu.group == MENU_LAUNCH_CTRL && menu.item[MENU_LAUNCH_CTRL] == LAUNCH_ITEM_START)
+            menu.group == MENU_LAUNCH_CTRL && (menu.item[MENU_LAUNCH_CTRL] == LAUNCH_ITEM_START ||
+                                                menu.item[MENU_LAUNCH_CTRL] == LAUNCH_ITEM_ORBIT_TEST))
         {
             vision_start_event = 1U; /* 停车后仍留在发车控制页：再按发车启动重新请求视觉 */
         }
@@ -1134,10 +1153,18 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
             Car_LocalStop(&car);
             break;
         }
-        if (action == MENU_LAUNCH)
+        if (action == MENU_LAUNCH || action == MENU_LAUNCH_ORBIT_TEST)
         {
-            launch = 1;
+            launch = action;
+            break;
         }
+    }
+
+    /* 本地独测与蓝牙普通发车互斥，不允许等待圆盘时被改成正常巡线。 */
+    if (menu.race_armed == MENU_ARM_ORBIT_TEST || launch == MENU_LAUNCH_ORBIT_TEST)
+    {
+        car.web_auto_launch = 0U;
+        car.bt_start_req = 0U;
     }
 
     /* 手机蓝牙文本发车（START / GO / RUN / 1）：任意菜单页均可直接发车，
@@ -1185,7 +1212,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         {
             menu.race_armed = 0U;
             menu_jump_launch_page(LAUNCH_ITEM_STATUS);
-            launch = 1;
+            launch = MENU_LAUNCH;
             car.bt_start_reason = 0U;
             car.bt_text_event |= BT_EVT_START_CAL;
         }
@@ -1194,17 +1221,18 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
             /* 视觉尚未绑定/确认完成：进入自动预备，视觉就绪即自动校零发车；发 STOP 可随时取消。 */
             car.web_auto_launch = 1U;
             menu_jump_launch_page(LAUNCH_ITEM_START);
-            menu.race_armed = 1U;
+            menu.race_armed = MENU_ARM_RACE;
             car.bt_start_reason = 1U;
             car.bt_text_event |= BT_EVT_START_CAL;
         }
     }
 
     /* 预备发车：视觉就绪后自动触发，和按 OK 走同一条发车通路。 */
-    if (launch_calib == LAUNCH_CALIB_IDLE && Menu_PollArmed(&menu, menu_start) == MENU_LAUNCH)
+    if (launch_calib == LAUNCH_CALIB_IDLE && launch == MENU_IDLE && !up && !stop_release_ms)
+        launch = Menu_PollArmed(&menu, menu_start);
+    if (launch != MENU_IDLE)
     {
         car.web_auto_launch = 0U;
-        launch = 1;
         if (car.bt_telem_mode != BT_TELEM_BINARY)
         {
             car.bt_start_reason = 0U;
@@ -1221,7 +1249,7 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
             car.web_auto_launch = 0U;
             menu.race_armed = 0U;
             menu_jump_launch_page(LAUNCH_ITEM_STATUS);
-            launch = 1;
+            launch = MENU_LAUNCH;
             if (car.bt_telem_mode != BT_TELEM_BINARY)
             {
                 car.bt_start_reason = 0U;
@@ -1237,9 +1265,10 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
     }
 
     /* 每次启动发车必先重初始化并静止校零 MPU6050（约 1.2 s），防止撞击后陀螺锁死或零偏漂移。 */
-    if (launch && car.state == CAR_STOP && !finish_pending && launch_calib == LAUNCH_CALIB_IDLE)
+    if (launch != MENU_IDLE && car.state == CAR_STOP && !finish_pending && launch_calib == LAUNCH_CALIB_IDLE)
     {
         Car_LocalStop(&car);
+        launch_orbit_test = (uint8_t)(launch == MENU_LAUNCH_ORBIT_TEST);
         launch_calib = LAUNCH_CALIB_REQ;
         launch_calib_start_ms = now;
         launch_calib_session = o.session;
@@ -1250,18 +1279,22 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         Car_LocalStop(&car);
         if (launch_calib == LAUNCH_CALIB_WAIT)
         {
-            if (Gyro_Calibrated() || !Gyro_Present())
+            if (launch_orbit_test && (!Gyro_Present() || !vision.session_valid ||
+                vision.session != launch_calib_session || !VISION_STATUS_USE_V5))
+            {
+                cancel_launch_calib();
+            }
+            else if (launch_orbit_test ? (Gyro_Calibrated() && Gyro_Fresh() && still &&
+                                         !l && !r && fabsf(Gyro_RateRad()) <= .055f &&
+                                         fresh && !Uart_VisionFault() && o.session == launch_calib_session)
+                                       : (Gyro_Calibrated() || !Gyro_Present()))
             {
                 launch_calib = LAUNCH_CALIB_IDLE;
                 start_race_now = 1;
             }
             else if ((uint32_t)(now - launch_calib_start_ms) >= GYRO_LAUNCH_CALIB_TIMEOUT_MS)
             {
-                launch_calib = LAUNCH_CALIB_IDLE;
-                if (menu.group == MENU_LAUNCH_CTRL && menu.item[MENU_LAUNCH_CTRL] == LAUNCH_ITEM_STATUS)
-                {
-                    menu.item[MENU_LAUNCH_CTRL] = LAUNCH_ITEM_START;
-                }
+                cancel_launch_calib();
             }
         }
     }
@@ -1278,9 +1311,14 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         Menu_GetLapProfile(&menu, &lp_launch);
         /* 新比赛从空数独缓存开始；Pi 会在 STATUS 进入自主 RUN 时同步 reset。 */
         CarVision_ClearTiles(&vision);
-        Track_StartWithRpm(&track, (float)lp_launch.lap1_rpm);
-        track.orbit.enabled = menu.orbit_enable;
-        track.orbit.radius_cm = menu.orbit_radius_cm;
+        if (launch_orbit_test)
+            Track_StartOrbitTest(&track, menu.orbit_radius_cm, now);
+        else
+        {
+            Track_StartWithRpm(&track, (float)lp_launch.lap1_rpm);
+            track.orbit.enabled = menu.orbit_enable;
+            track.orbit.radius_cm = menu.orbit_radius_cm;
+        }
 #if BOARD_VISION_ENABLE
         s_motion_epoch++;
         s_sudoku_epoch = 0U;
@@ -1389,7 +1427,14 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
         }
         apply_active_speed_slot(Track_ActiveSlot(&track));
 
-        if (track.phase == TRACK_SEGMENT_FAULT)
+        if (track.orbit.test && track.phase == TRACK_SEGMENT_FINISHED)
+        {
+            /* 盲盒正常完成即停车。 */
+            Car_LocalStop(&car);
+            vision_stop_event = 1U;
+            menu_refresh = 1U;
+        }
+        else if (track.phase == TRACK_SEGMENT_FAULT)
         {
             Car_Fault(&car, CAR_RACE_FAULT);
             Car_RaceDirect(&car, 0.0f, 0.0f, cmd.rpm);
@@ -1405,16 +1450,12 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
             }
             Menu_ShowResult(&menu);
             Car_LocalStop(&car);
-            if (menu.speed_pid_init)
-            {
-                Car_ApplySpeedPidLive(&car,
-                                      menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][0],
-                                      menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][1],
-                                      menu.speed_pid[TRACK_SLOT_LAP1_NORMAL][2]);
-            }
-            race_was_on = 0U;
         }
-        else if (track.orbit.stage != ORBIT_IDLE || !Track_ActiveYawEnable(&track))
+        else if (Orbit_ControlsWheels(&track.orbit))
+        {
+            Car_RaceOrbitWheels(&car, cmd.rpm, menu.orbit_pid_x100);
+        }
+        else if (!Track_ActiveYawEnable(&track))
         {
             /* 旁路陀螺角速度环（仅跑速度环）时切回左右轮独立速度环 PID 闭环差速，
              * 避免 Car_RaceDirect 的纯开环前馈 PWM 被电机死区和万向轮摩擦吞掉。 */
@@ -1425,9 +1466,18 @@ static void track_tick(int32_t l, int32_t r, uint32_t dt_us)
             Car_RaceDirect(&car, cmd.target_rpm, cmd.turn_pwm, cmd.rpm);
         }
     }
-    else if (race_was_on)
+    if (race_was_on && car.motion != CAR_MOTION_RACE)
     {
-        /* 急停/手动中断比赛后把底盘速度环恢复到槽 0（一圈常态），避免停车后菜单与蓝牙读到二圈/环岛临时增益。 */
+        /* 完成、急停或中断后恢复一圈常态。保留独测完成/失败状态，人工停止不显示旧动作。 */
+        if (track.orbit.test && track.phase != TRACK_SEGMENT_FINISHED && track.phase != TRACK_SEGMENT_FAULT)
+        {
+            track.orbit.test = 0U;
+            track.orbit.test_active = 0U;
+            track.orbit.searching = 0U;
+            track.orbit.hits = 0U;
+            track.orbit.stage = ORBIT_IDLE;
+            menu_jump_launch_page(LAUNCH_ITEM_ORBIT_TEST);
+        }
         if (menu.speed_pid_init)
         {
             Car_ApplySpeedPidLive(&car,
@@ -2234,8 +2284,9 @@ void Car_PIT_Handler(void)
     }
     else
     {
-        /* 控制周期异常：本拍不受理发车/菜单，并由 Car_TickDt 锁存故障 5。
-         * 与上位机库保持一致，避免坏周期里先受理一次发车再进故障。 */
+        /* 控制周期异常：本拍不受理发车/菜单，并由 Car_TickDt 记录故障 5。 */
+        if (launch_orbit_test && launch_calib != LAUNCH_CALIB_IDLE)
+            cancel_launch_calib();
         Menu_Disarm(&menu);
         Key_ClearEvents();
     }
